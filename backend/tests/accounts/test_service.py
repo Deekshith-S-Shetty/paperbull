@@ -1,9 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.errors import EmailAlreadyRegistered, InvalidCredentials, WeakPassword
+from paperbull.accounts.models import User
 from paperbull.accounts.service import AccountsService, hash_token
 from paperbull.platform.clock import FakeClock
 
@@ -36,6 +38,25 @@ async def test_signup_rejects_duplicate_email(svc: AccountsService) -> None:
     await svc.signup("a@example.com", "long enough pw")
     with pytest.raises(EmailAlreadyRegistered):
         await svc.signup("A@example.com", "another long pw")
+
+
+async def test_signup_race_keeps_other_work(
+    svc: AccountsService, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await svc.signup("first@example.com", "long enough pw")  # flushed, not committed
+    await svc.signup("a@example.com", "long enough pw")
+
+    async def _never_found(email: str) -> None:
+        return None
+
+    # Simulate a concurrent signup that raced past the pre-check.
+    monkeypatch.setattr(svc, "_find_by_email", _never_found)
+    with pytest.raises(EmailAlreadyRegistered):
+        await svc.signup("a@example.com", "another long pw")
+
+    await db_session.commit()
+    count = await db_session.scalar(select(func.count()).select_from(User))
+    assert count == 2
 
 
 async def test_authenticate(svc: AccountsService) -> None:

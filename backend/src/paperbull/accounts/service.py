@@ -56,11 +56,11 @@ class AccountsService:
             password_hash=hash_password(password),
             created_at=self._clock.now(),
         )
-        self._db.add(user)
         try:
-            await self._db.flush()
+            async with self._db.begin_nested():
+                self._db.add(user)
+                await self._db.flush()
         except IntegrityError as exc:  # concurrent signup with same email
-            await self._db.rollback()
             raise EmailAlreadyRegistered("An account with this email already exists") from exc
         return user
 
