@@ -1,8 +1,8 @@
-# NiveshLab — Design Spec
+# PaperBull — Design Spec
 
 **Date:** 2026-09-14
-**Status:** Draft for review
-**Working name:** NiveshLab (rename freely)
+**Status:** Approved design; amended with Strategy Arena (§5.7)
+**Name:** PaperBull
 
 A practice investing platform for Indian equities (NSE): **real market data, virtual money**. Two core features:
 
@@ -10,6 +10,8 @@ A practice investing platform for Indian equities (NSE): **real market data, vir
 2. **Paper trading** — buy/sell with virtual credits, holdings, automatic exits, realistic fills and charges, P&L vs Nifty 50.
 
 Paper trading doubles as the scoreboard for recommendations: every recommendation is auto-traded in a per-horizon **model portfolio**, and all outcomes are published.
+
+**Primary objective: returns.** Strategies (our ML models and established published strategies) compete in a **Strategy Arena** on identical data, costs and engine; recommendations come from the strategy with the best out-of-sample CAGR after costs (default ranking constrained to max drawdown ≤ 25 %, with a toggle for the unconstrained highest-return strategy).
 
 ---
 
@@ -23,6 +25,7 @@ Paper trading doubles as the scoreboard for recommendations: every recommendatio
 | Horizons | Swing (3 days – 4 weeks), Positional (1 – 6 months), Long-term (6 – 24 months). Next-day horizon deferred |
 | Order model | Market + limit; delivery (CNC) only; no intraday leverage, shorting, F&O, partial fills. Exit plan per holding: stop-loss, target, exit date (auto-sell, whichever first) |
 | Defaults | ₹10,00,000 virtual capital, resettable (history archived); realistic Indian delivery charges; fills only during NSE sessions; desktop-first responsive web app |
+| Objective | Returns first: CAGR after costs; default drawdown constraint ≤ 25 % with a "max return" toggle (§5.7) |
 | Who builds | Claude writes code, tests, and verifies edge cases; user reviews at milestones |
 | Library rule | Free / open-source libraries only; paid APIs and hosting are acceptable infrastructure costs |
 | Primary data | **Upstox API** via the free **Analytics Token** (read-only, 1-year validity, no daily login; covers quotes, historical candles, WebSocket, fundamentals, news) |
@@ -239,7 +242,7 @@ Each fill stores its charge breakdown. The order ticket previews charges before 
 - Suspended/delisted holdings: frozen, valued at last traded price, not sellable, badge explains.
 
 ### 4.6 Model portfolios
-One per horizon, `kind = model`, ₹10L, same engine. Rules in §5.6.
+One per Strategy Arena entrant (§5.7), `kind = model`, ₹10L, same engine. Sizing rules for our triple-barrier models in §5.6; rebalance strategies follow their own weights.
 
 ### 4.7 Invariants (enforced by property tests)
 - Cash never negative.
@@ -280,8 +283,8 @@ Long-term uses a factor score because 10 years hold only ~8 independent 1-year w
 ### 5.4 Validation & promotion
 - Walk-forward: expanding training window, 6-month test windows, purging of overlapping labels at boundaries plus an embargo equal to the time barrier.
 - Metrics: AUC, Brier score, reliability curve, precision@top-10.
-- **Deciding metric:** vectorbt backtest of the actual rules (entry at next open with don't-chase limit, target/stop/time exit, slippage, charges, position sizing) → CAGR, max drawdown, Sharpe, hit rate, avg win/loss; compared to Nifty 50 and a simple 12-1 momentum baseline.
-- **Promotion gate:** a new model version replaces the current one only if it beats both the current version and the baseline out-of-sample after costs. Otherwise the current version stays; reason logged in `model_versions`.
+- **Deciding metric:** vectorbt backtest of the actual rules (entry at next open with don't-chase limit, target/stop/time exit, slippage, charges, position sizing) → **CAGR after costs** (primary), max drawdown, Sharpe, hit rate, avg win/loss, turnover and cost drag; compared against every Strategy Arena entrant (§5.7).
+- **Promotion gate:** a new model version replaces the current one only if it beats the current version out-of-sample on CAGR after costs within the −25 % drawdown constraint. Whether any ML model's picks are shown as the recommendations is decided by the Arena champion rule (§5.7). Reasons logged in `model_versions`.
 - Retraining: monthly (Swing, Positional), quarterly (Long-term). Fixed seeds, data-snapshot date recorded, artefacts versioned on disk.
 
 ### 5.5 Nightly generation
@@ -294,11 +297,58 @@ Long-term uses a factor score because 10 years hold only ~8 independent 1-year w
 Each recommendation stores and shows: horizon, stock, reference price (close of t), don't-chase limit (+2 % over reference), target and stop (price and %), exit date, calibrated probability, expected return range, top-3 drivers, sentiment snapshot, risk badge (volatility tercile), market mood at generation, model version, explanation, outcome. **Recommendations are immutable after publication** and scored against their original plan.
 
 ### 5.6 Model portfolios & track record
-- Equal-weight positions of 10 % of portfolio value, max 10 open positions per horizon.
+- Applies to our triple-barrier entrants (`ml_swing`, `ml_positional`, `factor_longterm`): equal-weight positions of 10 % of portfolio value, max 10 open positions.
 - Each recommendation is bought at next open if within the don't-chase limit and cash is available; otherwise logged `not_taken` with reason.
 - In risk-off mood, position size drops to 5 %.
 - Two published records per horizon: (a) outcome of **every** recommendation regardless of cash; (b) model portfolio P&L through the trading engine.
 - Live and backtested results are always displayed separately.
+
+### 5.7 Strategy Arena (returns-first champion selection)
+
+**Purpose:** find out, on our own data, whether our models beat established strategies — and always recommend whichever strategy wins.
+
+**Strategy interface** — every entrant is a plug-in run through the same data (survivorship-free Bhavcopy universe, adjusted prices), the same cost/slippage model, the same backtester and the same paper-trading engine:
+
+```python
+class Strategy(Protocol):
+    code: str                      # e.g. "nifty200_mom30"
+    horizon: Horizon               # swing | positional | long_term
+    rebalance: RebalanceSchedule   # daily | weekly | monthly | semiannual
+    def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]
+    # TargetPosition: instrument_id, weight, target/stop/exit (optional; rebalance
+    # strategies exit on removal at next rebalance)
+```
+
+**Entrants (v1):**
+
+| Code | Strategy | Horizon slot | Rules (replicated from public methodology) |
+|---|---|---|---|
+| `nifty50_bh` | Nifty 50 buy & hold | benchmark | Index series |
+| `nifty200_mom30` | Nifty200 Momentum 30 replica | Positional | Nifty 200 universe; normalised momentum score from 6 & 12-month returns ÷ volatility; top 30; semi-annual rebalance |
+| `midcap150_mom50` | Midcap150 Momentum 50 replica | Positional | Same scoring on Midcap 150 universe; top 50; semi-annual |
+| `quality50` | Nifty500 Quality 50 replica | Long-term | ROE, debt/equity, EPS growth variability; top 50; semi-annual (uses lagged fundamentals, see §5.2 caveat) |
+| `lowvol50` | Nifty500 Low Volatility 50 replica | Long-term | Lowest 1-year volatility; top 50; quarterly |
+| `clenow_momentum` | Clenow "Stocks on the Move" | Positional | Annualised 90-day regression slope × R²; ATR risk-parity sizing; buy only when Nifty 50 > 200-DMA; weekly rebalance |
+| `dual_momentum` | Dual momentum (Antonacci-style) | Long-term | Monthly: Nifty 50 vs Midcap 150 vs liquid/gold proxy by 12-month return; hold the winner, cash if absolute momentum negative |
+| `mom_regime` | Momentum + market-mood filter | Positional | `nifty200_mom30` selection, scaled to cash in Risk-off mood (§6.2) |
+| `ml_swing`, `ml_positional`, `factor_longterm` | Our models (§5.1–5.5) | own slot | As specified |
+
+Index replicas are approximations of published methodologies (not licensed index data); the actual index series is also shown for reference when available.
+
+**Metrics per entrant** (walk-forward out-of-sample periods only, and separately for live paper-trading since launch): CAGR after costs, max drawdown, recovery time, volatility, Sharpe, calendar-year returns, turnover, annual cost drag.
+
+**Champion rule (per horizon slot, re-evaluated after each walk-forward cycle and monthly on live results):**
+- **Default view:** champion = highest out-of-sample CAGR after costs among entrants with max drawdown ≤ 25 %.
+- **"Max return" toggle:** champion = highest CAGR after costs with no drawdown limit, shown with its worst drawdown and recovery time prominently.
+- A challenger replaces the champion only if it leads by ≥ 1 % CAGR over the full out-of-sample window (hysteresis to avoid flip-flopping).
+- Once ≥ 12 months of live results exist, live CAGR is weighted equally with backtest CAGR in the rule.
+
+**How the champion drives the product:**
+- The Recommendations page for a horizon shows the champion's current picks. For rebalance strategies, "recommendations" are the entries at the latest rebalance (exit = removal at a future rebalance, with an exit date set to the next scheduled rebalance and no fixed target; stop-loss per strategy rules if any). A header names the strategy ("Picks by: Clenow Momentum — champion since Mar 2026").
+- Every entrant runs its own live model portfolio (₹10L) through the trading engine.
+- The Track record page adds an **Arena leaderboard**: all entrants ranked by CAGR after costs, drawdown column, constraint badge, toggle between default and max-return ranking, equity curves overlaid vs Nifty 50.
+
+**Expectation recorded up front:** momentum-family strategies are the strongest documented Indian edge (index backtests ~18–23 % CAGR with drawdowns from −30 % to −70 %). Swing strategies carry ~4–5 % p.a. cost drag from turnover. It is an acceptable and likely outcome that a published strategy is champion in some slots.
 
 ---
 
@@ -326,7 +376,7 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
    - Scores keyed by scorer name + version.
 5. Daily per-stock aggregates: relevance × confidence weighted sentiment (1 d, 7 d, 2-day half-life), news-count z-score vs 90-day baseline, red-flag events.
 
-**Red-flag vetoes (active from M4, config-driven):** exclude from recommendations for 30 days after auditor resignation, SEBI/exchange enforcement order, promoter pledge increase, credit rating downgrade, CEO/CFO resignation.
+**Red-flag vetoes (active from M5, config-driven):** exclude from recommendations for 30 days after auditor resignation, SEBI/exchange enforcement order, promoter pledge increase, credit rating downgrade, CEO/CFO resignation.
 
 **Evaluation:**
 - Scorer selection: information coefficient (rank correlation) between each scorer's daily sentiment and next-5-session return on the same items. `ClaudeScorer` is enabled only if clearly better than FinBERT.
@@ -345,12 +395,12 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
 | Nifty put-call ratio (open interest) | NSE F&O bhavcopy |
 | Nifty 50 vs 200-DMA | Computed |
 | Global cues: S&P 500, Nasdaq prior-day return; USD/INR, Brent, US 10Y 5-day change | yfinance |
-| Macro news sentiment (market-wide bucket from §6.1) | From M4 onward |
+| Macro news sentiment (market-wide bucket from §6.1) | From M5 onward |
 | Event calendar: RBI MPC, Union Budget, FOMC, election results, monthly F&O expiry | Config file + NSE |
 
 **Market Mood Score (0–100, fear → greed):** each component converted to a rolling 3-year percentile, then combined with weights fitted in the walk-forward backtest (not hand-picked). Regime labels: Risk-off (< 35), Neutral (35–65), Risk-on (> 65). Stored in `market_mood_daily` with component breakdown.
 
-**Sector mood:** per-sector relative strength of the sector index vs Nifty (21/63 d) and, from M4, sector-aggregated news sentiment.
+**Sector mood:** per-sector relative strength of the sector index vs Nifty (21/63 d) and, from M5, sector-aggregated news sentiment.
 
 **Usage:**
 1. Dashboard card with score, regime and top contributing components.
@@ -381,7 +431,10 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
 | `market_series_daily` | series_code (NIFTY50, INDIAVIX, FII_NET, DII_NET, PCR_NIFTY, SPX, …), date, value, source |
 | `market_mood_daily` | date, score, regime, components (jsonb), weights_version |
 | `quarantined_rows` | id, source, payload (jsonb), reason, created_at |
-| `portfolios` | id, user_id (nullable for model), kind (user/model), horizon (model only), name, starting_capital, status (active/archived), created_at |
+| `portfolios` | id, user_id (nullable for model), kind (user/model), strategy_code (model only), name, starting_capital, status (active/archived), created_at |
+| `strategies` | code, name, horizon, rebalance, description, is_ml, enabled |
+| `strategy_backtests` | id, strategy_code, run_at, data_snapshot_date, oos_start, oos_end, cagr, max_drawdown, recovery_days, volatility, sharpe, turnover, cost_drag, calendar_returns (jsonb), equity_curve_ref |
+| `strategy_champions` | horizon, ranking (default/max_return), strategy_code, since, decided_at, rationale |
 | `cash_ledger` | id, portfolio_id, amount, type, ref_type, ref_id, created_at |
 | `orders` | id, portfolio_id, instrument_id, side, type, qty, limit_price, validity, status, trigger_reason, exit_plan_id, recommendation_id, rejection_reason, placed_at, expires_at |
 | `fills` | id, order_id, qty, price, charges (jsonb), charges_total, data_quality (live/delayed/reconciled), filled_at |
@@ -396,7 +449,7 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
 | `sentiment_scores` | news_id, instrument_id (nullable), scorer, scorer_version, score, relevance, confidence, event_type |
 | `red_flag_events` | id, instrument_id, event_type, event_date, source_ref |
 | `model_versions` | id, horizon, trained_at, data_snapshot_date, params (jsonb), metrics (jsonb), backtest (jsonb), promoted, promotion_note, artefact_path |
-| `recommendations` | id, horizon, instrument_id, trade_date, reference_price, dont_chase_price, target_price, target_pct, stop_price, stop_pct, exit_date, probability, return_p20, return_p80, drivers (jsonb), sentiment_snapshot (jsonb), mood_score, risk_badge, model_version_id, explanation (jsonb), explanation_source (llm/template), outcome (open/target/stop/time/not_taken), outcome_return, closed_at |
+| `recommendations` | id, strategy_code, horizon, instrument_id, target_weight, trade_date, reference_price, dont_chase_price, target_price, target_pct, stop_price, stop_pct, exit_date, probability, return_p20, return_p80, drivers (jsonb), sentiment_snapshot (jsonb), mood_score, risk_badge, model_version_id, explanation (jsonb), explanation_source (llm/template), outcome (open/target/stop/time/not_taken), outcome_return, closed_at |
 | `job_runs` | id, job_name, trading_date, status, attempts, started_at, finished_at, error |
 
 ---
@@ -408,7 +461,8 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
 - **Dashboard:** portfolio value, today's P&L, cash, vs Nifty 50; equity curve vs Nifty; Market Mood card; today's top picks; open positions with exit plans.
 - **Recommendations:** horizon tabs; market regime banner; live track-record KPIs; ranked table (stock, sector, reference price, target %, stop %, exit date, probability bar, risk, result-date badge). Row click opens a detail panel: target/stop/exit, calibrated probability with historical hit rate, return range bar, top reasons, sentiment snapshot, don't-chase limit, **Follow this recommendation** and **Watch**, disclaimer.
 - **Stock page + order ticket (single panel):** chart with timeframes and target/stop lines that follow ticket inputs; day range, circuit band, ADTV, current holding, active recommendation. Ticket: buy/sell, market/limit, qty with "use 10 %" helper, validity, exit plan (target, stop, exit date), estimated price with slippage, charges breakdown, total required vs available cash, rupee loss-if-stop / gain-if-target, market-closed note.
-- **Track record:** horizon tabs; Live / Backtest toggle; period selector; hit rate, avg win/loss, model portfolio vs Nifty, max drawdown, outcome counts; equity curve vs Nifty; calibration chart; table of every recommendation with outcome, return, days held, model-portfolio taken/not-taken reason; CSV export.
+- **Track record:** horizon tabs; Live / Backtest toggle; period selector; hit rate, avg win/loss, model portfolio vs Nifty, max drawdown, outcome counts; equity curve vs Nifty; calibration chart; table of every recommendation with outcome, return, days held, model-portfolio taken/not-taken reason; CSV export. **Arena leaderboard** tab: all entrants ranked by CAGR after costs with max drawdown, recovery time, cost drag, constraint badge, current champion marker, Default / Max-return ranking toggle, overlaid equity curves vs Nifty 50.
+- **Recommendations header:** names the champion strategy for the selected horizon and ranking ("Picks by: … — champion since …"); a toggle switches to the max-return champion's picks.
 - **Portfolio:** holdings with inline-editable exit plans and days left; closed trades with realised P&L and charges; equity curve; reset.
 - **Orders:** open/filled/cancelled/rejected, filter by trigger reason, cancel pending, delayed/reconciled markers.
 - **Watchlist:** live prices, day change, badge when recommended.
@@ -420,7 +474,8 @@ Each recommendation stores and shows: horizon, stock, reference price (close of 
 - `GET instruments?search=`, `GET instruments/{id}`, `GET instruments/{id}/candles?interval=&from=&to=`
 - `GET/POST portfolios`, `GET portfolios/{id}`, `GET portfolios/{id}/holdings|orders|fills|snapshots`, `POST portfolios/{id}/reset`
 - `POST orders`, `POST orders/{id}/cancel`, `PUT holdings/{id}/exit-plan`
-- `GET recommendations?horizon=&date=`, `GET recommendations/{id}`, `GET track-record?horizon=&mode=live|backtest&period=`
+- `GET recommendations?horizon=&date=&ranking=default|max_return`, `GET recommendations/{id}`, `GET track-record?horizon=&mode=live|backtest&period=`
+- `GET arena?horizon=&ranking=default|max_return&mode=live|backtest`, `GET arena/strategies/{code}`
 - `GET market/mood?date=`
 - `GET/POST/DELETE watchlist`
 - `GET system/status`
@@ -474,22 +529,24 @@ Each milestone gets its own implementation plan and ends with working, tested so
 | M0 | Foundations | Repo layout, Docker Compose, config, `Clock`, market calendar, auth, app shell, `make check` | Log in to an empty app |
 | M1 | Market data | Instruments, 10-year Bhavcopy backfill, EOD job, Upstox adapter, fallbacks + router, corporate actions, market series (indices, VIX, FII/DII, PCR, global), `ReplaySource`, system status page, stock search + charts | Search any NSE stock, view charts |
 | M2 | Paper trading | Orders, fills, charges, exit plans, streamer + triggers + reconciliation, ledger, snapshots, WebSocket, Dashboard, Stock page + ticket, Portfolio, Orders, Watchlist | Fully working practice trading app |
-| M3 | Recommendations v1 + market mood | Features, labels, Swing/Positional LightGBM, Long-term factor score, Market Mood Score, walk-forward backtests, calibration, promotion gate, nightly generation, model portfolios, Recommendations + Track record pages, mood card | Daily recommendations with honest track record |
-| M4 | Sentiment | News ingestion, dedupe, entity linking, FinBERT, red-flag vetoes, macro news into mood, scorer IC evaluation, optional ClaudeScorer | Sentiment on recommendations, risk vetoes |
-| M5 | AI explanations | Context retrieval, structured LLM output, hallucination guard, template fallback | "Why this stock?" in plain English |
+| M3 | Strategy Arena + market mood | `Strategy` interface, point-in-time data access, shared backtester with costs, published-strategy entrants (§5.7), Market Mood Score, champion rule, entrant model portfolios, nightly/rebalance recommendation generation, Recommendations page, Track record + Arena leaderboard, mood card | Returns-ranked recommendations from the best published strategy, with honest track record |
+| M4 | ML models | Features, triple-barrier labels, Swing/Positional LightGBM, Long-term factor score, walk-forward + calibration, promotion gate, ML entrants join the Arena | Find out whether our models beat the champions |
+| M5 | Sentiment | News ingestion, dedupe, entity linking, FinBERT, red-flag vetoes, macro news into mood, scorer IC evaluation, optional ClaudeScorer | Sentiment on recommendations, risk vetoes |
+| M6 | AI explanations | Context retrieval, structured LLM output, hallucination guard, template fallback | "Why this stock?" in plain English |
 | Later | — | Sentiment as model features (≥ 6 months data), point-in-time fundamentals, next-day horizon, public mode (delayed data switch, disclaimers, licensed feed) | — |
 
 ### Implementation-time verifications (done at the start of the relevant milestone)
 - M1: current Upstox Analytics Token scope and WebSocket V3 limits; NSE archive URLs and formats (Bhavcopy, F&O bhavcopy, FII/DII, ASM/GSM); FII/DII history availability.
 - M2: current NSE delivery charge rates; tick-size rules.
-- M3: Upstox fundamentals API coverage and fields.
-- M4: availability of listed RSS feeds and Upstox News API fields.
+- M3: Upstox fundamentals API coverage and fields; NSE index methodology documents for replicated strategies; FII/DII and PCR history depth.
+- M5: availability of listed RSS feeds and Upstox News API fields.
 
 ---
 
 ## 11. Expectations (feasibility)
 
 - Building the platform is feasible; paper trading and data layers are standard engineering.
-- Recommendation edge is modest and uneven: next-day prediction is near coin-flip; 1–6-month momentum/quality effects are the most promising (hit rates in the ~55–60 % range with favourable win/loss are a realistic goal, with drawdown periods); long-term is a fundamentals/factor game competing with index funds.
+- Established Indian factor strategies set a high bar: momentum index backtests report ~18–23 % CAGR (vs ~14 % long-run Nifty 50) but with drawdowns from −30 % to −70 % and multi-year recoveries; much of that history predates index launch and excludes costs. The Arena exists to measure all of this on identical terms.
+- Recommendation edge from custom models is modest and uneven: next-day prediction is near coin-flip; 1–6-month momentum/quality effects are the most promising (hit rates in the ~55–60 % range with favourable win/loss are a realistic goal, with drawdown periods); long-term is a fundamentals/factor game competing with index funds.
 - Market mood is expected to add most value through avoiding bad periods and sizing, less through stock selection.
 - The system is built to measure honestly whether it works (calibration, live vs backtest separation, full outcome history) rather than to promise returns.
