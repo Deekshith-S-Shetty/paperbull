@@ -1,0 +1,53 @@
+import { NavLink, Outlet } from "react-router";
+import { useAuth } from "../auth/AuthContext";
+
+const LINKS = [
+  { to: "/", label: "Dashboard", icon: "🏠" },
+  { to: "/recommendations", label: "Recommendations", icon: "✨" },
+  { to: "/portfolio", label: "Portfolio", icon: "💼" },
+  { to: "/orders", label: "Orders", icon: "🧾" },
+  { to: "/watchlist", label: "Watchlist", icon: "⭐" },
+  { to: "/track-record", label: "Track record", icon: "📈" },
+  { to: "/system", label: "System status", icon: "🩺" },
+];
+
+export function AppShell() {
+  const { state, logout } = useAuth();
+  const email = state.status === "authenticated" ? state.user.email : "";
+
+  return (
+    <div className="flex min-h-screen flex-col md:flex-row">
+      <aside className="border-b border-slate-200 bg-white md:w-56 md:border-b-0 md:border-r">
+        <div className="px-4 py-4 text-lg font-bold">PaperBull</div>
+        <nav aria-label="Main" className="flex gap-1 overflow-x-auto px-2 pb-2 md:flex-col md:pb-4">
+          {LINKS.map((l) => (
+            <NavLink
+              key={l.to}
+              to={l.to}
+              end={l.to === "/"}
+              className={({ isActive }) =>
+                `whitespace-nowrap rounded-md px-3 py-2 text-sm ${
+                  isActive ? "bg-emerald-50 font-semibold text-emerald-700" : "text-slate-600 hover:bg-slate-100"
+                }`
+              }
+            >
+              <span aria-hidden="true" className="mr-2">{l.icon}</span>
+              {l.label}
+            </NavLink>
+          ))}
+        </nav>
+      </aside>
+      <div className="flex flex-1 flex-col">
+        <header className="flex items-center justify-end gap-3 border-b border-slate-200 bg-white px-4 py-3">
+          <span className="text-sm text-slate-600">{email}</span>
+          <button onClick={() => void logout()} className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100">
+            Log out
+          </button>
+        </header>
+        <main className="flex-1 p-4 md:p-6">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}
