@@ -1,4 +1,4 @@
-import { NavLink, Outlet } from "react-router";
+import { NavLink, Outlet, useNavigate } from "react-router";
 import { useAuth } from "../auth/AuthContext";
 
 const LINKS = [
@@ -13,7 +13,16 @@ const LINKS = [
 
 export function AppShell() {
   const { state, logout } = useAuth();
+  const navigate = useNavigate();
   const email = state.status === "authenticated" ? state.user.email : "";
+
+  async function handleLogout() {
+    await logout();
+    // Explicit logout always returns to a clean login page (no "from" redirect
+    // target), so the next login lands on the Dashboard rather than wherever
+    // the user happened to be browsing before logging out.
+    navigate("/login", { replace: true });
+  }
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row">
@@ -40,7 +49,7 @@ export function AppShell() {
       <div className="flex flex-1 flex-col">
         <header className="flex items-center justify-end gap-3 border-b border-slate-200 bg-white px-4 py-3">
           <span className="text-sm text-slate-600">{email}</span>
-          <button onClick={() => void logout()} className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100">
+          <button onClick={() => void handleLogout()} className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100">
             Log out
           </button>
         </header>
