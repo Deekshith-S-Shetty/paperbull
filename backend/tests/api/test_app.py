@@ -1,0 +1,41 @@
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from tests.api.conftest import ApiHarness
+
+
+async def test_health(api: ApiHarness) -> None:
+    resp = await api.client.get("/api/v1/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+async def test_request_id_generated_and_echoed(api: ApiHarness) -> None:
+    generated = await api.client.get("/api/v1/health")
+    assert len(generated.headers["X-Request-ID"]) == 32
+    echoed = await api.client.get("/api/v1/health", headers={"X-Request-ID": "abc123"})
+    assert echoed.headers["X-Request-ID"] == "abc123"
+
+
+async def test_validation_error_envelope(api: ApiHarness) -> None:
+    resp = await api.client.post("/api/v1/auth/login", json={"email": "not-an-email"})
+    assert resp.status_code == 422
+    err = resp.json()["error"]
+    assert err["code"] == "validation_error"
+    assert err["request_id"] == resp.headers["X-Request-ID"]
+
+
+async def test_unhandled_error_envelope(api: ApiHarness) -> None:
+    app: FastAPI = api.app
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("secret detail")
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/boom")
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["error"]["code"] == "internal_error"
+    assert "secret detail" not in resp.text
