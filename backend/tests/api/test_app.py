@@ -25,6 +25,20 @@ async def test_validation_error_envelope(api: ApiHarness) -> None:
     assert err["request_id"] == resp.headers["X-Request-ID"]
 
 
+async def test_not_found_envelope(api: ApiHarness) -> None:
+    resp = await api.client.get("/api/v1/does-not-exist")
+    assert resp.status_code == 404
+    err = resp.json()["error"]
+    assert err["code"] == "not_found"
+    assert err["request_id"] == resp.headers["X-Request-ID"]
+
+
+async def test_method_not_allowed_envelope(api: ApiHarness) -> None:
+    resp = await api.client.get("/api/v1/auth/logout")
+    assert resp.status_code == 405
+    assert resp.json()["error"]["code"] == "method_not_allowed"
+
+
 async def test_unhandled_error_envelope(api: ApiHarness) -> None:
     app: FastAPI = api.app
 

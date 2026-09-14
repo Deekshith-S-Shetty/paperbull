@@ -4,9 +4,12 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from paperbull.api.middleware import REQUEST_ID_HEADER
 from paperbull.platform.errors import DomainError
+
+_HTTP_ERROR_CODES = {404: "not_found", 405: "method_not_allowed"}
 
 log = logging.getLogger("paperbull.api")
 
@@ -43,7 +46,17 @@ async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
     return error_response(request, 500, "internal_error", "Something went wrong")
 
 
+async def _http_exception(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, HTTPException)
+    code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
+    response = error_response(request, exc.status_code, code, str(exc.detail))
+    if exc.headers:
+        response.headers.update(exc.headers)
+    return response
+
+
 def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DomainError, _domain_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(HTTPException, _http_exception)
     app.add_exception_handler(Exception, _unhandled_error)
