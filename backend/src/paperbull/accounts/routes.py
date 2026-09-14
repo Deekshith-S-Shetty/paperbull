@@ -4,7 +4,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from paperbull.accounts.errors import InvalidCredentials
 from paperbull.accounts.models import User
 from paperbull.accounts.rate_limit import LoginRateLimiter, login_key
 from paperbull.accounts.service import IssuedSession, SessionContext
@@ -75,12 +74,8 @@ async def login(
     limiter: Annotated[LoginRateLimiter, Depends(get_login_limiter)],
 ) -> AuthOut:
     key = login_key(body.email, request.client.host if request.client else "unknown")
-    await limiter.check(key)
-    try:
-        user = await accounts.authenticate(body.email, body.password)
-    except InvalidCredentials:
-        await limiter.record_failure(key)
-        raise
+    await limiter.hit(key)
+    user = await accounts.authenticate(body.email, body.password)
     await limiter.reset(key)
     issued = await accounts.create_session(user)
     await db.commit()

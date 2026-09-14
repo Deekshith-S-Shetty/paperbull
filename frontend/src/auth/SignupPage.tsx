@@ -11,6 +11,7 @@ export function SignupPage() {
       title="Create your PaperBull account"
       submitLabel="Create account"
       passwordHint="At least 10 characters"
+      autoCompletePassword="new-password"
       onSubmit={async (email, password) => {
         await signup(email, password);
         navigate("/", { replace: true });

@@ -1,7 +1,7 @@
 .PHONY: up down dev-api dev-web seed-calendar backend-check coverage-market-data frontend-check e2e check
 
 up:
-	docker compose up -d postgres redis
+	docker compose up -d --wait postgres redis
 
 down:
 	docker compose down

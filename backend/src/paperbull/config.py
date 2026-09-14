@@ -1,11 +1,19 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# config.py -> paperbull -> src -> backend -> repo root
+_REPO_ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="PAPERBULL_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="PAPERBULL_",
+        env_file=(_REPO_ROOT_ENV_FILE, ".env"),
+        extra="ignore",
+    )
 
     env: Literal["dev", "test", "prod"] = "dev"
     database_url: str = "postgresql+asyncpg://paperbull:paperbull@localhost:5432/paperbull"

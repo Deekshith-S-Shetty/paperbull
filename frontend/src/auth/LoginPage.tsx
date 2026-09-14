@@ -7,6 +7,7 @@ export function AuthForm(props: {
   title: string;
   submitLabel: string;
   passwordHint?: string;
+  autoCompletePassword: "new-password" | "current-password";
   onSubmit(email: string, password: string): Promise<void>;
   footer: ReactNode;
 }) {
@@ -53,7 +54,7 @@ export function AuthForm(props: {
           <input
             type="password"
             required
-            autoComplete="current-password"
+            autoComplete={props.autoCompletePassword}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             className="w-full rounded-md border border-slate-300 px-3 py-2"
@@ -82,6 +83,7 @@ export function LoginPage() {
     <AuthForm
       title="Log in to PaperBull"
       submitLabel="Log in"
+      autoCompletePassword="current-password"
       onSubmit={async (email, password) => {
         await login(email, password);
         navigate(from, { replace: true });

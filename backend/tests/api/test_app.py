@@ -17,6 +17,16 @@ async def test_request_id_generated_and_echoed(api: ApiHarness) -> None:
     assert echoed.headers["X-Request-ID"] == "abc123"
 
 
+async def test_invalid_request_id_is_replaced(api: ApiHarness) -> None:
+    too_long = await api.client.get("/api/v1/health", headers={"X-Request-ID": "a" * 200})
+    assert too_long.headers["X-Request-ID"] != "a" * 200
+    assert len(too_long.headers["X-Request-ID"]) == 32
+
+    with_space = await api.client.get("/api/v1/health", headers={"X-Request-ID": "has a space"})
+    assert with_space.headers["X-Request-ID"] != "has a space"
+    assert len(with_space.headers["X-Request-ID"]) == 32
+
+
 async def test_validation_error_envelope(api: ApiHarness) -> None:
     resp = await api.client.post("/api/v1/auth/login", json={"email": "not-an-email"})
     assert resp.status_code == 422

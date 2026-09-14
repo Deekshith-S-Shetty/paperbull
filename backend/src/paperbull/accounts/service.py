@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import secrets
 import uuid
@@ -50,10 +51,11 @@ class AccountsService:
             raise WeakPassword(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
         if await self._find_by_email(email) is not None:
             raise EmailAlreadyRegistered("An account with this email already exists")
+        password_hash = await asyncio.to_thread(hash_password, password)
         user = User(
             id=uuid.uuid4(),
             email=email,
-            password_hash=hash_password(password),
+            password_hash=password_hash,
             created_at=self._clock.now(),
         )
         try:
@@ -67,12 +69,12 @@ class AccountsService:
     async def authenticate(self, email: str, password: str) -> User:
         user = await self._find_by_email(_normalise_email(email))
         if user is None:
-            verify_password(DUMMY_HASH, password)
+            await asyncio.to_thread(verify_password, DUMMY_HASH, password)
             raise InvalidCredentials("Incorrect email or password")
-        if not verify_password(user.password_hash, password):
+        if not await asyncio.to_thread(verify_password, user.password_hash, password):
             raise InvalidCredentials("Incorrect email or password")
         if needs_rehash(user.password_hash):
-            user.password_hash = hash_password(password)
+            user.password_hash = await asyncio.to_thread(hash_password, password)
         return user
 
     async def create_session(self, user: User) -> IssuedSession:

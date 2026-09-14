@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from paperbull.config import Settings
@@ -6,7 +8,7 @@ from paperbull.config import Settings
 def test_defaults_are_dev_friendly(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("PAPERBULL_ENV", "PAPERBULL_DATABASE_URL", "PAPERBULL_REDIS_URL"):
         monkeypatch.delenv(key, raising=False)
-    s = Settings()
+    s = Settings(_env_file=None)
     assert s.env == "dev"
     assert s.database_url.startswith("postgresql+asyncpg://")
     assert s.session_ttl_days == 14
@@ -18,6 +20,14 @@ def test_defaults_are_dev_friendly(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PAPERBULL_ENV", "test")
     monkeypatch.setenv("PAPERBULL_DATABASE_URL", "postgresql+asyncpg://u:p@db:5432/x")
-    s = Settings()
+    s = Settings(_env_file=None)
     assert s.env == "test"
     assert s.sync_database_url == "postgresql+psycopg://u:p@db:5432/x"
+
+
+def test_explicit_env_file_is_honoured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PAPERBULL_SESSION_TTL_DAYS", raising=False)
+    env_path = tmp_path / ".env"
+    env_path.write_text("PAPERBULL_SESSION_TTL_DAYS=7\n")
+    s = Settings(_env_file=env_path)
+    assert s.session_ttl_days == 7

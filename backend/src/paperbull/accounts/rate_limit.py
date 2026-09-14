@@ -13,17 +13,14 @@ class LoginRateLimiter:
         self._max = max_attempts
         self._window = window_seconds
 
-    async def check(self, key: str) -> None:
-        failures = int(await self._redis.get(key) or 0)
-        if failures >= self._max:
-            retry_in = max(int(await self._redis.ttl(key)), 1)
-            raise TooManyAttempts(f"Too many login attempts. Try again in {retry_in} seconds.")
-
-    async def record_failure(self, key: str) -> None:
+    async def hit(self, key: str) -> None:
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.incr(key)
             pipe.expire(key, self._window, nx=True)
-            await pipe.execute()
+            count, _ = await pipe.execute()
+        if count > self._max:
+            retry_in = max(int(await self._redis.ttl(key)), 1)
+            raise TooManyAttempts(f"Too many login attempts. Try again in {retry_in} seconds.")
 
     async def reset(self, key: str) -> None:
         await self._redis.delete(key)
