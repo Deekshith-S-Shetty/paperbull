@@ -1,6 +1,7 @@
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+import paperbull.market_data.calendar.models  # noqa: F401  (register tables)
 from paperbull.config import get_settings
 from paperbull.platform.db import Base
 
