@@ -51,3 +51,16 @@ async def test_keys_are_independent(redis: Redis) -> None:
     await limiter.record_failure(login_key("a@example.com", "1.1.1.1"))
     await limiter.check(login_key("a@example.com", "2.2.2.2"))
     await limiter.check(login_key("b@example.com", "1.1.1.1"))
+
+
+async def test_record_failure_heals_key_without_ttl(redis: Redis) -> None:
+    limiter = LoginRateLimiter(redis, max_attempts=3, window_seconds=60)
+    key = login_key("a@example.com", "1.2.3.4")
+    # Simulate a crash: key exists with count but no TTL
+    await redis.set(key, 2)
+    # Record another failure, which should heal the missing TTL
+    await limiter.record_failure(key)
+    # Verify the count increased and TTL was set
+    ttl = await redis.ttl(key)
+    assert 0 < ttl <= 60
+    assert int(await redis.get(key)) == 3
