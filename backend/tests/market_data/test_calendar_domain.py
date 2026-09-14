@@ -105,6 +105,26 @@ def test_search_is_bounded() -> None:
         cal.next_trading_day(start)
 
 
+def test_is_market_open_requires_timezone_aware() -> None:
+    cal = TradingCalendar([])
+    with pytest.raises(ValueError, match="timezone-aware"):
+        cal.is_market_open(datetime(2026, 9, 15, 10, 0))
+
+
+def test_next_session_open_requires_timezone_aware() -> None:
+    cal = TradingCalendar([])
+    with pytest.raises(ValueError, match="timezone-aware"):
+        cal.next_session_open(datetime(2026, 9, 15, 8, 0))
+
+
+def test_next_session_open_search_is_bounded() -> None:
+    start = date(2026, 1, 1)
+    closed = [CalendarDay(start + timedelta(days=i), False) for i in range(0, 400)]
+    cal = TradingCalendar(closed)
+    with pytest.raises(LookupError):
+        cal.next_session_open(ist(2026, 1, 1, 8, 0))
+
+
 @given(st.dates(min_value=date(2020, 1, 1), max_value=date(2035, 12, 31)))
 def test_next_and_previous_are_trading_days(day: date) -> None:
     cal = TradingCalendar(HOLIDAYS_2026)

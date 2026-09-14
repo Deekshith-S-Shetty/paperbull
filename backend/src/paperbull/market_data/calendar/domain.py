@@ -52,6 +52,8 @@ class TradingCalendar:
         return Session(day, _ist_to_utc(day, open_t), _ist_to_utc(day, close_t))
 
     def is_market_open(self, at: datetime) -> bool:
+        if at.tzinfo is None:
+            raise ValueError("TradingCalendar requires timezone-aware datetimes")
         s = self.session(at.astimezone(IST).date())
         return s is not None and s.opens_at <= at < s.closes_at
 
@@ -62,6 +64,8 @@ class TradingCalendar:
         return self._search(before, step=-1)
 
     def next_session_open(self, at: datetime) -> datetime:
+        if at.tzinfo is None:
+            raise ValueError("TradingCalendar requires timezone-aware datetimes")
         day = at.astimezone(IST).date()
         for offset in range(_MAX_SEARCH_DAYS + 1):
             s = self.session(day + timedelta(days=offset))
