@@ -83,7 +83,7 @@ Each module exposes a service interface; modules never query another module's ta
 | `market_data` | Instruments, candles, corporate actions, calendar, live quotes, source routing/fallback, market-level series (indices, VIX, FII/DII, PCR, global cues) | trading, recommendations, sentiment |
 | `trading` | Portfolios, orders, fills, holdings, exit plans, cash ledger, charges, snapshots | api, recommendations (model portfolios) |
 | `sentiment` | News items, entity linking, sentiment scores, red-flag events, market mood score | recommendations, api |
-| `recommendations` | Features, labels, models, backtests, recommendations, outcomes, explanations | api |
+| `recommendations` | Strategy Arena (strategies, backtests, champions), features, labels, models, recommendations, outcomes, explanations | api |
 | `platform` | `Clock` abstraction, config, job runs, logging | all |
 
 ### 2.3 Tech stack
