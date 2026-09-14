@@ -4,3 +4,11 @@ __pycache__/
 node_modules/
 .venv/
 .DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
