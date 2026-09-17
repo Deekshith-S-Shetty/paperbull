@@ -16,6 +16,7 @@ dependencies = [
   "pyyaml>=6.0",
   "tzdata>=2024.1",
   "httpx>=0.28",
+  "celery>=5.6",
 ]
 
 [dependency-groups]
@@ -62,6 +63,15 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["redis.*"]
 follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["celery.*", "kombu.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["paperbull.worker.*"]
+disallow_untyped_decorators = false
+disallow_any_unimported = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

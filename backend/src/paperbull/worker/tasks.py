@@ -1,0 +1,59 @@
+import asyncio
+from datetime import date
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.accounts.jobs import purge_expired_sessions
+from paperbull.market_data.jobs import (
+    JobDeps,
+    MarketJob,
+    eod_ingest,
+    sync_calendar,
+    sync_corporate_actions,
+    sync_instruments,
+)
+from paperbull.worker.celery_app import celery_app
+from paperbull.worker.runtime import run_scheduled
+
+
+async def _purge_sessions(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    return await purge_expired_sessions(session, deps.clock)
+
+
+JOBS: dict[str, MarketJob] = {
+    "calendar_sync": sync_calendar,
+    "corporate_actions_sync": sync_corporate_actions,
+    "instruments_sync": sync_instruments,
+    "eod_ingest": eod_ingest,
+    "purge_sessions": _purge_sessions,
+}
+
+
+def _run(job_name: str) -> str:
+    outcome = asyncio.run(run_scheduled(job_name, JOBS[job_name]))
+    return f"{outcome.status}: {outcome.detail}"
+
+
+@celery_app.task(name="paperbull.calendar_sync")
+def calendar_sync_task() -> str:
+    return _run("calendar_sync")
+
+
+@celery_app.task(name="paperbull.corporate_actions_sync")
+def corporate_actions_sync_task() -> str:
+    return _run("corporate_actions_sync")
+
+
+@celery_app.task(name="paperbull.instruments_sync")
+def instruments_sync_task() -> str:
+    return _run("instruments_sync")
+
+
+@celery_app.task(name="paperbull.eod_ingest")
+def eod_ingest_task() -> str:
+    return _run("eod_ingest")
+
+
+@celery_app.task(name="paperbull.purge_sessions")
+def purge_sessions_task() -> str:
+    return _run("purge_sessions")

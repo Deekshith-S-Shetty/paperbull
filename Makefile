@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web seed-calendar backend-check coverage-market-data frontend-check e2e check
+.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check
 
 up:
 	docker compose up -d --wait postgres redis
@@ -16,6 +16,19 @@ dev-web:
 seed-calendar: up
 	cd backend && uv run alembic upgrade head && \
 	uv run python -m paperbull.market_data.calendar.seed data/nse_calendar_2026.yaml
+
+dev-worker: up
+	cd backend && uv run celery -A paperbull.worker.celery_app worker -l INFO --concurrency 2
+
+dev-beat: up
+	cd backend && uv run celery -A paperbull.worker.celery_app beat -l INFO --schedule var/celerybeat-schedule
+
+seed-demo: up
+	cd backend && uv run alembic upgrade head && uv run python -m paperbull.market_data.demo_seed
+
+backfill: up
+	cd backend && uv run alembic upgrade head && \
+	uv run python -m paperbull.market_data.backfill $(if $(START),--start $(START)) $(if $(END),--end $(END))
 
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \

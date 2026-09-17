@@ -1,0 +1,56 @@
+from typing import Any
+
+from celery import Celery
+from celery.schedules import crontab
+from celery.signals import setup_logging
+
+from paperbull.config import get_settings
+from paperbull.platform.logging import configure_logging
+
+BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
+    "calendar-sync-weekly": {
+        "task": "paperbull.calendar_sync",
+        "schedule": crontab(minute=0, hour=7, day_of_week="mon"),
+    },
+    "corporate-actions-daily": {
+        "task": "paperbull.corporate_actions_sync",
+        "schedule": crontab(minute=30, hour=7),
+    },
+    "instruments-daily": {
+        "task": "paperbull.instruments_sync",
+        "schedule": crontab(minute=0, hour=8),
+    },
+    "eod-ingest-1830": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=30, hour=18)},
+    "eod-ingest-retries": {
+        "task": "paperbull.eod_ingest",
+        "schedule": crontab(minute="0,30", hour="19-22"),
+    },
+    "eod-ingest-2300": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=0, hour=23)},
+    "purge-sessions-daily": {
+        "task": "paperbull.purge_sessions",
+        "schedule": crontab(minute=15, hour=3),
+    },
+}
+
+
+def create_celery() -> Celery:
+    settings = get_settings()
+    app = Celery("paperbull", broker=settings.celery_broker_url, include=["paperbull.worker.tasks"])
+    app.conf.update(
+        timezone="Asia/Kolkata",
+        enable_utc=True,
+        task_acks_late=True,
+        worker_prefetch_multiplier=1,
+        task_ignore_result=True,
+        broker_connection_retry_on_startup=True,
+        beat_schedule=BEAT_SCHEDULE,
+    )
+    return app
+
+
+celery_app = create_celery()
+
+
+@setup_logging.connect
+def _configure_logging(**_: Any) -> None:
+    configure_logging(get_settings().log_level)
