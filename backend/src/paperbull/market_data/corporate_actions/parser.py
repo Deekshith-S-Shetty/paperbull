@@ -18,7 +18,7 @@ class ParsedAction:
     dividend_amount: Decimal | None
 
 
-_BONUS = re.compile(r"^\s*Bonus\s+(\d+)\s*:\s*(\d+)\s*$", re.IGNORECASE)
+_BONUS = re.compile(r"\bBonus\s+(\d+)\s*:\s*(\d+)\b", re.IGNORECASE)
 _SPLIT = re.compile(
     r"From\s+R[se]\.?\s*(\d+(?:\.\d+)?)\s*/?-?\s*Per\s+Share\s+To\s+R[se]\.?\s*(\d+(?:\.\d+)?)",
     re.IGNORECASE,
@@ -27,7 +27,9 @@ _DIVIDEND = re.compile(r"Dividend\s*-?\s*R[se]\.?\s*(\d+(?:\.\d+)?)", re.IGNOREC
 
 
 def parse_subject(subject: str) -> ParsedAction:
-    if bonus := _BONUS.match(subject):
+    if "ncrps" in subject.lower():
+        return ParsedAction(ActionKind.OTHER, None, None)
+    if bonus := _BONUS.search(subject):
         new, held = Decimal(bonus.group(1)), Decimal(bonus.group(2))
         return ParsedAction(ActionKind.BONUS, held / (new + held), None)
     if "split" in subject.lower() and (split := _SPLIT.search(subject)):

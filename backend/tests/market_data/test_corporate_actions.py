@@ -48,6 +48,14 @@ CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
         ("Scheme Of Arrangement - Bonus Ncrps 4:1", ParsedAction(ActionKind.OTHER, None, None)),
         ("Annual General Meeting", ParsedAction(ActionKind.OTHER, None, None)),
         ("Rights 1:5 @ Premium Rs 100/-", ParsedAction(ActionKind.OTHER, None, None)),
+        (
+            "Bonus 1:2 - Purpose Revised",
+            ParsedAction(ActionKind.BONUS, Decimal(2) / Decimal(3), None),
+        ),
+        # "Bonus" is not immediately followed by whitespace + digits here ("Issue" intervenes),
+        # so the bonus pattern does not match and this falls through to OTHER.
+        ("Bonus Issue 1:1", ParsedAction(ActionKind.OTHER, None, None)),
+        ("Scheme Of Arrangement - Bonus Ncrps 3:1", ParsedAction(ActionKind.OTHER, None, None)),
     ],
 )
 def test_parse_subject(subject: str, expected: ParsedAction) -> None:
