@@ -23,7 +23,12 @@ export function StockPage() {
     queryKey: ["candles", id, from, today],
     queryFn: () => marketDataApi.candles(id, from, today),
     enabled: valid,
-    placeholderData: (previous) => previous,
+    // Only reuse the previous render's candles while the range changes for
+    // the SAME instrument; never let a stale instrument's rows leak in.
+    // (StockPage is also keyed by instrumentId in App.tsx, which remounts
+    // the whole page — and this observer — on navigation; this is a second,
+    // independent guard in case that key is ever removed.)
+    placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[1] === id ? previous : undefined),
   });
   const chartData = useMemo(() => toChartData(candles.data?.candles ?? []), [candles.data]);
 

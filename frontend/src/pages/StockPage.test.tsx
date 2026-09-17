@@ -1,6 +1,10 @@
-import { screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
+import { AuthProvider } from "../auth/AuthContext";
 import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
 
@@ -54,6 +58,79 @@ describe("StockPage", () => {
       expect(fetchFn.mock.calls.map(([url]) => url)).toContain("/api/v1/instruments/7/candles?from=2021-09-15&to=2026-09-15"),
     );
     expect(screen.getByRole("button", { name: "5Y" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("never shows a cached instrument's stale candles under a different instrument's header", async () => {
+    const infy = {
+      id: 9,
+      isin: "INE009A01021",
+      symbol: "INFY",
+      name: "Infosys Limited",
+      series: "EQ",
+      is_sme: false,
+      is_t2t: false,
+      in_equity_master: true,
+      last_traded_on: "2026-09-11",
+    };
+    const infyCandles = (start: string) => ({
+      status: 200,
+      body: {
+        instrument_id: 9,
+        adjusted: true,
+        start,
+        end: "2026-09-15",
+        candles: [
+          { trade_date: "2026-09-10", open: "1490.0000", high: "1510.0000", low: "1485.0000", close: "1500.0000", volume: 5000000, delivery_pct: null },
+          { trade_date: "2026-09-11", open: "1500.0000", high: "1520.0000", low: "1495.0000", close: "1512.0000", volume: 4800000, delivery_pct: "60.00" },
+        ],
+      },
+    });
+
+    // Simulate id 9's instrument already being cached (e.g. a previous visit,
+    // or A -> B -> A navigation) so it renders synchronously the instant the
+    // route changes — before its own candles request has any chance to
+    // resolve. This is exactly the "deterministic" window the review
+    // described: instrument resolves before candles. A naive
+    // `placeholderData: (previous) => previous` (or a StockPage that isn't
+    // remounted per instrument) would show RELIANCE's rows under the INFY
+    // header in that window.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(["instrument", 9], infy);
+
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+      "GET /api/v1/instruments?search=INFY&limit=10": () => ({ status: 200, body: [infy] }),
+      "GET /api/v1/instruments/9": () => ({ status: 200, body: infy }),
+      "GET /api/v1/instruments/9/candles?from=2025-09-15&to=2026-09-15": () => infyCandles("2025-09-15"),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/stocks/7"]}>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
+    expect(await screen.findByText("₹1,257.50")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Search stocks" }), { target: { value: "INFY" } });
+    const option = await screen.findByRole("option", { name: /^INFY Infosys Limited$/ });
+    // Fire the same synchronous event StockSearch listens on (onMouseDown)
+    // rather than userEvent's async click, so we can inspect the DOM in the
+    // exact tick after navigation but before the candles fetch resolves.
+    fireEvent.mouseDown(option);
+
+    expect(screen.getByRole("heading", { name: "INFY" })).toBeInTheDocument();
+    expect(screen.queryByText("₹1,257.50")).not.toBeInTheDocument();
+
+    expect(await screen.findByText("₹1,512.00")).toBeInTheDocument();
+    expect(screen.queryByText("₹1,257.50")).not.toBeInTheDocument();
   });
 
   it("shows the API error for an unknown instrument", async () => {

@@ -1,4 +1,4 @@
-import { Route, Routes } from "react-router";
+import { Route, Routes, useParams } from "react-router";
 import { LoginPage } from "./auth/LoginPage";
 import { RequireAuth } from "./auth/RequireAuth";
 import { SignupPage } from "./auth/SignupPage";
@@ -6,6 +6,14 @@ import { AppShell } from "./layout/AppShell";
 import { ComingSoonPage } from "./pages/ComingSoonPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { StockPage } from "./pages/StockPage";
+
+function StockPageRoute() {
+  const { instrumentId } = useParams();
+  // Key by the route param so navigating between stocks remounts the page:
+  // a fresh component instance resets `range` state and both query
+  // observers, instead of reusing stale query results across instruments.
+  return <StockPage key={instrumentId} />;
+}
 
 export default function App() {
   return (
@@ -15,7 +23,7 @@ export default function App() {
       <Route element={<RequireAuth />}>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
-          <Route path="stocks/:instrumentId" element={<StockPage />} />
+          <Route path="stocks/:instrumentId" element={<StockPageRoute />} />
           <Route path="recommendations" element={<ComingSoonPage title="Recommendations" milestone="M3" />} />
           <Route path="portfolio" element={<ComingSoonPage title="Portfolio" milestone="M2" />} />
           <Route path="orders" element={<ComingSoonPage title="Orders" milestone="M2" />} />
