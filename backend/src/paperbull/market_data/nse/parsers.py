@@ -123,6 +123,9 @@ def _collect(
     for raw in records:
         try:
             row = build(raw)
+        except KeyError as exc:
+            malformed.append(MalformedRow(raw, f"missing column: {exc.args[0]}"))
+            continue
         except (ParseError, ValueError) as exc:
             malformed.append(MalformedRow(raw, str(exc)))
             continue

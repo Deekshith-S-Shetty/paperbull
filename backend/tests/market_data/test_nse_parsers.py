@@ -91,6 +91,30 @@ def test_malformed_numbers_are_reported_not_raised() -> None:
     assert "OpnPric" in parsed.malformed[0].reason
 
 
+def test_truncated_row_is_reported_not_raised() -> None:
+    # _records() zips header<->values with strict=False, so a data row shorter than
+    # the header silently drops trailing keys. For the legacy format ISIN is the
+    # very last column while SERIES (the guard field) is the second, so a row
+    # truncated after TIMESTAMP loses ISIN while still passing the series check --
+    # this used to raise a bare KeyError out of _collect and abort the whole file.
+    # (For UDiFF, ISIN/TckrSymb sit *before* the guard field SctySrs in column
+    # order, so any truncation long enough to keep SctySrs also keeps ISIN --
+    # that format cannot hit this path via a truncated row.)
+    text = (FIXTURES / "legacy_20190101.csv").read_text()
+    lines = text.splitlines()
+    infy_index = next(i for i, line in enumerate(lines) if line.startswith("INFY,"))
+    fields = lines[infy_index].split(",")
+    lines[infy_index] = ",".join(fields[:11])  # drops TOTALTRADES, ISIN, trailing empty field
+    truncated_text = "\n".join(lines) + "\n"
+
+    parsed = parse_legacy(truncated_text)
+
+    assert sorted(r.symbol for r in parsed.rows) == ["AGRITECH", "RELIANCE"]
+    assert len(parsed.malformed) == 1
+    assert parsed.malformed[0].raw["SYMBOL"] == "INFY"
+    assert "ISIN" in parsed.malformed[0].reason
+
+
 def test_parse_bhavcopy_picks_format_by_date() -> None:
     udiff = parse_bhavcopy(date(2026, 9, 11), _zip("a.csv", UDIFF_0911.read_text()))
     legacy = parse_bhavcopy(
