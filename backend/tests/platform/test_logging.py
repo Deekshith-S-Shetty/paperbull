@@ -1,7 +1,8 @@
 import json
 import logging
+import sys
 
-from paperbull.platform.logging import JsonFormatter, job_var, request_id_var
+from paperbull.platform.logging import JsonFormatter, configure_logging, job_var, request_id_var
 
 
 def _record(msg: str, **extra: object) -> logging.LogRecord:
@@ -44,3 +45,27 @@ def test_exception_info_is_serialised() -> None:
         record.exc_info = sys.exc_info()
     payload = json.loads(JsonFormatter().format(record))
     assert "ValueError: boom" in payload["exc_info"]
+
+
+def test_configure_logging_writes_json_to_stdout(capsys) -> None:  # type: ignore[no-untyped-def]
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    try:
+        configure_logging("INFO")
+        assert len(root.handlers) == 1
+        handler = root.handlers[0]
+        assert isinstance(handler, logging.StreamHandler)
+        assert handler.stream is sys.stdout
+        assert isinstance(handler.formatter, JsonFormatter)
+
+        logger = logging.getLogger("paperbull.test.logging")
+        logger.info("test message")
+
+        captured = capsys.readouterr()
+        assert "test message" in captured.out
+        payload = json.loads(captured.out.strip())
+        assert payload["message"] == "test message"
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
