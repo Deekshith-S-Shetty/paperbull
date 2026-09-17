@@ -1,0 +1,146 @@
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.candles.ingest import ingest_day
+from paperbull.market_data.candles.models import CandleDaily, QuarantinedRow
+from paperbull.market_data.candles.validation import flag_reason, rejection_reason
+from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.nse.parsers import (
+    BhavRow,
+    DeliveryRow,
+    MalformedRow,
+    ParsedBhavcopy,
+    parse_delivery,
+    parse_udiff,
+)
+from paperbull.platform.clock import FakeClock
+
+BACKEND = Path(__file__).resolve().parents[2]
+DAY = date(2026, 9, 11)
+CLOCK = FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC))
+
+
+def parsed() -> ParsedBhavcopy:
+    return parse_udiff(
+        (BACKEND / "data/demo/BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv").read_text()
+    )
+
+
+def delivery() -> dict[tuple[str, str], DeliveryRow]:
+    return parse_delivery(
+        (BACKEND / "tests/fixtures/nse/sec_bhavdata_full_11092026.csv").read_text()
+    )
+
+
+def reliance(p: ParsedBhavcopy) -> BhavRow:
+    return next(r for r in p.rows if r.symbol == "RELIANCE")
+
+
+def with_reliance(p: ParsedBhavcopy, row: BhavRow) -> ParsedBhavcopy:
+    return ParsedBhavcopy([row if r.symbol == "RELIANCE" else r for r in p.rows], p.malformed)
+
+
+async def candle_for(session: AsyncSession, symbol: str) -> CandleDaily:
+    row = await session.scalar(
+        select(CandleDaily)
+        .join(Instrument, Instrument.id == CandleDaily.instrument_id)
+        .where(Instrument.symbol == symbol)
+    )
+    assert row is not None
+    return row
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"low": Decimal("0")}, "low must be positive"),
+        ({"high": Decimal("1200")}, "high below low"),
+        ({"open": Decimal("1300")}, "open outside day range"),
+        ({"close": Decimal("1250")}, "close outside day range"),
+        ({"volume": -1}, "negative volume"),
+    ],
+)
+def test_rejection_rules(changes: dict[str, object], reason: str) -> None:
+    assert rejection_reason(replace(reliance(parsed()), **changes)) == reason  # type: ignore[arg-type]
+
+
+def test_valid_row_and_flag_rule() -> None:
+    row = reliance(parsed())
+    assert rejection_reason(row) is None and flag_reason(row) is None
+    spike = replace(row, high=Decimal("1600"), close=Decimal("1600"))
+    assert flag_reason(spike) == "close moved 25.6% from previous close"
+
+
+async def test_ingests_day_with_delivery(db_session: AsyncSession) -> None:
+    result = await ingest_day(db_session, CLOCK, DAY, parsed(), delivery(), "nse_bhavcopy")
+    await db_session.commit()
+    assert result.summary() == "written=4 rejected=0 flagged=0 new_instruments=4"
+    rel = await candle_for(db_session, "RELIANCE")
+    assert (rel.close, rel.prev_close, rel.volume) == (
+        Decimal("1257.50"),
+        Decimal("1274.00"),
+        8777736,
+    )
+    assert (rel.delivery_qty, rel.delivery_pct, rel.source) == (
+        4061266,
+        Decimal("54.50"),
+        "nse_bhavcopy",
+    )
+    three_i = await candle_for(db_session, "3IINFOLTD")
+    assert three_i.delivery_qty is None and three_i.delivery_pct is None
+    inst = await db_session.scalar(select(Instrument).where(Instrument.symbol == "RELIANCE"))
+    assert inst is not None and inst.last_traded_on == DAY
+
+
+async def test_reingest_is_idempotent(db_session: AsyncSession) -> None:
+    bad = ParsedBhavcopy(
+        parsed().rows, [MalformedRow({"ISIN": "X"}, "OpnPric: invalid number 'abc'")]
+    )
+    await ingest_day(db_session, CLOCK, DAY, bad, delivery(), "nse_bhavcopy")
+    second = await ingest_day(db_session, CLOCK, DAY, bad, delivery(), "nse_bhavcopy")
+    await db_session.commit()
+    assert (second.written, second.rejected, second.new_instruments) == (4, 1, 0)
+    assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
+    assert await db_session.scalar(select(func.count()).select_from(QuarantinedRow)) == 1
+
+
+async def test_rejected_row_never_overwrites_good_candle(db_session: AsyncSession) -> None:
+    await ingest_day(db_session, CLOCK, DAY, parsed(), delivery(), "nse_bhavcopy")
+    broken = replace(reliance(parsed()), high=Decimal("1"), low=Decimal("2"))
+    result = await ingest_day(
+        db_session, CLOCK, DAY, with_reliance(parsed(), broken), {}, "nse_bhavcopy"
+    )
+    await db_session.commit()
+    assert (result.written, result.rejected) == (3, 1)
+    assert (await candle_for(db_session, "RELIANCE")).high == Decimal("1267.40")
+    q = await db_session.scalar(select(QuarantinedRow))
+    assert q is not None and q.kind == "rejected" and q.reason == "high below low"
+    assert q.isin == "INE002A01018" and q.payload["high"] == "1"
+
+
+async def test_wrong_trade_date_is_rejected(db_session: AsyncSession) -> None:
+    moved = replace(reliance(parsed()), trade_date=date(2026, 9, 10))
+    result = await ingest_day(
+        db_session, CLOCK, DAY, with_reliance(parsed(), moved), {}, "nse_bhavcopy"
+    )
+    assert result.rejected == 1
+    q = await db_session.scalar(select(QuarantinedRow))
+    assert q is not None and q.reason == "trade date does not match file date"
+
+
+async def test_flagged_row_is_written_and_recorded(db_session: AsyncSession) -> None:
+    spike = replace(reliance(parsed()), high=Decimal("1600"), close=Decimal("1600"))
+    result = await ingest_day(
+        db_session, CLOCK, DAY, with_reliance(parsed(), spike), {}, "nse_bhavcopy"
+    )
+    await db_session.commit()
+    assert (result.written, result.flagged, result.rejected) == (4, 1, 0)
+    assert (await candle_for(db_session, "RELIANCE")).close == Decimal("1600")
+    q = await db_session.scalar(select(QuarantinedRow))
+    assert q is not None and q.kind == "flagged"

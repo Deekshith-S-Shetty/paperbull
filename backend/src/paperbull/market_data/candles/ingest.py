@@ -1,0 +1,153 @@
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from datetime import date
+from decimal import Decimal
+from itertools import batched
+from typing import Any
+
+from sqlalchemy import delete
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.candles.models import CandleDaily, QuarantinedRow
+from paperbull.market_data.candles.validation import flag_reason, rejection_reason
+from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.nse.parsers import BhavRow, DeliveryRow, ParsedBhavcopy, dedupe_by_isin
+from paperbull.platform.clock import Clock
+
+_BATCH = 1000
+_UPDATABLE = (
+    "open",
+    "high",
+    "low",
+    "close",
+    "prev_close",
+    "volume",
+    "turnover",
+    "trades",
+    "delivery_qty",
+    "delivery_pct",
+    "source",
+)
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    trade_date: date
+    written: int
+    rejected: int
+    flagged: int
+    new_instruments: int
+
+    def summary(self) -> str:
+        return (
+            f"written={self.written} rejected={self.rejected} "
+            f"flagged={self.flagged} new_instruments={self.new_instruments}"
+        )
+
+
+def _payload(row: BhavRow) -> dict[str, Any]:
+    return {
+        key: str(value) if isinstance(value, Decimal | date) else value
+        for key, value in asdict(row).items()
+    }
+
+
+async def ingest_day(
+    session: AsyncSession,
+    clock: Clock,
+    day: date,
+    parsed: ParsedBhavcopy,
+    delivery: Mapping[tuple[str, str], DeliveryRow],
+    source: str,
+) -> IngestResult:
+    now = clock.now()
+    await session.execute(
+        delete(QuarantinedRow).where(
+            QuarantinedRow.source == source, QuarantinedRow.trade_date == day
+        )
+    )
+    quarantine: list[dict[str, Any]] = [
+        {
+            "source": source,
+            "trade_date": day,
+            "isin": bad.raw.get("ISIN") or None,
+            "kind": "rejected",
+            "reason": bad.reason,
+            "payload": bad.raw,
+            "created_at": now,
+        }
+        for bad in parsed.malformed
+    ]
+    valid: list[BhavRow] = []
+    for row in dedupe_by_isin(parsed.rows):
+        reason = (
+            "trade date does not match file date"
+            if row.trade_date != day
+            else rejection_reason(row)
+        )
+        if reason is not None:
+            quarantine.append(
+                {
+                    "source": source,
+                    "trade_date": day,
+                    "isin": row.isin,
+                    "kind": "rejected",
+                    "reason": reason,
+                    "payload": _payload(row),
+                    "created_at": now,
+                }
+            )
+        else:
+            valid.append(row)
+
+    instruments = InstrumentsService(session, clock)
+    ids, created = await instruments.ensure_from_bhavcopy(valid, day)
+
+    flagged = 0
+    candles: list[dict[str, Any]] = []
+    for row in valid:
+        if (flag := flag_reason(row)) is not None:
+            flagged += 1
+            quarantine.append(
+                {
+                    "source": source,
+                    "trade_date": day,
+                    "isin": row.isin,
+                    "kind": "flagged",
+                    "reason": flag,
+                    "payload": _payload(row),
+                    "created_at": now,
+                }
+            )
+        deliv = delivery.get((row.symbol, row.series))
+        candles.append(
+            {
+                "instrument_id": ids[row.isin],
+                "trade_date": day,
+                "open": row.open,
+                "high": row.high,
+                "low": row.low,
+                "close": row.close,
+                "prev_close": row.prev_close,
+                "volume": row.volume,
+                "turnover": row.turnover,
+                "trades": row.trades,
+                "delivery_qty": deliv.delivery_qty if deliv else None,
+                "delivery_pct": deliv.delivery_pct if deliv else None,
+                "source": source,
+            }
+        )
+
+    for chunk in batched(candles, _BATCH):
+        stmt = insert(CandleDaily).values(list(chunk))
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["instrument_id", "trade_date"],
+            set_={name: stmt.excluded[name] for name in _UPDATABLE},
+        )
+        await session.execute(stmt)
+    for chunk in batched(quarantine, _BATCH):
+        await session.execute(insert(QuarantinedRow).values(list(chunk)))
+    await instruments.mark_traded([ids[row.isin] for row in valid], day)
+
+    return IngestResult(day, len(candles), len(quarantine) - flagged, flagged, created)
