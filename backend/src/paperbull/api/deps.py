@@ -74,3 +74,7 @@ async def require_csrf(
     if not hmac.compare_digest(sent, ctx.csrf_token):
         raise CsrfFailed("Missing or invalid CSRF token")
     return ctx
+
+
+ClockDep = Annotated[Clock, Depends(get_clock)]
+Authed = Annotated[SessionContext, Depends(current_session)]

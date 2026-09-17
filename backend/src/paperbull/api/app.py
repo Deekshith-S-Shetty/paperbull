@@ -7,7 +7,9 @@ from redis.asyncio import Redis
 from paperbull.accounts.routes import router as auth_router
 from paperbull.api.errors import register_error_handlers
 from paperbull.api.middleware import RequestIdMiddleware
+from paperbull.api.system_routes import router as system_router
 from paperbull.config import Settings, get_settings
+from paperbull.market_data.routes import router as market_data_router
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.logging import configure_logging
@@ -43,5 +45,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> 
         return {"status": "ok"}
 
     api.include_router(auth_router)
+    api.include_router(market_data_router)
+    api.include_router(system_router)
     app.include_router(api)
     return app
