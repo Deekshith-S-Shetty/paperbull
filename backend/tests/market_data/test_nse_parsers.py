@@ -1,0 +1,131 @@
+import io
+import zipfile
+from dataclasses import replace
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from paperbull.market_data.nse.parsers import (
+    BhavRow,
+    DeliveryRow,
+    ParseError,
+    dedupe_by_isin,
+    parse_bhavcopy,
+    parse_delivery,
+    parse_equity_list,
+    parse_legacy,
+    parse_nse_date,
+    parse_udiff,
+    read_zip_csv,
+)
+
+BACKEND = Path(__file__).resolve().parents[2]
+DEMO = BACKEND / "data" / "demo"
+FIXTURES = BACKEND / "tests" / "fixtures" / "nse"
+UDIFF_0911 = DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv"
+
+
+def _zip(name: str, text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(name, text)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-09-11", date(2026, 9, 11)),
+        ("11-Sep-2026", date(2026, 9, 11)),
+        ("01-JAN-2019", date(2019, 1, 1)),
+    ],
+)
+def test_parse_nse_date(raw: str, expected: date) -> None:
+    assert parse_nse_date(f" {raw} ") == expected
+
+
+def test_parse_nse_date_rejects_garbage() -> None:
+    with pytest.raises(ParseError):
+        parse_nse_date("Sept 11")
+
+
+def test_udiff_keeps_equity_series_only() -> None:
+    parsed = parse_udiff(UDIFF_0911.read_text())
+    assert parsed.malformed == []
+    assert sorted(r.symbol for r in parsed.rows) == ["3IINFOLTD", "AAKAAR", "INFY", "RELIANCE"]
+    reliance = next(r for r in parsed.rows if r.symbol == "RELIANCE")
+    assert reliance == BhavRow(
+        trade_date=date(2026, 9, 11),
+        isin="INE002A01018",
+        symbol="RELIANCE",
+        series="EQ",
+        name="RELIANCE INDUSTRIES LTD",
+        open=Decimal("1267.00"),
+        high=Decimal("1267.40"),
+        low=Decimal("1253.00"),
+        close=Decimal("1257.50"),
+        prev_close=Decimal("1274.00"),
+        volume=8777736,
+        turnover=Decimal("11053501876.90"),
+        trades=231742,
+    )
+
+
+def test_legacy_format() -> None:
+    parsed = parse_legacy((FIXTURES / "legacy_20190101.csv").read_text())
+    assert sorted(r.symbol for r in parsed.rows) == ["AGRITECH", "INFY", "RELIANCE"]
+    infy = next(r for r in parsed.rows if r.symbol == "INFY")
+    assert infy.trade_date == date(2019, 1, 1)
+    assert infy.close == Decimal("665.05") and infy.prev_close == Decimal("658.95")
+    assert infy.volume == 2943390 and infy.trades == 45422 and infy.name is None
+
+
+def test_malformed_numbers_are_reported_not_raised() -> None:
+    text = UDIFF_0911.read_text().replace("1267.00,1267.40", "abc,1267.40")
+    parsed = parse_udiff(text)
+    assert [r.symbol for r in parsed.rows if r.symbol == "RELIANCE"] == []
+    assert len(parsed.malformed) == 1
+    assert parsed.malformed[0].raw["TckrSymb"] == "RELIANCE"
+    assert "OpnPric" in parsed.malformed[0].reason
+
+
+def test_parse_bhavcopy_picks_format_by_date() -> None:
+    udiff = parse_bhavcopy(date(2026, 9, 11), _zip("a.csv", UDIFF_0911.read_text()))
+    legacy = parse_bhavcopy(
+        date(2019, 1, 1),
+        _zip("cm01JAN2019bhav.csv", (FIXTURES / "legacy_20190101.csv").read_text()),
+    )
+    assert len(udiff.rows) == 4 and len(legacy.rows) == 3
+
+
+def test_read_zip_csv_requires_exactly_one_csv() -> None:
+    with pytest.raises(ParseError):
+        read_zip_csv(_zip("readme.txt", "x"))
+
+
+def test_delivery_parses_dashes_as_missing() -> None:
+    rows = parse_delivery((FIXTURES / "sec_bhavdata_full_11092026.csv").read_text())
+    assert rows[("RELIANCE", "EQ")] == DeliveryRow("RELIANCE", "EQ", 4061266, Decimal("54.50"))
+    assert rows[("3IINFOLTD", "BE")] == DeliveryRow("3IINFOLTD", "BE", None, None)
+    assert len(rows) == 4
+
+
+def test_equity_list() -> None:
+    listings = parse_equity_list((DEMO / "EQUITY_L.csv").read_text())
+    infy = next(item for item in listings if item.symbol == "INFY")
+    assert infy.name == "Infosys Limited"
+    assert infy.isin == "INE009A01021"
+    assert infy.series == "EQ"
+    assert infy.listing_date == date(1995, 2, 8)
+    assert infy.face_value == Decimal("5") and infy.market_lot == 1
+    assert len(listings) == 3
+
+
+def test_dedupe_prefers_eq_series() -> None:
+    base = parse_udiff(UDIFF_0911.read_text()).rows
+    reliance = next(r for r in base if r.symbol == "RELIANCE")
+    be_copy = replace(reliance, series="BE", close=Decimal("1"))
+    result = dedupe_by_isin([be_copy, reliance])
+    assert result == [reliance]
