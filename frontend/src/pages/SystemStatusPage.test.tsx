@@ -1,0 +1,41 @@
+import { screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { mockFetch } from "../test/fetchMock";
+import { renderWithProviders } from "../test/renderApp";
+import { SystemStatusPage } from "./SystemStatusPage";
+
+const status = {
+  server_time: "2026-09-15T04:00:00Z",
+  jobs: [
+    { job_name: "eod_ingest", trading_date: "2026-09-11", status: "succeeded", attempts: 1, started_at: "2026-09-11T13:00:00Z", finished_at: "2026-09-11T13:01:00Z", detail: "written=2650 rejected=0 flagged=3 new_instruments=1 delivery_rows=2980" },
+    { job_name: "instruments_sync", trading_date: "2026-09-15", status: "failed", attempts: 2, started_at: "2026-09-15T02:30:00Z", finished_at: "2026-09-15T02:30:05Z", detail: "NseBlocked: NSE refused the request (403)" },
+  ],
+  data: { latest_candle_date: "2026-09-11", candles_on_latest_date: 2650, instruments: 3120, rejected_last_7d: 0, flagged_last_7d: 3 },
+};
+
+describe("SystemStatusPage", () => {
+  it("shows data freshness and job runs", async () => {
+    mockFetch({ "GET /api/v1/system/status": () => ({ status: 200, body: status }) });
+    renderWithProviders(<SystemStatusPage />);
+    expect(await screen.findByRole("heading", { name: "System status" })).toBeInTheDocument();
+    expect(screen.getAllByText("2026-09-11")).toHaveLength(2); // card + eod_ingest row
+    expect(screen.getByText("2,650 stocks")).toBeInTheDocument();
+    expect(screen.getByText("3,120")).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: "Background jobs" });
+    const failedRow = within(table).getByRole("row", { name: /instruments_sync/ });
+    expect(within(failedRow).getByText("failed")).toBeInTheDocument();
+    expect(within(failedRow).getByText(/NseBlocked/)).toBeInTheDocument();
+  });
+
+  it("shows empty states", async () => {
+    mockFetch({
+      "GET /api/v1/system/status": () => ({
+        status: 200,
+        body: { ...status, jobs: [], data: { latest_candle_date: null, candles_on_latest_date: 0, instruments: 0, rejected_last_7d: 0, flagged_last_7d: 0 } },
+      }),
+    });
+    renderWithProviders(<SystemStatusPage />);
+    expect(await screen.findByText("No data yet")).toBeInTheDocument();
+    expect(screen.getByText("No jobs have run yet.")).toBeInTheDocument();
+  });
+});

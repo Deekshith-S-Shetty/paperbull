@@ -6,6 +6,7 @@ import { AppShell } from "./layout/AppShell";
 import { ComingSoonPage } from "./pages/ComingSoonPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { StockPage } from "./pages/StockPage";
+import { SystemStatusPage } from "./pages/SystemStatusPage";
 
 function StockPageRoute() {
   const { instrumentId } = useParams();
@@ -29,7 +30,7 @@ export default function App() {
           <Route path="orders" element={<ComingSoonPage title="Orders" milestone="M2" />} />
           <Route path="watchlist" element={<ComingSoonPage title="Watchlist" milestone="M2" />} />
           <Route path="track-record" element={<ComingSoonPage title="Track record" milestone="M3" />} />
-          <Route path="system" element={<ComingSoonPage title="System status" milestone="M1" />} />
+          <Route path="system" element={<SystemStatusPage />} />
         </Route>
       </Route>
     </Routes>

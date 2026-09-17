@@ -35,7 +35,7 @@ backend-check:
 	uv run pytest --cov=paperbull --cov-report=term-missing
 
 coverage-market-data:
-	cd backend && uv run pytest tests/market_data --cov=paperbull.market_data --cov-fail-under=90 -q
+	cd backend && uv run pytest --cov=paperbull.market_data --cov-fail-under=90 -q
 
 frontend-check:
 	cd frontend && npm run typecheck && npm test
@@ -43,7 +43,7 @@ frontend-check:
 e2e: up
 	cd frontend && npx playwright test
 
-check: backend-check coverage-market-data frontend-check e2e
+check: backend-check coverage-market-data api-types-check frontend-check e2e
 
 api-types:
 	cd backend && uv run python scripts/export_openapi.py ../frontend/src/api/openapi.json

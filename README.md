@@ -26,3 +26,21 @@ make dev-web   # terminal 2: app on http://localhost:5173
 ```bash
 make check     # ruff, mypy --strict, pytest (+coverage), typecheck, vitest, playwright
 ```
+
+## Market data (M1a)
+
+End-of-day data comes from official NSE files: Bhavcopy (prices), full bhavdata (delivery %),
+`EQUITY_L.csv` (stock list), and NSE's corporate-action and holiday APIs.
+
+```bash
+make seed-demo                                # offline demo: 3 days for 4 stocks (used by e2e)
+make backfill START=2016-09-16 END=2026-09-15 # real 10-year backfill (resumable; ~1 request/0.5 s)
+make dev-worker                               # Celery worker
+make dev-beat                                 # schedules (IST): calendar Mon 07:00, corporate actions 07:30,
+                                              # instruments 08:00, EOD ingest 18:30 + retries to 23:00,
+                                              # session purge 03:15
+make api-types                                # regenerate frontend API types after backend schema changes
+```
+
+Every job run is recorded in `job_runs` and shown on **System status**. Rows that fail validation are kept in
+`quarantined_rows` and never overwrite good data.

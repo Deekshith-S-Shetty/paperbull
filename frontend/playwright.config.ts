@@ -8,7 +8,7 @@ export default defineConfig({
   webServer: [
     {
       command:
-        "cd ../backend && uv run alembic upgrade head && uv run uvicorn --factory paperbull.api.app:create_app --port 8000",
+        "cd ../backend && uv run alembic upgrade head && uv run python -m paperbull.market_data.demo_seed && uv run uvicorn --factory paperbull.api.app:create_app --port 8000",
       url: "http://localhost:8000/api/v1/health",
       reuseExistingServer: true,
       timeout: 60_000,
