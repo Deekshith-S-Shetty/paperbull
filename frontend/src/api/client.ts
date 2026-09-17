@@ -16,6 +16,12 @@ export function setCsrfToken(token: string | null): void {
   csrfToken = token;
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 
 export async function apiFetch<T>(
@@ -37,6 +43,7 @@ export async function apiFetch<T>(
 
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/auth/")) unauthorizedHandler?.();
     const envelope = (data as { error?: { code?: string; message?: string; request_id?: string } } | null)?.error;
     throw new ApiError(
       res.status,

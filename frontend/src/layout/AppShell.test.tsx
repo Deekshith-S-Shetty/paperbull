@@ -1,30 +1,18 @@
-import { render, screen, within } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
-import App from "../App";
-import { AuthProvider } from "../auth/AuthContext";
 import { mockFetch } from "../test/fetchMock";
+import { renderApp } from "../test/renderApp";
 
 const me = () => ({
   status: 200,
   body: { user: { id: "u1", email: "a@example.com" }, csrf_token: "csrf-123" },
 });
 
-function renderAt(path: string) {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <AuthProvider>
-        <App />
-      </AuthProvider>
-    </MemoryRouter>,
-  );
-}
-
 describe("app shell", () => {
   it("shows sidebar navigation and the signed-in email", async () => {
     mockFetch({ "GET /api/v1/auth/me": me });
-    renderAt("/");
+    renderApp("/");
     const nav = await screen.findByRole("navigation", { name: "Main" });
     for (const label of [
       "Dashboard",
@@ -42,7 +30,7 @@ describe("app shell", () => {
 
   it("navigates to a later-milestone page", async () => {
     mockFetch({ "GET /api/v1/auth/me": me });
-    renderAt("/");
+    renderApp("/");
     await userEvent.setup().click(await screen.findByRole("link", { name: "Track record" }));
     expect(await screen.findByRole("heading", { name: "Track record" })).toBeInTheDocument();
     expect(screen.getByText(/milestone M3/)).toBeInTheDocument();
@@ -53,7 +41,7 @@ describe("app shell", () => {
       "GET /api/v1/auth/me": me,
       "POST /api/v1/auth/logout": () => ({ status: 204 }),
     });
-    renderAt("/");
+    renderApp("/");
     await userEvent.setup().click(await screen.findByRole("button", { name: "Log out" }));
     expect(await screen.findByRole("heading", { name: "Log in to PaperBull" })).toBeInTheDocument();
     const logoutCall = fetchFn.mock.calls.find(([url]) => url === "/api/v1/auth/logout");

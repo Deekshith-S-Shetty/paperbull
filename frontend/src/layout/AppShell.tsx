@@ -17,7 +17,7 @@ export function AppShell() {
   const email = state.status === "authenticated" ? state.user.email : "";
 
   async function handleLogout() {
-    await logout();
+    await logout().catch(() => undefined);
     // Explicit logout always returns to a clean login page (no "from" redirect
     // target), so the next login lands on the Dashboard rather than wherever
     // the user happened to be browsing before logging out.

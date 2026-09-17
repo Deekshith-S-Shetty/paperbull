@@ -1,30 +1,18 @@
-import { render, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
-import App from "../App";
 import { mockFetch } from "../test/fetchMock";
-import { AuthProvider } from "./AuthContext";
+import { renderApp } from "../test/renderApp";
 
 const unauthenticated = () => ({
   status: 401,
   body: { error: { code: "not_authenticated", message: "Please log in", request_id: "r" } },
 });
 
-function renderAt(path: string) {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <AuthProvider>
-        <App />
-      </AuthProvider>
-    </MemoryRouter>,
-  );
-}
-
 describe("login", () => {
   it("redirects anonymous users to login", async () => {
     mockFetch({ "GET /api/v1/auth/me": unauthenticated });
-    renderAt("/portfolio");
+    renderApp("/portfolio");
     expect(await screen.findByRole("heading", { name: "Log in to PaperBull" })).toBeInTheDocument();
   });
 
@@ -36,7 +24,7 @@ describe("login", () => {
         body: { user: { id: "u1", email: "a@example.com" }, csrf_token: "csrf" },
       }),
     });
-    renderAt("/login");
+    renderApp("/login");
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText("Email"), "a@example.com");
     await user.type(screen.getByLabelText("Password"), "long enough pw");
@@ -58,7 +46,7 @@ describe("login", () => {
         body: { error: { code: "invalid_credentials", message: "Incorrect email or password", request_id: "r" } },
       }),
     });
-    renderAt("/login");
+    renderApp("/login");
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText("Email"), "a@example.com");
     await user.type(screen.getByLabelText("Password"), "wrong password");

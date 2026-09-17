@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check
+.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check
 
 up:
 	docker compose up -d --wait postgres redis
@@ -44,3 +44,10 @@ e2e: up
 	cd frontend && npx playwright test
 
 check: backend-check coverage-market-data frontend-check e2e
+
+api-types:
+	cd backend && uv run python scripts/export_openapi.py ../frontend/src/api/openapi.json
+	cd frontend && npm run gen:api
+
+api-types-check: api-types
+	git diff --exit-code -- frontend/src/api/openapi.json frontend/src/api/schema.ts

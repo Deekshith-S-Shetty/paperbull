@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockFetch } from "../test/fetchMock";
-import { ApiError, apiFetch, setCsrfToken } from "./client";
+import { ApiError, apiFetch, setCsrfToken, setUnauthorizedHandler } from "./client";
 
 afterEach(() => setCsrfToken(null));
 
@@ -40,5 +40,19 @@ describe("apiFetch", () => {
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ status: 401, code: "invalid_credentials", requestId: "r1" });
     expect((err as ApiError).message).toBe("Incorrect email or password");
+  });
+
+  it("notifies the unauthorized handler for non-auth 401s only", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    const envelope = { error: { code: "not_authenticated", message: "Please log in", request_id: "r" } };
+    mockFetch({
+      "GET /api/v1/system/status": () => ({ status: 401, body: envelope }),
+      "POST /api/v1/auth/login": () => ({ status: 401, body: envelope }),
+    });
+    await expect(apiFetch("/system/status")).rejects.toBeInstanceOf(ApiError);
+    await expect(apiFetch("/auth/login", { method: "POST", body: {} })).rejects.toBeInstanceOf(ApiError);
+    expect(handler).toHaveBeenCalledTimes(1);
+    setUnauthorizedHandler(null);
   });
 });

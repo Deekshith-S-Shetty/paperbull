@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { authApi, type AuthResponse, type User } from "../api/auth";
-import { setCsrfToken } from "../api/client";
+import { setCsrfToken, setUnauthorizedHandler } from "../api/client";
 
 export type AuthState =
   | { status: "loading" }
@@ -35,15 +35,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [accept]);
 
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCsrfToken(null);
+      setState({ status: "anonymous" });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       state,
       login: async (email, password) => accept(await authApi.login(email, password)),
       signup: async (email, password) => accept(await authApi.signup(email, password)),
       logout: async () => {
-        await authApi.logout();
-        setCsrfToken(null);
-        setState({ status: "anonymous" });
+        try {
+          await authApi.logout();
+        } finally {
+          setCsrfToken(null);
+          setState({ status: "anonymous" });
+        }
       },
     }),
     [state, accept],
