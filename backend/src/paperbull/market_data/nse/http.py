@@ -1,0 +1,108 @@
+import asyncio
+import json
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
+from urllib.parse import urlparse
+
+import httpx
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept": "*/*",
+    "Referer": "https://www.nseindia.com/",
+}
+
+
+class NotPublished(Exception):
+    def __init__(self, url: str) -> None:
+        super().__init__(f"not published: {url}")
+        self.url = url
+
+
+class NseBlocked(Exception):
+    pass
+
+
+class NseHttp:
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        min_interval: float = 0.5,
+        max_attempts: int = 3,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._cache = cache_dir / "nse"
+        self._min_interval = min_interval
+        self._max_attempts = max_attempts
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._last_request: float | None = None
+        self._client: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> Self:
+        self._client = httpx.AsyncClient(headers=_HEADERS, timeout=30.0, follow_redirects=True)
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    async def get_bytes(self, url: str, *, cache: bool) -> bytes:
+        path = self._cache / Path(urlparse(url).path).name
+        if cache and path.exists():
+            return await asyncio.to_thread(path.read_bytes)
+        body = (await self._request(url)).content
+        if cache:
+            await asyncio.to_thread(self._write, path, body)
+        return body
+
+    async def get_json(self, url: str) -> Any:
+        response = await self._request(url)
+        return json.loads(response.content)
+
+    @staticmethod
+    def _write(path: Path, body: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+    async def _throttle(self) -> None:
+        if self._last_request is not None:
+            wait = self._min_interval - (self._monotonic() - self._last_request)
+            if wait > 0:
+                await self._sleep(wait)
+        self._last_request = self._monotonic()
+
+    async def _request(self, url: str) -> httpx.Response:
+        assert self._client is not None, "use NseHttp as an async context manager"
+        for attempt in range(1, self._max_attempts + 1):
+            await self._throttle()
+            try:
+                response = await self._client.get(url)
+            except httpx.TransportError:
+                if attempt == self._max_attempts:
+                    raise
+            else:
+                if response.status_code == 404:
+                    raise NotPublished(url)
+                if response.status_code == 403:
+                    raise NseBlocked(f"NSE refused the request (403): {url}")
+                if response.status_code < 500:
+                    response.raise_for_status()
+                    return response
+                if attempt == self._max_attempts:
+                    response.raise_for_status()
+            await self._sleep(float(2 ** (attempt - 1)))
+        raise AssertionError("unreachable")
