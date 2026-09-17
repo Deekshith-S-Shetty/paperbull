@@ -75,7 +75,7 @@ export function StockSearch({ debounceMs = 250 }: { debounceMs?: number }) {
               }}
               className={`flex cursor-pointer justify-between gap-3 px-3 py-2 text-sm ${index === active ? "bg-emerald-50" : ""}`}
             >
-              <span className="font-semibold">{instrument.symbol}</span>
+              <span className="font-semibold">{instrument.symbol}</span>{" "}
               <span className="truncate text-slate-500">{instrument.name}</span>
             </li>
           ))}

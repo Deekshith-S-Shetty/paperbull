@@ -25,7 +25,8 @@ describe("StockSearch", () => {
     mockFetch({ "GET /api/v1/instruments?search=re&limit=10": () => ({ status: 200, body: instruments }) });
     renderSearch();
     fireEvent.change(screen.getByRole("combobox", { name: "Search stocks" }), { target: { value: "re" } });
-    await userEvent.setup().click(await screen.findByRole("option", { name: /RELIANCE/ }));
+    const option = await screen.findByRole("option", { name: /^RELIANCE Reliance Industries Limited$/ });
+    await userEvent.setup().click(option);
     expect(await screen.findByText("stock page")).toBeInTheDocument();
   });
 

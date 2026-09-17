@@ -23,6 +23,7 @@ export function StockPage() {
     queryKey: ["candles", id, from, today],
     queryFn: () => marketDataApi.candles(id, from, today),
     enabled: valid,
+    placeholderData: (previous) => previous,
   });
   const chartData = useMemo(() => toChartData(candles.data?.candles ?? []), [candles.data]);
 
@@ -69,12 +70,12 @@ export function StockPage() {
           </button>
         ))}
       </div>
-      {candles.isLoading ? (
-        <p className="text-slate-500">Loading chart…</p>
-      ) : rows.length === 0 ? (
-        <p className="text-slate-500">No price history for this range yet.</p>
-      ) : (
+      {rows.length > 0 ? (
         <PriceChart candles={chartData} />
+      ) : candles.isLoading ? (
+        <p className="text-slate-500">Loading chart…</p>
+      ) : (
+        <p className="text-slate-500">No price history for this range yet.</p>
       )}
       <p className="text-xs text-slate-500">End-of-day NSE data. Prices adjusted for splits and bonuses.</p>
     </section>

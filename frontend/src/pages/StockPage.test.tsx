@@ -49,6 +49,7 @@ describe("StockPage", () => {
     expect(screen.queryByText("T2T")).not.toBeInTheDocument();
 
     await userEvent.setup().click(screen.getByRole("button", { name: "5Y" }));
+    expect(screen.getByTestId("price-chart")).toBeInTheDocument();
     await waitFor(() =>
       expect(fetchFn.mock.calls.map(([url]) => url)).toContain("/api/v1/instruments/7/candles?from=2021-09-15&to=2026-09-15"),
     );
