@@ -4,8 +4,10 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -113,6 +115,15 @@ class AccountsService:
 
     async def revoke_session(self, token_hash: str) -> None:
         await self._db.execute(delete(UserSession).where(UserSession.token_hash == token_hash))
+
+    async def purge_expired_sessions(self) -> int:
+        result = cast(
+            "CursorResult[Any]",
+            await self._db.execute(
+                delete(UserSession).where(UserSession.expires_at <= self._clock.now())
+            ),
+        )
+        return result.rowcount or 0
 
     async def _find_by_email(self, email: str) -> User | None:
         stmt = select(User).where(User.email == email)

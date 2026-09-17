@@ -1,0 +1,144 @@
+import io
+import json
+import zipfile
+from collections.abc import AsyncIterator
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.calendar.models import CalendarRow
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.jobs import (
+    JobDeps,
+    backfill_day,
+    eod_ingest,
+    sync_calendar,
+    sync_corporate_actions,
+    sync_instruments,
+)
+from paperbull.market_data.nse.http import NotPublished, NseHttp
+from paperbull.market_data.nse.urls import (
+    EQUITY_LIST_URL,
+    HOLIDAY_MASTER_URL,
+    bhavcopy_url,
+    corporate_actions_url,
+    delivery_url,
+)
+from paperbull.platform.clock import FakeClock
+from paperbull.platform.jobs.runner import SkipJob
+
+BACKEND = Path(__file__).resolve().parents[2]
+DEMO = BACKEND / "data" / "demo"
+FIX = BACKEND / "tests" / "fixtures" / "nse"
+DAY = date(2026, 9, 11)
+
+
+def zipped(path: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(path.name, path.read_text())
+    return buf.getvalue()
+
+
+@pytest.fixture
+async def deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
+    async with NseHttp(tmp_path, min_interval=0.0) as http:
+        yield JobDeps(http=http, clock=FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC)))
+
+
+@respx.mock
+async def test_sync_calendar(db_session: AsyncSession, deps: JobDeps) -> None:
+    respx.get(HOLIDAY_MASTER_URL).mock(
+        return_value=httpx.Response(200, json=json.loads((FIX / "holiday_master.json").read_text()))
+    )
+    assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
+    assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
+
+
+@respx.mock
+async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None:
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    detail = await sync_instruments(db_session, deps, DAY)
+    assert detail == "created=3 updated=0 symbol_changes=0 removed_from_master=0 linked_actions=0"
+
+
+@respx.mock
+async def test_sync_corporate_actions_uses_window(db_session: AsyncSession, deps: JobDeps) -> None:
+    url = corporate_actions_url(date(2026, 8, 12), date(2026, 12, 10))
+    route = respx.get(url).mock(
+        return_value=httpx.Response(200, content=(FIX / "corporate_actions.json").read_bytes())
+    )
+    assert await sync_corporate_actions(db_session, deps, DAY) == "actions=5"
+    assert route.called
+    assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 5
+
+
+async def test_eod_ingest_skips_non_trading_day(db_session: AsyncSession, deps: JobDeps) -> None:
+    with pytest.raises(SkipJob, match="not a trading day"):
+        await eod_ingest(db_session, deps, date(2026, 9, 12))
+
+
+@respx.mock
+async def test_eod_ingest_writes_candles_with_delivery(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(bhavcopy_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
+        )
+    )
+    respx.get(delivery_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=(FIX / "sec_bhavdata_full_11092026.csv").read_bytes()
+        )
+    )
+    detail = await eod_ingest(db_session, deps, DAY)
+    assert detail == "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4"
+    assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
+
+
+@respx.mock
+async def test_eod_ingest_without_delivery_file(db_session: AsyncSession, deps: JobDeps) -> None:
+    respx.get(bhavcopy_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
+        )
+    )
+    respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
+    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0")
+
+
+@respx.mock
+async def test_eod_ingest_not_published_propagates(db_session: AsyncSession, deps: JobDeps) -> None:
+    respx.get(bhavcopy_url(DAY)).mock(return_value=httpx.Response(404))
+    with pytest.raises(NotPublished):
+        await eod_ingest(db_session, deps, DAY)
+
+
+@respx.mock
+async def test_backfill_day_skips_weekend_and_unpublished(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    with pytest.raises(SkipJob, match="weekend"):
+        await backfill_day(db_session, deps, date(2019, 1, 5))
+    respx.get(bhavcopy_url(date(2019, 1, 4))).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob, match="no bhavcopy published"):
+        await backfill_day(db_session, deps, date(2019, 1, 4))
+
+
+@respx.mock
+async def test_backfill_day_ingests_legacy_format(db_session: AsyncSession, deps: JobDeps) -> None:
+    day = date(2019, 1, 1)
+    respx.get(bhavcopy_url(day)).mock(
+        return_value=httpx.Response(200, content=zipped(FIX / "legacy_20190101.csv"))
+    )
+    respx.get(delivery_url(day)).mock(return_value=httpx.Response(404))
+    assert (await backfill_day(db_session, deps, day)).startswith("written=3")

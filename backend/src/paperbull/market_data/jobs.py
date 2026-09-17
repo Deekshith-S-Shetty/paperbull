@@ -1,0 +1,102 @@
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.calendar.repository import load_calendar
+from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
+from paperbull.market_data.candles.ingest import ingest_day
+from paperbull.market_data.corporate_actions.service import CorporateActionsService
+from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.nse.http import NotPublished, NseHttp
+from paperbull.market_data.nse.parsers import (
+    DeliveryRow,
+    parse_bhavcopy,
+    parse_delivery,
+    parse_equity_list,
+)
+from paperbull.market_data.nse.urls import (
+    EQUITY_LIST_URL,
+    HOLIDAY_MASTER_URL,
+    bhavcopy_url,
+    corporate_actions_url,
+    delivery_url,
+)
+from paperbull.platform.clock import Clock
+from paperbull.platform.jobs.runner import SkipJob
+
+EOD_SOURCE = "nse_bhavcopy"
+
+
+@dataclass(frozen=True)
+class JobDeps:
+    http: NseHttp
+    clock: Clock
+
+
+MarketJob = Callable[[AsyncSession, JobDeps, date], Awaitable[str]]
+
+
+async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    data = await deps.http.get_json(HOLIDAY_MASTER_URL)
+    if not isinstance(data, dict):
+        raise ValueError("unexpected holiday-master payload")
+    count = await upsert_holidays(session, parse_holiday_master(data))
+    return f"holidays={count}"
+
+
+async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    text = (await deps.http.get_bytes(EQUITY_LIST_URL, cache=False)).decode("utf-8-sig")
+    result = await InstrumentsService(session, deps.clock).sync_equity_master(
+        parse_equity_list(text), day
+    )
+    linked = await CorporateActionsService(session, deps.clock).link_instruments()
+    return (
+        f"created={result.created} updated={result.updated} "
+        f"symbol_changes={result.symbol_changes} "
+        f"removed_from_master={result.removed_from_master} linked_actions={linked}"
+    )
+
+
+async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    records = await deps.http.get_json(
+        corporate_actions_url(day - timedelta(days=30), day + timedelta(days=90))
+    )
+    if not isinstance(records, list):
+        raise ValueError("unexpected corporate actions payload")
+    count = await CorporateActionsService(session, deps.clock).upsert_from_nse(records)
+    return f"actions={count}"
+
+
+async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is_skip: bool) -> str:
+    try:
+        data = await deps.http.get_bytes(bhavcopy_url(day), cache=True)
+    except NotPublished:
+        if missing_is_skip:
+            raise SkipJob(f"no bhavcopy published for {day}") from None
+        raise
+    parsed = parse_bhavcopy(day, data)
+    try:
+        raw: bytes | None = await deps.http.get_bytes(delivery_url(day), cache=True)
+    except NotPublished:
+        raw = None
+    delivery: dict[tuple[str, str], DeliveryRow] = (
+        parse_delivery(raw.decode("utf-8-sig")) if raw is not None else {}
+    )
+    result = await ingest_day(session, deps.clock, day, parsed, delivery, EOD_SOURCE)
+    await CorporateActionsService(session, deps.clock).link_instruments()
+    return f"{result.summary()} delivery_rows={len(delivery)}"
+
+
+async def eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    calendar = await load_calendar(session)
+    if not calendar.is_trading_day(day):
+        raise SkipJob(f"{day} is not a trading day")
+    return await _ingest(session, deps, day, missing_is_skip=False)
+
+
+async def backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    if day.weekday() >= 5:
+        raise SkipJob(f"{day} is a weekend")
+    return await _ingest(session, deps, day, missing_is_skip=True)
