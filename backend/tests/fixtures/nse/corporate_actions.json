@@ -1,0 +1,7 @@
+[
+  {"symbol": "GOODLUCK", "series": "EQ", "isin": "INE127I01024", "faceVal": "2", "subject": "Bonus 2:1", "exDate": "21-Aug-2026", "recDate": "21-Aug-2026", "comp": "Goodluck India Limited"},
+  {"symbol": "TCC", "series": "EQ", "isin": "INE887D01016", "faceVal": "2", "subject": "Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 2/- Per Share", "exDate": "04-Sep-2026", "recDate": "04-Sep-2026", "comp": "TCC Concept Limited"},
+  {"symbol": "ICICIBANK", "series": "EQ", "isin": "INE090A01013", "faceVal": "2", "subject": "Dividend - Rs 12 Per Share", "exDate": "03-Aug-2026", "recDate": "03-Aug-2026", "comp": "ICICI Bank Limited"},
+  {"symbol": "TRANSRAILL", "series": "EQ", "isin": "INE454P01035", "faceVal": "2", "subject": "Interim Dividend - Rs  3 Per Share", "exDate": "03-Aug-2026", "recDate": "03-Aug-2026", "comp": "Transrail Lighting Limited"},
+  {"symbol": "SIYSIL", "series": "EQ", "isin": "INE076B01010", "faceVal": "2", "subject": "Scheme Of Arrangement - Bonus Ncrps 4:1", "exDate": "21-Aug-2026", "recDate": "22-Aug-2026", "comp": "Siyaram Silk Mills Limited"}
+]
