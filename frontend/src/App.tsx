@@ -5,6 +5,7 @@ import { SignupPage } from "./auth/SignupPage";
 import { AppShell } from "./layout/AppShell";
 import { ComingSoonPage } from "./pages/ComingSoonPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { StockPage } from "./pages/StockPage";
 
 export default function App() {
   return (
@@ -14,6 +15,7 @@ export default function App() {
       <Route element={<RequireAuth />}>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
+          <Route path="stocks/:instrumentId" element={<StockPage />} />
           <Route path="recommendations" element={<ComingSoonPage title="Recommendations" milestone="M3" />} />
           <Route path="portfolio" element={<ComingSoonPage title="Portfolio" milestone="M2" />} />
           <Route path="orders" element={<ComingSoonPage title="Orders" milestone="M2" />} />
