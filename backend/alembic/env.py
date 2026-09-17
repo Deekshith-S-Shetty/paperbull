@@ -3,6 +3,7 @@ from sqlalchemy import create_engine, pool
 
 import paperbull.accounts.models
 import paperbull.market_data.calendar.models
+import paperbull.market_data.instruments.models
 import paperbull.platform.jobs.models  # noqa: F401  (register tables)
 from paperbull.config import get_settings
 from paperbull.platform.db import Base
