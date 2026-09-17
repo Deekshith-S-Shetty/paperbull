@@ -12,3 +12,4 @@ htmlcov/
 frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
+backend/var/

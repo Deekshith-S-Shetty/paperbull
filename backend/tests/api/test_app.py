@@ -63,3 +63,9 @@ async def test_unhandled_error_envelope(api: ApiHarness) -> None:
     body = resp.json()
     assert body["error"]["code"] == "internal_error"
     assert "secret detail" not in resp.text
+
+
+async def test_request_id_with_trailing_newline_is_replaced(api: ApiHarness) -> None:
+    resp = await api.client.get("/api/v1/health", headers={"X-Request-ID": "abc 123"})
+    assert resp.headers["X-Request-ID"] != "abc 123"
+    assert len(resp.headers["X-Request-ID"]) == 32

@@ -10,10 +10,13 @@ from paperbull.api.middleware import RequestIdMiddleware
 from paperbull.config import Settings, get_settings
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
+from paperbull.platform.logging import configure_logging
 
 
 def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
     settings = settings or get_settings()
+    if settings.env != "test":
+        configure_logging(settings.log_level)
     engine = make_engine(settings.database_url)
     redis = Redis.from_url(settings.redis_url)
 

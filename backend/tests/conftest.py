@@ -20,15 +20,11 @@ class PgUrls:
 @pytest.fixture(scope="session")
 def pg_urls() -> Iterator[PgUrls]:
     with PostgresContainer(
-        "timescale/timescaledb:latest-pg16", username="pb", password="pb", dbname="pb"
+        "timescale/timescaledb:2.30.0-pg16", username="pb", password="pb", dbname="pb"
     ) as pg:
         host, port = pg.get_container_host_ip(), pg.get_exposed_port(5432)
         base = f"pb:pb@{host}:{port}/pb"
         urls = PgUrls(f"postgresql+asyncpg://{base}", f"postgresql+psycopg://{base}")
-        engine = create_engine(urls.sync_url)
-        with engine.begin() as conn:
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb"))
-        engine.dispose()
         run_migrations(urls.sync_url)
         yield urls
 

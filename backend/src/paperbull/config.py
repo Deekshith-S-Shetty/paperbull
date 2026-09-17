@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # config.py -> paperbull -> src -> backend -> repo root
 _REPO_ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -22,6 +23,10 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     login_max_attempts: int = 5
     login_window_seconds: int = 900
+    log_level: str = "INFO"
+    cache_dir: Path = _BACKEND_ROOT / "var" / "cache"
+    nse_min_interval_seconds: float = 0.5
+    celery_broker_url: str = "redis://localhost:6379/1"
 
     @property
     def sync_database_url(self) -> str:
