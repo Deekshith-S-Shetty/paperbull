@@ -5,7 +5,7 @@ from decimal import Decimal
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,10 +25,13 @@ _UPDATABLE = (
     "volume",
     "turnover",
     "trades",
-    "delivery_qty",
-    "delivery_pct",
     "source",
 )
+# Delivery data is published in a separate file that can be missing (404) or
+# not yet published when the EOD run fires. Coalesce so a re-ingest without
+# delivery data never overwrites delivery data already stored (spec 3.5: good
+# data is never overwritten by failed data).
+_COALESCED = ("delivery_qty", "delivery_pct")
 
 
 @dataclass(frozen=True)
@@ -143,7 +146,13 @@ async def ingest_day(
         stmt = insert(CandleDaily).values(list(chunk))
         stmt = stmt.on_conflict_do_update(
             index_elements=["instrument_id", "trade_date"],
-            set_={name: stmt.excluded[name] for name in _UPDATABLE},
+            set_={
+                **{name: stmt.excluded[name] for name in _UPDATABLE},
+                **{
+                    name: func.coalesce(stmt.excluded[name], getattr(CandleDaily, name))
+                    for name in _COALESCED
+                },
+            },
         )
         await session.execute(stmt)
     for chunk in batched(quarantine, _BATCH):

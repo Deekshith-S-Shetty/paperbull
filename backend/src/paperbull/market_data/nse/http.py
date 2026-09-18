@@ -29,6 +29,19 @@ class NseBlocked(Exception):
     pass
 
 
+class UnexpectedContent(Exception):
+    pass
+
+
+_ZIP_MAGIC = b"PK\x03\x04"
+
+
+def _is_valid_body(url: str, body: bytes) -> bool:
+    if url.lower().endswith(".zip"):
+        return body.startswith(_ZIP_MAGIC)
+    return len(body) > 0
+
+
 class NseHttp:
     def __init__(
         self,
@@ -63,9 +76,17 @@ class NseHttp:
     async def get_bytes(self, url: str, *, cache: bool) -> bytes:
         path = self._cache / Path(urlparse(url).path).name
         if cache and path.exists():
-            return await asyncio.to_thread(path.read_bytes)
+            cached = await asyncio.to_thread(path.read_bytes)
+            if _is_valid_body(url, cached):
+                return cached
+            # A previously-cached file that fails validation (e.g. an HTML
+            # interstitial saved before this check existed) must not be
+            # served -- discard it and fall through to a fresh fetch.
+            await asyncio.to_thread(path.unlink)
         body = (await self._request(url)).content
         if cache:
+            if not _is_valid_body(url, body):
+                raise UnexpectedContent(f"unexpected content for {url}: {body[:120]!r}")
             await asyncio.to_thread(self._write, path, body)
         return body
 

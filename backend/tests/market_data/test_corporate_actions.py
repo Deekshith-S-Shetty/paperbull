@@ -31,6 +31,14 @@ CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
             "Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share",
             ParsedAction(ActionKind.SPLIT, Decimal("0.1"), None),
         ),
+        (
+            "Sub-Division of Equity Shares From Rs 10/- Per Share To Rs 2/- Per Share",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.2"), None),
+        ),
+        (
+            "Consolidation Of Equity Shares From Re 1/- Per Share To Rs 10/- Per Share",
+            ParsedAction(ActionKind.SPLIT, Decimal("10"), None),
+        ),
         ("Dividend - Rs 12 Per Share", ParsedAction(ActionKind.DIVIDEND, None, Decimal("12"))),
         (
             "Interim Dividend - Rs  3 Per Share",
@@ -105,6 +113,24 @@ async def test_links_instruments_and_returns_price_factors(db_session: AsyncSess
     assert len(factors) == 1
     assert factors[0][0] == date(2026, 8, 21)
     assert factors[0][1].quantize(Decimal("0.0000000001")) == Decimal("0.3333333333")
+
+
+async def test_duplicate_series_records_collapse_to_one_row(db_session: AsyncSession) -> None:
+    # NSE returns one corporate-action record per (symbol, series). A company
+    # listed in both EQ and BE yields two records with the same isin/exDate and
+    # a subject that differs only in incidental whitespace -- both must collapse
+    # to a single stored row instead of tripping Postgres's cardinality_violation
+    # for a multi-row ON CONFLICT hitting the same target twice.
+    base = records()[3]  # TRANSRAILL, subject "Interim Dividend - Rs  3 Per Share"
+    dupe = [
+        {**base, "series": "EQ"},
+        {**base, "series": "BE", "subject": "Interim Dividend - Rs 3 Per Share"},
+    ]
+    svc = CorporateActionsService(db_session, CLOCK)
+    assert await svc.upsert_from_nse(dupe) == 1
+    await db_session.commit()
+    total = await db_session.scalar(select(func.count()).select_from(CorporateAction))
+    assert total == 1
 
 
 async def test_upsert_links_known_instruments_immediately(db_session: AsyncSession) -> None:

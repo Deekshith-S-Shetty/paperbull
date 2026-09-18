@@ -6,6 +6,9 @@ FLAG_MOVE = Decimal("0.20")
 
 
 def rejection_reason(row: BhavRow) -> str | None:
+    for name in ("open", "high", "low", "close", "prev_close"):
+        if not getattr(row, name).is_finite():
+            return f"{name} is not a finite number"
     for name in ("open", "high", "low", "close"):
         if getattr(row, name) <= 0:
             return f"{name} must be positive"

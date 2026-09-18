@@ -64,9 +64,14 @@ async def candle_for(session: AsyncSession, symbol: str) -> CandleDaily:
         ({"open": Decimal("1300")}, "open outside day range"),
         ({"close": Decimal("1250")}, "close outside day range"),
         ({"volume": -1}, "negative volume"),
+        ({"close": Decimal("NaN")}, "close is not a finite number"),
+        ({"prev_close": Decimal("NaN")}, "prev_close is not a finite number"),
     ],
 )
 def test_rejection_rules(changes: dict[str, object], reason: str) -> None:
+    # A NaN price (e.g. from Decimal("NaN") sneaking past parsing) must be
+    # rejected like any other bad row rather than raising decimal.InvalidOperation
+    # out of the <=/< comparisons below.
     assert rejection_reason(replace(reliance(parsed()), **changes)) == reason  # type: ignore[arg-type]
 
 
@@ -96,6 +101,31 @@ async def test_ingests_day_with_delivery(db_session: AsyncSession) -> None:
     assert three_i.delivery_qty is None and three_i.delivery_pct is None
     inst = await db_session.scalar(select(Instrument).where(Instrument.symbol == "RELIANCE"))
     assert inst is not None and inst.last_traded_on == DAY
+
+
+async def test_reingest_without_delivery_preserves_existing_delivery_data(
+    db_session: AsyncSession,
+) -> None:
+    # The delivery file can 404 (or the 18:30 EOD run can beat its publication).
+    # Re-ingesting a day we already have delivery data for must not null it out
+    # -- per spec, good data is never overwritten by failed/missing data.
+    await ingest_day(db_session, CLOCK, DAY, parsed(), delivery(), "nse_bhavcopy")
+    await db_session.commit()
+    db_session.expire_all()
+    before = await candle_for(db_session, "RELIANCE")
+    assert (before.delivery_qty, before.delivery_pct) == (4061266, Decimal("54.50"))
+
+    bumped = replace(reliance(parsed()), close=Decimal("1260.00"))
+    result = await ingest_day(
+        db_session, CLOCK, DAY, with_reliance(parsed(), bumped), {}, "nse_bhavcopy"
+    )
+    await db_session.commit()
+    db_session.expire_all()
+
+    assert result.written == 4
+    after = await candle_for(db_session, "RELIANCE")
+    assert (after.delivery_qty, after.delivery_pct) == (4061266, Decimal("54.50"))
+    assert after.close == Decimal("1260.00")
 
 
 async def test_reingest_is_idempotent(db_session: AsyncSession) -> None:

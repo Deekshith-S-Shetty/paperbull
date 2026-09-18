@@ -15,12 +15,19 @@ from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.demo_seed import seed_demo
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.nse.http import NseHttp
-from paperbull.market_data.nse.urls import bhavcopy_url, delivery_url
+from paperbull.market_data.nse.urls import (
+    EQUITY_LIST_URL,
+    bhavcopy_url,
+    corporate_actions_url,
+    delivery_url,
+)
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import JobStatus
 from tests.conftest import PgUrls
 
+BACKEND = Path(__file__).resolve().parents[2]
+DEMO = BACKEND / "data" / "demo"
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "nse"
 CLOCK = FakeClock(datetime(2026, 9, 15, 13, 0, tzinfo=UTC))
 
@@ -64,6 +71,44 @@ async def test_backfill_counts_and_is_resumable(
     assert again == BackfillSummary(succeeded=0, skipped=0, failed=0, already_done=6)
     async with sm() as s:
         assert await s.scalar(select(func.count()).select_from(CandleDaily)) == 3
+
+
+@respx.mock
+async def test_corporate_actions_backfill_keyed_by_window_start(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    # The corporate-actions backfill job used to be keyed by the year's Jan 1,
+    # regardless of the actual fetch window. Backfilling a narrow window (e.g.
+    # starting mid-September) marked the whole year done under that Jan-1 key,
+    # so a later, wider run starting Jan 1 of the same year reported
+    # already_done and never fetched corporate actions for the extra days --
+    # silently wrong adjusted history. The job must be keyed by the real
+    # window start so a different window is a different job.
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    for day in (16, 19, 20):
+        respx.get(bhavcopy_url(date(2016, 9, day))).mock(return_value=httpx.Response(404))
+    for day in (1, 4, 5):
+        respx.get(bhavcopy_url(date(2016, 1, day))).mock(return_value=httpx.Response(404))
+
+    narrow_route = respx.get(corporate_actions_url(date(2016, 9, 16), date(2016, 9, 20))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    wide_route = respx.get(corporate_actions_url(date(2016, 1, 1), date(2016, 1, 5))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+
+    async with NseHttp(tmp_path, min_interval=0.0) as http:
+        await run_backfill(
+            sm, CLOCK, http, date(2016, 9, 16), date(2016, 9, 20), include_reference_data=True
+        )
+        await run_backfill(
+            sm, CLOCK, http, date(2016, 1, 1), date(2016, 1, 5), include_reference_data=True
+        )
+
+    assert narrow_route.call_count == 1
+    assert wide_route.call_count == 1
 
 
 async def test_demo_seed_is_offline_and_idempotent(sm: async_sessionmaker[AsyncSession]) -> None:

@@ -4,9 +4,10 @@ import httpx
 import pytest
 import respx
 
-from paperbull.market_data.nse.http import NotPublished, NseBlocked, NseHttp
+from paperbull.market_data.nse.http import NotPublished, NseBlocked, NseHttp, UnexpectedContent
 
 URL = "https://nsearchives.nseindia.com/content/cm/file.csv.zip"
+ZIP_MAGIC = b"PK\x03\x04" + b"0" * 20
 
 
 class FakeTime:
@@ -28,16 +29,16 @@ def make(tmp_path: Path, t: FakeTime, **kw: float) -> NseHttp:
 
 @respx.mock
 async def test_get_bytes_sends_browser_headers_and_caches(tmp_path: Path) -> None:
-    route = respx.get(URL).mock(return_value=httpx.Response(200, content=b"data"))
+    route = respx.get(URL).mock(return_value=httpx.Response(200, content=ZIP_MAGIC))
     t = FakeTime()
     async with make(tmp_path, t) as http:
-        assert await http.get_bytes(URL, cache=True) == b"data"
-        assert await http.get_bytes(URL, cache=True) == b"data"
+        assert await http.get_bytes(URL, cache=True) == ZIP_MAGIC
+        assert await http.get_bytes(URL, cache=True) == ZIP_MAGIC
     assert route.call_count == 1
     sent = route.calls[0].request
     assert "Mozilla" in sent.headers["User-Agent"]
     assert sent.headers["Referer"] == "https://www.nseindia.com/"
-    assert (tmp_path / "nse" / "file.csv.zip").read_bytes() == b"data"
+    assert (tmp_path / "nse" / "file.csv.zip").read_bytes() == ZIP_MAGIC
 
 
 @respx.mock
@@ -98,6 +99,42 @@ async def test_enforces_min_interval_between_requests(tmp_path: Path) -> None:
         await http.get_bytes(URL, cache=False)
         await http.get_bytes(URL, cache=False)
     assert t.sleeps == [0.5]
+
+
+@respx.mock
+async def test_html_interstitial_on_200_is_not_cached_and_raises(tmp_path: Path) -> None:
+    # NSE sometimes answers 200 with an HTML interstitial instead of the zip.
+    # It must never be written to the cache -- otherwise every retry reads the
+    # poisoned file forever with no network traffic.
+    respx.get(URL).mock(return_value=httpx.Response(200, content=b"<html>blocked</html>"))
+    async with make(tmp_path, FakeTime()) as http:
+        with pytest.raises(UnexpectedContent):
+            await http.get_bytes(URL, cache=True)
+    assert not (tmp_path / "nse" / "file.csv.zip").exists()
+
+
+@respx.mock
+async def test_valid_zip_still_caches_and_is_reused(tmp_path: Path) -> None:
+    route = respx.get(URL).mock(return_value=httpx.Response(200, content=ZIP_MAGIC))
+    async with make(tmp_path, FakeTime()) as http:
+        assert await http.get_bytes(URL, cache=True) == ZIP_MAGIC
+        assert await http.get_bytes(URL, cache=True) == ZIP_MAGIC
+    assert route.call_count == 1
+    assert (tmp_path / "nse" / "file.csv.zip").read_bytes() == ZIP_MAGIC
+
+
+@respx.mock
+async def test_poisoned_cache_file_is_ignored_and_refetched(tmp_path: Path) -> None:
+    # A bad file already on disk (e.g. from before this fix shipped) must not
+    # be served -- it should be treated as if there is no cache and refetched.
+    cache_path = tmp_path / "nse" / "file.csv.zip"
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_bytes(b"<html>blocked</html>")
+    route = respx.get(URL).mock(return_value=httpx.Response(200, content=ZIP_MAGIC))
+    async with make(tmp_path, FakeTime()) as http:
+        assert await http.get_bytes(URL, cache=True) == ZIP_MAGIC
+    assert route.call_count == 1
+    assert cache_path.read_bytes() == ZIP_MAGIC
 
 
 @respx.mock

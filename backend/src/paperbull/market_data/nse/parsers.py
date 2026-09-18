@@ -85,17 +85,33 @@ def parse_nse_date(value: str) -> date:
 
 def _decimal(raw: dict[str, str], column: str) -> Decimal:
     try:
-        return Decimal(raw[column])
+        value = Decimal(raw[column])
     except (InvalidOperation, KeyError) as exc:
         raise ParseError(f"{column}: invalid number {raw.get(column)!r}") from exc
+    if not value.is_finite():
+        raise ParseError(f"{column}: non-finite number {raw[column]!r}")
+    return value
 
 
-def _optional_int(value: str) -> int | None:
-    return None if value in ("", "-") else int(Decimal(value))
+def _optional_int(column: str, value: str) -> int | None:
+    if value in ("", "-"):
+        return None
+    try:
+        return int(Decimal(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ParseError(f"{column}: invalid number {value!r}") from exc
 
 
-def _optional_decimal(value: str) -> Decimal | None:
-    return None if value in ("", "-") else Decimal(value)
+def _optional_decimal(column: str, value: str) -> Decimal | None:
+    if value in ("", "-"):
+        return None
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise ParseError(f"{column}: invalid number {value!r}") from exc
+    if not parsed.is_finite():
+        raise ParseError(f"{column}: non-finite number {value!r}")
+    return parsed
 
 
 def _records(text: str) -> Iterator[dict[str, str]]:
@@ -126,7 +142,7 @@ def _collect(
         except KeyError as exc:
             malformed.append(MalformedRow(raw, f"missing column: {exc.args[0]}"))
             continue
-        except (ParseError, ValueError) as exc:
+        except (ParseError, ValueError, ArithmeticError) as exc:
             malformed.append(MalformedRow(raw, str(exc)))
             continue
         if row is not None:
@@ -150,7 +166,7 @@ def _udiff_row(raw: dict[str, str]) -> BhavRow | None:
         prev_close=_decimal(raw, "PrvsClsgPric"),
         volume=int(_decimal(raw, "TtlTradgVol")),
         turnover=_decimal(raw, "TtlTrfVal"),
-        trades=_optional_int(raw.get("TtlNbOfTxsExctd", "")),
+        trades=_optional_int("TtlNbOfTxsExctd", raw.get("TtlNbOfTxsExctd", "")),
     )
 
 
@@ -170,7 +186,7 @@ def _legacy_row(raw: dict[str, str]) -> BhavRow | None:
         prev_close=_decimal(raw, "PREVCLOSE"),
         volume=int(_decimal(raw, "TOTTRDQTY")),
         turnover=_decimal(raw, "TOTTRDVAL"),
-        trades=_optional_int(raw.get("TOTALTRADES", "")),
+        trades=_optional_int("TOTALTRADES", raw.get("TOTALTRADES", "")),
     )
 
 
@@ -197,28 +213,39 @@ def parse_delivery(text: str) -> dict[tuple[str, str], DeliveryRow]:
         result[(symbol, series)] = DeliveryRow(
             symbol,
             series,
-            _optional_int(raw.get("DELIV_QTY", "")),
-            _optional_decimal(raw.get("DELIV_PER", "")),
+            _optional_int("DELIV_QTY", raw.get("DELIV_QTY", "")),
+            _optional_decimal("DELIV_PER", raw.get("DELIV_PER", "")),
         )
     return result
 
 
 def parse_equity_list(text: str) -> list[EquityListing]:
-    listings: list[EquityListing] = []
-    for raw in _records(text):
-        listing_raw = raw.get("DATE OF LISTING", "")
-        listings.append(
-            EquityListing(
-                symbol=raw["SYMBOL"],
-                name=raw["NAME OF COMPANY"],
-                series=raw["SERIES"],
-                isin=raw["ISIN NUMBER"],
-                listing_date=parse_nse_date(listing_raw) if listing_raw else None,
-                face_value=_optional_decimal(raw.get("FACE VALUE", "")),
-                market_lot=_optional_int(raw.get("MARKET LOT", "")),
-            )
-        )
+    listings, _ = parse_equity_list_with_errors(text)
     return listings
+
+
+def parse_equity_list_with_errors(text: str) -> tuple[list[EquityListing], list[MalformedRow]]:
+    listings: list[EquityListing] = []
+    malformed: list[MalformedRow] = []
+    for raw in _records(text):
+        try:
+            listing_raw = raw.get("DATE OF LISTING", "")
+            listings.append(
+                EquityListing(
+                    symbol=raw["SYMBOL"],
+                    name=raw["NAME OF COMPANY"],
+                    series=raw["SERIES"],
+                    isin=raw["ISIN NUMBER"],
+                    listing_date=parse_nse_date(listing_raw) if listing_raw else None,
+                    face_value=_optional_decimal("FACE VALUE", raw.get("FACE VALUE", "")),
+                    market_lot=_optional_int("MARKET LOT", raw.get("MARKET LOT", "")),
+                )
+            )
+        except KeyError as exc:
+            malformed.append(MalformedRow(raw, f"missing column: {exc.args[0]}"))
+        except (ParseError, ValueError, ArithmeticError) as exc:
+            malformed.append(MalformedRow(raw, str(exc)))
+    return listings, malformed
 
 
 def dedupe_by_isin(rows: Sequence[BhavRow]) -> list[BhavRow]:

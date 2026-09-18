@@ -15,6 +15,7 @@ from paperbull.market_data.nse.parsers import (
     parse_bhavcopy,
     parse_delivery,
     parse_equity_list,
+    parse_equity_list_with_errors,
     parse_legacy,
     parse_nse_date,
     parse_udiff,
@@ -91,6 +92,20 @@ def test_malformed_numbers_are_reported_not_raised() -> None:
     assert "OpnPric" in parsed.malformed[0].reason
 
 
+def test_non_numeric_optional_int_is_quarantined_not_raised() -> None:
+    # "N/A" in an optional numeric column used to reach a bare Decimal(value)
+    # call, raising decimal.InvalidOperation -- a subclass of ArithmeticError,
+    # not ValueError -- which escaped _collect's except tuple and aborted the
+    # whole bhavcopy.
+    text = UDIFF_0911.read_text().replace(",231742,F1", ",N/A,F1")
+    parsed = parse_udiff(text)
+    assert [r.symbol for r in parsed.rows if r.symbol == "RELIANCE"] == []
+    assert sorted(r.symbol for r in parsed.rows) == ["3IINFOLTD", "AAKAAR", "INFY"]
+    assert len(parsed.malformed) == 1
+    assert parsed.malformed[0].raw["TckrSymb"] == "RELIANCE"
+    assert "TtlNbOfTxsExctd" in parsed.malformed[0].reason
+
+
 def test_truncated_row_is_reported_not_raised() -> None:
     # _records() zips header<->values with strict=False, so a data row shorter than
     # the header silently drops trailing keys. For the legacy format ISIN is the
@@ -145,6 +160,25 @@ def test_equity_list() -> None:
     assert infy.listing_date == date(1995, 2, 8)
     assert infy.face_value == Decimal("5") and infy.market_lot == 1
     assert len(listings) == 3
+
+
+def test_equity_list_with_errors_reports_malformed_rows() -> None:
+    # parse_equity_list used to index SYMBOL/NAME OF COMPANY/SERIES/ISIN NUMBER
+    # with no guard, so a truncated listing raised a bare KeyError that killed
+    # the whole daily instruments sync. It must be quarantined per row instead.
+    text = (DEMO / "EQUITY_L.csv").read_text()
+    lines = text.splitlines()
+    infy_index = next(i for i, line in enumerate(lines) if line.startswith("INFY,"))
+    fields = lines[infy_index].split(",")
+    lines[infy_index] = ",".join(fields[:3])  # keeps SYMBOL, NAME OF COMPANY, SERIES only
+    truncated_text = "\n".join(lines) + "\n"
+
+    listings, malformed = parse_equity_list_with_errors(truncated_text)
+
+    assert sorted(item.symbol for item in listings) == ["3IINFOLTD", "RELIANCE"]
+    assert len(malformed) == 1
+    assert malformed[0].raw["SYMBOL"] == "INFY"
+    assert "ISIN NUMBER" in malformed[0].reason
 
 
 def test_dedupe_prefers_eq_series() -> None:

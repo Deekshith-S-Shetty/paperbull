@@ -32,7 +32,7 @@ def parse_subject(subject: str) -> ParsedAction:
     if bonus := _BONUS.search(subject):
         new, held = Decimal(bonus.group(1)), Decimal(bonus.group(2))
         return ParsedAction(ActionKind.BONUS, held / (new + held), None)
-    if "split" in subject.lower() and (split := _SPLIT.search(subject)):
+    if split := _SPLIT.search(subject):
         old, new = Decimal(split.group(1)), Decimal(split.group(2))
         return ParsedAction(ActionKind.SPLIT, new / old, None)
     amounts = [Decimal(value) for value in _DIVIDEND.findall(subject)]

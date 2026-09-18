@@ -67,7 +67,29 @@ async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None
         return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
     )
     detail = await sync_instruments(db_session, deps, DAY)
-    assert detail == "created=3 updated=0 symbol_changes=0 removed_from_master=0 linked_actions=0"
+    assert detail == (
+        "created=3 updated=0 symbol_changes=0 removed_from_master=0 "
+        "skipped_malformed=0 linked_actions=0"
+    )
+
+
+@respx.mock
+async def test_sync_instruments_skips_malformed_rows(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    lines = (DEMO / "EQUITY_L.csv").read_text().splitlines()
+    infy_index = next(i for i, line in enumerate(lines) if line.startswith("INFY,"))
+    fields = lines[infy_index].split(",")
+    lines[infy_index] = ",".join(fields[:3])  # truncated row: drops ISIN NUMBER
+    truncated_text = "\n".join(lines) + "\n"
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=truncated_text.encode())
+    )
+    detail = await sync_instruments(db_session, deps, DAY)
+    assert detail == (
+        "created=2 updated=0 symbol_changes=0 removed_from_master=0 "
+        "skipped_malformed=1 linked_actions=0"
+    )
 
 
 @respx.mock

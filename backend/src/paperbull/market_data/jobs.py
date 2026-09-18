@@ -14,7 +14,7 @@ from paperbull.market_data.nse.parsers import (
     DeliveryRow,
     parse_bhavcopy,
     parse_delivery,
-    parse_equity_list,
+    parse_equity_list_with_errors,
 )
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
@@ -48,14 +48,14 @@ async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
 
 async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> str:
     text = (await deps.http.get_bytes(EQUITY_LIST_URL, cache=False)).decode("utf-8-sig")
-    result = await InstrumentsService(session, deps.clock).sync_equity_master(
-        parse_equity_list(text), day
-    )
+    listings, malformed = parse_equity_list_with_errors(text)
+    result = await InstrumentsService(session, deps.clock).sync_equity_master(listings, day)
     linked = await CorporateActionsService(session, deps.clock).link_instruments()
     return (
         f"created={result.created} updated={result.updated} "
         f"symbol_changes={result.symbol_changes} "
-        f"removed_from_master={result.removed_from_master} linked_actions={linked}"
+        f"removed_from_master={result.removed_from_master} "
+        f"skipped_malformed={len(malformed)} linked_actions={linked}"
     )
 
 

@@ -40,7 +40,7 @@ class CorporateActionsService:
             subject = " ".join(str(record.get("subject") or "").split())
             if not isin or ex_date is None or not subject:
                 continue
-            parsed = parse_subject(str(record.get("subject")))
+            parsed = parse_subject(subject)
             values.append(
                 {
                     "isin": isin,
@@ -56,6 +56,14 @@ class CorporateActionsService:
             )
         if not values:
             return 0
+        # NSE returns one record per (symbol, series); a company listed in both
+        # EQ and BE yields duplicate (isin, ex_date, subject) rows that would
+        # otherwise trip Postgres's cardinality_violation for a multi-row
+        # ON CONFLICT hitting the same target twice. Keep the last occurrence.
+        deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
+        for value in values:
+            deduped[(value["isin"], value["ex_date"], value["subject"])] = value
+        values = list(deduped.values())
         known = await InstrumentsService(self._db, self._clock).by_isins(
             {v["isin"] for v in values}
         )
