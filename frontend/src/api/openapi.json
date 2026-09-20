@@ -96,6 +96,11 @@
             "title": "Instrument Id",
             "type": "integer"
           },
+          "interval": {
+            "const": "1d",
+            "title": "Interval",
+            "type": "string"
+          },
           "start": {
             "format": "date",
             "title": "Start",
@@ -105,6 +110,7 @@
         "required": [
           "instrument_id",
           "adjusted",
+          "interval",
           "start",
           "end",
           "candles"
@@ -690,6 +696,17 @@
               "default": true,
               "title": "Adjusted",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "interval",
+            "required": false,
+            "schema": {
+              "const": "1d",
+              "default": "1d",
+              "title": "Interval",
+              "type": "string"
             }
           }
         ],

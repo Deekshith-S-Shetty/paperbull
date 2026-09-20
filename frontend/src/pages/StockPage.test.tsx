@@ -142,4 +142,17 @@ describe("StockPage", () => {
     renderApp("/stocks/99");
     expect(await screen.findByRole("alert")).toHaveTextContent("No instrument with id 99");
   });
+
+  it("surfaces a candles fetch failure", async () => {
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Price history is unavailable", request_id: "r" } },
+      }),
+    });
+    renderApp("/stocks/7");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Price history is unavailable");
+  });
 });

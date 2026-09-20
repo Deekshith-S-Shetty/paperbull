@@ -201,6 +201,11 @@ export interface components {
             /** Instrument Id */
             instrument_id: number;
             /**
+             * Interval
+             * @constant
+             */
+            interval: "1d";
+            /**
              * Start
              * Format: date
              */
@@ -516,6 +521,7 @@ export interface operations {
                 from?: string | null;
                 to?: string | null;
                 adjusted?: boolean;
+                interval?: "1d";
             };
             header?: never;
             path: {

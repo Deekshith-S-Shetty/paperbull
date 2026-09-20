@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
@@ -44,6 +44,7 @@ class CandleOut(BaseModel):
 class CandlesOut(BaseModel):
     instrument_id: int
     adjusted: bool
+    interval: Literal["1d"]
     start: date
     end: date
     candles: list[CandleOut]
@@ -80,6 +81,7 @@ async def get_candles(
     start: Annotated[date | None, Query(alias="from")] = None,
     end: Annotated[date | None, Query(alias="to")] = None,
     adjusted: bool = True,
+    interval: Annotated[Literal["1d"], Query()] = "1d",
 ) -> CandlesOut:
     if await InstrumentsService(db, clock).get(instrument_id) is None:
         raise InstrumentNotFound(f"No instrument with id {instrument_id}")
@@ -93,6 +95,7 @@ async def get_candles(
     return CandlesOut(
         instrument_id=instrument_id,
         adjusted=adjusted,
+        interval=interval,
         start=start,
         end=end,
         candles=[CandleOut.model_validate(c) for c in candles],

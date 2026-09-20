@@ -73,3 +73,17 @@ async def test_candles_invalid_range(api: ApiHarness) -> None:
         params={"from": "2010-01-01", "to": "2026-09-01"},
     )
     assert too_long.json()["error"]["code"] == "invalid_range"
+
+
+async def test_candles_interval_defaults_to_daily(api: ApiHarness) -> None:
+    reliance_id = await _seeded(api)
+    body = (await api.client.get(f"/api/v1/instruments/{reliance_id}/candles")).json()
+    assert body["interval"] == "1d"
+
+
+async def test_candles_rejects_unknown_interval(api: ApiHarness) -> None:
+    reliance_id = await _seeded(api)
+    resp = await api.client.get(
+        f"/api/v1/instruments/{reliance_id}/candles", params={"interval": "1h"}
+    )
+    assert resp.status_code == 422 and resp.json()["error"]["code"] == "validation_error"

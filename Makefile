@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check
+.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune
 
 up:
 	docker compose up -d --wait postgres redis
@@ -51,3 +51,6 @@ api-types:
 
 api-types-check: api-types
 	git diff --exit-code -- frontend/src/api/openapi.json frontend/src/api/schema.ts
+
+cache-prune:
+	find backend/var/cache -type f -mtime +400 -print -delete

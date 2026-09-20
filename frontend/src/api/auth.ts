@@ -1,14 +1,8 @@
 import { apiFetch } from "./client";
+import type { components } from "./schema";
 
-export interface User {
-  id: string;
-  email: string;
-}
-
-export interface AuthResponse {
-  user: User;
-  csrf_token: string;
-}
+export type User = components["schemas"]["UserOut"];
+export type AuthResponse = components["schemas"]["AuthOut"];
 
 export const authApi = {
   me: () => apiFetch<AuthResponse>("/auth/me"),

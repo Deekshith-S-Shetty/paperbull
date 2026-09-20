@@ -51,4 +51,13 @@ describe("StockSearch", () => {
     fireEvent.change(input, { target: { value: "zzz" } });
     expect(await screen.findByText("No matches")).toBeInTheDocument();
   });
+
+  it("marks the combobox as a list autocomplete", () => {
+    mockFetch({});
+    renderSearch();
+    expect(screen.getByRole("combobox", { name: "Search stocks" })).toHaveAttribute(
+      "aria-autocomplete",
+      "list",
+    );
+  });
 });
