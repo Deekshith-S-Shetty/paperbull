@@ -192,3 +192,38 @@ async def test_mostly_malformed_file_raises_format_drift(db_session: AsyncSessio
     junk = [MalformedRow({"ISIN": f"X{i}"}, "missing column: TckrSymb") for i in range(9)]
     with pytest.raises(FormatDrift, match="90"):
         await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(good, junk), {}, "nse_bhavcopy")
+
+
+async def test_many_flagged_rows_do_not_trigger_format_drift(db_session: AsyncSession) -> None:
+    # A crash day or budget day can legitimately move most symbols >20% --
+    # that must not be confused with a malformed/rejected file. Only
+    # malformed + rejected rows count toward the drift ratio; flagged rows
+    # are good data that is written and merely recorded for review.
+    p = parsed()
+
+    def spiked(row: BhavRow) -> BhavRow:
+        bumped = row.prev_close * Decimal("1.3")
+        return replace(row, high=bumped, close=bumped)
+
+    rows = [spiked(r) if r.symbol in {"INFY", "3IINFOLTD"} else r for r in p.rows]
+    result = await ingest_day(
+        db_session, CLOCK, DAY, ParsedBhavcopy(rows, p.malformed), {}, "nse_bhavcopy"
+    )
+    assert (result.written, result.rejected, result.flagged) == (4, 0, 2)
+
+
+async def test_format_drift_rolls_back_cleanly(db_session: AsyncSession) -> None:
+    # run_job (the real caller) rolls back its session on any exception, so
+    # a FormatDrift raised before any candle/quarantine write must leave
+    # nothing behind once that rollback happens -- including the instrument
+    # rows flushed (but not committed) while resolving ISINs.
+    from paperbull.market_data.candles.ingest import FormatDrift
+
+    good = parsed().rows[:1]
+    junk = [MalformedRow({"ISIN": f"X{i}"}, "missing column: TckrSymb") for i in range(9)]
+    with pytest.raises(FormatDrift):
+        await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(good, junk), {}, "nse_bhavcopy")
+    await db_session.rollback()
+    assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 0
+    assert await db_session.scalar(select(func.count()).select_from(QuarantinedRow)) == 0
+    assert await db_session.scalar(select(func.count()).select_from(Instrument)) == 0

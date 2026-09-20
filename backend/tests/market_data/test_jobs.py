@@ -195,10 +195,23 @@ async def test_delivery_backfill_fills_missing_delivery(
     assert row is not None and row.delivery_pct == Decimal("54.50")
 
 
-async def test_delivery_backfill_skips_when_nothing_stored(
+async def test_delivery_backfill_fails_retryably_when_nothing_stored_yet(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # DAY is a trading day with no candles stored yet -- this must be a
+    # retryable failure (run_job records it as "failed", which the next
+    # Beat tick retries), not a terminal SkipJob, or delivery data for a
+    # late-publishing day would be silently lost forever.
+    from paperbull.market_data.jobs import delivery_backfill
+
+    with pytest.raises(RuntimeError, match="no candles stored"):
+        await delivery_backfill(db_session, deps, DAY)
+
+
+async def test_delivery_backfill_skips_non_trading_day(
     db_session: AsyncSession, deps: JobDeps
 ) -> None:
     from paperbull.market_data.jobs import delivery_backfill
 
-    with pytest.raises(SkipJob, match="no candles"):
-        await delivery_backfill(db_session, deps, DAY)
+    with pytest.raises(SkipJob, match="not a trading day"):
+        await delivery_backfill(db_session, deps, date(2026, 9, 12))  # Saturday

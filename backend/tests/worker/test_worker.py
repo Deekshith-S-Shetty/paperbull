@@ -31,6 +31,7 @@ def test_eod_ingest_retries_until_2300_ist() -> None:
 def test_delivery_backfill_is_registered_and_scheduled() -> None:
     assert "delivery_backfill" in JOBS
     assert BEAT_SCHEDULE["delivery-backfill-2015"]["schedule"].hour == {20}
+    assert BEAT_SCHEDULE["delivery-backfill-2245"]["schedule"].hour == {22}
 
 
 async def test_run_scheduled_records_job_for_ist_date(

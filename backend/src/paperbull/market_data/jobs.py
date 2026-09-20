@@ -105,11 +105,20 @@ async def backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:
 
 
 async def delivery_backfill(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    calendar = await load_calendar(session)
+    if not calendar.is_trading_day(day):
+        raise SkipJob(f"{day} is not a trading day")
     stored = await session.scalar(
         select(func.count()).select_from(CandleDaily).where(CandleDaily.trade_date == day)
     )
     if not stored:
-        raise SkipJob(f"no candles stored for {day}")
+        # Not a terminal SkipJob: the day is a trading day, so candles are
+        # expected eventually. If this run beats eod_ingest to it (e.g. an
+        # earlier scheduled tick, or eod_ingest still retrying), raising a
+        # plain exception records the run as failed rather than skipped, so
+        # the next Beat tick for this job retries instead of giving up on
+        # delivery data for this day forever.
+        raise RuntimeError(f"no candles stored for {day} yet")
     try:
         raw = await deps.http.get_bytes(delivery_url(day), cache=True)
     except NotPublished:

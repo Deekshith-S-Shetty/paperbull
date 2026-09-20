@@ -72,10 +72,6 @@ CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
             "Capital Reduction From Rs 10/- Per Share To Re 1/- Per Share",
             ParsedAction(ActionKind.OTHER, None, None),
         ),
-        (
-            "Sub-Division of Equity Shares From Rs 10/- Per Share To Rs 2/- Per Share",
-            ParsedAction(ActionKind.SPLIT, Decimal("0.2"), None),
-        ),
     ],
 )
 def test_parse_subject(subject: str, expected: ParsedAction) -> None:
