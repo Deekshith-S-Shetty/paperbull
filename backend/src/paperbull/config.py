@@ -1,3 +1,4 @@
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -27,10 +28,17 @@ class Settings(BaseSettings):
     cache_dir: Path = _BACKEND_ROOT / "var" / "cache"
     nse_min_interval_seconds: float = 0.5
     celery_broker_url: str = "redis://localhost:6379/1"
+    upstox_access_token: str = ""
+    upstox_base_url: str = "https://api.upstox.com"
+    upstox_token_expires_on: date | None = None
 
     @property
     def sync_database_url(self) -> str:
         return self.database_url.replace("+asyncpg", "+psycopg", 1)
+
+    @property
+    def upstox_enabled(self) -> bool:
+        return bool(self.upstox_access_token)
 
 
 @lru_cache
