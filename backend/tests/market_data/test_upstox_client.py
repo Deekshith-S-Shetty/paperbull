@@ -108,3 +108,26 @@ async def test_auth_failure_raises_upstox_error() -> None:
     async with UpstoxClient("token") as client:
         with pytest.raises(UpstoxError, match="Invalid token"):
             await client.ltp([RELIANCE])
+
+
+@respx.mock
+async def test_naive_candle_timestamps_are_treated_as_ist() -> None:
+    """Naive timestamps (without offset) should be interpreted as IST, not server timezone."""
+    respx.get(f"{BASE}/v3/historical-candle/{RELIANCE}/minutes/1/2026-09-11/2026-09-11").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "candles": [
+                        # Naive timestamp: no +05:30 offset
+                        ["2026-09-11T09:15:00", 1267.0, 1267.4, 1265.0, 1266.0, 30000, 0],
+                    ]
+                },
+            },
+        )
+    )
+    async with UpstoxClient("token") as client:
+        candles = await client.candles(RELIANCE, "1m", date(2026, 9, 11), date(2026, 9, 11))
+    # 09:15:00 IST = 03:45:00 UTC
+    assert candles[0].ts == datetime(2026, 9, 11, 3, 45, tzinfo=UTC)

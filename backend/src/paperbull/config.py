@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PAPERBULL_",
         env_file=(_REPO_ROOT_ENV_FILE, ".env"),
+        env_ignore_empty=True,
         extra="ignore",
     )
 

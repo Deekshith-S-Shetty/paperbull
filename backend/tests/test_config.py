@@ -31,3 +31,12 @@ def test_explicit_env_file_is_honoured(tmp_path: Path, monkeypatch: pytest.Monke
     env_path.write_text("PAPERBULL_SESSION_TTL_DAYS=7\n")
     s = Settings(_env_file=env_path)
     assert s.session_ttl_days == 7
+
+
+def test_empty_upstox_token_expires_on_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON should not crash Settings (env_ignore_empty)."""
+    monkeypatch.setenv("PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON", "")
+    monkeypatch.setenv("PAPERBULL_UPSTOX_ACCESS_TOKEN", "")
+    s = Settings(_env_file=None)
+    assert s.upstox_token_expires_on is None
+    assert s.upstox_enabled is False

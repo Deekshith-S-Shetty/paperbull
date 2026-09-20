@@ -10,6 +10,7 @@ from typing import Any, Self
 import httpx
 
 from paperbull.market_data.sources.protocols import IntradayCandle, SourceUnavailable
+from paperbull.platform.clock import IST
 
 _UNITS: dict[str, tuple[str, int]] = {"1m": ("minutes", 1), "1d": ("days", 1)}
 
@@ -35,6 +36,13 @@ def _message(payload: Any) -> str:
     if isinstance(errors, list) and errors and isinstance(errors[0], dict):
         return str(errors[0].get("message") or errors[0])
     return "upstox request failed"
+
+
+def _naive_to_utc(dt: datetime) -> datetime:
+    """Convert a datetime to UTC, treating naive datetimes as IST."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=IST).astimezone(UTC)
+    return dt.astimezone(UTC)
 
 
 class UpstoxClient:
@@ -119,7 +127,7 @@ class UpstoxClient:
         rows = payload.get("data", {}).get("candles", []) if isinstance(payload, dict) else []
         candles = [
             IntradayCandle(
-                ts=datetime.fromisoformat(str(row[0])).astimezone(UTC),
+                ts=_naive_to_utc(datetime.fromisoformat(str(row[0]))),
                 open=_decimal(row[1]),
                 high=_decimal(row[2]),
                 low=_decimal(row[3]),
