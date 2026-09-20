@@ -17,6 +17,7 @@ dependencies = [
   "tzdata>=2024.1",
   "httpx>=0.28",
   "celery>=5.6",
+  "yfinance>=1.7",
 ]
 
 [dependency-groups]
@@ -72,6 +73,10 @@ ignore_missing_imports = true
 module = ["paperbull.worker.*"]
 disallow_untyped_decorators = false
 disallow_any_unimported = false
+
+[[tool.mypy.overrides]]
+module = ["yfinance.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
