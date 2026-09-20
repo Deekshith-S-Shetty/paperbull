@@ -19,6 +19,7 @@ dependencies = [
   "celery>=5.6",
   "yfinance>=1.7",
   "protobuf>=7.36",
+  "websockets>=17",
 ]
 
 [dependency-groups]
