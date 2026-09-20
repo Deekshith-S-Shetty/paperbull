@@ -134,7 +134,9 @@ async def test_eod_ingest_writes_candles_with_delivery(
         )
     )
     detail = await eod_ingest(db_session, deps, DAY)
-    assert detail == "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4"
+    assert detail == (
+        "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4 source=nse_bhavcopy"
+    )
     assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
 
 
@@ -146,7 +148,7 @@ async def test_eod_ingest_without_delivery_file(db_session: AsyncSession, deps: 
         )
     )
     respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
-    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0")
+    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0 source=nse_bhavcopy")
 
 
 @respx.mock

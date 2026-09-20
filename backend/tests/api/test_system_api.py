@@ -22,3 +22,10 @@ async def test_system_status_reports_jobs_and_data(api: ApiHarness) -> None:
         "rejected_last_7d": 0,
         "flagged_last_7d": 0,
     }
+
+
+async def test_system_status_lists_source_health(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    body = (await api.client.get("/api/v1/system/status")).json()
+    assert isinstance(body["sources"], list)
+    assert all({"capability", "source", "state"} <= set(entry) for entry in body["sources"])

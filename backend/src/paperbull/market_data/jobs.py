@@ -14,17 +14,18 @@ from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.http import NotPublished, NseHttp
 from paperbull.market_data.nse.parsers import (
     DeliveryRow,
-    parse_bhavcopy,
     parse_delivery,
     parse_equity_list_with_errors,
 )
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
     HOLIDAY_MASTER_URL,
-    bhavcopy_url,
     corporate_actions_url,
     delivery_url,
 )
+from paperbull.market_data.sources.nse_bhavcopy import NseBhavcopySource
+from paperbull.market_data.sources.protocols import BhavcopySource
+from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.surveillance import ASM_URL, GSM_URL, parse_asm, parse_gsm
 from paperbull.market_data.upstox.instruments import UPSTOX_NSE_INSTRUMENTS_URL, parse_instruments
 from paperbull.platform.clock import Clock
@@ -75,13 +76,15 @@ async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date
 
 
 async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is_skip: bool) -> str:
+    router: SourceRouter[BhavcopySource] = SourceRouter(
+        "daily_candles", [NseBhavcopySource(deps.http)], deps.clock
+    )
     try:
-        data = await deps.http.get_bytes(bhavcopy_url(day), cache=True)
+        source_name, parsed = await router.run(lambda source: source.daily_candles(day))
     except NotPublished:
         if missing_is_skip:
             raise SkipJob(f"no bhavcopy published for {day}") from None
         raise
-    parsed = parse_bhavcopy(day, data)
     try:
         raw: bytes | None = await deps.http.get_bytes(delivery_url(day), cache=True)
     except NotPublished:
@@ -91,7 +94,7 @@ async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is
     )
     result = await ingest_day(session, deps.clock, day, parsed, delivery, EOD_SOURCE)
     await CorporateActionsService(session, deps.clock).link_instruments()
-    return f"{result.summary()} delivery_rows={len(delivery)}"
+    return f"{result.summary()} delivery_rows={len(delivery)} source={source_name}"
 
 
 async def eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:

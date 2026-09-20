@@ -337,6 +337,46 @@
         "title": "JobRunOut",
         "type": "object"
       },
+      "SourceStatusOut": {
+        "properties": {
+          "capability": {
+            "title": "Capability",
+            "type": "string"
+          },
+          "failures": {
+            "title": "Failures",
+            "type": "integer"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "source",
+          "state",
+          "failures",
+          "last_error"
+        ],
+        "title": "SourceStatusOut",
+        "type": "object"
+      },
       "SystemStatusOut": {
         "properties": {
           "data": {
@@ -353,12 +393,20 @@
             "format": "date-time",
             "title": "Server Time",
             "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/SourceStatusOut"
+            },
+            "title": "Sources",
+            "type": "array"
           }
         },
         "required": [
           "server_time",
           "jobs",
-          "data"
+          "data",
+          "sources"
         ],
         "title": "SystemStatusOut",
         "type": "object"
