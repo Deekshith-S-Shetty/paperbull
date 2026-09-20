@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune
+.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune proto
 
 up:
 	docker compose up -d --wait postgres redis
@@ -55,3 +55,11 @@ api-types-check: api-types
 cache-prune:
 	mkdir -p backend/var/cache
 	find backend/var/cache -type f -mtime +400 -print -delete
+
+proto:
+	cd backend && uv run python -m grpc_tools.protoc -I data/upstox \
+	  --python_out=src/paperbull/market_data/upstox \
+	  --pyi_out=src/paperbull/market_data/upstox \
+	  data/upstox/MarketDataFeed.proto
+	cd backend && mv src/paperbull/market_data/upstox/MarketDataFeed_pb2.py src/paperbull/market_data/upstox/feed_pb2.py
+	cd backend && mv src/paperbull/market_data/upstox/MarketDataFeed_pb2.pyi src/paperbull/market_data/upstox/feed_pb2.pyi

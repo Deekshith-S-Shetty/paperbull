@@ -18,6 +18,7 @@ dependencies = [
   "httpx>=0.28",
   "celery>=5.6",
   "yfinance>=1.7",
+  "protobuf>=7.36",
 ]
 
 [dependency-groups]
@@ -32,6 +33,7 @@ dev = [
   "mypy>=1.11",
   "types-pyyaml>=6.0",
   "respx>=0.23",
+  "grpcio-tools>=1.84",
 ]
 
 [build-system]
@@ -44,6 +46,7 @@ packages = ["src/paperbull"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["src/paperbull/market_data/upstox/feed_pb2.py", "src/paperbull/market_data/upstox/feed_pb2.pyi"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
@@ -81,6 +84,10 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["pandas"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["paperbull.market_data.upstox.feed_pb2"]
+ignore_errors = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
