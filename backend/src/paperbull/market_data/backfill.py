@@ -48,8 +48,11 @@ async def run_backfill(
     end: date,
     *,
     include_reference_data: bool,
+    assets: NseHttp | None = None,
 ) -> BackfillSummary:
-    deps = JobDeps(http=http, clock=clock)
+    # The backfill jobs never touch the Upstox asset feed, so a caller who
+    # doesn't pass a dedicated client (e.g. existing tests) can share `http`.
+    deps = JobDeps(http=http, clock=clock, assets=assets or http)
     if include_reference_data:
         today = clock.now().astimezone(IST).date()
         await run_job(
@@ -90,9 +93,14 @@ async def _main(start: date, end: date, include_reference_data: bool) -> Backfil
     settings = get_settings()
     engine = make_engine(settings.database_url)
     try:
-        async with NseHttp(
-            settings.cache_dir, min_interval=settings.nse_min_interval_seconds
-        ) as http:
+        async with (
+            NseHttp(settings.cache_dir, min_interval=settings.nse_min_interval_seconds) as http,
+            NseHttp(
+                settings.cache_dir / "assets",
+                min_interval=settings.nse_min_interval_seconds,
+                headers={"User-Agent": "PaperBull/1.0 (+market data sync)", "Accept": "*/*"},
+            ) as assets,
+        ):
             return await run_backfill(
                 make_sessionmaker(engine),
                 SystemClock(),
@@ -100,6 +108,7 @@ async def _main(start: date, end: date, include_reference_data: bool) -> Backfil
                 start,
                 end,
                 include_reference_data=include_reference_data,
+                assets=assets,
             )
     finally:
         await engine.dispose()

@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.nse.parsers import BhavRow, EquityListing
+from paperbull.market_data.surveillance import SurveillanceFlag
+from paperbull.market_data.upstox.instruments import UpstoxUniverse
 from paperbull.platform.clock import Clock
 
 
@@ -168,3 +170,59 @@ class InstrumentsService:
             .limit(limit)
         )
         return list(rows)
+
+    async def apply_upstox(self, universe: UpstoxUniverse) -> int:
+        now = self._clock.now()
+        existing = await self.by_isins(list(universe.equities))
+        matched = 0
+        for isin, upstox in universe.equities.items():
+            inst = existing.get(isin)
+            if inst is None:
+                continue
+            matched += 1
+            changed = False
+            for field, value in (
+                ("upstox_key", upstox.instrument_key),
+                ("tick_size_paise", upstox.tick_size_paise),
+                ("exchange_token", upstox.exchange_token),
+                ("short_name", upstox.short_name),
+            ):
+                if getattr(inst, field) != value:
+                    setattr(inst, field, value)
+                    changed = True
+            if inst.market_lot is None and upstox.lot_size is not None:
+                inst.market_lot = upstox.lot_size
+                changed = True
+            if changed:
+                inst.updated_at = now
+        await self._db.flush()
+        return matched
+
+    async def apply_surveillance(
+        self, flags: Sequence[SurveillanceFlag], as_of: date
+    ) -> tuple[int, int]:
+        now = self._clock.now()
+        by_isin = {flag.isin: flag for flag in flags}
+        existing = await self.by_isins(list(by_isin))
+        flagged = 0
+        for isin, flag in by_isin.items():
+            inst = existing.get(isin)
+            if inst is None:
+                continue
+            flagged += 1
+            inst.surveillance = flag.stage
+            inst.surveillance_as_of = as_of
+            inst.updated_at = now
+        cleared = cast(
+            "CursorResult[Any]",
+            await self._db.execute(
+                update(Instrument)
+                .where(
+                    Instrument.surveillance.is_not(None),
+                    Instrument.isin.not_in(list(by_isin) or [""]),
+                )
+                .values(surveillance=None, surveillance_as_of=None, updated_at=now)
+            ),
+        )
+        await self._db.flush()
+        return flagged, cleared.rowcount or 0

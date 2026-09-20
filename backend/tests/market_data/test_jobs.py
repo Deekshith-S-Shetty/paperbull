@@ -50,8 +50,13 @@ def zipped(path: Path) -> bytes:
 
 @pytest.fixture
 async def deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
-    async with NseHttp(tmp_path, min_interval=0.0) as http:
-        yield JobDeps(http=http, clock=FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC)))
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0) as assets,
+    ):
+        yield JobDeps(
+            http=http, clock=FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC)), assets=assets
+        )
 
 
 @respx.mock

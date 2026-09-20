@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -49,19 +49,21 @@ class NseHttp:
         *,
         min_interval: float = 0.5,
         max_attempts: int = 3,
+        headers: Mapping[str, str] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._cache = cache_dir / "nse"
         self._min_interval = min_interval
         self._max_attempts = max_attempts
+        self._headers = dict(headers) if headers is not None else dict(_HEADERS)
         self._sleep = sleep
         self._monotonic = monotonic
         self._last_request: float | None = None
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> Self:
-        self._client = httpx.AsyncClient(headers=_HEADERS, timeout=30.0, follow_redirects=True)
+        self._client = httpx.AsyncClient(headers=self._headers, timeout=30.0, follow_redirects=True)
         return self
 
     async def __aexit__(

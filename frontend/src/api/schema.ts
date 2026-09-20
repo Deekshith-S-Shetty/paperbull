@@ -247,6 +247,8 @@ export interface components {
             in_equity_master: boolean;
             /** Is Sme */
             is_sme: boolean;
+            /** Is Suspended */
+            is_suspended: boolean;
             /** Is T2T */
             is_t2t: boolean;
             /** Isin */
@@ -257,8 +259,12 @@ export interface components {
             name: string;
             /** Series */
             series: string;
+            /** Surveillance */
+            surveillance: string | null;
             /** Symbol */
             symbol: string;
+            /** Tick Size */
+            tick_size: string | null;
         };
         /** JobRunOut */
         JobRunOut: {

@@ -207,6 +207,10 @@
             "title": "Is Sme",
             "type": "boolean"
           },
+          "is_suspended": {
+            "title": "Is Suspended",
+            "type": "boolean"
+          },
           "is_t2t": {
             "title": "Is T2T",
             "type": "boolean"
@@ -235,9 +239,32 @@
             "title": "Series",
             "type": "string"
           },
+          "surveillance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Surveillance"
+          },
           "symbol": {
             "title": "Symbol",
             "type": "string"
+          },
+          "tick_size": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tick Size"
           }
         },
         "required": [
@@ -249,7 +276,10 @@
           "is_sme",
           "is_t2t",
           "in_equity_master",
-          "last_traded_on"
+          "last_traded_on",
+          "tick_size",
+          "surveillance",
+          "is_suspended"
         ],
         "title": "InstrumentOut",
         "type": "object"

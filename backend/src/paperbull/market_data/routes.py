@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from paperbull.api.deps import Authed, ClockDep, DbSession
 from paperbull.market_data.candles.queries import load_candles
 from paperbull.market_data.errors import InstrumentNotFound, InvalidDateRange
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.platform.clock import IST
 
@@ -27,6 +28,26 @@ class InstrumentOut(BaseModel):
     is_t2t: bool
     in_equity_master: bool
     last_traded_on: date | None
+    tick_size: Decimal | None
+    surveillance: str | None
+    is_suspended: bool
+
+
+def _instrument_out(inst: Instrument) -> InstrumentOut:
+    return InstrumentOut(
+        id=inst.id,
+        isin=inst.isin,
+        symbol=inst.symbol,
+        name=inst.name,
+        series=inst.series,
+        is_sme=inst.is_sme,
+        is_t2t=inst.is_t2t,
+        in_equity_master=inst.in_equity_master,
+        last_traded_on=inst.last_traded_on,
+        tick_size=inst.tick_size_rupees,
+        surveillance=inst.surveillance,
+        is_suspended=inst.is_suspended,
+    )
 
 
 class CandleOut(BaseModel):
@@ -59,7 +80,7 @@ async def search_instruments(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> list[InstrumentOut]:
     found = await InstrumentsService(db, clock).search(search, limit)
-    return [InstrumentOut.model_validate(item) for item in found]
+    return [_instrument_out(item) for item in found]
 
 
 @router.get("/instruments/{instrument_id}")
@@ -69,7 +90,7 @@ async def get_instrument(
     inst = await InstrumentsService(db, clock).get(instrument_id)
     if inst is None:
         raise InstrumentNotFound(f"No instrument with id {instrument_id}")
-    return InstrumentOut.model_validate(inst)
+    return _instrument_out(inst)
 
 
 @router.get("/instruments/{instrument_id}/candles")

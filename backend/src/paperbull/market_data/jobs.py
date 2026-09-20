@@ -25,6 +25,8 @@ from paperbull.market_data.nse.urls import (
     corporate_actions_url,
     delivery_url,
 )
+from paperbull.market_data.surveillance import ASM_URL, GSM_URL, parse_asm, parse_gsm
+from paperbull.market_data.upstox.instruments import UPSTOX_NSE_INSTRUMENTS_URL, parse_instruments
 from paperbull.platform.clock import Clock
 from paperbull.platform.jobs.runner import SkipJob
 
@@ -35,6 +37,7 @@ EOD_SOURCE = "nse_bhavcopy"
 class JobDeps:
     http: NseHttp
     clock: Clock
+    assets: NseHttp
 
 
 MarketJob = Callable[[AsyncSession, JobDeps, date], Awaitable[str]]
@@ -126,3 +129,16 @@ async def delivery_backfill(session: AsyncSession, deps: JobDeps, day: date) -> 
     delivery = parse_delivery(raw.decode("utf-8-sig"))
     updated = await update_delivery(session, day, delivery)
     return f"delivery_updated={updated}"
+
+
+async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    universe = parse_instruments(
+        await deps.assets.get_bytes(UPSTOX_NSE_INSTRUMENTS_URL, cache=False)
+    )
+    instruments = InstrumentsService(session, deps.clock)
+    matched = await instruments.apply_upstox(universe)
+    flags = parse_asm(await deps.http.get_json(ASM_URL)) + parse_gsm(
+        await deps.http.get_json(GSM_URL)
+    )
+    flagged, cleared = await instruments.apply_surveillance(flags, day)
+    return f"upstox_matched={matched} flagged={flagged} cleared={cleared}"

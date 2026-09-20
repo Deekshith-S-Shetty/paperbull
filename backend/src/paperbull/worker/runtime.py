@@ -23,10 +23,15 @@ async def run_scheduled(
     trading_date = day or clock.now().astimezone(IST).date()
     engine = make_engine(settings.database_url)
     try:
-        async with NseHttp(
-            settings.cache_dir, min_interval=settings.nse_min_interval_seconds
-        ) as http:
-            deps = JobDeps(http=http, clock=clock)
+        async with (
+            NseHttp(settings.cache_dir, min_interval=settings.nse_min_interval_seconds) as http,
+            NseHttp(
+                settings.cache_dir / "assets",
+                min_interval=settings.nse_min_interval_seconds,
+                headers={"User-Agent": "PaperBull/1.0 (+market data sync)", "Accept": "*/*"},
+            ) as assets,
+        ):
+            deps = JobDeps(http=http, clock=clock, assets=assets)
 
             async def call(session: AsyncSession) -> str:
                 return await job(session, deps, trading_date)

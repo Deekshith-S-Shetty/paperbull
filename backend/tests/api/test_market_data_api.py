@@ -34,6 +34,9 @@ async def test_search(api: ApiHarness) -> None:
             "is_t2t": False,
             "in_equity_master": True,
             "last_traded_on": "2026-09-11",
+            "tick_size": None,
+            "surveillance": None,
+            "is_suspended": False,
         }
     ]
 

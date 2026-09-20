@@ -1,0 +1,8 @@
+{
+  "longterm": {"data": [
+    {"asmSurvIndicator":"Stage I","asmTime":"18-Sep-2026","companyName":"3i Infotech Limited","isin":"INE748C01038","series":null,"survCode":"LTASM - I (13)","survDesc":"Long Term Additional Surveillance Measure (LTASM) - Stage I","symbol":"3IINFOLTD","srno":1}
+  ]},
+  "shortterm": {"data": [
+    {"asmSurvIndicator":"Stage II","asmTime":"18-Sep-2026","companyName":"Aakaar Medical Technologies Limited","isin":"INE1GYP01013","series":null,"survCode":"STASM - II (2)","survDesc":"Short Term Additional Surveillance Measure (STASM) - Stage II","symbol":"AAKAAR","srno":1}
+  ]}
+}
