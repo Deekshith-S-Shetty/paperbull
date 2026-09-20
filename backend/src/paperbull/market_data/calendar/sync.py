@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +21,19 @@ def parse_holiday_master(data: Mapping[str, Any]) -> list[CalendarDay]:
     return days
 
 
-async def upsert_holidays(session: AsyncSession, days: Sequence[CalendarDay]) -> int:
+async def upsert_holidays(
+    session: AsyncSession, days: Sequence[CalendarDay], *, as_of_year: int | None = None
+) -> int:
+    if as_of_year is not None:
+        keep = [d.day for d in days]
+        cleanup = delete(CalendarRow).where(
+            CalendarRow.is_trading.is_(False),
+            CalendarRow.day >= date(as_of_year, 1, 1),
+            CalendarRow.day <= date(as_of_year, 12, 31),
+        )
+        if keep:
+            cleanup = cleanup.where(CalendarRow.day.not_in(keep))
+        await session.execute(cleanup)
     if not days:
         return 0
     stmt = insert(CalendarRow).values(

@@ -2,11 +2,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.calendar.repository import load_calendar
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
-from paperbull.market_data.candles.ingest import ingest_day
+from paperbull.market_data.candles.ingest import ingest_day, update_delivery
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.http import NotPublished, NseHttp
@@ -42,7 +44,7 @@ async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
     data = await deps.http.get_json(HOLIDAY_MASTER_URL)
     if not isinstance(data, dict):
         raise ValueError("unexpected holiday-master payload")
-    count = await upsert_holidays(session, parse_holiday_master(data))
+    count = await upsert_holidays(session, parse_holiday_master(data), as_of_year=day.year)
     return f"holidays={count}"
 
 
@@ -100,3 +102,18 @@ async def backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:
     if day.weekday() >= 5:
         raise SkipJob(f"{day} is a weekend")
     return await _ingest(session, deps, day, missing_is_skip=True)
+
+
+async def delivery_backfill(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    stored = await session.scalar(
+        select(func.count()).select_from(CandleDaily).where(CandleDaily.trade_date == day)
+    )
+    if not stored:
+        raise SkipJob(f"no candles stored for {day}")
+    try:
+        raw = await deps.http.get_bytes(delivery_url(day), cache=True)
+    except NotPublished:
+        raise SkipJob(f"no delivery file published for {day}") from None
+    delivery = parse_delivery(raw.decode("utf-8-sig"))
+    updated = await update_delivery(session, day, delivery)
+    return f"delivery_updated={updated}"

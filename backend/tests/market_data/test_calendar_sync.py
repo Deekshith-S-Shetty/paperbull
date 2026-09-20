@@ -28,3 +28,24 @@ async def test_upsert_holidays_preserves_special_sessions(db_session: AsyncSessi
     row = await db_session.get(CalendarRow, date(2026, 3, 3))
     assert row is not None and row.is_trading and row.session_note == "Special session"
     assert (await db_session.get(CalendarRow, date(2026, 1, 26))) is not None
+
+
+async def test_cancelled_holiday_is_removed(db_session: AsyncSession) -> None:
+    stale = CalendarDay(date(2026, 4, 14), False, note="Cancelled holiday")
+    await upsert_days(db_session, [stale])
+    days = parse_holiday_master(json.loads(FIXTURE.read_text()))
+    await upsert_holidays(db_session, days, as_of_year=2026)
+    await db_session.commit()
+    assert await db_session.get(CalendarRow, date(2026, 4, 14)) is None
+    assert await db_session.get(CalendarRow, date(2026, 1, 26)) is not None
+
+
+async def test_special_sessions_survive_year_cleanup(db_session: AsyncSession) -> None:
+    muhurat = CalendarDay(date(2026, 11, 8), True, time(18, 0), time(19, 0), "Muhurat")
+    await upsert_days(db_session, [muhurat])
+    await upsert_holidays(
+        db_session, parse_holiday_master(json.loads(FIXTURE.read_text())), as_of_year=2026
+    )
+    await db_session.commit()
+    row = await db_session.get(CalendarRow, date(2026, 11, 8))
+    assert row is not None and row.is_trading

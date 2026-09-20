@@ -64,6 +64,18 @@ CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
         # so the bonus pattern does not match and this falls through to OTHER.
         ("Bonus Issue 1:1", ParsedAction(ActionKind.OTHER, None, None)),
         ("Scheme Of Arrangement - Bonus Ncrps 3:1", ParsedAction(ActionKind.OTHER, None, None)),
+        (
+            "Reduction Of Capital From Rs 10/- Per Share To Rs 5/- Per Share",
+            ParsedAction(ActionKind.OTHER, None, None),
+        ),
+        (
+            "Capital Reduction From Rs 10/- Per Share To Re 1/- Per Share",
+            ParsedAction(ActionKind.OTHER, None, None),
+        ),
+        (
+            "Sub-Division of Equity Shares From Rs 10/- Per Share To Rs 2/- Per Share",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.2"), None),
+        ),
     ],
 )
 def test_parse_subject(subject: str, expected: ParsedAction) -> None:

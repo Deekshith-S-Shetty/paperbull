@@ -26,6 +26,10 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "schedule": crontab(minute="0,30", hour="19-22"),
     },
     "eod-ingest-2300": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=0, hour=23)},
+    "delivery-backfill-2015": {
+        "task": "paperbull.delivery_backfill",
+        "schedule": crontab(minute=15, hour=20),
+    },
     "purge-sessions-daily": {
         "task": "paperbull.purge_sessions",
         "schedule": crontab(minute=15, hour=3),

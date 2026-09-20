@@ -124,3 +124,35 @@ async def test_demo_seed_is_offline_and_idempotent(sm: async_sessionmaker[AsyncS
         assert await s.scalar(select(func.count()).select_from(CandleDaily)) == 12
         reliance = await s.scalar(select(Instrument).where(Instrument.symbol == "RELIANCE"))
         assert reliance is not None and reliance.name == "Reliance Industries Limited"
+
+
+@respx.mock
+async def test_corporate_action_window_is_part_of_the_job_key(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from paperbull.market_data.nse.urls import corporate_actions_url
+
+    narrow = respx.get(corporate_actions_url(date(2019, 3, 1), date(2019, 6, 30))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    wide = respx.get(corporate_actions_url(date(2019, 3, 1), date(2019, 12, 31))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx.get(bhavcopy_url(date(2019, 3, 1))).mock(return_value=httpx.Response(404))
+    respx.get(bhavcopy_url(date(2019, 6, 28))).mock(return_value=httpx.Response(404))
+    respx.get(url__regex=r".*sec_bhavdata_full.*").mock(return_value=httpx.Response(404))
+    equity_list_header = (
+        b"SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, "
+        b"MARKET LOT, ISIN NUMBER, FACE VALUE\n"
+    )
+    respx.get(EQUITY_LIST_URL).mock(return_value=httpx.Response(200, content=equity_list_header))
+
+    async with NseHttp(tmp_path, min_interval=0.0) as http:
+        await run_backfill(
+            sm, CLOCK, http, date(2019, 3, 1), date(2019, 6, 30), include_reference_data=True
+        )
+        await run_backfill(
+            sm, CLOCK, http, date(2019, 3, 1), date(2019, 12, 31), include_reference_data=True
+        )
+
+    assert narrow.called and wide.called

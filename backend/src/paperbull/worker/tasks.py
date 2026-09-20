@@ -7,6 +7,7 @@ from paperbull.accounts.jobs import purge_expired_sessions
 from paperbull.market_data.jobs import (
     JobDeps,
     MarketJob,
+    delivery_backfill,
     eod_ingest,
     sync_calendar,
     sync_corporate_actions,
@@ -25,6 +26,7 @@ JOBS: dict[str, MarketJob] = {
     "corporate_actions_sync": sync_corporate_actions,
     "instruments_sync": sync_instruments,
     "eod_ingest": eod_ingest,
+    "delivery_backfill": delivery_backfill,
     "purge_sessions": _purge_sessions,
 }
 
@@ -52,6 +54,11 @@ def instruments_sync_task() -> str:
 @celery_app.task(name="paperbull.eod_ingest")
 def eod_ingest_task() -> str:
     return _run("eod_ingest")
+
+
+@celery_app.task(name="paperbull.delivery_backfill")
+def delivery_backfill_task() -> str:
+    return _run("delivery_backfill")
 
 
 @celery_app.task(name="paperbull.purge_sessions")

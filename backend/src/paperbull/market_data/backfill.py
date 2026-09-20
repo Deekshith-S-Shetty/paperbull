@@ -57,13 +57,13 @@ async def run_backfill(
         )
         for year in range(start.year, end.year + 1):
             window = (max(start, date(year, 1, 1)), min(end, date(year, 12, 31)))
-            # Key the job by the actual window start, not a fixed Jan 1 --
-            # otherwise a narrower run marks the whole year done and a later,
-            # wider run for the same year silently skips the extra days.
+            # Key the job by the actual window, not a fixed Jan 1 -- otherwise a
+            # narrower run marks the whole year done and a later, wider run for
+            # the same year silently skips the extra days.
             await run_job(
                 sm,
                 clock,
-                "corporate_actions_backfill",
+                f"corporate_actions_backfill_{window[1]:%Y%m%d}",
                 window[0],
                 partial(_actions_range, deps=deps, start=window[0], end=window[1]),
             )

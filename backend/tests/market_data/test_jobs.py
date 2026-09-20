@@ -3,6 +3,7 @@ import json
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import (
     JobDeps,
     backfill_day,
@@ -164,3 +166,39 @@ async def test_backfill_day_ingests_legacy_format(db_session: AsyncSession, deps
     )
     respx.get(delivery_url(day)).mock(return_value=httpx.Response(404))
     assert (await backfill_day(db_session, deps, day)).startswith("written=3")
+
+
+@respx.mock
+async def test_delivery_backfill_fills_missing_delivery(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    from paperbull.market_data.jobs import delivery_backfill
+
+    respx.get(bhavcopy_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
+        )
+    )
+    respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
+    await eod_ingest(db_session, deps, DAY)
+    respx.get(delivery_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=(FIX / "sec_bhavdata_full_11092026.csv").read_bytes()
+        )
+    )
+    assert await delivery_backfill(db_session, deps, DAY) == "delivery_updated=3"
+    row = await db_session.scalar(
+        select(CandleDaily)
+        .join(Instrument, Instrument.id == CandleDaily.instrument_id)
+        .where(Instrument.symbol == "RELIANCE")
+    )
+    assert row is not None and row.delivery_pct == Decimal("54.50")
+
+
+async def test_delivery_backfill_skips_when_nothing_stored(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    from paperbull.market_data.jobs import delivery_backfill
+
+    with pytest.raises(SkipJob, match="no candles"):
+        await delivery_backfill(db_session, deps, DAY)

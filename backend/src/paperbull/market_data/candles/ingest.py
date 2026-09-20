@@ -3,19 +3,28 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily, QuarantinedRow
 from paperbull.market_data.candles.validation import flag_reason, rejection_reason
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.parsers import BhavRow, DeliveryRow, ParsedBhavcopy, dedupe_by_isin
 from paperbull.platform.clock import Clock
 
 _BATCH = 1000
+MALFORMED_ALARM_RATIO = Decimal("0.2")
+
+
+class FormatDrift(Exception):
+    pass
+
+
 _UPDATABLE = (
     "open",
     "high",
@@ -142,6 +151,14 @@ async def ingest_day(
             }
         )
 
+    considered = len(candles) + len(quarantine)
+    if considered and Decimal(len(quarantine)) / Decimal(considered) > MALFORMED_ALARM_RATIO:
+        share = (Decimal(len(quarantine)) * 100 / Decimal(considered)).quantize(Decimal("1"))
+        raise FormatDrift(
+            f"{share}% of rows for {day} were unusable ({len(quarantine)}/{considered}) —"
+            " the NSE file format may have changed"
+        )
+
     for chunk in batched(candles, _BATCH):
         stmt = insert(CandleDaily).values(list(chunk))
         stmt = stmt.on_conflict_do_update(
@@ -160,3 +177,32 @@ async def ingest_day(
     await instruments.mark_traded([ids[row.isin] for row in valid], day)
 
     return IngestResult(day, len(candles), len(quarantine) - flagged, flagged, created)
+
+
+async def update_delivery(
+    session: AsyncSession, day: date, delivery: Mapping[tuple[str, str], DeliveryRow]
+) -> int:
+    rows = [row for row in delivery.values() if row.delivery_qty is not None]
+    if not rows:
+        return 0
+    instruments = await session.execute(
+        select(Instrument.id, Instrument.symbol, Instrument.series).where(
+            Instrument.symbol.in_([row.symbol for row in rows])
+        )
+    )
+    ids = {(symbol, series): instrument_id for instrument_id, symbol, series in instruments.all()}
+    updated = 0
+    for row in rows:
+        instrument_id = ids.get((row.symbol, row.series))
+        if instrument_id is None:
+            continue
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                update(CandleDaily)
+                .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date == day)
+                .values(delivery_qty=row.delivery_qty, delivery_pct=row.delivery_pct)
+            ),
+        )
+        updated += result.rowcount or 0
+    return updated

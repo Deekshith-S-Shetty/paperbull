@@ -24,10 +24,13 @@ _SPLIT = re.compile(
     re.IGNORECASE,
 )
 _DIVIDEND = re.compile(r"Dividend\s*-?\s*R[se]\.?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_NOT_A_SPLIT = re.compile(r"reduction\s+of\s+capital|capital\s+reduction|buy\s*back", re.IGNORECASE)
 
 
 def parse_subject(subject: str) -> ParsedAction:
     if "ncrps" in subject.lower():
+        return ParsedAction(ActionKind.OTHER, None, None)
+    if _NOT_A_SPLIT.search(subject):
         return ParsedAction(ActionKind.OTHER, None, None)
     if bonus := _BONUS.search(subject):
         new, held = Decimal(bonus.group(1)), Decimal(bonus.group(2))
