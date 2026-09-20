@@ -78,6 +78,10 @@ disallow_any_unimported = false
 module = ["yfinance.*"]
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = ["pandas"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

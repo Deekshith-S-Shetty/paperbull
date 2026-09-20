@@ -1,11 +1,15 @@
+import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.yf.adapter import YFinanceAdapter, yahoo_symbol
+from paperbull.market_data.yf.live import download_rows
 from paperbull.platform.clock import FakeClock
 
 CLOCK = FakeClock(datetime(2026, 9, 11, 9, 0, tzinfo=UTC))
@@ -64,3 +68,117 @@ async def test_daily_candles_are_oldest_first() -> None:
 async def test_empty_response_is_not_an_error() -> None:
     adapter = YFinanceAdapter(download=FakeDownload({}), clock=CLOCK)
     assert await adapter.quotes_for_symbols(["RELIANCE.NS"]) == {}
+
+
+def test_download_rows_parses_multiindex_columns_single_ticker() -> None:
+    """Test that download_rows handles yfinance MultiIndex columns for a single ticker."""
+    # Build a DataFrame with MultiIndex columns like yfinance returns
+    dates = pd.DatetimeIndex(
+        ["2026-09-10", "2026-09-11"],
+        name="Date",
+        tz=None,
+    )
+    data = {
+        ("RELIANCE.NS", "Open"): [1040.0, 1032.0],
+        ("RELIANCE.NS", "High"): [1046.6, 1047.3],
+        ("RELIANCE.NS", "Low"): [1027.3, 1029.7],
+        ("RELIANCE.NS", "Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Adj Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Volume"): [8998529, 6168088],
+    }
+    frame = pd.DataFrame(data, index=dates)
+    frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+
+    # Patch yfinance in sys.modules before calling download_rows
+    mock_yf = MagicMock()
+    mock_yf.download.return_value = frame
+
+    with patch.dict(sys.modules, {"yfinance": mock_yf}):
+        result = download_rows(["RELIANCE.NS"], period="5d", interval="1d")
+
+    assert "RELIANCE.NS" in result
+    assert len(result["RELIANCE.NS"]) == 2
+    assert result["RELIANCE.NS"][0] == (
+        "2026-09-10T00:00:00",
+        1040.0,
+        1046.6,
+        1027.3,
+        1036.5,
+        8998529,
+    )
+    assert result["RELIANCE.NS"][1] == (
+        "2026-09-11T00:00:00",
+        1032.0,
+        1047.3,
+        1029.7,
+        1037.7,
+        6168088,
+    )
+
+
+def test_download_rows_parses_multiindex_columns_two_tickers() -> None:
+    """Test that download_rows handles yfinance MultiIndex columns for two tickers."""
+    dates = pd.DatetimeIndex(
+        ["2026-09-10", "2026-09-11"],
+        name="Date",
+        tz=None,
+    )
+    data = {
+        ("RELIANCE.NS", "Open"): [1040.0, 1032.0],
+        ("RELIANCE.NS", "High"): [1046.6, 1047.3],
+        ("RELIANCE.NS", "Low"): [1027.3, 1029.7],
+        ("RELIANCE.NS", "Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Adj Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Volume"): [8998529, 6168088],
+        ("INFY.NS", "Open"): [1200.0, 1210.0],
+        ("INFY.NS", "High"): [1220.0, 1230.0],
+        ("INFY.NS", "Low"): [1190.0, 1200.0],
+        ("INFY.NS", "Close"): [1215.0, 1225.0],
+        ("INFY.NS", "Adj Close"): [1215.0, 1225.0],
+        ("INFY.NS", "Volume"): [5000000, 6000000],
+    }
+    frame = pd.DataFrame(data, index=dates)
+    frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+
+    mock_yf = MagicMock()
+    mock_yf.download.return_value = frame
+
+    with patch.dict(sys.modules, {"yfinance": mock_yf}):
+        result = download_rows(["RELIANCE.NS", "INFY.NS"], period="5d", interval="1d")
+
+    assert "RELIANCE.NS" in result
+    assert "INFY.NS" in result
+    assert len(result["RELIANCE.NS"]) == 2
+    assert len(result["INFY.NS"]) == 2
+    assert result["RELIANCE.NS"][0][4] == 1036.5  # close price
+    assert result["INFY.NS"][0][4] == 1215.0  # close price
+
+
+def test_download_rows_skips_missing_ticker() -> None:
+    """Test that download_rows gracefully skips a ticker not in the response."""
+    dates = pd.DatetimeIndex(
+        ["2026-09-10", "2026-09-11"],
+        name="Date",
+        tz=None,
+    )
+    data = {
+        ("RELIANCE.NS", "Open"): [1040.0, 1032.0],
+        ("RELIANCE.NS", "High"): [1046.6, 1047.3],
+        ("RELIANCE.NS", "Low"): [1027.3, 1029.7],
+        ("RELIANCE.NS", "Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Adj Close"): [1036.5, 1037.7],
+        ("RELIANCE.NS", "Volume"): [8998529, 6168088],
+    }
+    frame = pd.DataFrame(data, index=dates)
+    frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+
+    mock_yf = MagicMock()
+    mock_yf.download.return_value = frame
+
+    with patch.dict(sys.modules, {"yfinance": mock_yf}):
+        # Request both RELIANCE and INFY, but frame only has RELIANCE
+        result = download_rows(["RELIANCE.NS", "INFY.NS"], period="5d", interval="1d")
+
+    assert "RELIANCE.NS" in result
+    assert "INFY.NS" not in result  # Missing ticker is skipped, not in result
+    assert len(result["RELIANCE.NS"]) == 2

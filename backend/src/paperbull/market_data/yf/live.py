@@ -1,5 +1,7 @@
 from typing import Any
 
+import pandas as pd
+
 Row = tuple[str, float, float, float, float, int]
 
 
@@ -12,8 +14,16 @@ def download_rows(tickers: list[str], **kwargs: Any) -> dict[str, list[Row]]:
     if frame is None or frame.empty:
         return {}
     rows: dict[str, list[Row]] = {}
+
+    # yfinance returns MultiIndex columns when tickers are present (even with single ticker)
+    is_multiindex = isinstance(frame.columns, pd.MultiIndex)
+
     for ticker in tickers:
-        part = frame[ticker] if len(tickers) > 1 else frame
+        # Skip tickers not in the response
+        if is_multiindex and ticker not in frame.columns.get_level_values(0):
+            continue
+
+        part = frame[ticker] if is_multiindex else frame
         rows[ticker] = [
             (
                 index.isoformat(),
