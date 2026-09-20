@@ -35,8 +35,14 @@ class SourceRouter[S: _Named]:
     capability: str
     sources: Sequence[S]
     clock: Clock
-    failure_threshold: int = 3
-    reset_after: timedelta = timedelta(seconds=60)
+    failure_threshold: int = field(default=3, kw_only=True)
+    reset_after: timedelta = field(default=timedelta(seconds=60), kw_only=True)
+    # Exception types the caller considers an expected, non-error outcome (e.g.
+    # NotPublished for a bhavcopy that simply hasn't landed yet): these still fall
+    # through to the next source and are still re-raised if every source is
+    # exhausted, but they must not look like a source failure -- no breaker
+    # increment, no WARNING log.
+    quiet: tuple[type[BaseException], ...] = field(default=(), kw_only=True)
     _breakers: dict[str, _Breaker] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
@@ -59,13 +65,25 @@ class SourceRouter[S: _Named]:
         if breaker.failures >= self.failure_threshold:
             breaker.opened_at = self.clock.now()
 
+    def _mark_quiet(self, name: str, error: BaseException) -> None:
+        # Expected, non-error outcome: record why for /system/status, but do not
+        # touch the failure count or the breaker -- this is not a source failure.
+        self._breakers[name].last_error = f"skipped: {error}"
+
     async def run(self, call: Callable[[S], Awaitable[T]]) -> tuple[str, T]:
-        last: Exception | None = None
+        last: BaseException | None = None
         for source in self.sources:
             if not self._ready(source.name):
                 continue
             try:
                 result = await call(source)
+            except self.quiet as exc:
+                self._mark_quiet(source.name, exc)
+                log.debug(
+                    "source skipped",
+                    extra={"capability": self.capability, "source": source.name},
+                )
+                last = exc
             except SourceUnavailable as exc:
                 self._mark_failure(source.name, f"unavailable: {exc}")
                 last = exc
@@ -79,9 +97,11 @@ class SourceRouter[S: _Named]:
             else:
                 self.mark_success(source.name)
                 return source.name, result
-        if last is None:
+        if last is not None:
+            raise last
+        if not self.sources:
             raise RuntimeError(f"no sources configured for {self.capability}")
-        raise last
+        raise RuntimeError(f"all sources for {self.capability} have open breakers")
 
     def statuses(self) -> list[SourceStatus]:
         out: list[SourceStatus] = []

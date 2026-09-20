@@ -77,7 +77,7 @@ async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date
 
 async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is_skip: bool) -> str:
     router: SourceRouter[BhavcopySource] = SourceRouter(
-        "daily_candles", [NseBhavcopySource(deps.http)], deps.clock
+        "daily_candles", [NseBhavcopySource(deps.http)], deps.clock, quiet=(NotPublished,)
     )
     try:
         source_name, parsed = await router.run(lambda source: source.daily_candles(day))
