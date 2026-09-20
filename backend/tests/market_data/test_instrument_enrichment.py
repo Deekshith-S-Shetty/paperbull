@@ -46,6 +46,27 @@ def test_parse_instruments_splits_equities_and_indices() -> None:
     assert universe.indices["INDIA VIX"] == "NSE_INDEX|India VIX"
 
 
+def test_parse_instruments_skips_malformed_rows() -> None:
+    rows = json.loads((FIX / "upstox" / "nse_instruments.json").read_text())
+    # A row missing a required field (here: trading_symbol) must not abort
+    # parsing the rest of the file -- the same "one bad row kills the batch"
+    # failure mode M1a's review flagged in the bhavcopy parser.
+    rows.append(
+        {
+            "segment": "NSE_EQ",
+            "name": "MALFORMED ROW LTD",
+            "exchange": "NSE",
+            "isin": "INE999Z99999",
+            "instrument_type": "EQ",
+            "instrument_key": "NSE_EQ|INE999Z99999",
+            "tick_size": 5.0,
+        }
+    )
+    universe = parse_instruments(gzip.compress(json.dumps(rows).encode()))
+    assert set(universe.equities) == {"INE002A01018", "INE009A01021", "INE748C01038"}
+    assert "INE999Z99999" not in universe.equities
+
+
 def test_parse_surveillance_payloads() -> None:
     asm = parse_asm(json.loads((FIX / "nse" / "report_asm.json").read_text()))
     assert {(f.isin, f.stage) for f in asm} == {

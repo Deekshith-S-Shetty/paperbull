@@ -48,11 +48,9 @@ async def run_backfill(
     end: date,
     *,
     include_reference_data: bool,
-    assets: NseHttp | None = None,
+    assets: NseHttp,
 ) -> BackfillSummary:
-    # The backfill jobs never touch the Upstox asset feed, so a caller who
-    # doesn't pass a dedicated client (e.g. existing tests) can share `http`.
-    deps = JobDeps(http=http, clock=clock, assets=assets or http)
+    deps = JobDeps(http=http, clock=clock, assets=assets)
     if include_reference_data:
         today = clock.now().astimezone(IST).date()
         await run_job(
