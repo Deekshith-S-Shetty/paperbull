@@ -35,7 +35,6 @@ export function StockPage() {
   if (!valid) return <p role="alert">Unknown stock</p>;
   if (instrument.isError) return <p role="alert">{(instrument.error as Error).message}</p>;
   if (!instrument.data) return <p className="text-slate-500">Loading…</p>;
-  if (candles.isError) return <p role="alert">{(candles.error as Error).message}</p>;
 
   const inst = instrument.data;
   const rows = candles.data?.candles ?? [];
@@ -76,10 +75,12 @@ export function StockPage() {
           </button>
         ))}
       </div>
-      {rows.length > 0 ? (
-        <PriceChart candles={chartData} />
+      {candles.isError ? (
+        <p role="alert">{(candles.error as Error).message}</p>
       ) : candles.isLoading ? (
         <p className="text-slate-500">Loading chart…</p>
+      ) : rows.length > 0 ? (
+        <PriceChart candles={chartData} />
       ) : (
         <p className="text-slate-500">No price history for this range yet.</p>
       )}

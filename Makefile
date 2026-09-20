@@ -53,4 +53,5 @@ api-types-check: api-types
 	git diff --exit-code -- frontend/src/api/openapi.json frontend/src/api/schema.ts
 
 cache-prune:
+	mkdir -p backend/var/cache
 	find backend/var/cache -type f -mtime +400 -print -delete

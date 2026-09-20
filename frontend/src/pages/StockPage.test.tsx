@@ -154,5 +154,6 @@ describe("StockPage", () => {
     });
     renderApp("/stocks/7");
     expect(await screen.findByRole("alert")).toHaveTextContent("Price history is unavailable");
+    expect(screen.getByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
   });
 });
