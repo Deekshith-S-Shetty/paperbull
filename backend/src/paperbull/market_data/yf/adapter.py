@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from paperbull.market_data.sources.protocols import IntradayCandle, SourceUnavailable
-from paperbull.platform.clock import Clock
+from paperbull.platform.clock import IST, Clock
 
 _SAFE_SYMBOL = re.compile(r"^[A-Z0-9&-]{1,20}$")
 Row = tuple[str, float, float, float, float, int]
@@ -27,10 +27,32 @@ def yahoo_symbol(symbol: str, series: str) -> str:
     return f"{symbol}.NS"
 
 
-def _ts(raw: str) -> datetime:
+def _trading_date_ts(raw: str) -> datetime:
+    """Convert naive daily trading date to UTC midnight.
+
+    Yahoo's daily index for .NS tickers is a tz-naive date string representing
+    a trading date, not a wall-clock instant. This must be anchored at midnight UTC
+    to preserve the calendar date when later extracted via candle.ts.date().
+    """
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is not None:
+        # Already tz-aware, convert to UTC
+        return parsed.astimezone(UTC)
+    # Naive daily date: anchor at midnight UTC
+    return parsed.replace(tzinfo=UTC)
+
+
+def _intraday_ts(raw: str) -> datetime:
+    """Convert intraday bar timestamp to UTC.
+
+    Yahoo typically returns intraday timestamps with IST timezone info.
+    If a naive timestamp arrives, it is IST wall-clock time and must be
+    localized to IST before converting to UTC (never assume UTC directly).
+    """
     parsed = datetime.fromisoformat(raw)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
+        # Naive intraday value: interpret as IST wall-clock
+        parsed = parsed.replace(tzinfo=IST)
     return parsed.astimezone(UTC)
 
 
@@ -42,7 +64,7 @@ class YFinanceAdapter:
     name = "yfinance"
     mode: Literal["delayed"] = "delayed"
 
-    def __init__(self, *, clock: Clock, download: Callable[..., Any] | None = None) -> None:
+    def __init__(self, *, download: Callable[..., Any] | None = None, clock: Clock) -> None:
         self._clock = clock
         self._download = download
 
@@ -56,18 +78,39 @@ class YFinanceAdapter:
         return result if isinstance(result, dict) else {}
 
     async def quotes_for_symbols(self, symbols: Sequence[str]) -> dict[str, DelayedQuote]:
-        rows = await asyncio.to_thread(self._rows, symbols, period="1d", interval="5m")
+        # Fetch 2 days of 5m bars to get the previous day's close
+        rows = await asyncio.to_thread(self._rows, symbols, period="2d", interval="5m")
         quotes: dict[str, DelayedQuote] = {}
         for symbol, candles in rows.items():
             if not candles:
                 continue
+
+            # Last bar is most recent
             ts, _open, _high, _low, close, _volume = candles[-1]
-            first_close = candles[0][4]
+            last_price = _decimal(close)
+            as_of = _intraday_ts(ts)
+
+            # Group bars by IST date to find previous day's last bar
+            close_price: Decimal | None = None
+            if len(candles) > 1:
+                bars_by_date: dict[date, tuple[str, float, float, float, float, int]] = {}
+                for bar in candles:
+                    bar_ts = _intraday_ts(bar[0])
+                    bar_date = bar_ts.astimezone(IST).date()
+                    bars_by_date[bar_date] = bar
+
+                sorted_dates = sorted(bars_by_date.keys())
+                # If we have at least 2 dates, use the last bar of the previous date
+                if len(sorted_dates) >= 2:
+                    prev_date = sorted_dates[-2]
+                    prev_close = bars_by_date[prev_date][4]
+                    close_price = _decimal(prev_close)
+
             quotes[symbol] = DelayedQuote(
                 symbol=symbol,
-                last_price=_decimal(close),
-                close_price=_decimal(first_close),
-                as_of=_ts(ts),
+                last_price=last_price,
+                close_price=close_price,
+                as_of=as_of,
             )
         return quotes
 
@@ -77,7 +120,7 @@ class YFinanceAdapter:
         )
         candles = [
             IntradayCandle(
-                ts=_ts(ts),
+                ts=_trading_date_ts(ts),
                 open=_decimal(open_),
                 high=_decimal(high),
                 low=_decimal(low),

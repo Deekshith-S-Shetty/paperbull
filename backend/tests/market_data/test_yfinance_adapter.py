@@ -34,10 +34,15 @@ class FakeDownload:
         return self.rows
 
 
-async def test_quotes_use_the_last_row_per_symbol() -> None:
+async def test_quotes_with_two_days_uses_previous_close() -> None:
+    """Test that close_price is from previous day's last bar, last_price from most recent."""
     download = FakeDownload(
         {
             "RELIANCE.NS": [
+                # Sep 10: two 5m bars
+                ("2026-09-10T15:25:00+05:30", 1250.0, 1252.0, 1248.0, 1250.5, 20000),
+                ("2026-09-10T15:30:00+05:30", 1250.5, 1253.0, 1249.0, 1251.0, 15000),
+                # Sep 11: two 5m bars
                 ("2026-09-11T09:15:00+05:30", 1267.0, 1267.4, 1265.0, 1266.0, 30000),
                 ("2026-09-11T09:20:00+05:30", 1266.0, 1266.5, 1260.0, 1261.25, 12000),
             ]
@@ -45,7 +50,11 @@ async def test_quotes_use_the_last_row_per_symbol() -> None:
     )
     adapter = YFinanceAdapter(download=download, clock=CLOCK)
     quotes = await adapter.quotes_for_symbols(["RELIANCE.NS"])
+
+    # last_price is from the most recent bar
     assert quotes["RELIANCE.NS"].last_price == Decimal("1261.25")
+    # close_price is from previous day's last bar
+    assert quotes["RELIANCE.NS"].close_price == Decimal("1251.0")
     assert quotes["RELIANCE.NS"].as_of == datetime(2026, 9, 11, 3, 50, tzinfo=UTC)
     assert adapter.mode == "delayed" and adapter.name == "yfinance"
 
@@ -63,6 +72,64 @@ async def test_daily_candles_are_oldest_first() -> None:
     candles = await adapter.daily_candles("INFY.NS", date(2026, 9, 10), date(2026, 9, 11))
     assert [c.close for c in candles] == [Decimal("1036.5"), Decimal("1037.7")]
     assert candles[0].ts == datetime(2026, 9, 10, 0, 0, tzinfo=UTC)
+
+
+async def test_daily_candles_naive_dates_keep_calendar_date() -> None:
+    """Test that naive daily trading dates are anchored at midnight UTC, preserving date."""
+    # Naive dates (no timezone) from Yahoo daily index
+    download = FakeDownload(
+        {
+            "INFY.NS": [
+                ("2026-09-10", 1039.6, 1046.6, 1027.3, 1036.5, 8998529),
+                ("2026-09-11", 1032.0, 1047.3, 1029.7, 1037.7, 6168088),
+            ]
+        }
+    )
+    adapter = YFinanceAdapter(download=download, clock=CLOCK)
+    candles = await adapter.daily_candles("INFY.NS", date(2026, 9, 10), date(2026, 9, 11))
+
+    # Naive dates should be anchored at midnight UTC, preserving the trading date
+    assert candles[0].ts == datetime(2026, 9, 10, 0, 0, tzinfo=UTC)
+    assert candles[0].ts.date() == date(2026, 9, 10)
+    assert candles[1].ts == datetime(2026, 9, 11, 0, 0, tzinfo=UTC)
+    assert candles[1].ts.date() == date(2026, 9, 11)
+
+
+async def test_quotes_with_single_day_has_no_close_price() -> None:
+    """Test that close_price is None when only one date of data is available."""
+    download = FakeDownload(
+        {
+            "RELIANCE.NS": [
+                ("2026-09-11T09:15:00+05:30", 1267.0, 1267.4, 1265.0, 1266.0, 30000),
+                ("2026-09-11T09:20:00+05:30", 1266.0, 1266.5, 1260.0, 1261.25, 12000),
+            ]
+        }
+    )
+    adapter = YFinanceAdapter(download=download, clock=CLOCK)
+    quotes = await adapter.quotes_for_symbols(["RELIANCE.NS"])
+
+    assert quotes["RELIANCE.NS"].last_price == Decimal("1261.25")
+    # Only one date present, so no previous close available
+    assert quotes["RELIANCE.NS"].close_price is None
+    assert quotes["RELIANCE.NS"].as_of == datetime(2026, 9, 11, 3, 50, tzinfo=UTC)
+
+
+async def test_quotes_naive_intraday_timestamp_interpreted_as_ist() -> None:
+    """Test that naive intraday timestamps are interpreted as IST, not UTC."""
+    # A naive timestamp that would be wrong if interpreted as UTC
+    download = FakeDownload(
+        {
+            "RELIANCE.NS": [
+                # Naive timestamp: should be interpreted as IST
+                ("2026-09-11T09:15:00", 1267.0, 1267.4, 1265.0, 1266.0, 30000),
+            ]
+        }
+    )
+    adapter = YFinanceAdapter(download=download, clock=CLOCK)
+    quotes = await adapter.quotes_for_symbols(["RELIANCE.NS"])
+
+    # IST is UTC+5:30, so 09:15:00 IST = 03:45:00 UTC
+    assert quotes["RELIANCE.NS"].as_of == datetime(2026, 9, 11, 3, 45, tzinfo=UTC)
 
 
 async def test_empty_response_is_not_an_error() -> None:
