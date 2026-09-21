@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -49,6 +51,44 @@ def fake_connect(socket: FakeSocket):  # type: ignore[no-untyped-def]
         return socket
 
     return connect
+
+
+class IdleSocket:
+    """A live connection that never has a message to deliver.
+
+    Unlike `FakeSocket`, `__anext__` is a plain coroutine method rather than an
+    async-generator-backed iterator, so cancelling it (as `asyncio.wait_for`
+    does on every idle timeout) never corrupts iterator state -- each call just
+    starts a fresh, independent wait, matching how a real socket's `recv()` is
+    safe to cancel.
+    """
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.closed = False
+
+    async def send(self, payload: bytes) -> None:
+        self.sent.append(json.loads(payload.decode()))
+
+    def __aiter__(self) -> "IdleSocket":
+        return self
+
+    async def __anext__(self) -> bytes:
+        await asyncio.sleep(3600)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def __aenter__(self) -> "IdleSocket":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+
+def test_feed_config_repr_hides_token() -> None:
+    assert "secret" not in repr(FeedConfig(token="secret"))
 
 
 def test_subscription_frame_is_binary_json() -> None:
@@ -107,3 +147,35 @@ async def test_subscription_follows_the_interest_set() -> None:
     assert methods[0] == ("sub", [RELIANCE])
     assert ("sub", [INFY]) in methods
     assert ("unsub", [RELIANCE]) in methods
+    assert socket.closed is True
+
+
+async def test_resubscribes_while_idle_with_no_messages_ever_arriving() -> None:
+    socket = IdleSocket()
+    wanted: set[str] = set()
+
+    def keys() -> set[str]:
+        return set(wanted)
+
+    feed = UpstoxFeed(
+        FeedConfig(token="tok", idle_timeout=0.01),
+        connect=fake_connect(socket),  # type: ignore[arg-type]
+        clock=CLOCK,
+        guid=lambda: "guid-1",
+    )
+    stream = feed.stream(keys)
+    driver = asyncio.ensure_future(anext(stream))
+    try:
+        await asyncio.sleep(0.05)  # let several idle timeouts elapse with an empty interest set
+        wanted.add(RELIANCE)
+        await asyncio.sleep(0.05)  # let an idle timeout pick up the newly-added key
+    finally:
+        driver.cancel()
+        with contextlib.suppress(BaseException):
+            await driver
+        with contextlib.suppress(BaseException):
+            await stream.aclose()
+
+    methods = [(frame["method"], frame["data"]["instrumentKeys"]) for frame in socket.sent]
+    assert ("sub", [RELIANCE]) in methods
+    assert socket.sent  # a sub frame was sent even though no message ever arrived
