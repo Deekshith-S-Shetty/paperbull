@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -40,6 +41,8 @@ from paperbull.market_data.upstox.instruments import UPSTOX_NSE_INSTRUMENTS_URL,
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import Clock
 from paperbull.platform.jobs.runner import SkipJob
+
+log = logging.getLogger("paperbull.jobs")
 
 EOD_SOURCE = "nse_bhavcopy"
 
@@ -203,9 +206,16 @@ async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> s
         return "skipped=yfinance unavailable"
     points: list[SeriesPoint] = []
     for ticker, key in keys.GLOBAL_TICKERS.items():
-        candles = await deps.yahoo.daily_candles(
-            ticker, day - timedelta(days=7), day + timedelta(days=1)
-        )
+        try:
+            candles = await deps.yahoo.daily_candles(
+                ticker, day - timedelta(days=7), day + timedelta(days=1)
+            )
+        except Exception:
+            # One flaky ticker must not sink the whole job -- the return
+            # value already reports a partial count (cues=N/5), so this
+            # ticker is simply missing for today rather than failing the run.
+            log.warning("global cue fetch failed for %s", ticker, exc_info=True)
+            continue
         if not candles:
             continue
         last = candles[-1]

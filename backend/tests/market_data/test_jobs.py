@@ -40,6 +40,7 @@ from paperbull.market_data.nse.urls import (
 )
 from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import latest_points
+from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import SkipJob
 
@@ -57,6 +58,19 @@ def fo_zip_bytes() -> bytes:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
     return buffer.getvalue()
+
+
+class FailOneTickerDownload:
+    """Stands in for yfinance.download: raises for one ticker, succeeds for the rest."""
+
+    def __init__(self, bad_ticker: str) -> None:
+        self.bad_ticker = bad_ticker
+
+    def __call__(self, tickers: list[str], **kwargs: object) -> dict[str, list[tuple[str, ...]]]:
+        symbol = tickers[0]
+        if symbol == self.bad_ticker:
+            raise RuntimeError("yfinance boom")
+        return {symbol: [("2026-09-11", 100.0, 101.0, 99.0, 100.5, 1000)]}
 
 
 def zipped(path: Path) -> bytes:
@@ -297,3 +311,43 @@ async def test_global_cues_job_is_a_no_op_without_yfinance(
 ) -> None:
     detail = await sync_global_cues(db_session, deps, date(2026, 9, 11))
     assert detail == "skipped=yfinance unavailable"
+
+
+async def test_global_cues_job_reports_partial_success_when_one_ticker_fails(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # The binding decision for this job is that no single ticker can sink the
+    # whole run -- a network hiccup on one of five must still write the other
+    # four and report an honest partial count, not raise.
+    bad_ticker = "BZ=F"  # maps to keys.BRENT
+    yahoo = YFinanceAdapter(download=FailOneTickerDownload(bad_ticker), clock=deps.clock)
+    deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
+
+    detail = await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
+    assert detail == "cues=4/5"
+
+    latest = await latest_points(db_session, list(keys.GLOBAL_TICKERS.values()))
+    assert len(latest) == 4
+    assert keys.BRENT not in latest  # BZ=F is the failing ticker
+
+
+@respx.mock
+async def test_market_series_job_writes_indices_when_pcr_is_not_yet_published(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # Decision: a missing F&O bhavcopy is a gap, not a job failure -- the
+    # index/VIX rows (already published) must still be written.
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+
+    detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
+    assert "pcr=unavailable" in detail
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+    assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert keys.PCR_NIFTY not in latest
