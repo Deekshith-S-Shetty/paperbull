@@ -101,3 +101,12 @@ filterwarnings = [
   "ignore:Using `httpx` with `starlette.testclient` is deprecated:",
   "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
 ]
+
+[tool.coverage.run]
+# SQLAlchemy's asyncio extension runs Core/ORM execution through a greenlet
+# (`greenlet_spawn`) even for a fully async driver like asyncpg, so any code
+# reached via `AsyncSession` -- most FastAPI endpoint bodies -- executes on a
+# greenlet stack. Coverage's default tracer only follows the main thread's
+# stack, so without this it silently under-reports those lines as uncovered
+# even when a test genuinely exercises them.
+concurrency = ["greenlet", "thread"]

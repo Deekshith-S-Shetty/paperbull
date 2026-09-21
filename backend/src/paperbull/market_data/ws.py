@@ -86,7 +86,7 @@ class TickRelay:
         self.settings = settings
         self.interest_refresh = timedelta(seconds=interest_refresh_seconds)
         self.subscribed: set[int] = set()
-        self._last_frame: dict[str, Any] | None = None
+        self._last_frame_key: tuple[Any, ...] | None = None
 
     def apply(self, frame: dict[str, Any]) -> None:
         action = str(frame.get("action", ""))
@@ -122,19 +122,34 @@ class TickRelay:
         }
 
     async def send_feed(self, socket: SupportsWs) -> None:
-        """Send the feed badge whenever the *rendered* badge changed.
+        """Send the feed badge whenever the *user-visible* badge changed.
 
-        Dedup on the frame, never on the stored status: `pb:feed` has no TTL,
-        so a crashed streamer leaves the hash frozen at "live" forever and
-        every heartbeat would read an identical FeedStatus. Only the rendered
-        frame carries the staleness `feed_out` derives from the clock, so only
-        the frame can tell us the badge has to go red.
+        Dedup on state, never on the stored status: `pb:feed` has no TTL, so a
+        crashed streamer leaves the hash frozen at "live" forever and every
+        heartbeat would read an identical FeedStatus. Only the rendered frame
+        carries the staleness `feed_out` derives from the clock, so only the
+        frame can tell us the badge has to go red.
+
+        But the dedup key must not be the *whole* frame: once stale, `detail`
+        embeds a recomputed age ("no update for 130s", then "160s", ...), so
+        the full frame differs on every 30-second heartbeat and never
+        settles. Key on the fields a client actually renders differently
+        instead -- state, source, mode, delayed and market_open -- so a
+        continuing outage sends exactly one "stale" frame, not one per
+        heartbeat forever.
         """
         body = feed_out(await self.store.status(), self.settings, self.clock)
         frame = {"type": "feed", **body.model_dump(mode="json")}
-        if frame == self._last_frame:
+        key = (
+            frame["state"],
+            frame["source"],
+            frame["mode"],
+            frame["delayed"],
+            frame["market_open"],
+        )
+        if key == self._last_frame_key:
             return
-        self._last_frame = frame
+        self._last_frame_key = key
         await socket.send_text(json.dumps(frame))
 
     async def _read_client(self, socket: SupportsWs) -> None:

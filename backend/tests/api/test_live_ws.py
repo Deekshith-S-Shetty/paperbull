@@ -162,3 +162,11 @@ async def test_relay_turns_the_badge_red_when_the_streamer_stops_writing(
     assert [frame["state"] for frame in socket.sent] == ["live", "stale"]
     assert socket.sent[-1]["delayed"] is True
     assert socket.sent[-1]["detail"] == "no update for 100s"
+
+    # A third heartbeat during the *same* continuing outage must send
+    # nothing: only `detail`'s age text changed, and the badge itself (state,
+    # source, mode, delayed, market_open) is unchanged, so the client already
+    # has everything it needs to render.
+    clock.advance(timedelta(seconds=30))
+    await relay.send_feed(socket)
+    assert [frame["state"] for frame in socket.sent] == ["live", "stale"]

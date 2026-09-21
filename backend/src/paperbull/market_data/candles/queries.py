@@ -40,13 +40,18 @@ def apply_price_factors(
         if factor == 1:
             adjusted.append(candle)
             continue
+        # NSE publishes prices already rounded to paise, so this quantisation
+        # only ever bites on values *derived* here from a corporate-action
+        # factor. A single rounding rule (half-up, matching the volume
+        # quantisation below) is easier to reason about than mixing it with
+        # Python's ROUND_HALF_EVEN default.
         adjusted.append(
             replace(
                 candle,
-                open=(candle.open * factor).quantize(_PRICE),
-                high=(candle.high * factor).quantize(_PRICE),
-                low=(candle.low * factor).quantize(_PRICE),
-                close=(candle.close * factor).quantize(_PRICE),
+                open=(candle.open * factor).quantize(_PRICE, rounding=ROUND_HALF_UP),
+                high=(candle.high * factor).quantize(_PRICE, rounding=ROUND_HALF_UP),
+                low=(candle.low * factor).quantize(_PRICE, rounding=ROUND_HALF_UP),
+                close=(candle.close * factor).quantize(_PRICE, rounding=ROUND_HALF_UP),
                 volume=int((Decimal(candle.volume) / factor).to_integral_value(ROUND_HALF_UP)),
             )
         )

@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     def upstox_enabled(self) -> bool:
         return bool(self.upstox_access_token)
 
+    @property
+    def expose_job_errors(self) -> bool:
+        return self.env != "prod"
+
 
 @lru_cache
 def get_settings() -> Settings:

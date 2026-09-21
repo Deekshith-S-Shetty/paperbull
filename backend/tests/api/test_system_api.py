@@ -1,5 +1,25 @@
+from datetime import UTC, date, datetime
+
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from paperbull.market_data.demo_seed import seed_demo
+from paperbull.platform.jobs.models import JobRun
 from tests.api.conftest import ApiHarness, signup
+
+
+async def record_failed_job(sessionmaker: async_sessionmaker, job_name: str, detail: str) -> None:
+    async with sessionmaker() as session, session.begin():
+        session.add(
+            JobRun(
+                job_name=job_name,
+                trading_date=date(2026, 9, 11),
+                status="failed",
+                attempts=1,
+                started_at=datetime(2026, 9, 11, 18, 30, tzinfo=UTC),
+                finished_at=None,
+                detail=detail,
+            )
+        )
 
 
 async def test_system_status_requires_login(api: ApiHarness) -> None:
@@ -29,3 +49,39 @@ async def test_system_status_lists_source_health(api: ApiHarness) -> None:
     body = (await api.client.get("/api/v1/system/status")).json()
     assert isinstance(body["sources"], list)
     assert all({"capability", "source", "state"} <= set(entry) for entry in body["sources"])
+
+
+async def test_job_errors_are_redacted_outside_dev(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    api.app.state.settings.env = "prod"
+    await record_failed_job(
+        api.app.state.sessionmaker,
+        "instruments_sync",
+        "NseBlocked: NSE refused the request (403) for https://www.nseindia.com/api/x",
+    )
+
+    body = (await api.client.get("/api/v1/system/status")).json()
+    row = next(job for job in body["jobs"] if job["job_name"] == "instruments_sync")
+    assert row["detail"] == "NseBlocked"
+    assert "nseindia" not in row["detail"]
+
+
+async def test_job_errors_are_not_redacted_in_dev(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    detail = "NseBlocked: NSE refused the request (403) for https://www.nseindia.com/api/x"
+    await record_failed_job(api.app.state.sessionmaker, "instruments_sync", detail)
+
+    body = (await api.client.get("/api/v1/system/status")).json()
+    row = next(job for job in body["jobs"] if job["job_name"] == "instruments_sync")
+    assert row["detail"] == detail
+
+
+async def test_successful_job_detail_is_never_redacted(api: ApiHarness) -> None:
+    await seed_demo(api.app.state.sessionmaker, api.clock)
+    await signup(api.client, "a@example.com")
+    api.app.state.settings.env = "prod"
+
+    body = (await api.client.get("/api/v1/system/status")).json()
+    [eod] = [job for job in body["jobs"] if job["job_name"] == "eod_ingest"]
+    assert eod["status"] == "succeeded"
+    assert eod["detail"].startswith("written=")

@@ -212,6 +212,27 @@ async def test_many_flagged_rows_do_not_trigger_format_drift(db_session: AsyncSe
     assert (result.written, result.rejected, result.flagged) == (4, 0, 2)
 
 
+def _synthetic_row(i: int) -> BhavRow:
+    template = reliance(parsed())
+    return replace(
+        template,
+        isin=f"INE{i:04d}A0101",
+        symbol=f"SYM{i:04d}",
+    )
+
+
+async def test_ingest_writes_more_rows_than_one_chunk(db_session: AsyncSession) -> None:
+    """The real bhavcopy is ~2,600 rows; the chunked INSERT path must be exercised."""
+    rows = [_synthetic_row(i) for i in range(2_500)]
+    result = await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(rows, []), {}, "nse_bhavcopy")
+    await db_session.commit()
+    assert result.written == 2_500
+    stored = await db_session.scalar(
+        select(func.count()).select_from(CandleDaily).where(CandleDaily.trade_date == DAY)
+    )
+    assert stored == 2_500
+
+
 async def test_format_drift_rolls_back_cleanly(db_session: AsyncSession) -> None:
     # run_job (the real caller) rolls back its session on any exception, so
     # a FormatDrift raised before any candle/quarantine write must leave

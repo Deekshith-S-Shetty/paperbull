@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.ingest import ingest_day
+from paperbull.market_data.candles.models import QuarantinedRow
 from paperbull.market_data.candles.queries import Candle, apply_price_factors, load_candles
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.models import Instrument
@@ -35,6 +36,15 @@ def test_apply_price_factors_multiplies_actions() -> None:
     out = apply_price_factors([c(9, "100"), c(10, "100")], factors)
     assert out[0].close == Decimal("10.0000") and out[0].volume == 10000
     assert out[1].close == Decimal("50.0000") and out[1].volume == 2000
+
+
+def test_apply_price_factors_rounds_half_up_on_ties() -> None:
+    # 2469.1357 * 0.5 = 1234.56785 exactly -- a genuine tie at the 5th decimal
+    # (quantized to 4dp). Python's Decimal default is ROUND_HALF_EVEN, which
+    # would round the trailing 8 down to 1234.5678; this must round up
+    # instead, matching the volume quantisation's ROUND_HALF_UP.
+    out = apply_price_factors([c(9, "2469.1357")], [(date(2026, 9, 11), Decimal("0.5"))])
+    assert out[0].close == Decimal("1234.5679")
 
 
 async def _seed(session: AsyncSession) -> int:
@@ -98,3 +108,28 @@ async def test_data_freshness(db_session: AsyncSession) -> None:
     assert fresh.latest_candle_date == date(2026, 9, 11)
     assert (fresh.candles_on_latest_date, fresh.instruments) == (4, 4)
     assert (fresh.rejected_last_7d, fresh.flagged_last_7d) == (0, 0)
+
+
+async def _quarantine(session: AsyncSession, *, kind: str, count: int) -> None:
+    session.add_all(
+        [
+            QuarantinedRow(
+                source="nse_bhavcopy",
+                trade_date=date(2026, 9, 11),
+                isin=f"INE{i:03d}A01011",
+                kind=kind,
+                reason="test row",
+                payload={},
+                created_at=CLOCK.now(),
+            )
+            for i in range(count)
+        ]
+    )
+    await session.commit()
+
+
+async def test_data_freshness_counts_quarantined_rows(db_session: AsyncSession) -> None:
+    await _quarantine(db_session, kind="rejected", count=3)
+    await _quarantine(db_session, kind="flagged", count=2)
+    fresh = await data_freshness(db_session, CLOCK)
+    assert (fresh.rejected_last_7d, fresh.flagged_last_7d) == (3, 2)
