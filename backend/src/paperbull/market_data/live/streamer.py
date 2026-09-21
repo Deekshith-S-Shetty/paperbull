@@ -128,7 +128,14 @@ class Streamer:
     async def poll_loop(self, *, iterations: int | None = None) -> None:
         done = 0
         while iterations is None or done < iterations:
-            await self.poll_once()
+            try:
+                await self.poll_once()
+            except Exception:
+                # Degrade, don't die: a Redis/DB blip inside poll_once (market_open,
+                # store.interested, store.set_status) must not take down the whole
+                # process -- flush_loop and feed_loop keep running, and the next
+                # tick tries again. `flush_loop` already makes this same choice.
+                log.exception("live poll loop failed")
             done += 1
             await self.sleep(self.config.poll_interval)
 
@@ -160,7 +167,6 @@ class Streamer:
                 await self._consume_feed()
                 attempt = 0
             except Exception as exc:
-                self._feed_healthy = False
                 log.warning("websocket feed dropped: %s", exc)
                 await self.store.set_status(
                     FeedStatus(
@@ -177,11 +183,27 @@ class Streamer:
                 ]
                 attempt += 1
                 await self.sleep(delay)
+            finally:
+                # `_consume_feed` can also return normally -- a graceful
+                # server-side close ends the underlying stream without
+                # raising. Either way, once we are no longer inside it there
+                # is no live feed delivering ticks, so the flag must not be
+                # left `True`: that would keep `poll_once` standing down
+                # forever with a status nobody is refreshing.
+                self._feed_healthy = False
 
     async def _consume_feed(self) -> None:
         assert self.feed is not None
-        keymap_cache: KeyMap = KeyMap({})
-        cached_ids: set[int] = set()
+        # `feed.stream()` calls `wanted_keys()` once, up front, to build its
+        # *initial* subscription -- before the `async for` body below ever
+        # runs. An empty cache here means an empty first subscription: no
+        # ticks would ever arrive, the loop body would never execute, and
+        # the cache would never be filled -- a deadlock the idle re-diff
+        # cannot break either, since it re-reads this same empty cache. So
+        # the cache must be seeded from the current interest set before the
+        # stream is opened, not only from inside the loop.
+        cached_ids = await self.store.interested()
+        keymap_cache = await load_keymap(self.sessionmaker, sorted(cached_ids))
 
         def wanted_keys() -> set[str]:
             return set(keymap_cache.upstox_keys())
