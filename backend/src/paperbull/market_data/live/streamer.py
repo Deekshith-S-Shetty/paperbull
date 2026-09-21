@@ -167,6 +167,13 @@ class Streamer:
                 await self._consume_feed()
                 attempt = 0
             except Exception as exc:
+                # Clear this *before* the backoff sleep below, not after: while
+                # it stays True, poll_once() keeps standing down, so the poller
+                # covers nothing during a confirmed outage. The status is set
+                # to "stale" either way, but the poller should still be
+                # refreshing quotes through the backoff window, not just after
+                # feed_loop's next iteration begins.
+                self._feed_healthy = False
                 log.warning("websocket feed dropped: %s", exc)
                 await self.store.set_status(
                     FeedStatus(
@@ -189,7 +196,10 @@ class Streamer:
                 # raising. Either way, once we are no longer inside it there
                 # is no live feed delivering ticks, so the flag must not be
                 # left `True`: that would keep `poll_once` standing down
-                # forever with a status nobody is refreshing.
+                # forever with a status nobody is refreshing. (On the
+                # exception path this repeats the clear above, which is a
+                # no-op by then -- the point there is doing it before the
+                # sleep, not skipping it here.)
                 self._feed_healthy = False
 
     async def _consume_feed(self) -> None:

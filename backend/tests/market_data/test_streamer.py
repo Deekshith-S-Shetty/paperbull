@@ -376,3 +376,66 @@ async def test_feed_market_closed_message_does_not_kill_the_connection(
     assert stored is not None and stored.last_price == Decimal("1257.5")
     status = await TickStore(redis_client, clock).status()
     assert status.state == "live"
+
+
+class FailingFeed:
+    """A feed that delivers one live message -- going `_feed_healthy = True`,
+
+    the same as a real connection would -- and then dies. For exercising
+    feed_loop's exception/backoff path *after* a healthy period, which is the
+    scenario the ordering fix is actually about: a feed that never went
+    healthy in the first place can't regress on when the flag is cleared.
+    """
+
+    def __init__(self, message: FeedMessage) -> None:
+        self._message = message
+
+    async def stream(self, keys: Callable[[], set[str]]) -> AsyncIterator[FeedMessage]:
+        keys()
+        yield self._message
+        raise RuntimeError("boom")
+
+
+async def test_feed_health_clears_before_the_backoff_sleep(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """The flag must drop the instant the feed dies, not after the backoff sleep --
+
+    otherwise poll_once() keeps standing down for the whole backoff window (up to
+    30s on later attempts) while the websocket is confirmed down, and nothing
+    refreshes quotes even though the status correctly reads "stale".
+    """
+    inst = await make_instrument(
+        db_session, symbol="RELIANCE", isin="INE002A01018", upstox_key="NSE_EQ|INE002A01018"
+    )
+    clock = FakeClock(OPEN)
+    poller = FakePoller(
+        "upstox_rest", "live", [[quote(inst.id, "1257.5", ts=OPEN, source="upstox_rest")]]
+    )
+    failing_feed = FailingFeed(
+        FeedMessage(
+            kind="live", ticks=[tick("NSE_EQ|INE002A01018", "1257.5", ts=OPEN)], market_open=True
+        )
+    )
+    streamer = make_streamer(
+        redis_client, clock, [poller], sessionmaker=db_sessionmaker, feed=failing_feed
+    )
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    checked_during_backoff = False
+
+    async def sleep_during_backoff(_seconds: float) -> None:
+        # This is the backoff sleep itself -- i.e. we are still *inside* the
+        # feed_loop iteration that caught the exception, before it moves on.
+        # If the flag were cleared only after this sleep (or only in a
+        # finally that runs after it), it would still read True here.
+        nonlocal checked_during_backoff
+        assert streamer._feed_healthy is False
+        assert await streamer.poll_once() == "upstox_rest"
+        checked_during_backoff = True
+
+    streamer.sleep = sleep_during_backoff
+
+    await streamer.feed_loop(iterations=1)
+
+    assert checked_during_backoff is True
