@@ -1,7 +1,7 @@
 import random
 from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -9,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.live.store import Quote
 from paperbull.platform.clock import Clock
+
+if TYPE_CHECKING:
+    from paperbull.market_data.sources.protocols import LiveQuoteSource
 
 _CENT = Decimal("0.01")
 
@@ -30,12 +33,7 @@ class ReplaySource:
     """
 
     name = "replay"
-    # Typed to match LiveQuoteSource.mode's exact literal type ("live" |
-    # "delayed") -- mypy checks a mutable Protocol attribute invariantly, so
-    # a narrower `Literal["delayed"]` here fails structural conformance even
-    # though the only value ever assigned is "delayed" (verified: quotes()
-    # below hardcodes mode="delayed" regardless of this annotation).
-    mode: Literal["live", "delayed"] = "delayed"
+    mode: Literal["delayed"] = "delayed"
 
     def __init__(
         self,
@@ -92,3 +90,16 @@ class ReplaySource:
             )
             for instrument_id, candle in sorted(candles.items())
         ]
+
+
+if TYPE_CHECKING:
+    # Type-level guard, verified by `uv run mypy` (this module is under
+    # src/paperbull, which the project's mypy config actually checks -- a
+    # test-only guard would not be, since `packages = ["paperbull"]` in
+    # pyproject.toml excludes tests/ from the bare `uv run mypy` gate).
+    # If ReplaySource ever stops structurally satisfying LiveQuoteSource --
+    # e.g. `mode` widens again, or the protocol's `mode` reverts to a
+    # mutable attribute -- this assignment fails type checking instead of
+    # silently regressing.
+    def _replay_source_satisfies_live_quote_source(source: ReplaySource) -> None:
+        _typed: LiveQuoteSource = source

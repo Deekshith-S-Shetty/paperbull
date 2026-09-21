@@ -50,6 +50,8 @@ class HistoricalSource(Protocol):
 
 class LiveQuoteSource(Protocol):
     name: str
-    mode: Literal["live", "delayed"]
+
+    @property
+    def mode(self) -> Literal["live", "delayed"]: ...
 
     async def quotes(self, instrument_ids: Sequence[int]) -> list["Quote"]: ...

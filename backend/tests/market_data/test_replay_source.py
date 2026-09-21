@@ -8,6 +8,14 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.platform.clock import FakeClock
 
+# The static protocol-conformance guard (ReplaySource satisfies
+# LiveQuoteSource) lives in paperbull/market_data/live/replay.py itself,
+# not here: pyproject.toml's mypy `packages = ["paperbull"]` means the
+# project's `uv run mypy` gate does not type-check tests/ at all, so a
+# TYPE_CHECKING-only guard placed in a test file is never actually verified
+# by that gate (confirmed by injecting a deliberate type error into this
+# file and re-running `uv run mypy`: it reported no issues).
+
 NOW = datetime(2026, 9, 11, 9, 45, tzinfo=UTC)
 
 
