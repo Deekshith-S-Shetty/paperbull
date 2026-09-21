@@ -22,23 +22,41 @@ from paperbull.market_data.jobs import (
     eod_ingest,
     sync_calendar,
     sync_corporate_actions,
+    sync_global_cues,
     sync_instruments,
+    sync_market_flows,
+    sync_market_series,
 )
 from paperbull.market_data.nse.http import NotPublished, NseHttp
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
+    FII_DII_URL,
     HOLIDAY_MASTER_URL,
     bhavcopy_url,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_url,
+    index_close_url,
 )
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import latest_points
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import SkipJob
 
 BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
 FIX = BACKEND / "tests" / "fixtures" / "nse"
+FIXTURES = Path(__file__).parent / "fixtures"
 DAY = date(2026, 9, 11)
+
+
+def fo_zip_bytes() -> bytes:
+    header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
+    body = "2026-09-11,NIFTY,OPTIDX,CE,328505295\n2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
+    return buffer.getvalue()
 
 
 def zipped(path: Path) -> bytes:
@@ -226,3 +244,56 @@ async def test_delivery_backfill_skips_non_trading_day(
 
     with pytest.raises(SkipJob, match="not a trading day"):
         await delivery_backfill(db_session, deps, date(2026, 9, 12))  # Saturday
+
+
+@respx.mock
+async def test_market_series_job_writes_indices_vix_and_pcr(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(200, content=fo_zip_bytes())
+    )
+
+    detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
+    assert "indices=" in detail and "pcr=" in detail
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+    assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert latest[keys.PCR_NIFTY].value == Decimal("1.006200")
+
+
+@respx.mock
+async def test_market_series_job_skips_when_nse_has_not_published(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob):
+        await sync_market_series(db_session, deps, date(2026, 9, 11))
+
+
+@respx.mock
+async def test_flows_job_uses_the_payloads_own_date(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    detail = await sync_market_flows(db_session, deps, date(2026, 9, 19))
+    assert "fii=-1468.58" in detail
+    latest = await latest_points(db_session, [keys.FII_NET])
+    assert latest[keys.FII_NET].trade_date == date(2026, 9, 18)  # not the job's trading date
+
+
+async def test_global_cues_job_is_a_no_op_without_yfinance(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    detail = await sync_global_cues(db_session, deps, date(2026, 9, 11))
+    assert detail == "skipped=yfinance unavailable"

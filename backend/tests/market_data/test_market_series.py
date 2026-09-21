@@ -1,0 +1,99 @@
+import io
+import json
+import zipfile
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.nse.parsers import parse_fii_dii, parse_fo_pcr, parse_index_close
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import (
+    SeriesPoint,
+    latest_points,
+    load_series,
+    upsert_points,
+)
+from paperbull.platform.clock import FakeClock
+
+FIXTURES = Path(__file__).parent / "fixtures"
+CLOCK = FakeClock(datetime(2026, 9, 11, 13, 30, tzinfo=UTC))
+
+
+def test_index_key_slugs_names() -> None:
+    assert keys.index_key("Nifty 50") == "index:nifty_50"
+    assert keys.index_key("Nifty Midcap 150") == "index:nifty_midcap_150"
+
+
+def test_parse_index_close_reads_indices_and_vix() -> None:
+    rows = parse_index_close((FIXTURES / "ind_close_all_11092026.csv").read_text())
+    by_name = {row.name: row for row in rows}
+    assert by_name["Nifty 50"].close == Decimal("23358.90")
+    assert by_name["Nifty 50"].day == date(2026, 9, 11)
+    vix = by_name["India VIX"]
+    assert vix.close == Decimal("12.2900") and vix.high == Decimal("12.5650")
+
+
+def test_parse_fo_pcr_divides_put_oi_by_call_oi() -> None:
+    header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
+    body = (
+        "2026-09-11,NIFTY,OPTIDX,CE,328505295\n"
+        "2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
+        "2026-09-11,RELIANCE,OPTSTK,PE,999999\n"
+        "2026-09-11,NIFTY,FUTIDX,,120000\n"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
+    assert parse_fo_pcr(buffer.getvalue()) == Decimal("1.0062")
+
+
+def test_parse_fo_pcr_returns_none_without_call_oi() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("x.csv", "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n")
+    assert parse_fo_pcr(buffer.getvalue()) is None
+
+
+def test_parse_fii_dii_reads_net_values() -> None:
+    payload = json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+    rows = {row.category: row for row in parse_fii_dii(payload)}
+    assert rows["fii"].net_value == Decimal("-1468.58")
+    assert rows["dii"].net_value == Decimal("1019.69")
+    assert rows["fii"].day == date(2026, 9, 18)
+
+
+async def test_upsert_is_idempotent_and_updates(db_session: AsyncSession) -> None:
+    point = SeriesPoint(
+        keys.NIFTY_50,
+        date(2026, 9, 11),
+        Decimal("23358.90"),
+        Decimal("23270.30"),
+        Decimal("23392.65"),
+        Decimal("23205.40"),
+    )
+    assert await upsert_points(db_session, [point], source="nse", clock=CLOCK) == 1
+    revised = SeriesPoint(keys.NIFTY_50, date(2026, 9, 11), Decimal("23360.00"))
+    assert await upsert_points(db_session, [revised], source="nse", clock=CLOCK) == 1
+
+    stored = await load_series(db_session, [keys.NIFTY_50], date(2026, 9, 1), date(2026, 9, 30))
+    assert len(stored[keys.NIFTY_50]) == 1
+    assert stored[keys.NIFTY_50][0].value == Decimal("23360.000000")
+
+
+async def test_latest_points_returns_the_newest_row_per_key(db_session: AsyncSession) -> None:
+    await upsert_points(
+        db_session,
+        [
+            SeriesPoint(keys.INDIA_VIX, date(2026, 9, 10), Decimal("11.80")),
+            SeriesPoint(keys.INDIA_VIX, date(2026, 9, 11), Decimal("12.29")),
+            SeriesPoint(keys.FII_NET, date(2026, 9, 11), Decimal("-1468.58")),
+        ],
+        source="nse",
+        clock=CLOCK,
+    )
+    latest = await latest_points(db_session, [keys.INDIA_VIX, keys.FII_NET, keys.PCR_NIFTY])
+    assert latest[keys.INDIA_VIX].trade_date == date(2026, 9, 11)
+    assert latest[keys.FII_NET].value == Decimal("-1468.580000")
+    assert keys.PCR_NIFTY not in latest

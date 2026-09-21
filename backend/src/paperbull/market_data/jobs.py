@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,18 +17,27 @@ from paperbull.market_data.nse.parsers import (
     DeliveryRow,
     parse_delivery,
     parse_equity_list_with_errors,
+    parse_fii_dii,
+    parse_fo_pcr,
+    parse_index_close,
 )
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
+    FII_DII_URL,
     HOLIDAY_MASTER_URL,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_url,
+    index_close_url,
 )
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.market_data.sources.nse_bhavcopy import NseBhavcopySource
 from paperbull.market_data.sources.protocols import BhavcopySource
 from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.surveillance import ASM_URL, GSM_URL, parse_asm, parse_gsm
 from paperbull.market_data.upstox.instruments import UPSTOX_NSE_INSTRUMENTS_URL, parse_instruments
+from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import Clock
 from paperbull.platform.jobs.runner import SkipJob
 
@@ -39,6 +49,7 @@ class JobDeps:
     http: NseHttp
     clock: Clock
     assets: NseHttp
+    yahoo: YFinanceAdapter | None = None
 
 
 MarketJob = Callable[[AsyncSession, JobDeps, date], Awaitable[str]]
@@ -145,3 +156,59 @@ async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: dat
     )
     flagged, cleared = await instruments.apply_surveillance(flags, day)
     return f"upstox_matched={matched} flagged={flagged} cleared={cleared}"
+
+
+async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    try:
+        text = (await deps.http.get_bytes(index_close_url(day), cache=True)).decode("utf-8-sig")
+    except NotPublished:
+        raise SkipJob(f"no index close file for {day}") from None
+
+    points: list[SeriesPoint] = []
+    for row in parse_index_close(text):
+        key = keys.TRACKED_INDICES.get(row.name)
+        if key is None:
+            continue
+        points.append(SeriesPoint(key, row.day, row.close, row.open, row.high, row.low))
+
+    pcr: Decimal | None = None
+    try:
+        pcr = parse_fo_pcr(await deps.http.get_bytes(fo_bhavcopy_url(day), cache=True))
+    except NotPublished:
+        pcr = None  # derivatives file lags occasionally; indices are still worth writing
+    if pcr is not None:
+        points.append(SeriesPoint(keys.PCR_NIFTY, day, pcr))
+
+    written = await upsert_points(session, points, source="nse", clock=deps.clock)
+    indices = sum(
+        1 for p in points if p.series_key.startswith("index:") or p.series_key == keys.INDIA_VIX
+    )
+    return f"indices={indices} pcr={pcr if pcr is not None else 'unavailable'} written={written}"
+
+
+async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    payload = await deps.http.get_json(FII_DII_URL)
+    rows = parse_fii_dii(payload)
+    if not rows:
+        raise SkipJob("fii/dii payload had no usable rows")
+    mapping = {"fii": keys.FII_NET, "dii": keys.DII_NET}
+    points = [SeriesPoint(mapping[r.category], r.day, r.net_value) for r in rows]
+    await upsert_points(session, points, source="nse", clock=deps.clock)
+    detail = " ".join(f"{r.category}={r.net_value}" for r in sorted(rows, key=lambda r: r.category))
+    return f"{detail} as_of={rows[0].day}"
+
+
+async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    if deps.yahoo is None:
+        return "skipped=yfinance unavailable"
+    points: list[SeriesPoint] = []
+    for ticker, key in keys.GLOBAL_TICKERS.items():
+        candles = await deps.yahoo.daily_candles(
+            ticker, day - timedelta(days=7), day + timedelta(days=1)
+        )
+        if not candles:
+            continue
+        last = candles[-1]
+        points.append(SeriesPoint(key, last.ts.date(), last.close, last.open, last.high, last.low))
+    written = await upsert_points(session, points, source="yfinance", clock=deps.clock)
+    return f"cues={written}/{len(keys.GLOBAL_TICKERS)}"

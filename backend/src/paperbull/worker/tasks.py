@@ -11,8 +11,11 @@ from paperbull.market_data.jobs import (
     eod_ingest,
     sync_calendar,
     sync_corporate_actions,
+    sync_global_cues,
     sync_instrument_details,
     sync_instruments,
+    sync_market_flows,
+    sync_market_series,
 )
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
@@ -30,6 +33,9 @@ JOBS: dict[str, MarketJob] = {
     "eod_ingest": eod_ingest,
     "delivery_backfill": delivery_backfill,
     "purge_sessions": _purge_sessions,
+    "market_series_sync": sync_market_series,
+    "market_flows_sync": sync_market_flows,
+    "global_cues_sync": sync_global_cues,
 }
 
 
@@ -71,3 +77,18 @@ def delivery_backfill_task() -> str:
 @celery_app.task(name="paperbull.purge_sessions")
 def purge_sessions_task() -> str:
     return _run("purge_sessions")
+
+
+@celery_app.task(name="paperbull.market_series_sync")
+def market_series_sync_task() -> str:
+    return _run("market_series_sync")
+
+
+@celery_app.task(name="paperbull.market_flows_sync")
+def market_flows_sync_task() -> str:
+    return _run("market_flows_sync")
+
+
+@celery_app.task(name="paperbull.global_cues_sync")
+def global_cues_sync_task() -> str:
+    return _run("global_cues_sync")

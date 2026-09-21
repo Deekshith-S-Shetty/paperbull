@@ -42,6 +42,26 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.purge_sessions",
         "schedule": crontab(minute=15, hour=3),
     },
+    "market-series-1900": {
+        "task": "paperbull.market_series_sync",
+        "schedule": crontab(minute=0, hour=19),
+    },
+    "market-series-retry-2130": {
+        "task": "paperbull.market_series_sync",
+        "schedule": crontab(minute=30, hour=21),
+    },
+    "market-flows-1945": {
+        "task": "paperbull.market_flows_sync",
+        "schedule": crontab(minute=45, hour=19),
+    },
+    "market-flows-retry-2200": {
+        "task": "paperbull.market_flows_sync",
+        "schedule": crontab(minute=0, hour=22),
+    },
+    "global-cues-0600": {
+        "task": "paperbull.global_cues_sync",
+        "schedule": crontab(minute=0, hour=6),
+    },
 }
 
 
