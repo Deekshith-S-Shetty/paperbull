@@ -50,6 +50,7 @@ check: backend-check coverage-market-data api-types-check frontend-check e2e
 
 api-types:
 	cd backend && uv run python scripts/export_openapi.py ../frontend/src/api/openapi.json
+	test -d frontend/tools/openapi-gen/node_modules || npm --prefix frontend/tools/openapi-gen ci
 	cd frontend && npm run gen:api
 
 api-types-check: api-types

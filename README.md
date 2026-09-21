@@ -13,8 +13,15 @@ Design: `docs/superpowers/specs/2026-09-14-paperbull-design.md`.
 cp .env.example .env
 cd backend && uv sync && cd ..
 cd frontend && npm install && npx playwright install chromium && cd ..
+npm --prefix frontend/tools/openapi-gen ci
 make seed-calendar
 ```
+`frontend/tools/openapi-gen` is a separate, self-contained npm package (its own lockfile) that
+generates `frontend/src/api/schema.ts` from the backend's OpenAPI schema. It lives outside
+`frontend/` proper because `openapi-typescript`'s `typescript@^5.x` peer range conflicts with this
+repo's `typescript@^7.0.2` — isolating it avoids that conflict entirely. `make api-types` (and
+therefore `make check`) installs it automatically if missing, so this step is optional but saves
+the first `make check` a redundant `npm ci`.
 
 ## Run locally
 ```bash
