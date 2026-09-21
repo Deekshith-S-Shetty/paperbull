@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     upstox_access_token: str = ""
     upstox_base_url: str = "https://api.upstox.com"
     upstox_token_expires_on: date | None = None
+    live_quote_ttl_seconds: int = 900
+    live_interest_ttl_seconds: int = 300
 
     @property
     def sync_database_url(self) -> str:

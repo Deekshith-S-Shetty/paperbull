@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from testcontainers.community.postgres import PostgresContainer
@@ -38,6 +39,14 @@ def redis_url() -> Iterator[str]:
 @pytest.fixture
 def settings(pg_urls: PgUrls, redis_url: str) -> Settings:
     return Settings(env="test", database_url=pg_urls.async_url, redis_url=redis_url)
+
+
+@pytest.fixture
+async def redis_client(redis_url: str) -> AsyncIterator[Redis]:
+    client = Redis.from_url(redis_url)
+    await client.flushdb()
+    yield client
+    await client.aclose()
 
 
 def _truncate_all(sync_url: str) -> None:

@@ -1,14 +1,13 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from paperbull.market_data.nse.parsers import ParsedBhavcopy
 
-# `LiveQuoteSource` (polling quote sources: Upstox REST, yfinance, replay) is
-# added in a later task once `paperbull.market_data.live.store.Quote` exists.
-# Adding it here now would require a `TYPE_CHECKING` import of a module that
-# does not exist yet, which mypy --strict cannot resolve.
+if TYPE_CHECKING:
+    from paperbull.market_data.live.store import Quote
 
 
 class SourceUnavailable(Exception):
@@ -47,3 +46,10 @@ class HistoricalSource(Protocol):
     async def candles(
         self, upstox_key: str, interval: str, start: date, end: date
     ) -> list[IntradayCandle]: ...
+
+
+class LiveQuoteSource(Protocol):
+    name: str
+    mode: Literal["live", "delayed"]
+
+    async def quotes(self, instrument_ids: Sequence[int]) -> list["Quote"]: ...
