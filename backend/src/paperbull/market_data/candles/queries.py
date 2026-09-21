@@ -1,13 +1,17 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import batched
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.candles.ingest import _BATCH
+from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
+from paperbull.market_data.sources.protocols import IntradayCandle
 from paperbull.platform.clock import IST, Clock
 
 _PRICE = Decimal("0.0001")
@@ -81,3 +85,59 @@ async def load_candles(
         if ex_date <= today
     ]
     return apply_price_factors(candles, factors)
+
+
+async def write_minute_candles(
+    session: AsyncSession,
+    rows: Sequence[tuple[int, IntradayCandle]],
+    *,
+    source: str,
+) -> int:
+    if not rows:
+        return 0
+    written = 0
+    payload = [
+        {
+            "instrument_id": instrument_id,
+            "ts": candle.ts,
+            "open": candle.open,
+            "high": candle.high,
+            "low": candle.low,
+            "close": candle.close,
+            "volume": candle.volume,
+            "source": source,
+        }
+        for instrument_id, candle in rows
+    ]
+    for chunk in batched(payload, _BATCH):
+        statement = pg_insert(CandleMinute).values(list(chunk))
+        statement = statement.on_conflict_do_update(
+            index_elements=[CandleMinute.instrument_id, CandleMinute.ts],
+            set_={
+                "open": statement.excluded.open,
+                "high": statement.excluded.high,
+                "low": statement.excluded.low,
+                "close": statement.excluded.close,
+                "volume": statement.excluded.volume,
+                "source": statement.excluded.source,
+            },
+        )
+        await session.execute(statement)
+        written += len(chunk)
+    await session.commit()
+    return written
+
+
+async def load_minute_candles(
+    session: AsyncSession, instrument_id: int, start: datetime, end: datetime
+) -> list[CandleMinute]:
+    result = await session.scalars(
+        select(CandleMinute)
+        .where(
+            CandleMinute.instrument_id == instrument_id,
+            CandleMinute.ts >= start,
+            CandleMinute.ts < end,
+        )
+        .order_by(CandleMinute.ts)
+    )
+    return list(result)
