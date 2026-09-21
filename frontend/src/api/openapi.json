@@ -81,11 +81,21 @@
             "type": "boolean"
           },
           "candles": {
-            "items": {
-              "$ref": "#/components/schemas/CandleOut"
-            },
-            "title": "Candles",
-            "type": "array"
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CandleOut"
+                },
+                "type": "array"
+              },
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MinuteCandleOut"
+                },
+                "type": "array"
+              }
+            ],
+            "title": "Candles"
           },
           "end": {
             "format": "date",
@@ -97,7 +107,10 @@
             "type": "integer"
           },
           "interval": {
-            "const": "1d",
+            "enum": [
+              "1d",
+              "1m"
+            ],
             "title": "Interval",
             "type": "string"
           },
@@ -178,6 +191,96 @@
           "flagged_last_7d"
         ],
         "title": "DataFreshnessOut",
+        "type": "object"
+      },
+      "FeedOut": {
+        "properties": {
+          "delayed": {
+            "title": "Delayed",
+            "type": "boolean"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "market_open": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Market Open"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Since"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "upstox_token_days_left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstox Token Days Left"
+          },
+          "upstox_token_expires_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upstox Token Expires On"
+          }
+        },
+        "required": [
+          "state",
+          "source",
+          "mode",
+          "since",
+          "detail",
+          "market_open",
+          "delayed",
+          "upstox_token_expires_on",
+          "upstox_token_days_left"
+        ],
+        "title": "FeedOut",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -335,6 +438,214 @@
           "detail"
         ],
         "title": "JobRunOut",
+        "type": "object"
+      },
+      "MarketMoodOut": {
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/MoodPointOut"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "as_of",
+          "points"
+        ],
+        "title": "MarketMoodOut",
+        "type": "object"
+      },
+      "MinuteCandleOut": {
+        "properties": {
+          "close": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Close",
+            "type": "string"
+          },
+          "high": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "High",
+            "type": "string"
+          },
+          "low": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Low",
+            "type": "string"
+          },
+          "open": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Open",
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "title": "Ts",
+            "type": "string"
+          },
+          "volume": {
+            "title": "Volume",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ts",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume"
+        ],
+        "title": "MinuteCandleOut",
+        "type": "object"
+      },
+      "MoodPointOut": {
+        "properties": {
+          "change_pct": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Pct"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "trade_date": {
+            "format": "date",
+            "title": "Trade Date",
+            "type": "string"
+          },
+          "value": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "value",
+          "change_pct",
+          "trade_date"
+        ],
+        "title": "MoodPointOut",
+        "type": "object"
+      },
+      "QuoteOut": {
+        "properties": {
+          "change_pct": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Pct"
+          },
+          "close": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Close"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "price": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Price",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "title": "Ts",
+            "type": "string"
+          },
+          "volume": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volume"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "price",
+          "close",
+          "change_pct",
+          "volume",
+          "ts",
+          "source",
+          "mode"
+        ],
+        "title": "QuoteOut",
+        "type": "object"
+      },
+      "QuotesOut": {
+        "properties": {
+          "feed": {
+            "$ref": "#/components/schemas/FeedOut"
+          },
+          "quotes": {
+            "items": {
+              "$ref": "#/components/schemas/QuoteOut"
+            },
+            "title": "Quotes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "quotes",
+          "feed"
+        ],
+        "title": "QuotesOut",
         "type": "object"
       },
       "SourceStatusOut": {
@@ -781,8 +1092,11 @@
             "name": "interval",
             "required": false,
             "schema": {
-              "const": "1d",
               "default": "1d",
+              "enum": [
+                "1d",
+                "1m"
+              ],
               "title": "Interval",
               "type": "string"
             }
@@ -813,6 +1127,134 @@
         "summary": "Get Candles",
         "tags": [
           "market-data"
+        ]
+      }
+    },
+    "/api/v1/instruments/{instrument_id}/quote": {
+      "get": {
+        "operationId": "get_quote_api_v1_instruments__instrument_id__quote_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instrument_id",
+            "required": true,
+            "schema": {
+              "title": "Instrument Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuoteOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Quote",
+        "tags": [
+          "live"
+        ]
+      }
+    },
+    "/api/v1/market/feed": {
+      "get": {
+        "operationId": "get_feed_api_v1_market_feed_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Feed",
+        "tags": [
+          "live"
+        ]
+      }
+    },
+    "/api/v1/market/mood": {
+      "get": {
+        "operationId": "get_mood_api_v1_market_mood_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketMoodOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Mood",
+        "tags": [
+          "live"
+        ]
+      }
+    },
+    "/api/v1/quotes": {
+      "get": {
+        "operationId": "get_quotes_api_v1_quotes_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "instrument_ids",
+            "required": true,
+            "schema": {
+              "maxLength": 1200,
+              "minLength": 1,
+              "title": "Instrument Ids",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Quotes",
+        "tags": [
+          "live"
         ]
       }
     },

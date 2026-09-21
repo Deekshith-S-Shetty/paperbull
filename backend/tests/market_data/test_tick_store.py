@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -97,3 +98,11 @@ async def test_ticks_are_published_to_subscribers(redis_client: Redis, clock: Fa
         assert message is not None, "no tick received"
     await pubsub.aclose()
     assert TickStore.decode(message["data"].decode()) == quote()
+
+
+async def test_decode_never_labels_an_unknown_mode_as_live() -> None:
+    payload = json.loads(TickStore.encode(quote()))
+    for mode in ("LIVE", "realtime", "", None):
+        decoded = TickStore.decode(json.dumps({**payload, "mode": mode}))
+        assert decoded.mode == "delayed"
+    assert TickStore.decode(json.dumps({**payload, "mode": "live"})).mode == "live"

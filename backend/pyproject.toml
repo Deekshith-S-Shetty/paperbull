@@ -95,3 +95,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+filterwarnings = [
+  # starlette.testclient is the only way to drive a WebSocket from tests, and
+  # both of these fire at import time inside starlette itself.
+  "ignore:Using `httpx` with `starlette.testclient` is deprecated:",
+  "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]

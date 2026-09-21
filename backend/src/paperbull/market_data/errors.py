@@ -7,3 +7,7 @@ class InstrumentNotFound(DomainError):
 
 class InvalidDateRange(DomainError):
     code, status_code = "invalid_range", 422
+
+
+class InvalidRequest(DomainError):
+    code, status_code = "invalid_request", 422

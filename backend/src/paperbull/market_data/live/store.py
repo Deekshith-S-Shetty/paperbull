@@ -95,7 +95,9 @@ class TickStore:
             volume=None if body["volume"] is None else int(body["volume"]),
             ts=datetime.fromisoformat(body["ts"]),
             source=body["source"],
-            mode=body["mode"],
+            # Anything but an explicit "live" is reported as delayed: a corrupt
+            # or forged payload must never reach a browser labelled live.
+            mode="live" if body.get("mode") == "live" else "delayed",
         )
 
     async def publish(self, quotes: Sequence[Quote]) -> None:
