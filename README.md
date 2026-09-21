@@ -87,7 +87,7 @@ sent to the browser and never written to a log.
 ```bash
 make streamer                                # follow the logs
 PAPERBULL_LIVE_SOURCE=replay make streamer   # synthetic ticks, no network
-PAPERBULL_LIVE_SOURCE=off make up            # no streaming at all
+PAPERBULL_LIVE_SOURCE=off docker compose up -d --force-recreate api worker streamer  # no streaming at all
 ```
 
 `PAPERBULL_LIVE_SOURCE` is `auto` by default: Upstox if a token exists, else
