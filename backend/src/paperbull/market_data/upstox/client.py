@@ -64,14 +64,17 @@ class UpstoxClient:
     def enabled(self) -> bool:
         return bool(self._token)
 
-    async def __aenter__(self) -> Self:
-        self._client = httpx.AsyncClient(
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
             timeout=15.0,
             headers={
                 "Authorization": f"Bearer {self._token}",
                 "Accept": "application/json",
             },
         )
+
+    async def __aenter__(self) -> Self:
+        self._client = self._new_client()
         return self
 
     async def __aexit__(
@@ -86,7 +89,13 @@ class UpstoxClient:
     async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         if not self.enabled:
             raise SourceUnavailable("upstox token not configured")
-        assert self._client is not None, "use UpstoxClient as an async context manager"
+        if self._client is None:
+            # Long-lived callers (the streamer) hold a UpstoxClient without
+            # `async with` since it must outlive any single request; create
+            # the httpx client lazily on first use instead of requiring the
+            # context-manager protocol. `__aenter__` shares this same
+            # construction so Task 5's `async with` callers are unaffected.
+            self._client = self._new_client()
         response = await self._client.get(f"{self._base_url}{path}", params=params)
         if response.status_code in (401, 403):
             raise UpstoxError(_message(response.json()))

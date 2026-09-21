@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune proto
 
 up:
 	docker compose up -d --wait postgres redis
@@ -22,6 +22,9 @@ dev-worker: up
 
 dev-beat: up
 	cd backend && uv run celery -A paperbull.worker.celery_app beat -l INFO --schedule var/celerybeat-schedule
+
+streamer:
+	docker compose up -d streamer && docker compose logs -f streamer
 
 seed-demo: up
 	cd backend && uv run alembic upgrade head && uv run python -m paperbull.market_data.demo_seed

@@ -62,6 +62,23 @@ services:
       redis: {condition: service_healthy}
     profiles: ["full"]
 
+  streamer:
+    build: ./backend
+    env_file: .env
+    environment:
+      PAPERBULL_DATABASE_URL: postgresql+asyncpg://paperbull:paperbull@postgres:5432/paperbull
+      PAPERBULL_REDIS_URL: redis://redis:6379/0
+      PAPERBULL_CACHE_DIR: /app/var/cache
+      PAPERBULL_UPSTOX_ACCESS_TOKEN: ${PAPERBULL_UPSTOX_ACCESS_TOKEN:-}
+      PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON: ${PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON:-}
+      PAPERBULL_LIVE_SOURCE: ${PAPERBULL_LIVE_SOURCE:-auto}
+    command: ["uv", "run", "--no-dev", "python", "-m", "paperbull.market_data.live"]
+    volumes: [nsecache:/app/var/cache]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    profiles: ["full"]
+
 volumes:
   pgdata:
   nsecache:

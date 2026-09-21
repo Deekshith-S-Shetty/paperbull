@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     live_quote_ttl_seconds: int = 900
     live_interest_ttl_seconds: int = 300
     live_source: Literal["auto", "replay", "off"] = "auto"
+    live_poll_interval_seconds: float = 3.0
 
     @property
     def sync_database_url(self) -> str:
