@@ -76,6 +76,21 @@ async def test_quotes_reject_ids_that_are_not_integers(api: ApiHarness) -> None:
     assert response.json()["error"]["code"] == "invalid_request"
 
 
+async def test_quotes_reject_ids_that_are_not_positive(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    for ids in ("1,-5", "0"):
+        response = await api.client.get(f"/api/v1/quotes?instrument_ids={ids}")
+        assert response.status_code == 422, ids
+        assert response.json()["error"]["code"] == "invalid_request"
+
+
+async def test_quotes_serve_a_repeated_id_once(api: ApiHarness, redis_client: Redis) -> None:
+    await signup(api.client, "a@example.com")
+    await TickStore(redis_client, api.clock).publish([quote(1)])
+    body = (await api.client.get("/api/v1/quotes?instrument_ids=1,1,1")).json()
+    assert [q["instrument_id"] for q in body["quotes"]] == [1]
+
+
 async def test_single_quote_registers_interest_and_serves_the_cached_price(
     api: ApiHarness, db_session: AsyncSession, redis_client: Redis
 ) -> None:

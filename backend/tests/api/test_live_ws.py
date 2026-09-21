@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -45,7 +46,7 @@ async def test_websocket_streams_subscribed_ticks(
 
         message = json.loads(socket.receive_text())
         assert message["type"] == "tick" and message["instrument_id"] == 1
-        assert message["price"] == "1257.5"
+        assert message["price"] == "1257.5000"  # the same spelling the HTTP quote uses
         assert message["change_pct"] == "-1.30"
         assert message["mode"] == "live" and message["source"] == "upstox_ws"
         assert await store.interested() >= {1}
@@ -71,8 +72,8 @@ async def test_websocket_releases_its_subscription_when_the_client_goes_away(
     raise AssertionError("the relay leaked its pub/sub subscription")
 
 
-def _relay(redis_client: Redis, settings: Settings) -> TickRelay:
-    clock = FakeClock(NOW)
+def _relay(redis_client: Redis, settings: Settings, clock: FakeClock | None = None) -> TickRelay:
+    clock = clock or FakeClock(NOW)
     return TickRelay(TickStore(redis_client, clock), redis_client.pubsub(), clock, settings)
 
 
@@ -133,4 +134,31 @@ def test_relay_ignores_frames_it_cannot_understand(redis_client: Redis, settings
     relay.apply({"action": "subscribe", "instrument_ids": "1,2"})
     relay.apply({"action": "subscribe", "instrument_ids": ["nope"]})
     relay.apply({"action": "shout"})
+    # `1e400` decodes to inf, and int(inf) raises OverflowError rather than
+    # ValueError -- it must be ignored, not tear the connection down.
+    relay.apply({"action": "subscribe", "instrument_ids": [1e400]})
+    relay.apply({"action": "subscribe", "instrument_ids": [-5]})
+    relay.apply({"action": "subscribe", "instrument_ids": [0]})
+    relay.apply({"action": "subscribe", "instrument_ids": [1.9]})
+    relay.apply({"action": "subscribe", "instrument_ids": list(range(MAX_QUOTE_IDS + 2))})
     assert relay.subscribed == set()
+
+
+async def test_relay_turns_the_badge_red_when_the_streamer_stops_writing(
+    redis_client: Redis, settings: Settings
+) -> None:
+    clock = FakeClock(NOW)
+    relay = _relay(redis_client, settings, clock)
+    socket = FakeSocket()
+    await relay.store.set_status(FeedStatus("live", "upstox_ws", "live", NOW, "subscribed=1", True))
+
+    await relay.send_feed(socket)
+    assert socket.sent[-1]["state"] == "live" and socket.sent[-1]["delayed"] is False
+
+    # `pb:feed` has no TTL, so a crashed streamer leaves the hash frozen at
+    # "live" and every later read is byte-identical. Only the clock knows.
+    clock.advance(timedelta(seconds=settings.stream_stale_after_seconds + 10))
+    await relay.send_feed(socket)
+    assert [frame["state"] for frame in socket.sent] == ["live", "stale"]
+    assert socket.sent[-1]["delayed"] is True
+    assert socket.sent[-1]["detail"] == "no update for 100s"

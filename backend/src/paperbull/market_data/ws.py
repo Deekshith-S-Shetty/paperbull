@@ -11,8 +11,8 @@ from redis.asyncio import Redis
 from paperbull.accounts.service import AccountsService
 from paperbull.api.deps import SESSION_COOKIE
 from paperbull.config import Settings
-from paperbull.market_data.live.store import FeedStatus, TickStore
-from paperbull.market_data.live_routes import MAX_QUOTE_IDS, feed_out
+from paperbull.market_data.live.store import TickStore
+from paperbull.market_data.live_routes import MAX_QUOTE_IDS, PRICE_QUANTUM, feed_out
 from paperbull.platform.clock import Clock
 
 log = logging.getLogger(__name__)
@@ -42,6 +42,28 @@ class SupportsPubSub(Protocol):
     ) -> dict[str, Any] | None: ...
 
 
+def _instrument_ids(raw: list[Any]) -> set[int] | None:
+    """Coerce a client's id list, or None if any entry is not a positive whole id.
+
+    These ids go straight into the Redis interest set the streamer subscribes
+    from, so nothing questionable is allowed through: no negatives, no zero, no
+    truncated floats, and no `1e400` (which decodes to `inf` and makes `int()`
+    raise OverflowError -- an ArithmeticError, not a ValueError).
+    """
+    ids: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        try:
+            value = int(item)
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if value <= 0 or (isinstance(item, float) and value != item):
+            return None
+        ids.add(value)
+    return ids
+
+
 class TickRelay:
     """Forwards the ticks one client asked for, and keeps its interest alive.
 
@@ -64,17 +86,17 @@ class TickRelay:
         self.settings = settings
         self.interest_refresh = timedelta(seconds=interest_refresh_seconds)
         self.subscribed: set[int] = set()
-        self._last_status: FeedStatus | None = None
+        self._last_frame: dict[str, Any] | None = None
 
     def apply(self, frame: dict[str, Any]) -> None:
         action = str(frame.get("action", ""))
         raw = frame.get("instrument_ids")
-        if not isinstance(raw, list):
+        # Bound the frame before materialising it, so a huge array costs nothing.
+        if not isinstance(raw, list) or len(raw) > MAX_QUOTE_IDS:
             return
-        try:
-            ids = {int(i) for i in raw}
-        except (TypeError, ValueError):
-            log.info("ignoring websocket frame with non-integer instrument ids")
+        ids = _instrument_ids(raw)
+        if ids is None:
+            log.info("ignoring websocket frame with unusable instrument ids")
             return
         if action == "subscribe":
             if len(self.subscribed | ids) > MAX_QUOTE_IDS:
@@ -92,7 +114,7 @@ class TickRelay:
         return {
             "type": "tick",
             "instrument_id": quote.instrument_id,
-            "price": str(quote.last_price),
+            "price": str(quote.last_price.quantize(PRICE_QUANTUM)),
             "change_pct": None if quote.change_pct is None else str(quote.change_pct),
             "ts": quote.ts.isoformat(),
             "mode": quote.mode,
@@ -100,13 +122,20 @@ class TickRelay:
         }
 
     async def send_feed(self, socket: SupportsWs) -> None:
-        """Send the feed badge, but only when it actually changed."""
-        status = await self.store.status()
-        if status == self._last_status:
+        """Send the feed badge whenever the *rendered* badge changed.
+
+        Dedup on the frame, never on the stored status: `pb:feed` has no TTL,
+        so a crashed streamer leaves the hash frozen at "live" forever and
+        every heartbeat would read an identical FeedStatus. Only the rendered
+        frame carries the staleness `feed_out` derives from the clock, so only
+        the frame can tell us the badge has to go red.
+        """
+        body = feed_out(await self.store.status(), self.settings, self.clock)
+        frame = {"type": "feed", **body.model_dump(mode="json")}
+        if frame == self._last_frame:
             return
-        self._last_status = status
-        body = feed_out(status, self.settings, self.clock).model_dump(mode="json")
-        await socket.send_text(json.dumps({"type": "feed", **body}))
+        self._last_frame = frame
+        await socket.send_text(json.dumps(frame))
 
     async def _read_client(self, socket: SupportsWs) -> None:
         while True:

@@ -18,7 +18,8 @@ router = APIRouter(tags=["live"])
 MAX_QUOTE_IDS = 100
 # Prices on the wire carry the same four decimals as the candle endpoints, so a
 # client never has to guess whether "1257.5" and "1257.5000" are the same price.
-_PRICE = Decimal("0.0001")
+# The tick frames on the WebSocket quantize with this too.
+PRICE_QUANTUM = Decimal("0.0001")
 
 MOOD_LABELS: dict[str, str] = {
     keys.NIFTY_50: "Nifty 50",
@@ -77,8 +78,8 @@ class MarketMoodOut(BaseModel):
 def _quote_out(quote: Quote) -> QuoteOut:
     return QuoteOut(
         instrument_id=quote.instrument_id,
-        price=quote.last_price.quantize(_PRICE),
-        close=None if quote.close_price is None else quote.close_price.quantize(_PRICE),
+        price=quote.last_price.quantize(PRICE_QUANTUM),
+        close=None if quote.close_price is None else quote.close_price.quantize(PRICE_QUANTUM),
         change_pct=quote.change_pct,
         volume=quote.volume,
         ts=quote.ts,
@@ -124,9 +125,14 @@ def _parse_ids(raw: str) -> list[int]:
     if not parts or len(parts) > MAX_QUOTE_IDS:
         raise InvalidRequest(f"Request between 1 and {MAX_QUOTE_IDS} instrument ids")
     try:
-        return [int(p) for p in parts]
+        ids = [int(p) for p in parts]
     except ValueError:
         raise InvalidRequest("instrument_ids must be integers") from None
+    if any(i <= 0 for i in ids):
+        raise InvalidRequest("instrument_ids must be positive")
+    # Asking for the same id twice must not bill the caller two quotes, and the
+    # interest set is a set anyway. dict.fromkeys keeps the caller's order.
+    return list(dict.fromkeys(ids))
 
 
 @router.get("/quotes")
