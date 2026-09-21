@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import pytest
 from redis.asyncio import Redis
 from sqlalchemy import create_engine, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
@@ -73,4 +73,20 @@ async def db_session(pg_urls: PgUrls) -> AsyncIterator[AsyncSession]:
     engine = make_engine(pg_urls.async_url)
     async with make_sessionmaker(engine)() as session:
         yield session
+    await engine.dispose()
+
+
+@pytest.fixture
+async def db_sessionmaker(
+    pg_urls: PgUrls, db_session: AsyncSession
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """A sessionmaker on its own engine/connection, for code under test that
+
+    opens its own sessions (e.g. ReplaySource). Depends on db_session so the
+    per-test truncation runs first; rows committed via db_session are then
+    visible through this separate connection, matching the `sm` fixture
+    pattern used in test_backfill_and_demo.py / test_job_runner.py.
+    """
+    engine = make_engine(pg_urls.async_url)
+    yield make_sessionmaker(engine)
     await engine.dispose()

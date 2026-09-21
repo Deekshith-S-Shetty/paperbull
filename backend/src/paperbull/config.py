@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     upstox_token_expires_on: date | None = None
     live_quote_ttl_seconds: int = 900
     live_interest_ttl_seconds: int = 300
+    live_source: Literal["auto", "replay", "off"] = "auto"
+    replay_speed: float = 1.0
 
     @property
     def sync_database_url(self) -> str:
