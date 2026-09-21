@@ -78,4 +78,29 @@ describe("LivePrice", () => {
     // The retry then succeeds and the seeded quote takes over.
     await waitFor(() => expect(screen.getByTestId("live-price")).toHaveTextContent("₹1,257.50"));
   });
+
+  it("never shows a live badge over a stale fallback price when only the quote request fails", async () => {
+    mockFetch({
+      "GET /api/v1/quotes?instrument_ids=7": () => ({
+        status: 500,
+        body: { error: { code: "internal_error", message: "boom", request_id: "r" } },
+      }),
+    });
+    mockWebSocket();
+    renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1274.00" fallbackDate="2026-09-10" />);
+
+    // The socket connects and reports a healthy, live feed — but that's a
+    // statement about the connection, not about this particular price. The
+    // /quotes request for this instrument has failed, so nothing but the
+    // fallback close is actually on screen.
+    const socket = FakeSocket.instances[0];
+    act(() => socket.open());
+    act(() => socket.emit({ type: "feed", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+
+    expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,274.00");
+    expect(screen.getByText(/Close on 2026-09-10/)).toBeInTheDocument();
+    // No badge at all — and specifically never a "Live" pill — over a price
+    // that didn't actually come from the feed.
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
 });

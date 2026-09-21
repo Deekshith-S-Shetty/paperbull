@@ -49,7 +49,20 @@ export function LivePrice({
   const seeded = seed.data?.quotes.find((q) => q.instrument_id === instrumentId);
   const price = tick?.price ?? seeded?.price ?? fallbackClose ?? null;
   const changePct = tick?.changePct ?? seeded?.change_pct ?? null;
-  const status = feed ?? seed.data?.feed ?? null;
+
+  // The badge must describe where the price actually on screen came from,
+  // not just whatever the connection happens to be doing right now. `feed`
+  // is a *global* status the socket can push independently of this
+  // instrument's own quote request — a healthy "live" feed says nothing
+  // about whether THIS number is fresh. So once the price we're showing
+  // falls back to the caller's EOD close (no tick, no seeded quote), never
+  // show 🟢/🟡 feed wording over it: either the feed itself is already
+  // neutral (⚪ off), in which case it's honest to keep showing it, or it
+  // isn't, in which case suppress the badge entirely rather than claim this
+  // stale close is live or delayed.
+  const displayingFallback = !tick && !seeded;
+  const rawStatus = feed ?? seed.data?.feed ?? null;
+  const status = !displayingFallback || rawStatus?.state === "off" ? rawStatus : null;
   const changeNumber = changePct === null ? null : Number(changePct);
   const changeColor =
     changeNumber === null || changeNumber === 0
