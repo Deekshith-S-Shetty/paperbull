@@ -7,6 +7,7 @@ import App from "../App";
 import { AuthProvider } from "../auth/AuthContext";
 import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
+import { mockWebSocket } from "../test/socketMock";
 
 vi.mock("lightweight-charts", () => {
   const series = { setData: vi.fn() };
@@ -18,6 +19,19 @@ vi.mock("lightweight-charts", () => {
 });
 
 const me = () => ({ status: 200, body: { user: { id: "u1", email: "a@example.com" }, csrf_token: "csrf" } });
+// AppShell wraps every route in TokenBanner (GET /market/feed); mock a feed
+// well clear of the expiry warning so it doesn't interfere with these tests.
+const noFeed = () => ({
+  status: 200,
+  body: { state: "live", source: "upstox_ws", mode: "live", since: null, detail: "", market_open: true, delayed: false, upstox_token_expires_on: null, upstox_token_days_left: null },
+});
+const quotesFor = (instrumentId: number, price: string, changePct: string | null) => () => ({
+  status: 200,
+  body: {
+    quotes: [{ instrument_id: instrumentId, price, close: price, change_pct: changePct, volume: 100, ts: "2026-09-11T09:45:00Z", source: "upstox_ws", mode: "live" }],
+    feed: { state: "live", source: "upstox_ws", mode: "live", since: null, detail: "", market_open: true, delayed: false, upstox_token_expires_on: null, upstox_token_days_left: null },
+  },
+});
 const reliance = { id: 7, isin: "INE002A01018", symbol: "RELIANCE", name: "Reliance Industries Limited", series: "EQ", is_sme: false, is_t2t: false, in_equity_master: true, last_traded_on: "2026-09-11" };
 const candles = (start: string) => ({
   status: 200,
@@ -34,12 +48,18 @@ describe("StockPage", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-09-15T06:00:00Z"));
+    mockWebSocket();
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("shows the header, last close, change and chart; changes range", async () => {
     const fetchFn = mockFetch({
       "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
       "GET /api/v1/instruments/7/candles?from=2021-09-15&to=2026-09-15": () => candles("2021-09-15"),
@@ -48,7 +68,7 @@ describe("StockPage", () => {
     expect(await screen.findByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
     expect(screen.getByText("Reliance Industries Limited")).toBeInTheDocument();
     expect(await screen.findByText("₹1,257.50")).toBeInTheDocument();
-    expect(screen.getByTestId("price-change")).toHaveTextContent("-16.50 (-1.30%)");
+    expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
     expect(screen.queryByText("T2T")).not.toBeInTheDocument();
 
@@ -99,6 +119,9 @@ describe("StockPage", () => {
 
     mockFetch({
       "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", null),
+      "GET /api/v1/quotes?instrument_ids=9": quotesFor(9, "1512.00", null),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
       "GET /api/v1/instruments?search=INFY&limit=10": () => ({ status: 200, body: [infy] }),
@@ -136,6 +159,7 @@ describe("StockPage", () => {
   it("shows the API error for an unknown instrument", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
       "GET /api/v1/instruments/99": () => ({ status: 404, body: { error: { code: "instrument_not_found", message: "No instrument with id 99", request_id: "r" } } }),
       "GET /api/v1/instruments/99/candles?from=2025-09-15&to=2026-09-15": () => ({ status: 404, body: { error: { code: "instrument_not_found", message: "No instrument with id 99", request_id: "r" } } }),
     });
@@ -146,6 +170,8 @@ describe("StockPage", () => {
   it("surfaces a candles fetch failure", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => ({
         status: 503,

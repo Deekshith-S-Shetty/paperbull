@@ -2,8 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useParams } from "react-router";
 import { marketDataApi } from "../api/marketData";
+import { LivePrice } from "../components/LivePrice";
 import { PriceChart, toChartData } from "../components/PriceChart";
-import { formatChange, formatInr } from "../lib/format";
 import { RANGES, rangeStart, todayIst, type RangeKey } from "../lib/ranges";
 
 export function StockPage() {
@@ -39,9 +39,6 @@ export function StockPage() {
   const inst = instrument.data;
   const rows = candles.data?.candles ?? [];
   const last = rows.at(-1);
-  const prev = rows.at(-2);
-  const change = last && prev ? formatChange(Number(last.close), Number(prev.close)) : null;
-  const changeColor = change?.direction === "up" ? "text-emerald-700" : change?.direction === "down" ? "text-red-700" : "text-slate-600";
 
   return (
     <section className="space-y-4">
@@ -52,17 +49,11 @@ export function StockPage() {
         {inst.is_sme && <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">SME</span>}
         {inst.is_t2t && <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">T2T</span>}
       </div>
-      {last && (
-        <div className="flex flex-wrap items-baseline gap-3">
-          <span className="text-3xl font-semibold">{formatInr(Number(last.close))}</span>
-          {change && (
-            <span data-testid="price-change" className={changeColor}>
-              {change.text}
-            </span>
-          )}
-          <span className="text-xs text-slate-500">Close on {last.trade_date}</span>
-        </div>
-      )}
+      <LivePrice
+        instrumentId={id}
+        fallbackClose={last ? String(last.close) : null}
+        fallbackDate={last?.trade_date ?? null}
+      />
       <div role="group" aria-label="Chart range" className="flex gap-2">
         {RANGES.map((key) => (
           <button

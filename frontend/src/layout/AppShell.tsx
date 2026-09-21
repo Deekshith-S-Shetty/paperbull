@@ -1,6 +1,43 @@
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router";
+import { marketDataApi } from "../api/marketData";
 import { useAuth } from "../auth/AuthContext";
 import { StockSearch } from "../components/StockSearch";
+
+function TokenBanner() {
+  const feed = useQuery({ queryKey: ["feed"], queryFn: () => marketDataApi.feed(), refetchInterval: 300_000 });
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem("pb_token_banner") === "dismissed";
+    } catch {
+      return false;
+    }
+  });
+  const daysLeft = feed.data?.upstox_token_days_left ?? null;
+  if (dismissed || daysLeft === null || daysLeft > 30) return null;
+  return (
+    <div role="alert" className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+      <span>
+        Upstox data token expires in {daysLeft} days ({feed.data?.upstox_token_expires_on}). Generate a new
+        Analytics Token and update PAPERBULL_UPSTOX_ACCESS_TOKEN.
+      </span>
+      <button
+        onClick={() => {
+          try {
+            sessionStorage.setItem("pb_token_banner", "dismissed");
+          } catch {
+            /* private mode: dismiss for this render only */
+          }
+          setDismissed(true);
+        }}
+        className="rounded border border-amber-300 px-2 py-0.5"
+      >
+        Dismiss
+      </button>
+    </div>
+  );
+}
 
 const LINKS = [
   { to: "/", label: "Dashboard", icon: "🏠" },
@@ -57,6 +94,7 @@ export function AppShell() {
             </button>
           </div>
         </header>
+        <TokenBanner />
         <main className="flex-1 p-4 md:p-6">
           <Outlet />
         </main>
