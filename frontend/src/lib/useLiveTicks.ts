@@ -11,6 +11,11 @@ export type LiveTick = {
 };
 
 const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
+// A connection only "counts" as recovered once it has stayed open this long.
+// A server that accepts the handshake and immediately closes it again (a
+// rejected subscribe, a flapping proxy) must not reset the backoff on every
+// cycle — that would turn into a reconnect storm at the fastest interval.
+const STABLE_MS = 3000;
 
 export function makeSocketUrl(location: { protocol: string; host: string }): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
@@ -29,15 +34,18 @@ export function useLiveTicks(instrumentIds: number[]) {
     const ids = key.split(",").map(Number);
     let socket: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let stableTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
 
     const connect = () => {
       if (closed) return;
       socket = new WebSocket(makeSocketUrl(window.location));
       socket.onopen = () => {
-        attempt.current = 0;
         setConnected(true);
         socket?.send(JSON.stringify({ action: "subscribe", instrument_ids: ids }));
+        stableTimer = setTimeout(() => {
+          attempt.current = 0;
+        }, STABLE_MS);
       };
       socket.onmessage = (event) => {
         const payload = JSON.parse(event.data as string);
@@ -59,6 +67,7 @@ export function useLiveTicks(instrumentIds: number[]) {
       };
       socket.onclose = () => {
         setConnected(false);
+        if (stableTimer) clearTimeout(stableTimer);
         if (closed) return;
         const delay = BACKOFF_MS[Math.min(attempt.current, BACKOFF_MS.length - 1)];
         attempt.current += 1;
@@ -71,6 +80,7 @@ export function useLiveTicks(instrumentIds: number[]) {
     return () => {
       closed = true;
       if (retry) clearTimeout(retry);
+      if (stableTimer) clearTimeout(stableTimer);
       socket?.close();
     };
   }, [key]);

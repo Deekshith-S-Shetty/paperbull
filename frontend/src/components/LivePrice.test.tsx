@@ -1,4 +1,6 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithProviders } from "../test/renderApp";
@@ -41,5 +43,39 @@ describe("LivePrice", () => {
     expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,274.00");
     expect(screen.getByText(/Close on 2026-09-10/)).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Market closed");
+  });
+
+  it("shows the known close as soon as the first attempt fails, rather than waiting out every retry", async () => {
+    let calls = 0;
+    mockFetch({
+      "GET /api/v1/quotes?instrument_ids=7": () => {
+        calls += 1;
+        if (calls === 1) {
+          return { status: 500, body: { error: { code: "internal_error", message: "boom", request_id: "r" } } };
+        }
+        return {
+          status: 200,
+          body: { quotes: [{ instrument_id: 7, price: "1257.5000", close: "1274.0000", change_pct: "-1.30", volume: 100, ts: "2026-09-11T09:45:00Z", source: "upstox_ws", mode: "live" }], feed },
+        };
+      },
+    });
+    mockWebSocket();
+    // A dedicated client so this one query retries once (the shared test
+    // client disables retries) — that's what keeps `isLoading` true across
+    // the failed-then-succeeded attempts this test exercises.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <LivePrice instrumentId={7} fallbackClose="1274.00" fallbackDate="2026-09-10" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // The first attempt fails; the query is still "loading" (it's retrying),
+    // but the known EOD close should already be on screen, not a spinner.
+    expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,274.00");
+    // The retry then succeeds and the seeded quote takes over.
+    await waitFor(() => expect(screen.getByTestId("live-price")).toHaveTextContent("₹1,257.50"));
   });
 });

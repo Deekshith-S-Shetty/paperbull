@@ -40,4 +40,34 @@ describe("useLiveTicks", () => {
     unmount();
     expect(socket.readyState).toBe(3);
   });
+
+  it("escalates the reconnect backoff when opens don't stick", () => {
+    // A server that accepts the handshake and immediately closes it again
+    // (a rejected subscribe, a flapping proxy) must not reset the backoff on
+    // every cycle — that would reconnect at the fastest interval forever
+    // instead of escalating through the backoff schedule.
+    vi.useFakeTimers();
+    mockWebSocket();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    renderHook(() => useLiveTicks([7]));
+
+    const delays: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const socket = FakeSocket.instances[i];
+      act(() => {
+        socket.open();
+        socket.close();
+      });
+      // The reconnect timer is scheduled last in this cycle (after onopen's
+      // "has this connection stayed up?" timer, which never gets to fire).
+      const [, delay] = setTimeoutSpy.mock.calls.at(-1) as [unknown, number];
+      delays.push(delay);
+      act(() => {
+        vi.advanceTimersByTime(delay);
+      });
+    }
+
+    expect(delays).toEqual([1000, 2000, 5000]);
+    vi.useRealTimers();
+  });
 });
