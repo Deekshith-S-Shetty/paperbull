@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.calendar.models import CalendarRow
+from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
@@ -100,6 +101,45 @@ async def test_sync_calendar(db_session: AsyncSession, deps: JobDeps) -> None:
     respx.get(HOLIDAY_MASTER_URL).mock(
         return_value=httpx.Response(200, json=json.loads((FIX / "holiday_master.json").read_text()))
     )
+    assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
+    assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
+
+
+@respx.mock
+async def test_sync_calendar_fails_on_an_unparseable_payload(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Zero parsed days is a broken payload, not an empty year -- fail, don't succeed.
+
+    `parse_holiday_master` returns [] for anything missing the "CM" key, and the
+    NSE holiday master is never empty. `upsert_holidays` no longer deletes the
+    year on this input, but reporting `holidays=0` as a success would leave the
+    rename invisible on /system/status until someone noticed a trade being
+    attempted on a holiday. A payload that parses fine and simply adds nothing
+    new still succeeds -- the count is days in the payload, not days inserted.
+    """
+    await upsert_holidays(
+        db_session, parse_holiday_master(json.loads((FIX / "holiday_master.json").read_text()))
+    )
+    await db_session.flush()
+
+    respx.get(HOLIDAY_MASTER_URL).mock(return_value=httpx.Response(200, json={"RENAMED": []}))
+
+    with pytest.raises(RuntimeError, match="parsed to zero days"):
+        await sync_calendar(db_session, deps, DAY)
+
+    # The job failed; it did not quietly empty the calendar.
+    assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
+
+
+@respx.mock
+async def test_sync_calendar_succeeds_when_nothing_is_new(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Re-running against the same payload is a success, not a failure."""
+    payload = json.loads((FIX / "holiday_master.json").read_text())
+    respx.get(HOLIDAY_MASTER_URL).mock(return_value=httpx.Response(200, json=payload))
+    assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
     assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
     assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
 

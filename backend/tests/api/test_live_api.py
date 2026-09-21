@@ -49,18 +49,39 @@ async def test_quotes_require_auth(api: ApiHarness) -> None:
 
 
 async def test_quotes_return_cached_prices_and_register_interest(
-    api: ApiHarness, redis_client: Redis
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
 ) -> None:
-    await signup(api.client, "a@example.com")
-    store = TickStore(redis_client, api.clock)
-    await store.publish([quote(1)])
+    """Only ids that name a real instrument reach the shared interest set.
 
-    body = (await api.client.get("/api/v1/quotes?instrument_ids=1,2")).json()
-    assert [q["instrument_id"] for q in body["quotes"]] == [1]
+    `pb:interest` is global and the streamer key-maps every member on every
+    poll, so the route used to let any authenticated client grow it without
+    bound with fresh random ids.
+    """
+    await signup(api.client, "a@example.com")
+    real = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
+    other = await make_instrument(db_session, symbol="INFY", isin="INE009A01021")
+    store = TickStore(redis_client, api.clock)
+    await store.publish([quote(real.id)])
+
+    bogus = other.id + 10_000
+    body = (
+        await api.client.get(f"/api/v1/quotes?instrument_ids={real.id},{other.id},{bogus}")
+    ).json()
+    assert [q["instrument_id"] for q in body["quotes"]] == [real.id]
     assert body["quotes"][0]["price"] == "1257.5000"
     assert body["quotes"][0]["change_pct"] == "-1.30"
     assert body["feed"]["state"] == "off"  # nothing is streaming in tests
-    assert await store.interested() == {1, 2}
+    assert await store.interested() == {real.id, other.id}  # the unknown id is not registered
+
+
+async def test_quotes_for_only_unknown_ids_register_nothing(
+    api: ApiHarness, redis_client: Redis
+) -> None:
+    await signup(api.client, "a@example.com")
+    response = await api.client.get("/api/v1/quotes?instrument_ids=987654,987655")
+    assert response.status_code == 200
+    assert response.json()["quotes"] == []
+    assert await TickStore(redis_client, api.clock).interested() == set()
 
 
 async def test_quotes_reject_oversized_requests(api: ApiHarness) -> None:
@@ -84,11 +105,15 @@ async def test_quotes_reject_ids_that_are_not_positive(api: ApiHarness) -> None:
         assert response.json()["error"]["code"] == "invalid_request"
 
 
-async def test_quotes_serve_a_repeated_id_once(api: ApiHarness, redis_client: Redis) -> None:
+async def test_quotes_serve_a_repeated_id_once(
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
+) -> None:
     await signup(api.client, "a@example.com")
-    await TickStore(redis_client, api.clock).publish([quote(1)])
-    body = (await api.client.get("/api/v1/quotes?instrument_ids=1,1,1")).json()
-    assert [q["instrument_id"] for q in body["quotes"]] == [1]
+    inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
+    await TickStore(redis_client, api.clock).publish([quote(inst.id)])
+    ids = f"{inst.id},{inst.id},{inst.id}"
+    body = (await api.client.get(f"/api/v1/quotes?instrument_ids={ids}")).json()
+    assert [q["instrument_id"] for q in body["quotes"]] == [inst.id]
 
 
 async def test_single_quote_registers_interest_and_serves_the_cached_price(

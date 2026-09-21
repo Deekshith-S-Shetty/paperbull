@@ -56,8 +56,8 @@ def test_aggregator_builds_ohlc_and_interval_volume() -> None:
         agg.add(quote(price, second=second, volume=volume))
     rows = agg.drain(before=datetime(2026, 9, 11, 9, 46, tzinfo=UTC))
     assert len(rows) == 1
-    instrument_id, candle = rows[0]
-    assert instrument_id == 1
+    instrument_id, candle, source = rows[0]
+    assert instrument_id == 1 and source == "upstox_ws"
     assert candle.ts == datetime(2026, 9, 11, 9, 45, tzinfo=UTC)
     assert (candle.open, candle.high, candle.low, candle.close) == (
         Decimal("1257.5"),
@@ -87,7 +87,7 @@ def test_out_of_order_tick_does_not_corrupt_open() -> None:
     agg.add(quote("1258.0", second=55, volume=1800))
     agg.add(quote("1255.0", second=40, volume=1500))  # arrives last, is NOT the close
     rows = agg.drain(before=datetime(2026, 9, 11, 9, 46, tzinfo=UTC))
-    _, candle = rows[0]
+    _, candle, _source = rows[0]
     assert (candle.open, candle.close) == (Decimal("1257.5"), Decimal("1258.0"))
     assert (candle.high, candle.low) == (Decimal("1260.0"), Decimal("1255.0"))
     assert candle.volume == 800
@@ -98,7 +98,8 @@ async def test_minute_candles_round_trip(db_session: AsyncSession) -> None:
     agg = MinuteAggregator()
     agg.add(quote("1257.5", second=1, volume=1000, instrument_id=inst.id))
     agg.add(quote("1258.0", second=55, volume=1800, instrument_id=inst.id))
-    rows = agg.drain(before=datetime(2026, 9, 11, 9, 46, tzinfo=UTC))
+    drained = agg.drain(before=datetime(2026, 9, 11, 9, 46, tzinfo=UTC))
+    rows = [(instrument_id, candle) for instrument_id, candle, _source in drained]
 
     written = await write_minute_candles(db_session, rows, source="upstox_ws")
     assert written == 1

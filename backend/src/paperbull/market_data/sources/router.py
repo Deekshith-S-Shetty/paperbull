@@ -1,18 +1,13 @@
 import logging
-import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Protocol, TypeVar
+from typing import Protocol, TypeVar
 
 from paperbull.market_data.sources.protocols import SourceStatus, SourceUnavailable
 from paperbull.platform.clock import Clock
 
 log = logging.getLogger("paperbull.sources")
-
-# Weak, so a short-lived router (one EOD job run) disappears from /system/status
-# when it is garbage-collected; the long-lived streamer router stays visible.
-_REGISTRY: "weakref.WeakSet[SourceRouter[Any]]" = weakref.WeakSet()
 
 
 class _Named(Protocol):
@@ -47,7 +42,6 @@ class SourceRouter[S: _Named]:
 
     def __post_init__(self) -> None:
         self._breakers = {source.name: _Breaker() for source in self.sources}
-        _REGISTRY.add(self)
 
     def _ready(self, name: str) -> bool:
         breaker = self._breakers[name]
@@ -104,6 +98,13 @@ class SourceRouter[S: _Named]:
         raise RuntimeError(f"all sources for {self.capability} have open breakers")
 
     def statuses(self) -> list[SourceStatus]:
+        """Breaker state for this router, for logging and tests.
+
+        There is deliberately no process-wide registry behind this: the routers
+        live in the Celery worker and the streamer, never in the API process,
+        so a WeakSet here could only ever have fed `/system/status.sources` an
+        empty list. Cross-process source health is deferred to M2.
+        """
         out: list[SourceStatus] = []
         for source in self.sources:
             breaker = self._breakers[source.name]
@@ -119,10 +120,3 @@ class SourceRouter[S: _Named]:
                 )
             )
         return out
-
-
-def registry() -> list[SourceStatus]:
-    return sorted(
-        (status for router in list(_REGISTRY) for status in router.statuses()),
-        key=lambda status: (status.capability, status.source),
-    )

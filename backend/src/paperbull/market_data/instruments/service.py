@@ -40,6 +40,15 @@ class InstrumentsService:
     async def get(self, instrument_id: int) -> Instrument | None:
         return await self._db.get(Instrument, instrument_id)
 
+    async def existing_ids(self, instrument_ids: Collection[int]) -> set[int]:
+        """Which of `instrument_ids` actually exist. One query, ids only."""
+        if not instrument_ids:
+            return set()
+        rows = await self._db.scalars(
+            select(Instrument.id).where(Instrument.id.in_(list(instrument_ids)))
+        )
+        return set(rows)
+
     async def count(self) -> int:
         return int(await self._db.scalar(select(func.count()).select_from(Instrument)) or 0)
 

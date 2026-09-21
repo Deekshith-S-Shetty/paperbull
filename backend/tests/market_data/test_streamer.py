@@ -2,11 +2,22 @@ from collections.abc import AsyncIterator, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.config import Settings
+from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
+from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import Quote, TickStore
-from paperbull.market_data.live.streamer import Streamer, StreamerConfig
+from paperbull.market_data.live.streamer import (
+    Streamer,
+    StreamerConfig,
+    StreamerUnhealthy,
+    build_streamer,
+)
 from paperbull.market_data.live.ticks import Tick
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.sources.router import SourceRouter
@@ -122,7 +133,9 @@ def make_streamer(
 async def test_poll_publishes_quotes_for_the_interest_set(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(OPEN)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(1, "1257.5", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(1, "1257.5", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
     store = TickStore(redis_client, clock)
@@ -133,12 +146,12 @@ async def test_poll_publishes_quotes_for_the_interest_set(redis_client, db_sessi
     stored = await store.get(1)
     assert stored is not None and stored.last_price == Decimal("1257.5")
     status = await store.status()
-    assert status.state == "live" and status.source == "upstox_rest"
+    assert status.state == "delayed" and status.source == "upstox_rest"
 
 
 async def test_poll_skips_sources_when_nobody_is_watching(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(OPEN)
-    poller = FakePoller("upstox_rest", "live", [[]])
+    poller = FakePoller("upstox_rest", "delayed", [[]])
     streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
     assert await streamer.poll_once() == ""
     assert poller.seen == []
@@ -146,7 +159,7 @@ async def test_poll_skips_sources_when_nobody_is_watching(redis_client, db_sessi
 
 async def test_poll_falls_back_to_the_delayed_source(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(OPEN)
-    primary = FakePoller("upstox_rest", "live", [SourceUnavailable("no token")])
+    primary = FakePoller("upstox_rest", "delayed", [SourceUnavailable("no token")])
     backup = FakePoller(
         "yfinance", "delayed", [[quote(1, "1250", ts=OPEN, source="yfinance", mode="delayed")]]
     )
@@ -160,7 +173,7 @@ async def test_poll_falls_back_to_the_delayed_source(redis_client, db_sessionmak
 
 async def test_all_sources_failing_marks_the_feed_stale(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(OPEN)
-    poller = FakePoller("upstox_rest", "live", [RuntimeError("boom")])
+    poller = FakePoller("upstox_rest", "delayed", [RuntimeError("boom")])
     streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
     await TickStore(redis_client, clock).register_interest([1])
 
@@ -172,7 +185,9 @@ async def test_all_sources_failing_marks_the_feed_stale(redis_client, db_session
 async def test_closed_market_parks_the_loop(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(CLOSED)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(1, "1257.5", ts=CLOSED, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(1, "1257.5", ts=CLOSED, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(
         redis_client, clock, [poller], always_on=False, sessionmaker=db_sessionmaker
@@ -189,7 +204,9 @@ async def test_flush_writes_completed_minutes(redis_client, db_sessionmaker, db_
     inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
     clock = FakeClock(OPEN)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(inst.id, "1257.5", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(inst.id, "1257.5", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
     await TickStore(redis_client, clock).register_interest([inst.id])
@@ -201,10 +218,65 @@ async def test_flush_writes_completed_minutes(redis_client, db_sessionmaker, db_
     assert await streamer.flush_once() == 0
 
 
+async def test_flush_records_the_producer_that_made_the_bar(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """A replay tick must be stored as `source="replay"`, never as "live".
+
+    `flush_once` used to hardcode source="live" for every bar, so replay's
+    random walk and Yahoo's delayed 5-minute bars were persisted as if they
+    were real 1-minute market prints. The `source` column is the only record
+    of what actually produced a candle.
+    """
+    inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
+    clock = FakeClock(OPEN)
+    poller = FakePoller(
+        "replay", "delayed", [[quote(inst.id, "1257.5", ts=OPEN, source="replay", mode="delayed")]]
+    )
+    streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    assert await streamer.poll_once() == "replay"
+    clock.advance(timedelta(minutes=2))
+    assert await streamer.flush_once() == 1
+
+    async with db_sessionmaker() as session:
+        stored = (await session.scalars(select(CandleMinute))).all()
+    assert [row.source for row in stored] == ["replay"]
+
+
+async def test_flush_splits_a_mixed_batch_by_producer(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """Two producers inside one flush window keep their own labels."""
+    live = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
+    delayed = await make_instrument(db_session, symbol="INFY", isin="INE009A01021")
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._record(
+        [
+            quote(live.id, "1257.5", ts=OPEN, source="upstox_ws"),
+            quote(delayed.id, "1499.0", ts=OPEN, source="yfinance", mode="delayed"),
+        ]
+    )
+    clock.advance(timedelta(minutes=2))
+    assert await streamer.flush_once() == 2
+
+    async with db_sessionmaker() as session:
+        stored = (await session.scalars(select(CandleMinute))).all()
+    assert {row.instrument_id: row.source for row in stored} == {
+        live.id: "upstox_ws",
+        delayed.id: "yfinance",
+    }
+
+
 async def test_poll_loop_honours_the_iteration_bound(redis_client, db_sessionmaker) -> None:
     clock = FakeClock(OPEN)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(1, "1257.5", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(1, "1257.5", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(redis_client, clock, [poller], sessionmaker=db_sessionmaker)
     await TickStore(redis_client, clock).register_interest([1])
@@ -227,7 +299,9 @@ async def test_poll_loop_survives_an_infrastructure_failure(redis_client, db_ses
 
     clock = FakeClock(OPEN)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(1, "1257.5", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(1, "1257.5", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = Streamer(
         store=BrokenStore(redis_client, clock),
@@ -292,7 +366,9 @@ async def test_poll_stands_down_while_the_feed_is_healthy(
     )
     fake_feed = FakeFeed([message])
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(inst.id, "1250", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(inst.id, "1250", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(
         redis_client, clock, [poller], sessionmaker=db_sessionmaker, feed=fake_feed
@@ -318,7 +394,9 @@ async def test_feed_loop_clears_health_when_the_stream_ends(
     )
     fake_feed = FakeFeed([message])
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(inst.id, "1250", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(inst.id, "1250", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     streamer = make_streamer(
         redis_client, clock, [poller], sessionmaker=db_sessionmaker, feed=fake_feed
@@ -410,7 +488,9 @@ async def test_feed_health_clears_before_the_backoff_sleep(
     )
     clock = FakeClock(OPEN)
     poller = FakePoller(
-        "upstox_rest", "live", [[quote(inst.id, "1257.5", ts=OPEN, source="upstox_rest")]]
+        "upstox_rest",
+        "delayed",
+        [[quote(inst.id, "1257.5", ts=OPEN, source="upstox_rest", mode="delayed")]],
     )
     failing_feed = FailingFeed(
         FeedMessage(
@@ -439,3 +519,166 @@ async def test_feed_health_clears_before_the_backoff_sleep(
     await streamer.feed_loop(iterations=1)
 
     assert checked_during_backoff is True
+
+
+class EndlessFeed:
+    """A stream that ends normally (a graceful server-side close) every cycle."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+
+    async def stream(self, keys: Callable[[], set[str]]) -> AsyncIterator[FeedMessage]:
+        self.opened += 1
+        keys()
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+
+async def test_normal_stream_end_still_backs_off(redis_client, db_sessionmaker) -> None:
+    """Three immediate normal returns must produce escalating sleeps.
+
+    The backoff sleep used to live only in feed_loop's `except` branch, and a
+    normal return reset `attempt` to 0 -- so a server that closes the
+    connection gracefully sent the streamer straight back into the next
+    connection with no delay at all: an unthrottled reconnect storm against
+    the broker API. The frontend hook already fixed this (its STABLE_MS rule);
+    this is the backend half.
+    """
+    clock = FakeClock(OPEN)
+    feed = EndlessFeed()
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=feed)
+    slept: list[float] = []
+    streamer.sleep = lambda seconds: _record_sleep(slept, seconds)
+
+    await streamer.feed_loop(iterations=3)
+
+    assert feed.opened == 3
+    assert slept == [1.0, 2.0, 5.0]  # escalating, never zero
+
+
+async def test_backoff_resets_only_after_a_stable_connection(redis_client, db_sessionmaker) -> None:
+    """A connection that actually delivered for a while may reset the backoff."""
+
+    class SlowFeed:
+        async def stream(self, keys: Callable[[], set[str]]) -> AsyncIterator[FeedMessage]:
+            keys()
+            clock.advance(timedelta(minutes=5))  # a long, healthy session
+            return
+            yield  # pragma: no cover
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=SlowFeed())
+    slept: list[float] = []
+    streamer.sleep = lambda seconds: _record_sleep(slept, seconds)
+
+    await streamer.feed_loop(iterations=3)
+
+    assert slept == [1.0, 1.0, 1.0]  # stayed at the floor, never escalated
+
+
+async def _record_sleep(into: list[float], seconds: float) -> None:
+    into.append(seconds)
+
+
+async def test_poll_loop_exits_after_too_many_consecutive_failures(
+    redis_client, db_sessionmaker
+) -> None:
+    """A permanently broken dependency must end the process, not log forever.
+
+    Catch-log-continue alone meant a dead Redis produced an infinite log and a
+    live-looking container the supervisor never restarted (spec §9.1). One
+    success resets the counter, so a blip still degrades rather than dying.
+    """
+
+    class BrokenStore(TickStore):
+        async def interested(self) -> set[int]:
+            raise RuntimeError("redis is down")
+
+    clock = FakeClock(OPEN)
+    streamer = Streamer(
+        store=BrokenStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [], clock),
+        config=StreamerConfig(poll_interval=0.01, max_consecutive_failures=3),
+        sleep=no_sleep,
+        always_on=True,
+    )
+
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.poll_loop(iterations=10)
+
+
+async def test_one_success_resets_the_failure_counter(redis_client, db_sessionmaker) -> None:
+    clock = FakeClock(OPEN)
+
+    class FlakyStore(TickStore):
+        calls = 0
+
+        async def interested(self) -> set[int]:
+            FlakyStore.calls += 1
+            if FlakyStore.calls % 2 == 0:
+                return set()
+            raise RuntimeError("redis blip")
+
+    streamer = Streamer(
+        store=FlakyStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [], clock),
+        config=StreamerConfig(poll_interval=0.01, max_consecutive_failures=3),
+        sleep=no_sleep,
+        always_on=True,
+    )
+
+    await streamer.poll_loop(iterations=10)  # alternating failures never reach the ceiling
+
+
+async def test_flush_loop_exits_after_too_many_consecutive_failures(
+    redis_client, db_sessionmaker
+) -> None:
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    streamer.config = StreamerConfig(flush_interval=0.01, max_consecutive_failures=3)
+
+    async def broken_flush() -> int:
+        raise RuntimeError("database is down")
+
+    streamer.flush_once = broken_flush  # type: ignore[method-assign]
+
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.flush_loop(iterations=10)
+
+
+async def test_auto_builds_no_replay_source(db_sessionmaker, redis_client) -> None:
+    """Under the documented default, invented prices must not be in the chain.
+
+    `replay` used to be appended unconditionally, so three yfinance failures
+    opened that breaker and the streamer published a random walk during market
+    hours. With everything down the honest answer is a stale feed.
+    """
+    auto = build_streamer(
+        Settings(live_source="auto", upstox_access_token=""),
+        db_sessionmaker,
+        redis_client,
+        clock=FakeClock(OPEN),
+    )
+    assert auto is not None
+    assert [s.name for s in auto.poll_router.sources] == ["yfinance"]
+    assert not any(isinstance(s, ReplaySource) for s in auto.poll_router.sources)
+
+    replay = build_streamer(
+        Settings(live_source="replay", upstox_access_token=""),
+        db_sessionmaker,
+        redis_client,
+        clock=FakeClock(OPEN),
+    )
+    assert replay is not None
+    assert [s.name for s in replay.poll_router.sources] == ["replay"]
+
+
+def test_rest_polling_is_never_labelled_live() -> None:
+    """Spec §3.1/§3.3: 🟢 is the Upstox *stream*; REST polling is a fallback."""
+    assert UpstoxPoller.mode == "delayed"
+    assert YahooPoller.mode == "delayed"
+    assert ReplaySource.mode == "delayed"

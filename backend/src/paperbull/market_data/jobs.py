@@ -62,7 +62,23 @@ async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
     data = await deps.http.get_json(HOLIDAY_MASTER_URL)
     if not isinstance(data, dict):
         raise ValueError("unexpected holiday-master payload")
-    count = await upsert_holidays(session, parse_holiday_master(data), as_of_year=day.year)
+    days = parse_holiday_master(data)
+    if not days:
+        # `parse_holiday_master` returns [] for any payload missing the "CM"
+        # key, so zero parsed days means the upstream shape changed -- the NSE
+        # holiday master is never empty. `upsert_holidays` no longer *destroys*
+        # the year on this input, but returning "holidays=0" would still record
+        # a succeeded run and show green on /system/status; the operator would
+        # then find out when a trade is attempted on a holiday. Failing gets it
+        # retried on the next schedule tick and shows red now. (Same guard as
+        # `sync_instrument_details` applies to ASM/GSM.)
+        #
+        # A payload that parses fine but adds nothing new is a different case
+        # and stays a success: the count below is the number of holidays in the
+        # payload, not the number newly inserted, so it is non-zero whenever
+        # the endpoint answered with real data.
+        raise RuntimeError("holiday master parsed to zero days; upstream shape probably changed")
+    count = await upsert_holidays(session, days, as_of_year=day.year)
     return f"holidays={count}"
 
 
@@ -152,11 +168,21 @@ async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: dat
     universe = parse_instruments(
         await deps.assets.get_bytes(UPSTOX_NSE_INSTRUMENTS_URL, cache=False)
     )
-    instruments = InstrumentsService(session, deps.clock)
-    matched = await instruments.apply_upstox(universe)
     flags = parse_asm(await deps.http.get_json(ASM_URL)) + parse_gsm(
         await deps.http.get_json(GSM_URL)
     )
+    if not flags:
+        # `apply_surveillance` clears every flag not present in `flags` -- the
+        # right semantic, but only if the empty list is real. `parse_asm` and
+        # `parse_gsm` both return [] for any unexpected shape, and NSE always
+        # has *something* under ASM/GSM, so zero flags from both reports means
+        # the response changed, not that surveillance was lifted market-wide.
+        # Failing (rather than clearing) keeps the existing flags, surfaces the
+        # break on /system/status, and lets the next Beat tick retry -- good
+        # data is never overwritten by failed data.
+        raise RuntimeError("ASM and GSM both parsed to zero flags; refusing to clear surveillance")
+    instruments = InstrumentsService(session, deps.clock)
+    matched = await instruments.apply_upstox(universe)
     flagged, cleared = await instruments.apply_surveillance(flags, day)
     return f"upstox_matched={matched} flagged={flagged} cleared={cleared}"
 

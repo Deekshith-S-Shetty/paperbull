@@ -4,7 +4,7 @@ import logging
 from redis.asyncio import Redis
 
 from paperbull.config import get_settings
-from paperbull.market_data.live.streamer import build_streamer
+from paperbull.market_data.live.streamer import StreamerUnhealthy, build_streamer
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.logging import configure_logging
 
@@ -29,4 +29,11 @@ async def amain() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(amain())
+    try:
+        asyncio.run(amain())
+    except StreamerUnhealthy as exc:
+        # A dependency stayed broken for longer than any loop can ride out.
+        # Exit non-zero so the supervisor restarts the container (spec §9.1)
+        # instead of leaving a live-looking process that produces nothing.
+        log.critical("streamer exiting for a restart: %s", exc)
+        raise SystemExit(1) from None

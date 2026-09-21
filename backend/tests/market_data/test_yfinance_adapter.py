@@ -59,6 +59,31 @@ async def test_quotes_with_two_days_uses_previous_close() -> None:
     assert adapter.mode == "delayed" and adapter.name == "yfinance"
 
 
+async def test_quotes_tolerate_out_of_order_bars() -> None:
+    """Shuffled input must give the same answer as chronological input.
+
+    `bars_by_date[date] = bar` keeps the last bar *seen* per date and
+    `candles[-1]` assumes the newest is last, so out-of-order rows used to
+    yield an arbitrary previous close (and, worse, an arbitrary last price).
+    """
+    download = FakeDownload(
+        {
+            "RELIANCE.NS": [
+                ("2026-09-11T09:20:00+05:30", 1266.0, 1266.5, 1260.0, 1261.25, 12000),
+                ("2026-09-10T15:25:00+05:30", 1250.0, 1252.0, 1248.0, 1250.5, 20000),
+                ("2026-09-11T09:15:00+05:30", 1267.0, 1267.4, 1265.0, 1266.0, 30000),
+                ("2026-09-10T15:30:00+05:30", 1250.5, 1253.0, 1249.0, 1251.0, 15000),
+            ]
+        }
+    )
+    adapter = YFinanceAdapter(download=download, clock=CLOCK)
+    quotes = await adapter.quotes_for_symbols(["RELIANCE.NS"])
+
+    assert quotes["RELIANCE.NS"].last_price == Decimal("1261.25")
+    assert quotes["RELIANCE.NS"].close_price == Decimal("1251.0")
+    assert quotes["RELIANCE.NS"].as_of == datetime(2026, 9, 11, 3, 50, tzinfo=UTC)
+
+
 async def test_daily_candles_are_oldest_first() -> None:
     download = FakeDownload(
         {

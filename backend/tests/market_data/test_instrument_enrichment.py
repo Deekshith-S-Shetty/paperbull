@@ -146,3 +146,38 @@ async def test_sync_instrument_details_job(db_session: AsyncSession, deps_with_a
     assert detail == "upstox_matched=3 flagged=1 cleared=0"
     stored = await db_session.scalar(select(Instrument).where(Instrument.symbol == "INFY"))
     assert stored is not None and stored.upstox_key == "NSE_EQ|INE009A01021"
+
+
+@respx.mock
+async def test_unrecognised_surveillance_payload_fails_instead_of_clearing(
+    db_session: AsyncSession,
+    deps_with_assets,  # type: ignore[no-untyped-def]
+) -> None:
+    """A changed ASM/GSM response must not read as "nothing is under surveillance".
+
+    Both parsers return [] for any unexpected shape, and `apply_surveillance`
+    clears everything absent from its input -- so one renamed key used to wipe
+    every flag on the book and report `flagged=0 cleared=2600` as a success.
+    NSE always has names under ASM/GSM, so zero from both is a broken payload.
+    """
+    from paperbull.market_data.jobs import sync_instrument_details
+
+    svc = InstrumentsService(db_session, CLOCK)
+    await svc.sync_equity_master(parse_equity_list((DEMO / "EQUITY_L.csv").read_text()), TODAY)
+    asm = parse_asm(json.loads((FIX / "nse" / "report_asm.json").read_text()))
+    await svc.apply_surveillance(asm, TODAY)
+    await db_session.flush()
+
+    respx.get(UPSTOX_NSE_INSTRUMENTS_URL).mock(
+        return_value=httpx.Response(200, content=universe_bytes())
+    )
+    # Both reports come back in a shape the parsers do not recognise.
+    respx.get(ASM_URL).mock(return_value=httpx.Response(200, json={"renamed": {"data": []}}))
+    respx.get(GSM_URL).mock(return_value=httpx.Response(200, json={"renamed": []}))
+
+    with pytest.raises(RuntimeError, match="refusing to clear surveillance"):
+        await sync_instrument_details(db_session, deps_with_assets, TODAY)
+
+    # The existing flag is untouched: the job failed, it did not clear.
+    three_i = (await svc.by_isins(["INE748C01038"]))["INE748C01038"]
+    assert three_i.surveillance == "ASM Stage I"

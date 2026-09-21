@@ -40,6 +40,41 @@ async def test_cancelled_holiday_is_removed(db_session: AsyncSession) -> None:
     assert await db_session.get(CalendarRow, date(2026, 1, 26)) is not None
 
 
+async def test_empty_payload_leaves_the_calendar_untouched(db_session: AsyncSession) -> None:
+    """A payload that parses to nothing must never delete the year.
+
+    `parse_holiday_master` returns [] for any payload missing the "CM" key, so
+    an upstream rename used to run an unfiltered DELETE across the whole year
+    and then record the job as succeeded.
+    """
+    await upsert_holidays(
+        db_session, parse_holiday_master(json.loads(FIXTURE.read_text())), as_of_year=2026
+    )
+    await db_session.commit()
+
+    assert await upsert_holidays(db_session, parse_holiday_master({"XX": []}), as_of_year=2026) == 0
+    await db_session.commit()
+
+    for day in (date(2026, 1, 15), date(2026, 1, 26), date(2026, 3, 3)):
+        assert await db_session.get(CalendarRow, day) is not None, day
+
+
+async def test_another_years_payload_leaves_this_year_untouched(db_session: AsyncSession) -> None:
+    """A December response listing only next year's holidays must not wipe this year."""
+    await upsert_holidays(
+        db_session, parse_holiday_master(json.loads(FIXTURE.read_text())), as_of_year=2026
+    )
+    await db_session.commit()
+
+    next_year = [CalendarDay(date(2027, 1, 26), False, note="Republic Day")]
+    assert await upsert_holidays(db_session, next_year, as_of_year=2026) == 1
+    await db_session.commit()
+
+    assert await db_session.get(CalendarRow, date(2026, 1, 26)) is not None
+    assert await db_session.get(CalendarRow, date(2026, 3, 3)) is not None
+    assert await db_session.get(CalendarRow, date(2027, 1, 26)) is not None
+
+
 async def test_special_sessions_survive_year_cleanup(db_session: AsyncSession) -> None:
     muhurat = CalendarDay(date(2026, 11, 8), True, time(18, 0), time(19, 0), "Muhurat")
     await upsert_days(db_session, [muhurat])

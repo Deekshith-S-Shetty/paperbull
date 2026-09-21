@@ -137,14 +137,23 @@ def _parse_ids(raw: str) -> list[int]:
 
 @router.get("/quotes")
 async def get_quotes(
+    db: DbSession,
     store: TickStoreDep,
     settings: AppSettings,
     clock: ClockDep,
     _: Authed,
     instrument_ids: Annotated[str, Query(min_length=1, max_length=1200)],
 ) -> QuotesOut:
-    ids = _parse_ids(instrument_ids)
-    await store.register_interest(ids)
+    # `pb:interest` is a *shared* set: the streamer key-maps every member on
+    # every poll. `_parse_ids` only checks positivity and count, so registering
+    # its output let any authenticated client grow that set without bound with
+    # fresh random ids. Only ids that name a real instrument are registered --
+    # the single-quote route below already validated before registering.
+    requested = _parse_ids(instrument_ids)
+    known = await InstrumentsService(db, clock).existing_ids(requested)
+    ids = [i for i in requested if i in known]
+    if ids:
+        await store.register_interest(ids)
     found = await store.get_many(ids)
     return QuotesOut(
         quotes=[_quote_out(found[i]) for i in ids if i in found],

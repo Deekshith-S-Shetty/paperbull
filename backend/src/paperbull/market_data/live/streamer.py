@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -15,7 +16,7 @@ from paperbull.market_data.live.keymap import KeyMap, load_keymap
 from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
-from paperbull.market_data.sources.protocols import LiveQuoteSource
+from paperbull.market_data.sources.protocols import IntradayCandle, LiveQuoteSource
 from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
@@ -25,6 +26,16 @@ from paperbull.platform.clock import IST, Clock, SystemClock
 log = logging.getLogger(__name__)
 
 
+class StreamerUnhealthy(RuntimeError):
+    """A streamer loop has failed continuously and cannot recover on its own.
+
+    Raised out of `run()` so the process exits non-zero and the supervisor
+    restarts the container (spec §9.1). Catch-log-continue on its own turned a
+    permanently broken Redis into an infinite log with a healthy-looking
+    process that nothing would ever restart.
+    """
+
+
 @dataclass(frozen=True)
 class StreamerConfig:
     poll_interval: float = 3.0
@@ -32,6 +43,29 @@ class StreamerConfig:
     pre_open_grace: timedelta = timedelta(minutes=10)
     post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
+    # A websocket connection only counts as recovered once it has been
+    # delivering this long. A server that accepts the handshake and closes it
+    # again (rejected subscribe, flapping proxy, graceful server-side close)
+    # must not reset the backoff every cycle -- that is a reconnect storm
+    # against the broker. The frontend hook makes the same choice (STABLE_MS).
+    feed_stable_after: timedelta = timedelta(seconds=60)
+    # Consecutive-failure ceiling for `poll_loop` / `flush_loop`. 20 is ~1
+    # minute at the 3 s poll interval and ~20 minutes at the 60 s flush
+    # interval: far longer than any Redis/DB blip or deploy, short enough that
+    # a permanently broken dependency restarts the process instead of logging
+    # forever. One success resets the counter.
+    max_consecutive_failures: int = 20
+    # `feed_loop` gets its own, deliberately much larger ceiling. A websocket
+    # outage is exactly what the Upstox-REST and Yahoo fallbacks cover: while
+    # the stream is down `_feed_healthy` is False, so `poll_once` takes over and
+    # the streamer keeps serving honest 🟡 delayed quotes. Exiting the process
+    # after a handful of failed reconnects would throw those working quotes away
+    # during routine broker maintenance -- so this loop must tolerate a far
+    # longer outage than the loops whose failure means nothing is being produced
+    # at all. 120 is ~1 hour at the 30 s backoff cap: long enough to ride out
+    # maintenance, short enough that a permanently wedged connection (a revoked
+    # token, say) is not retried silently for days.
+    max_feed_failures: int = 120
 
 
 @dataclass
@@ -125,8 +159,21 @@ class Streamer:
         )
         return name
 
+    def _note_failure(self, loop: str, failures: int, ceiling: int) -> int:
+        """Count one consecutive failure; raise once `loop` is past saving."""
+        failures += 1
+        if failures >= ceiling:
+            log.critical(
+                "streamer loop failed %d times in a row, exiting for a restart",
+                failures,
+                extra={"loop": loop},
+            )
+            raise StreamerUnhealthy(f"{loop} failed {failures} times in a row")
+        return failures
+
     async def poll_loop(self, *, iterations: int | None = None) -> None:
         done = 0
+        failures = 0
         while iterations is None or done < iterations:
             try:
                 await self.poll_once()
@@ -135,7 +182,15 @@ class Streamer:
                 # store.interested, store.set_status) must not take down the whole
                 # process -- flush_loop and feed_loop keep running, and the next
                 # tick tries again. `flush_loop` already makes this same choice.
+                # But "don't die" is not "never die": a dependency that stays
+                # broken is not something this process can recover from, so the
+                # ceiling below turns it into a restart rather than an endless log.
                 log.exception("live poll loop failed")
+                failures = self._note_failure(
+                    "poll_loop", failures, self.config.max_consecutive_failures
+                )
+            else:
+                failures = 0
             done += 1
             await self.sleep(self.config.poll_interval)
 
@@ -143,16 +198,34 @@ class Streamer:
         rows = self._aggregator.drain(before=minute_bucket(self.clock.now()))
         if not rows:
             return 0
+        # The aggregator is fed by two producers -- `_consume_feed` (real
+        # Upstox stream ticks) and `poll_once` (whatever the router picked:
+        # upstox_rest, yfinance or replay) -- so the persisted `source` must be
+        # the one that actually produced the bar. Writing a literal "live" here
+        # stored replay's random walk and Yahoo's delayed 5-minute bars as if
+        # they were real 1-minute prints.
+        by_source: dict[str, list[tuple[int, IntradayCandle]]] = defaultdict(list)
+        for instrument_id, candle, source in rows:
+            by_source[source or "unknown"].append((instrument_id, candle))
+        written = 0
         async with self.sessionmaker() as session:
-            return await write_minute_candles(session, rows, source="live")
+            for source, group in sorted(by_source.items()):
+                written += await write_minute_candles(session, group, source=source)
+        return written
 
     async def flush_loop(self, *, iterations: int | None = None) -> None:
         done = 0
+        failures = 0
         while iterations is None or done < iterations:
             try:
                 await self.flush_once()
             except Exception:
                 log.exception("minute-candle flush failed")
+                failures = self._note_failure(
+                    "flush_loop", failures, self.config.max_consecutive_failures
+                )
+            else:
+                failures = 0
             done += 1
             await self.sleep(self.config.flush_interval)
 
@@ -160,12 +233,14 @@ class Streamer:
         if self.feed is None:
             return
         attempt = 0
+        failures = 0
         done = 0
         while iterations is None or done < iterations:
             done += 1
+            started = self.clock.now()
             try:
                 await self._consume_feed()
-                attempt = 0
+                failures = 0
             except Exception as exc:
                 # Clear this *before* the backoff sleep below, not after: while
                 # it stays True, poll_once() keeps standing down, so the poller
@@ -185,11 +260,7 @@ class Streamer:
                         market_open=None,
                     )
                 )
-                delay = self.config.backoff_seconds[
-                    min(attempt, len(self.config.backoff_seconds) - 1)
-                ]
-                attempt += 1
-                await self.sleep(delay)
+                failures = self._note_failure("feed_loop", failures, self.config.max_feed_failures)
             finally:
                 # `_consume_feed` can also return normally -- a graceful
                 # server-side close ends the underlying stream without
@@ -201,6 +272,22 @@ class Streamer:
                 # no-op by then -- the point there is doing it before the
                 # sleep, not skipping it here.)
                 self._feed_healthy = False
+
+            # Both exits from `_consume_feed` -- raised and returned -- mean the
+            # stream is gone and we are about to reconnect, so both must be
+            # throttled. The sleep used to live only in the `except` branch and
+            # `attempt` was reset on every normal return, so a server that
+            # closes the connection gracefully produced an unthrottled
+            # reconnect storm against the broker API. The backoff only resets
+            # once a connection has actually been *delivering* for
+            # `feed_stable_after`; anything shorter escalates.
+            delay = self.config.backoff_seconds[min(attempt, len(self.config.backoff_seconds) - 1)]
+            if self.clock.now() - started >= self.config.feed_stable_after:
+                attempt = 0
+                delay = self.config.backoff_seconds[0]
+            else:
+                attempt += 1
+            await self.sleep(delay)
 
     async def _consume_feed(self) -> None:
         assert self.feed is not None
@@ -264,11 +351,17 @@ class Streamer:
             )
 
     async def run(self) -> None:
-        async with asyncio.TaskGroup() as group:
-            group.create_task(self.poll_loop())
-            group.create_task(self.flush_loop())
-            if self.feed is not None:
-                group.create_task(self.feed_loop())
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(self.poll_loop())
+                group.create_task(self.flush_loop())
+                if self.feed is not None:
+                    group.create_task(self.feed_loop())
+        except* StreamerUnhealthy as group_error:
+            # TaskGroup wraps whatever a child raised. Unwrap it so the caller
+            # (`__main__`) sees a plain StreamerUnhealthy and can exit non-zero
+            # without having to reason about exception groups.
+            raise StreamerUnhealthy(str(group_error.exceptions[0])) from group_error
 
 
 def build_streamer(
@@ -290,7 +383,6 @@ def build_streamer(
     async def keymap(ids: Sequence[int]) -> KeyMap:
         return await load_keymap(sessionmaker, ids)
 
-    replay = ReplaySource(sessionmaker, clock)
     sources: list[LiveQuoteSource] = []
     feed: UpstoxFeed | None = None
     if settings.live_source == "auto":
@@ -299,7 +391,14 @@ def build_streamer(
             sources.append(UpstoxPoller(client, keymap, clock))
             feed = UpstoxFeed(FeedConfig(token=settings.upstox_access_token), clock=clock)
         sources.append(YahooPoller(YFinanceAdapter(clock=clock), keymap))
-    sources.append(replay)
+    else:
+        # `replay` synthesises a random walk from the last stored daily candle.
+        # It belongs to offline development and the e2e suite only: under the
+        # default `auto` it used to sit at the end of the production chain, so
+        # three yfinance failures opened that breaker and the streamer published
+        # invented prices during market hours. With everything down the honest
+        # answer is a stale feed, so `auto` builds no replay source at all.
+        sources.append(ReplaySource(sessionmaker, clock))
 
     return Streamer(
         store=store,

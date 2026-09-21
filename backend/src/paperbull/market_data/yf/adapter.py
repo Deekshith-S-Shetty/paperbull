@@ -81,9 +81,15 @@ class YFinanceAdapter:
         # Fetch 2 days of 5m bars to get the previous day's close
         rows = await asyncio.to_thread(self._rows, symbols, period="2d", interval="5m")
         quotes: dict[str, DelayedQuote] = {}
-        for symbol, candles in rows.items():
-            if not candles:
+        for symbol, raw_candles in rows.items():
+            if not raw_candles:
                 continue
+
+            # Never trust the source's ordering: both "the last bar is the most
+            # recent" and the previous-close grouping below (which keeps the
+            # last bar *seen* per date) silently pick an arbitrary bar if the
+            # rows arrive out of order. Sort once, up front.
+            candles = sorted(raw_candles, key=lambda bar: _intraday_ts(bar[0]))
 
             # Last bar is most recent
             ts, _open, _high, _low, close, _volume = candles[-1]

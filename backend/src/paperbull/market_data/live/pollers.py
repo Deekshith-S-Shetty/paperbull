@@ -11,10 +11,17 @@ KeyMapLoader = Callable[[Sequence[int]], Awaitable[KeyMap]]
 
 
 class UpstoxPoller:
-    """Upstox REST LTP polling — the fallback used when the websocket is down."""
+    """Upstox REST LTP polling — the fallback used when the websocket is down.
+
+    Marked `delayed`, not `live`: spec §3.1/§3.3 reserve 🟢 for the Upstox
+    *stream*, and REST polling is explicitly a fallback ("🟡 delayed on any
+    fallback source"). An LTP snapshot taken every few seconds is also
+    genuinely staler than a tick — labelling it live overstated it by up to a
+    whole poll interval.
+    """
 
     name = "upstox_rest"
-    mode: Literal["live"] = "live"
+    mode: Literal["delayed"] = "delayed"
 
     def __init__(self, client: UpstoxClient, keymap: KeyMapLoader, clock: Clock) -> None:
         self._client = client

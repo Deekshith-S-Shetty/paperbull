@@ -447,19 +447,6 @@ export interface components {
             /** Quotes */
             quotes: components["schemas"]["QuoteOut"][];
         };
-        /** SourceStatusOut */
-        SourceStatusOut: {
-            /** Capability */
-            capability: string;
-            /** Failures */
-            failures: number;
-            /** Last Error */
-            last_error: string | null;
-            /** Source */
-            source: string;
-            /** State */
-            state: string;
-        };
         /** SystemStatusOut */
         SystemStatusOut: {
             data: components["schemas"]["DataFreshnessOut"];
@@ -470,8 +457,6 @@ export interface components {
              * Format: date-time
              */
             server_time: string;
-            /** Sources */
-            sources: components["schemas"]["SourceStatusOut"][];
         };
         /** UserOut */
         UserOut: {

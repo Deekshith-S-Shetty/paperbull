@@ -5,7 +5,6 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict
 
 from paperbull.api.deps import AppSettings, Authed, ClockDep, DbSession
-from paperbull.market_data.sources.router import registry
 from paperbull.market_data.status import data_freshness
 from paperbull.platform.jobs.runner import latest_runs
 
@@ -50,19 +49,15 @@ class DataFreshnessOut(BaseModel):
     flagged_last_7d: int
 
 
-class SourceStatusOut(BaseModel):
-    capability: str
-    source: str
-    state: str
-    failures: int
-    last_error: str | None
-
-
 class SystemStatusOut(BaseModel):
+    # No `sources` field: source-breaker health is per-process state, and the
+    # routers live in the Celery worker (EOD) and the streamer, never in the
+    # API process -- so the field rendered `[]` in every deployment. Serving it
+    # honestly needs cross-process state; deferred to M2 (see
+    # docs/superpowers/notes/2026-09-18-m1a-review-followups.md).
     server_time: datetime
     jobs: list[JobRunOut]
     data: DataFreshnessOut
-    sources: list[SourceStatusOut]
 
 
 @router.get("/system/status")
@@ -80,17 +75,5 @@ async def system_status(
         for run in runs
     ]
     return SystemStatusOut(
-        server_time=clock.now(),
-        jobs=jobs,
-        data=DataFreshnessOut(**asdict(fresh)),
-        sources=[
-            SourceStatusOut(
-                capability=s.capability,
-                source=s.source,
-                state=s.state,
-                failures=s.failures,
-                last_error=s.last_error,
-            )
-            for s in registry()
-        ],
+        server_time=clock.now(), jobs=jobs, data=DataFreshnessOut(**asdict(fresh))
     )

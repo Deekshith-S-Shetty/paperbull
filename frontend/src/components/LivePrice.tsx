@@ -1,9 +1,24 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { marketDataApi } from "../api/marketData";
+import type { FeedStatus } from "../api/types";
 import { formatInr } from "../lib/format";
 import { useLiveTicks } from "../lib/useLiveTicks";
 import { DataStatusBadge } from "./DataStatusBadge";
+
+// Only used when a tick arrives before any feed frame does: the tick still
+// carries its own provenance, and that is what the badge must describe.
+const EMPTY_FEED: FeedStatus = {
+  state: "off",
+  source: "",
+  mode: null,
+  since: null,
+  detail: "",
+  market_open: null,
+  delayed: true,
+  upstox_token_expires_on: null,
+  upstox_token_days_left: null,
+};
 
 function istTime(iso: string): string {
   return new Date(iso).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" });
@@ -61,7 +76,23 @@ export function LivePrice({
   // isn't, in which case suppress the badge entirely rather than claim this
   // stale close is live or delayed.
   const displayingFallback = !tick && !seeded;
-  const rawStatus = feed ?? seed.data?.feed ?? null;
+  const feedStatus = feed ?? seed.data?.feed ?? null;
+  // The other half of the same rule: when a tick IS what's on screen, that
+  // tick's own `mode`/`source` describe its provenance better than the `feed`
+  // frame does. The feed frame only arrives at connect and every 30s, so a
+  // streamer that degrades from the websocket to yfinance mid-session left the
+  // browser showing 🟢 Live over ticks whose own payload already said
+  // `delayed` — for up to half a minute.
+  const rawStatus: FeedStatus | null = tick
+    ? {
+        ...(feedStatus ?? EMPTY_FEED),
+        state: tick.mode === "live" ? "live" : "delayed",
+        mode: tick.mode ?? null,
+        source: tick.source ?? "",
+        delayed: tick.mode !== "live",
+        market_open: true,
+      }
+    : feedStatus;
   const status = !displayingFallback || rawStatus?.state === "off" ? rawStatus : null;
   const changeNumber = changePct === null ? null : Number(changePct);
   const changeColor =

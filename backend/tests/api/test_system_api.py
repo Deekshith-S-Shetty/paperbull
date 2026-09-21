@@ -44,11 +44,19 @@ async def test_system_status_reports_jobs_and_data(api: ApiHarness) -> None:
     }
 
 
-async def test_system_status_lists_source_health(api: ApiHarness) -> None:
+async def test_system_status_does_not_claim_source_health(api: ApiHarness) -> None:
+    """The `sources` field is gone rather than always empty.
+
+    No SourceRouter is ever constructed in the API process -- the EOD one lives
+    in the Celery worker and the streamer's in the streamer -- so the field
+    rendered `[]` in every deployment while its test asserted only
+    `isinstance(..., list)` and therefore passed vacuously. Cross-process
+    source health is deferred to M2.
+    """
     await signup(api.client, "a@example.com")
     body = (await api.client.get("/api/v1/system/status")).json()
-    assert isinstance(body["sources"], list)
-    assert all({"capability", "source", "state"} <= set(entry) for entry in body["sources"])
+    assert "sources" not in body
+    assert {"server_time", "jobs", "data"} <= set(body)
 
 
 async def test_job_errors_are_redacted_outside_dev(api: ApiHarness) -> None:
