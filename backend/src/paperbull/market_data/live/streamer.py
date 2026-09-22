@@ -240,7 +240,6 @@ class Streamer:
             started = self.clock.now()
             try:
                 await self._consume_feed()
-                failures = 0
             except Exception as exc:
                 # Clear this *before* the backoff sleep below, not after: while
                 # it stays True, poll_once() keeps standing down, so the poller
@@ -260,7 +259,6 @@ class Streamer:
                         market_open=None,
                     )
                 )
-                failures = self._note_failure("feed_loop", failures, self.config.max_feed_failures)
             finally:
                 # `_consume_feed` can also return normally -- a graceful
                 # server-side close ends the underlying stream without
@@ -274,19 +272,28 @@ class Streamer:
                 self._feed_healthy = False
 
             # Both exits from `_consume_feed` -- raised and returned -- mean the
-            # stream is gone and we are about to reconnect, so both must be
-            # throttled. The sleep used to live only in the `except` branch and
-            # `attempt` was reset on every normal return, so a server that
-            # closes the connection gracefully produced an unthrottled
-            # reconnect storm against the broker API. The backoff only resets
-            # once a connection has actually been *delivering* for
-            # `feed_stable_after`; anything shorter escalates.
-            delay = self.config.backoff_seconds[min(attempt, len(self.config.backoff_seconds) - 1)]
+            # stream is gone and we are about to reconnect, so both are judged
+            # the same way here: by how long the connection actually *delivered*,
+            # never by how it ended. A server that accepts the handshake and
+            # closes it again gracefully is exactly as broken as one that
+            # errors, so a short cycle is a failed connection either way.
+            #
+            # Both the backoff and the failure ceiling hang off that single
+            # test, and they must: the sleep used to live only in the `except`
+            # branch (an unthrottled reconnect storm on a graceful close) while
+            # `failures` was reset on every normal return -- so a permanently
+            # flapping socket backed off correctly and yet never reached
+            # `max_feed_failures`, and the process never exited.
             if self.clock.now() - started >= self.config.feed_stable_after:
                 attempt = 0
+                failures = 0
                 delay = self.config.backoff_seconds[0]
             else:
+                delay = self.config.backoff_seconds[
+                    min(attempt, len(self.config.backoff_seconds) - 1)
+                ]
                 attempt += 1
+                failures = self._note_failure("feed_loop", failures, self.config.max_feed_failures)
             await self.sleep(delay)
 
     async def _consume_feed(self) -> None:

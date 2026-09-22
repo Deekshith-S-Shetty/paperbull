@@ -14,6 +14,19 @@ two items below, which depend on work that has not started yet.
   hash the streamer already writes and the API reads is the pattern to follow.
   `SourceRouter.statuses()` is still there and still tested — it just has no
   registry behind it any more.
+- **A mixed-producer minute bucket carries only one `source` label.** M1b's
+  final review made `flush_once` record the real producer of each 1-minute
+  candle instead of a hardcoded `"live"`, but `_Bucket.source` tracks whichever
+  tick set the bar's *close*. If a minute straddles a degrade — say the Upstox
+  stream drops at 10:15:40 and yfinance covers the rest of the minute — the bar
+  is built from both and labelled `yfinance` alone (or `upstox_ws` alone, if the
+  order reverses). The label is therefore accurate for the close but not
+  necessarily for the whole bar. This matters for how a later milestone filters
+  training data: a bar labelled `upstox_ws` is not a guarantee that every print
+  in it was a real market print. Options for M2: record the set of contributing
+  sources, keep the *least* trustworthy one rather than the last, or split the
+  bucket on a source change. Straddling minutes are rare (one per degrade), so
+  this was left rather than widened during a review fix.
 - **Validate WebSocket subscribe ids against `instruments`.** M1b's final review
   fixed this on `GET /quotes` (ids are now filtered against `instruments` before
   anything reaches the shared `pb:interest` set), but `TickRelay.apply` in

@@ -6,20 +6,6 @@ import { formatInr } from "../lib/format";
 import { useLiveTicks } from "../lib/useLiveTicks";
 import { DataStatusBadge } from "./DataStatusBadge";
 
-// Only used when a tick arrives before any feed frame does: the tick still
-// carries its own provenance, and that is what the badge must describe.
-const EMPTY_FEED: FeedStatus = {
-  state: "off",
-  source: "",
-  mode: null,
-  since: null,
-  detail: "",
-  market_open: null,
-  delayed: true,
-  upstox_token_expires_on: null,
-  upstox_token_days_left: null,
-};
-
 function istTime(iso: string): string {
   return new Date(iso).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" });
 }
@@ -80,19 +66,31 @@ export function LivePrice({
   // The other half of the same rule: when a tick IS what's on screen, that
   // tick's own `mode`/`source` describe its provenance better than the `feed`
   // frame does. The feed frame only arrives at connect and every 30s, so a
-  // streamer that degrades from the websocket to yfinance mid-session left the
-  // browser showing 🟢 Live over ticks whose own payload already said
-  // `delayed` — for up to half a minute.
-  const rawStatus: FeedStatus | null = tick
-    ? {
-        ...(feedStatus ?? EMPTY_FEED),
-        state: tick.mode === "live" ? "live" : "delayed",
-        mode: tick.mode ?? null,
-        source: tick.source ?? "",
-        delayed: tick.mode !== "live",
-        market_open: true,
-      }
-    : feedStatus;
+  // streamer that degrades from the websocket to yfinance mid-session would
+  // otherwise leave the browser showing 🟢 Live over ticks whose own payload
+  // already said `delayed` — for up to half a minute.
+  //
+  // But a tick may only ever NARROW the badge, never widen it. `useLiveTicks`
+  // keeps the last tick for the component's life — it is never cleared or aged
+  // out — so a tick is sticky, while the feed status is the live statement
+  // about whether anything is streaming *now* (the API derives 🔴 stale from
+  // the clock, and ⚪ off from the session). Letting a stale 15:29 tick set the
+  // badge would show 🟡 Delayed after the close, and — far worse — pin 🟢 Live
+  // through a total mid-session outage, during which no new tick arrives at
+  // all. So when the feed says `stale` or `off`, the feed wins outright; the
+  // tick never asserts a session state of its own.
+  const feedIsCertain = feedStatus !== null && (feedStatus.state === "live" || feedStatus.state === "delayed");
+  const live = feedStatus?.state === "live" && tick?.mode === "live";
+  const rawStatus: FeedStatus | null =
+    tick && feedIsCertain
+      ? {
+          ...feedStatus,
+          state: live ? "live" : "delayed",
+          mode: tick.mode ?? feedStatus.mode,
+          source: tick.source || feedStatus.source,
+          delayed: !live,
+        }
+      : feedStatus;
   const status = !displayingFallback || rawStatus?.state === "off" ? rawStatus : null;
   const changeNumber = changePct === null ? null : Number(changePct);
   const changeColor =

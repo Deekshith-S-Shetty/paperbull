@@ -682,3 +682,49 @@ def test_rest_polling_is_never_labelled_live() -> None:
     assert UpstoxPoller.mode == "delayed"
     assert YahooPoller.mode == "delayed"
     assert ReplaySource.mode == "delayed"
+
+
+async def test_feed_loop_exits_when_the_socket_flaps_forever(redis_client, db_sessionmaker) -> None:
+    """A socket that keeps accepting the handshake and closing must trip the ceiling.
+
+    The backoff correctly refuses to treat a short cycle as recovery, but
+    `failures` used to reset on any normal return -- so a permanently flapping
+    connection escalated its sleeps and yet never reached `max_feed_failures`,
+    and the process never exited for a restart. A short cycle is a failed
+    connection whether it raised or returned.
+    """
+    clock = FakeClock(OPEN)
+    feed = EndlessFeed()
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=feed)
+    streamer.config = StreamerConfig(max_feed_failures=3)
+
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.feed_loop(iterations=10)
+
+    assert feed.opened == 3  # stopped at the ceiling, not at the iteration bound
+
+
+async def test_a_stable_connection_resets_the_feed_failure_count(
+    redis_client, db_sessionmaker
+) -> None:
+    """A connection that actually delivered clears the ceiling, so outages recover."""
+
+    class StableThenGone:
+        opened = 0
+
+        async def stream(self, keys: Callable[[], set[str]]) -> AsyncIterator[FeedMessage]:
+            StableThenGone.opened += 1
+            keys()
+            clock.advance(timedelta(minutes=5))  # delivered for a long, healthy session
+            return
+            yield  # pragma: no cover
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(
+        redis_client, clock, [], sessionmaker=db_sessionmaker, feed=StableThenGone()
+    )
+    streamer.config = StreamerConfig(max_feed_failures=3)
+
+    await streamer.feed_loop(iterations=10)  # never trips the ceiling
+
+    assert StableThenGone.opened == 10
