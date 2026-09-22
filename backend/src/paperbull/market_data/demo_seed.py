@@ -3,6 +3,7 @@ from datetime import date
 from functools import partial
 from pathlib import Path
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.config import get_settings
@@ -10,6 +11,7 @@ from paperbull.market_data.calendar.repository import parse_calendar_yaml, upser
 from paperbull.market_data.candles.ingest import ingest_day
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.jobs import EOD_SOURCE
+from paperbull.market_data.live.seed import seed_live_demo
 from paperbull.market_data.nse.parsers import ParsedBhavcopy, parse_equity_list, parse_udiff
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
@@ -51,10 +53,20 @@ async def seed_demo(sm: async_sessionmaker[AsyncSession], clock: Clock) -> list[
 
 
 async def _main() -> list[JobOutcome]:
-    engine = make_engine(get_settings().database_url)
+    settings = get_settings()
+    engine = make_engine(settings.database_url)
+    redis = Redis.from_url(settings.redis_url)
     try:
-        return await seed_demo(make_sessionmaker(engine), SystemClock())
+        sm = make_sessionmaker(engine)
+        clock = SystemClock()
+        outcomes = await seed_demo(sm, clock)
+        # Also seed a few replay ticks, so a freshly seeded dev database shows
+        # prices in the UI without a streamer running. Marked delayed/replay
+        # -- never live -- since these ticks never touched a broker.
+        await seed_live_demo(settings, sm, redis, clock)
+        return outcomes
     finally:
+        await redis.aclose()
         await engine.dispose()
 
 

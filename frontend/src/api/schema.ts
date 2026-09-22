@@ -140,6 +140,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instruments/{instrument_id}/quote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Quote */
+        get: operations["get_quote_api_v1_instruments__instrument_id__quote_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/market/feed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Feed */
+        get: operations["get_feed_api_v1_market_feed_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/market/mood": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mood */
+        get: operations["get_mood_api_v1_market_mood_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quotes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Quotes */
+        get: operations["get_quotes_api_v1_quotes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/status": {
         parameters: {
             query?: never;
@@ -192,7 +260,7 @@ export interface components {
             /** Adjusted */
             adjusted: boolean;
             /** Candles */
-            candles: components["schemas"]["CandleOut"][];
+            candles: components["schemas"]["CandleOut"][] | components["schemas"]["MinuteCandleOut"][];
             /**
              * End
              * Format: date
@@ -200,6 +268,11 @@ export interface components {
             end: string;
             /** Instrument Id */
             instrument_id: number;
+            /**
+             * Interval
+             * @enum {string}
+             */
+            interval: "1d" | "1m";
             /**
              * Start
              * Format: date
@@ -229,6 +302,27 @@ export interface components {
             /** Rejected Last 7D */
             rejected_last_7d: number;
         };
+        /** FeedOut */
+        FeedOut: {
+            /** Delayed */
+            delayed: boolean;
+            /** Detail */
+            detail: string;
+            /** Market Open */
+            market_open: boolean | null;
+            /** Mode */
+            mode: string | null;
+            /** Since */
+            since: string | null;
+            /** Source */
+            source: string;
+            /** State */
+            state: string;
+            /** Upstox Token Days Left */
+            upstox_token_days_left: number | null;
+            /** Upstox Token Expires On */
+            upstox_token_expires_on: string | null;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -242,6 +336,8 @@ export interface components {
             in_equity_master: boolean;
             /** Is Sme */
             is_sme: boolean;
+            /** Is Suspended */
+            is_suspended: boolean;
             /** Is T2T */
             is_t2t: boolean;
             /** Isin */
@@ -252,8 +348,12 @@ export interface components {
             name: string;
             /** Series */
             series: string;
+            /** Surveillance */
+            surveillance: string | null;
             /** Symbol */
             symbol: string;
+            /** Tick Size */
+            tick_size: string | null;
         };
         /** JobRunOut */
         JobRunOut: {
@@ -277,6 +377,75 @@ export interface components {
              * Format: date
              */
             trading_date: string;
+        };
+        /** MarketMoodOut */
+        MarketMoodOut: {
+            /** As Of */
+            as_of: string | null;
+            /** Points */
+            points: components["schemas"]["MoodPointOut"][];
+        };
+        /** MinuteCandleOut */
+        MinuteCandleOut: {
+            /** Close */
+            close: string;
+            /** High */
+            high: string;
+            /** Low */
+            low: string;
+            /** Open */
+            open: string;
+            /**
+             * Ts
+             * Format: date-time
+             */
+            ts: string;
+            /** Volume */
+            volume: number;
+        };
+        /** MoodPointOut */
+        MoodPointOut: {
+            /** Change Pct */
+            change_pct: string | null;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /**
+             * Trade Date
+             * Format: date
+             */
+            trade_date: string;
+            /** Value */
+            value: string;
+        };
+        /** QuoteOut */
+        QuoteOut: {
+            /** Change Pct */
+            change_pct: string | null;
+            /** Close */
+            close: string | null;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Mode */
+            mode: string;
+            /** Price */
+            price: string;
+            /** Source */
+            source: string;
+            /**
+             * Ts
+             * Format: date-time
+             */
+            ts: string;
+            /** Volume */
+            volume: number | null;
+        };
+        /** QuotesOut */
+        QuotesOut: {
+            feed: components["schemas"]["FeedOut"];
+            /** Quotes */
+            quotes: components["schemas"]["QuoteOut"][];
         };
         /** SystemStatusOut */
         SystemStatusOut: {
@@ -516,6 +685,7 @@ export interface operations {
                 from?: string | null;
                 to?: string | null;
                 adjusted?: boolean;
+                interval?: "1d" | "1m";
             };
             header?: never;
             path: {
@@ -532,6 +702,108 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CandlesOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_quote_api_v1_instruments__instrument_id__quote_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuoteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_feed_api_v1_market_feed_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedOut"];
+                };
+            };
+        };
+    };
+    get_mood_api_v1_market_mood_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketMoodOut"];
+                };
+            };
+        };
+    };
+    get_quotes_api_v1_quotes_get: {
+        parameters: {
+            query: {
+                instrument_ids: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotesOut"];
                 };
             };
             /** @description Validation Error */

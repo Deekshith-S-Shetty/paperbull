@@ -4,7 +4,13 @@ import httpx
 import pytest
 import respx
 
-from paperbull.market_data.nse.http import NotPublished, NseBlocked, NseHttp, UnexpectedContent
+from paperbull.market_data.nse.http import (
+    NotPublished,
+    NseBlocked,
+    NseHttp,
+    UnexpectedContent,
+    cache_key,
+)
 
 URL = "https://nsearchives.nseindia.com/content/cm/file.csv.zip"
 ZIP_MAGIC = b"PK\x03\x04" + b"0" * 20
@@ -143,3 +149,21 @@ async def test_get_json(tmp_path: Path) -> None:
     respx.get(api).mock(return_value=httpx.Response(200, json={"CM": []}))
     async with make(tmp_path, FakeTime()) as http:
         assert await http.get_json(api) == {"CM": []}
+
+
+def test_cache_key_separates_query_strings() -> None:
+    base = "https://www.nseindia.com/api/corporates-corporateActions"
+    assert cache_key(f"{base}?from_date=01-01-2026") != cache_key(f"{base}?from_date=01-02-2026")
+
+
+def test_cache_key_is_never_empty() -> None:
+    assert cache_key("https://nsearchives.nseindia.com/content/indices/").strip()
+
+
+def test_cache_key_matches_bare_filename_for_dated_archives() -> None:
+    # Dated archive URLs (bhavcopy, delivery, indices) have no query string --
+    # the on-disk cache layout for those must stay exactly the bare filename.
+    url = (
+        "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv.zip"
+    )
+    assert cache_key(url) == "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv.zip"

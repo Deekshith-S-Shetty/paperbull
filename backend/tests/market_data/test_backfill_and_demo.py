@@ -30,6 +30,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "nse"
 CLOCK = FakeClock(datetime(2026, 9, 15, 13, 0, tzinfo=UTC))
+NEUTRAL_HEADERS = {"User-Agent": "PaperBull/1.0", "Accept": "*/*"}
 
 
 @pytest.fixture
@@ -59,12 +60,27 @@ async def test_backfill_counts_and_is_resumable(
         respx.get(bhavcopy_url(date(2019, 1, day))).mock(return_value=httpx.Response(404))
     respx.get(delivery_url(date(2019, 1, 1))).mock(return_value=httpx.Response(404))
 
-    async with NseHttp(tmp_path, min_interval=0.0) as http:
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
         first = await run_backfill(
-            sm, CLOCK, http, date(2019, 1, 1), date(2019, 1, 6), include_reference_data=False
+            sm,
+            CLOCK,
+            http,
+            date(2019, 1, 1),
+            date(2019, 1, 6),
+            include_reference_data=False,
+            assets=assets,
         )
         again = await run_backfill(
-            sm, CLOCK, http, date(2019, 1, 1), date(2019, 1, 6), include_reference_data=False
+            sm,
+            CLOCK,
+            http,
+            date(2019, 1, 1),
+            date(2019, 1, 6),
+            include_reference_data=False,
+            assets=assets,
         )
 
     assert first == BackfillSummary(succeeded=1, skipped=5, failed=0, already_done=0)
@@ -99,12 +115,27 @@ async def test_corporate_actions_backfill_keyed_by_window_start(
         return_value=httpx.Response(200, json=[])
     )
 
-    async with NseHttp(tmp_path, min_interval=0.0) as http:
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
         await run_backfill(
-            sm, CLOCK, http, date(2016, 9, 16), date(2016, 9, 20), include_reference_data=True
+            sm,
+            CLOCK,
+            http,
+            date(2016, 9, 16),
+            date(2016, 9, 20),
+            include_reference_data=True,
+            assets=assets,
         )
         await run_backfill(
-            sm, CLOCK, http, date(2016, 1, 1), date(2016, 1, 5), include_reference_data=True
+            sm,
+            CLOCK,
+            http,
+            date(2016, 1, 1),
+            date(2016, 1, 5),
+            include_reference_data=True,
+            assets=assets,
         )
 
     assert narrow_route.call_count == 1
@@ -124,3 +155,50 @@ async def test_demo_seed_is_offline_and_idempotent(sm: async_sessionmaker[AsyncS
         assert await s.scalar(select(func.count()).select_from(CandleDaily)) == 12
         reliance = await s.scalar(select(Instrument).where(Instrument.symbol == "RELIANCE"))
         assert reliance is not None and reliance.name == "Reliance Industries Limited"
+
+
+@respx.mock
+async def test_corporate_action_window_is_part_of_the_job_key(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from paperbull.market_data.nse.urls import corporate_actions_url
+
+    narrow = respx.get(corporate_actions_url(date(2019, 3, 1), date(2019, 6, 30))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    wide = respx.get(corporate_actions_url(date(2019, 3, 1), date(2019, 12, 31))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx.get(bhavcopy_url(date(2019, 3, 1))).mock(return_value=httpx.Response(404))
+    respx.get(bhavcopy_url(date(2019, 6, 28))).mock(return_value=httpx.Response(404))
+    respx.get(url__regex=r".*sec_bhavdata_full.*").mock(return_value=httpx.Response(404))
+    equity_list_header = (
+        b"SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, "
+        b"MARKET LOT, ISIN NUMBER, FACE VALUE\n"
+    )
+    respx.get(EQUITY_LIST_URL).mock(return_value=httpx.Response(200, content=equity_list_header))
+
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
+        await run_backfill(
+            sm,
+            CLOCK,
+            http,
+            date(2019, 3, 1),
+            date(2019, 6, 30),
+            include_reference_data=True,
+            assets=assets,
+        )
+        await run_backfill(
+            sm,
+            CLOCK,
+            http,
+            date(2019, 3, 1),
+            date(2019, 12, 31),
+            include_reference_data=True,
+            assets=assets,
+        )
+
+    assert narrow.called and wide.called

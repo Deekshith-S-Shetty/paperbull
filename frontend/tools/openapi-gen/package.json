@@ -1,0 +1,9 @@
+{
+  "name": "paperbull-openapi-gen",
+  "private": true,
+  "description": "Isolated install of openapi-typescript and the typescript@5.x it requires as a peer, kept apart from the app's own typescript@^7 so the two never conflict in one npm tree (mirrors what `npx -p openapi-typescript -p typescript@5.9.3 ...` used to do implicitly).",
+  "devDependencies": {
+    "openapi-typescript": "7.9.1",
+    "typescript": "5.9.3"
+  }
+}

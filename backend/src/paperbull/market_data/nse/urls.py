@@ -32,3 +32,14 @@ def corporate_actions_url(start: date, end: date) -> str:
         f"{WWW}/api/corporates-corporateActions"
         f"?index=equities&from_date={start:%d-%m-%Y}&to_date={end:%d-%m-%Y}"
     )
+
+
+FII_DII_URL = f"{WWW}/api/fiidiiTradeReact"
+
+
+def index_close_url(day: date) -> str:
+    return f"{ARCHIVES}/content/indices/ind_close_all_{day:%d%m%Y}.csv"
+
+
+def fo_bhavcopy_url(day: date) -> str:
+    return f"{ARCHIVES}/content/fo/BhavCopy_NSE_FO_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"

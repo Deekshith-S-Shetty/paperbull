@@ -1,0 +1,243 @@
+import asyncio
+import contextlib
+import json
+import logging
+from datetime import timedelta
+from typing import Any, Protocol
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from redis.asyncio import Redis
+
+from paperbull.accounts.service import AccountsService
+from paperbull.api.deps import SESSION_COOKIE
+from paperbull.config import Settings
+from paperbull.market_data.live.store import TickStore
+from paperbull.market_data.live_routes import MAX_QUOTE_IDS, PRICE_QUANTUM, feed_out
+from paperbull.platform.clock import Clock
+
+log = logging.getLogger(__name__)
+router = APIRouter()
+
+UNAUTHENTICATED = 4401
+POLL_TIMEOUT_SECONDS = 1.0
+
+
+class SupportsWs(Protocol):
+    """The slice of `WebSocket` the relay needs, so it can be driven by a fake."""
+
+    async def receive_text(self) -> str: ...
+
+    async def send_text(self, data: str) -> None: ...
+
+
+class SupportsPubSub(Protocol):
+    """The slice of `redis.asyncio.client.PubSub` the relay needs."""
+
+    # The signature mirrors redis-py's, `timeout` included (ASYNC109 would have
+    # us take a deadline instead, but we do not own this call's shape).
+    async def get_message(
+        self,
+        ignore_subscribe_messages: bool = False,
+        timeout: float = 0.0,  # noqa: ASYNC109
+    ) -> dict[str, Any] | None: ...
+
+
+def _instrument_ids(raw: list[Any]) -> set[int] | None:
+    """Coerce a client's id list, or None if any entry is not a positive whole id.
+
+    These ids go straight into the Redis interest set the streamer subscribes
+    from, so nothing questionable is allowed through: no negatives, no zero, no
+    truncated floats, and no `1e400` (which decodes to `inf` and makes `int()`
+    raise OverflowError -- an ArithmeticError, not a ValueError).
+    """
+    ids: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        try:
+            value = int(item)
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if value <= 0 or (isinstance(item, float) and value != item):
+            return None
+        ids.add(value)
+    return ids
+
+
+class TickRelay:
+    """Forwards the ticks one client asked for, and keeps its interest alive.
+
+    The relay owns the loop so it can be exercised with a fake socket and a
+    fake pub/sub; the endpoint below only wires it to the real ones.
+    """
+
+    def __init__(
+        self,
+        store: TickStore,
+        pubsub: SupportsPubSub,
+        clock: Clock,
+        settings: Settings,
+        *,
+        interest_refresh_seconds: float = 30.0,
+    ) -> None:
+        self.store = store
+        self.pubsub = pubsub
+        self.clock = clock
+        self.settings = settings
+        self.interest_refresh = timedelta(seconds=interest_refresh_seconds)
+        self.subscribed: set[int] = set()
+        self._last_frame_key: tuple[Any, ...] | None = None
+
+    def apply(self, frame: dict[str, Any]) -> None:
+        action = str(frame.get("action", ""))
+        raw = frame.get("instrument_ids")
+        # Bound the frame before materialising it, so a huge array costs nothing.
+        if not isinstance(raw, list) or len(raw) > MAX_QUOTE_IDS:
+            return
+        ids = _instrument_ids(raw)
+        if ids is None:
+            log.info("ignoring websocket frame with unusable instrument ids")
+            return
+        if action == "subscribe":
+            if len(self.subscribed | ids) > MAX_QUOTE_IDS:
+                # A bounded set: this is what the streamer subscribes to upstream.
+                log.info("ignoring subscribe beyond %d instruments", MAX_QUOTE_IDS)
+                return
+            self.subscribed |= ids
+        elif action == "unsubscribe":
+            self.subscribed -= ids
+
+    def tick_frame(self, raw: str) -> dict[str, Any] | None:
+        quote = TickStore.decode(raw)
+        if quote.instrument_id not in self.subscribed:
+            return None
+        return {
+            "type": "tick",
+            "instrument_id": quote.instrument_id,
+            "price": str(quote.last_price.quantize(PRICE_QUANTUM)),
+            "change_pct": None if quote.change_pct is None else str(quote.change_pct),
+            "ts": quote.ts.isoformat(),
+            "mode": quote.mode,
+            "source": quote.source,
+        }
+
+    async def send_feed(self, socket: SupportsWs) -> None:
+        """Send the feed badge whenever the *user-visible* badge changed.
+
+        Dedup on state, never on the stored status: `pb:feed` has no TTL, so a
+        crashed streamer leaves the hash frozen at "live" forever and every
+        heartbeat would read an identical FeedStatus. Only the rendered frame
+        carries the staleness `feed_out` derives from the clock, so only the
+        frame can tell us the badge has to go red.
+
+        But the dedup key must not be the *whole* frame: once stale, `detail`
+        embeds a recomputed age ("no update for 130s", then "160s", ...), so
+        the full frame differs on every 30-second heartbeat and never
+        settles. Key on the fields a client actually renders differently
+        instead -- state, source, mode, delayed and market_open -- so a
+        continuing outage sends exactly one "stale" frame, not one per
+        heartbeat forever.
+        """
+        body = feed_out(await self.store.status(), self.settings, self.clock)
+        frame = {"type": "feed", **body.model_dump(mode="json")}
+        key = (
+            frame["state"],
+            frame["source"],
+            frame["mode"],
+            frame["delayed"],
+            frame["market_open"],
+        )
+        if key == self._last_frame_key:
+            return
+        self._last_frame_key = key
+        await socket.send_text(json.dumps(frame))
+
+    async def _read_client(self, socket: SupportsWs) -> None:
+        while True:
+            try:
+                frame = json.loads(await socket.receive_text())
+            except json.JSONDecodeError:
+                log.info("ignoring malformed websocket frame")
+                continue
+            if not isinstance(frame, dict):
+                continue
+            self.apply(frame)
+            await self.store.register_interest(sorted(self.subscribed))
+
+    async def _pump_ticks(self, socket: SupportsWs) -> None:
+        while True:
+            message = await self.pubsub.get_message(
+                ignore_subscribe_messages=True, timeout=POLL_TIMEOUT_SECONDS
+            )
+            if message is None or message.get("type") != "message":
+                continue
+            payload = message["data"]
+            frame = self.tick_frame(payload.decode() if isinstance(payload, bytes) else payload)
+            if frame is not None:
+                await socket.send_text(json.dumps(frame))
+
+    async def _heartbeat(self, socket: SupportsWs) -> None:
+        while True:
+            await asyncio.sleep(self.interest_refresh.total_seconds())
+            if self.subscribed:
+                await self.store.register_interest(sorted(self.subscribed))
+            await self.send_feed(socket)
+
+    async def run(self, socket: SupportsWs) -> None:
+        """Relay until the client goes away, then leave no task behind."""
+        await self.send_feed(socket)
+        tasks = [
+            asyncio.create_task(self._read_client(socket)),
+            asyncio.create_task(self._pump_ticks(socket)),
+            asyncio.create_task(self._heartbeat(socket)),
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, WebSocketDisconnect):
+                    log.info("live websocket relay ended: %r", exc)
+        finally:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+
+async def _authenticate(websocket: WebSocket, clock: Clock, settings: Settings) -> bool:
+    token = websocket.cookies.get(SESSION_COOKIE)
+    if not token:
+        return False
+    async with websocket.app.state.sessionmaker() as session:
+        accounts = AccountsService(session, clock, timedelta(days=settings.session_ttl_days))
+        return await accounts.resolve_session(token) is not None
+
+
+@router.websocket("/ws")
+async def live_ticks(websocket: WebSocket) -> None:
+    state = websocket.app.state
+    settings: Settings = state.settings
+    clock: Clock = state.clock
+    redis: Redis = state.redis
+
+    # Authenticate before accepting: an anonymous client never gets a socket.
+    if not await _authenticate(websocket, clock, settings):
+        await websocket.close(code=UNAUTHENTICATED)
+        return
+
+    await websocket.accept()
+    store = TickStore(
+        redis,
+        clock,
+        quote_ttl_seconds=settings.live_quote_ttl_seconds,
+        interest_ttl_seconds=settings.live_interest_ttl_seconds,
+    )
+    pubsub = redis.pubsub()
+    try:
+        await pubsub.subscribe(store.subscribe_channel())
+        await TickRelay(store, pubsub, clock, settings).run(websocket)
+    finally:
+        await pubsub.aclose()
+        with contextlib.suppress(Exception):
+            await websocket.close()

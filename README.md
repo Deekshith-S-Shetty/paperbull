@@ -13,8 +13,15 @@ Design: `docs/superpowers/specs/2026-09-14-paperbull-design.md`.
 cp .env.example .env
 cd backend && uv sync && cd ..
 cd frontend && npm install && npx playwright install chromium && cd ..
+npm --prefix frontend/tools/openapi-gen ci
 make seed-calendar
 ```
+`frontend/tools/openapi-gen` is a separate, self-contained npm package (its own lockfile) that
+generates `frontend/src/api/schema.ts` from the backend's OpenAPI schema. It lives outside
+`frontend/` proper because `openapi-typescript`'s `typescript@^5.x` peer range conflicts with this
+repo's `typescript@^7.0.2` — isolating it avoids that conflict entirely. `make api-types` (and
+therefore `make check`) installs it automatically if missing, so this step is optional but saves
+the first `make check` a redundant `npm ci`.
 
 ## Run locally
 ```bash
@@ -44,3 +51,45 @@ make api-types                                # regenerate frontend API types af
 
 Every job run is recorded in `job_runs` and shown on **System status**. Rows that fail validation are kept in
 `quarantined_rows` and never overwrite good data.
+
+## Live market data
+
+PaperBull shows prices from three sources, in this order:
+
+| Source | When it is used | Freshness | Needs |
+|---|---|---|---|
+| Upstox WebSocket (`upstox_ws`) | An Analytics Token is configured and the market is open | Live ticks | Free Upstox account |
+| Upstox REST (`upstox_rest`) | The websocket is down or reconnecting | ~1 s polling | Same token |
+| yfinance (`yfinance`) | No token, or Upstox is failing | 15-minute delayed | Nothing |
+| Replay (`replay`) | Offline development and the e2e suite | Synthetic, from the last daily close | Nothing |
+
+The badge next to every price says which one you are looking at — 🟢 Live,
+🟡 Delayed, 🔴 Stale, ⚪ Market closed. **Nothing here needs a broker token**:
+without one, PaperBull runs on NSE end-of-day archives plus delayed Yahoo quotes,
+and `make seed-demo` also seeds a few synthetic replay ticks so a fresh
+database shows a price and a "Delayed · replay" badge with no streamer running
+at all.
+
+### Getting an Upstox Analytics Token (optional, free)
+
+1. Sign in at <https://account.upstox.com/developer/apps> with your Upstox account.
+2. Create an **Analytics Token** (read-only, valid one year — not an API app).
+3. Put it in `.env` as `PAPERBULL_UPSTOX_ACCESS_TOKEN=…` and set
+   `PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON=YYYY-MM-DD` so the app can warn you a
+   month before it lapses.
+4. `docker compose up -d --force-recreate api worker streamer`.
+
+The token is read only by the API, worker and streamer containers. It is never
+sent to the browser and never written to a log.
+
+### Running the streamer
+
+```bash
+make streamer                                # follow the logs
+PAPERBULL_LIVE_SOURCE=replay make streamer   # synthetic ticks, no network
+PAPERBULL_LIVE_SOURCE=off docker compose up -d --force-recreate api worker streamer  # no streaming at all
+```
+
+`PAPERBULL_LIVE_SOURCE` is `auto` by default: Upstox if a token exists, else
+yfinance, else replay. See `.env.example` for the poll interval, quote/interest
+TTLs and the stale-after threshold that control how the feed behaves.

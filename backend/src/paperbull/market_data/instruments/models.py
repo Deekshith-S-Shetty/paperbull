@@ -36,6 +36,13 @@ class Instrument(Base):
     last_traded_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    upstox_key: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    tick_size_paise: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    exchange_token: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    short_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_suspended: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    surveillance: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    surveillance_as_of: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     @property
     def is_t2t(self) -> bool:
@@ -44,6 +51,12 @@ class Instrument(Base):
     @property
     def is_sme(self) -> bool:
         return self.series in SME_SERIES
+
+    @property
+    def tick_size_rupees(self) -> Decimal | None:
+        if self.tick_size_paise is None:
+            return None
+        return (Decimal(self.tick_size_paise) / Decimal(100)).quantize(Decimal("0.01"))
 
 
 class InstrumentSymbolChange(Base):

@@ -26,6 +26,9 @@ services:
     environment:
       PAPERBULL_DATABASE_URL: postgresql+asyncpg://paperbull:paperbull@postgres:5432/paperbull
       PAPERBULL_REDIS_URL: redis://redis:6379/0
+      PAPERBULL_CACHE_DIR: /app/var/cache
+      PAPERBULL_UPSTOX_ACCESS_TOKEN: ${PAPERBULL_UPSTOX_ACCESS_TOKEN:-}
+      PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON: ${PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON:-}
     ports: ["8000:8000"]
     depends_on:
       postgres: {condition: service_healthy}
@@ -39,6 +42,9 @@ services:
       PAPERBULL_DATABASE_URL: postgresql+asyncpg://paperbull:paperbull@postgres:5432/paperbull
       PAPERBULL_REDIS_URL: redis://redis:6379/0
       PAPERBULL_CELERY_BROKER_URL: redis://redis:6379/1
+      PAPERBULL_CACHE_DIR: /app/var/cache
+      PAPERBULL_UPSTOX_ACCESS_TOKEN: ${PAPERBULL_UPSTOX_ACCESS_TOKEN:-}
+      PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON: ${PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON:-}
     command: ["uv", "run", "--no-dev", "celery", "-A", "paperbull.worker.celery_app", "worker", "-l", "INFO", "--concurrency", "2"]
     volumes: [nsecache:/app/var/cache]
     depends_on:
@@ -53,6 +59,28 @@ services:
       PAPERBULL_CELERY_BROKER_URL: redis://redis:6379/1
     command: ["uv", "run", "--no-dev", "celery", "-A", "paperbull.worker.celery_app", "beat", "-l", "INFO", "--schedule", "/tmp/celerybeat-schedule"]
     depends_on:
+      redis: {condition: service_healthy}
+    profiles: ["full"]
+
+  streamer:
+    build: ./backend
+    env_file: .env
+    environment:
+      PAPERBULL_DATABASE_URL: postgresql+asyncpg://paperbull:paperbull@postgres:5432/paperbull
+      PAPERBULL_REDIS_URL: redis://redis:6379/0
+      PAPERBULL_CACHE_DIR: /app/var/cache
+      PAPERBULL_UPSTOX_ACCESS_TOKEN: ${PAPERBULL_UPSTOX_ACCESS_TOKEN:-}
+      PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON: ${PAPERBULL_UPSTOX_TOKEN_EXPIRES_ON:-}
+      PAPERBULL_LIVE_SOURCE: ${PAPERBULL_LIVE_SOURCE:-auto}
+    command: ["uv", "run", "--no-dev", "python", "-m", "paperbull.market_data.live"]
+    # `on-failure`, not `unless-stopped`: the streamer exits 0 on purpose when
+    # PAPERBULL_LIVE_SOURCE=off, and that must stay a clean stop rather than a
+    # restart loop. A non-zero exit means a loop gave up on a broken dependency
+    # (StreamerUnhealthy) and a fresh process is the recovery (spec §9.1).
+    restart: on-failure
+    volumes: [nsecache:/app/var/cache]
+    depends_on:
+      postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
     profiles: ["full"]
 

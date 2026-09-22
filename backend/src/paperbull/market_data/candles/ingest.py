@@ -3,19 +3,28 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily, QuarantinedRow
 from paperbull.market_data.candles.validation import flag_reason, rejection_reason
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.parsers import BhavRow, DeliveryRow, ParsedBhavcopy, dedupe_by_isin
 from paperbull.platform.clock import Clock
 
 _BATCH = 1000
+MALFORMED_ALARM_RATIO = Decimal("0.2")
+
+
+class FormatDrift(Exception):
+    pass
+
+
 _UPDATABLE = (
     "open",
     "high",
@@ -65,11 +74,6 @@ async def ingest_day(
     source: str,
 ) -> IngestResult:
     now = clock.now()
-    await session.execute(
-        delete(QuarantinedRow).where(
-            QuarantinedRow.source == source, QuarantinedRow.trade_date == day
-        )
-    )
     quarantine: list[dict[str, Any]] = [
         {
             "source": source,
@@ -103,6 +107,13 @@ async def ingest_day(
             )
         else:
             valid.append(row)
+
+    # Rows that are structurally bad (malformed) or fail validation (rejected)
+    # are the drift signal below -- capture the count before the loop over
+    # `valid` below adds "flagged" entries to the same list. Flagged rows are
+    # good data (written as candles) that merely moved a lot; they must not
+    # count toward the format-drift ratio.
+    unusable = len(quarantine)
 
     instruments = InstrumentsService(session, clock)
     ids, created = await instruments.ensure_from_bhavcopy(valid, day)
@@ -142,6 +153,26 @@ async def ingest_day(
             }
         )
 
+    # Nothing above this point has written to the database except the
+    # instrument-master flush inside ensure_from_bhavcopy (needed to resolve
+    # ISINs to instrument ids before candles can be built; restructuring that
+    # is out of scope here). The caller runs ingest_day inside run_job, which
+    # rolls back the whole session on any exception, so a FormatDrift raised
+    # here still leaves the day's previously stored candles and quarantine
+    # rows untouched.
+    considered = len(candles) + unusable
+    if considered and Decimal(unusable) / Decimal(considered) > MALFORMED_ALARM_RATIO:
+        share = (Decimal(unusable) * 100 / Decimal(considered)).quantize(Decimal("1"))
+        raise FormatDrift(
+            f"{share}% of rows for {day} were unusable ({unusable}/{considered}) —"
+            " the NSE file format may have changed"
+        )
+
+    await session.execute(
+        delete(QuarantinedRow).where(
+            QuarantinedRow.source == source, QuarantinedRow.trade_date == day
+        )
+    )
     for chunk in batched(candles, _BATCH):
         stmt = insert(CandleDaily).values(list(chunk))
         stmt = stmt.on_conflict_do_update(
@@ -160,3 +191,32 @@ async def ingest_day(
     await instruments.mark_traded([ids[row.isin] for row in valid], day)
 
     return IngestResult(day, len(candles), len(quarantine) - flagged, flagged, created)
+
+
+async def update_delivery(
+    session: AsyncSession, day: date, delivery: Mapping[tuple[str, str], DeliveryRow]
+) -> int:
+    rows = [row for row in delivery.values() if row.delivery_qty is not None]
+    if not rows:
+        return 0
+    instruments = await session.execute(
+        select(Instrument.id, Instrument.symbol, Instrument.series).where(
+            Instrument.symbol.in_([row.symbol for row in rows])
+        )
+    )
+    ids = {(symbol, series): instrument_id for instrument_id, symbol, series in instruments.all()}
+    updated = 0
+    for row in rows:
+        instrument_id = ids.get((row.symbol, row.series))
+        if instrument_id is None:
+            continue
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                update(CandleDaily)
+                .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date == day)
+                .values(delivery_qty=row.delivery_qty, delivery_pct=row.delivery_pct)
+            ),
+        )
+        updated += result.rowcount or 0
+    return updated

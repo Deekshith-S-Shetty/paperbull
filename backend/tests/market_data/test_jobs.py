@@ -3,6 +3,7 @@ import json
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -12,31 +13,65 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.calendar.models import CalendarRow
+from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import (
     JobDeps,
     backfill_day,
     eod_ingest,
     sync_calendar,
     sync_corporate_actions,
+    sync_global_cues,
     sync_instruments,
+    sync_market_flows,
+    sync_market_series,
 )
 from paperbull.market_data.nse.http import NotPublished, NseHttp
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
+    FII_DII_URL,
     HOLIDAY_MASTER_URL,
     bhavcopy_url,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_url,
+    index_close_url,
 )
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import latest_points
+from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import SkipJob
 
 BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
 FIX = BACKEND / "tests" / "fixtures" / "nse"
+FIXTURES = Path(__file__).parent / "fixtures"
 DAY = date(2026, 9, 11)
+
+
+def fo_zip_bytes() -> bytes:
+    header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
+    body = "2026-09-11,NIFTY,OPTIDX,CE,328505295\n2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
+    return buffer.getvalue()
+
+
+class FailOneTickerDownload:
+    """Stands in for yfinance.download: raises for one ticker, succeeds for the rest."""
+
+    def __init__(self, bad_ticker: str) -> None:
+        self.bad_ticker = bad_ticker
+
+    def __call__(self, tickers: list[str], **kwargs: object) -> dict[str, list[tuple[str, ...]]]:
+        symbol = tickers[0]
+        if symbol == self.bad_ticker:
+            raise RuntimeError("yfinance boom")
+        return {symbol: [("2026-09-11", 100.0, 101.0, 99.0, 100.5, 1000)]}
 
 
 def zipped(path: Path) -> bytes:
@@ -48,8 +83,17 @@ def zipped(path: Path) -> bytes:
 
 @pytest.fixture
 async def deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
-    async with NseHttp(tmp_path, min_interval=0.0) as http:
-        yield JobDeps(http=http, clock=FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC)))
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(
+            tmp_path / "assets",
+            min_interval=0.0,
+            headers={"User-Agent": "PaperBull/1.0", "Accept": "*/*"},
+        ) as assets,
+    ):
+        yield JobDeps(
+            http=http, clock=FakeClock(datetime(2026, 9, 11, 13, 0, tzinfo=UTC)), assets=assets
+        )
 
 
 @respx.mock
@@ -57,6 +101,45 @@ async def test_sync_calendar(db_session: AsyncSession, deps: JobDeps) -> None:
     respx.get(HOLIDAY_MASTER_URL).mock(
         return_value=httpx.Response(200, json=json.loads((FIX / "holiday_master.json").read_text()))
     )
+    assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
+    assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
+
+
+@respx.mock
+async def test_sync_calendar_fails_on_an_unparseable_payload(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Zero parsed days is a broken payload, not an empty year -- fail, don't succeed.
+
+    `parse_holiday_master` returns [] for anything missing the "CM" key, and the
+    NSE holiday master is never empty. `upsert_holidays` no longer deletes the
+    year on this input, but reporting `holidays=0` as a success would leave the
+    rename invisible on /system/status until someone noticed a trade being
+    attempted on a holiday. A payload that parses fine and simply adds nothing
+    new still succeeds -- the count is days in the payload, not days inserted.
+    """
+    await upsert_holidays(
+        db_session, parse_holiday_master(json.loads((FIX / "holiday_master.json").read_text()))
+    )
+    await db_session.flush()
+
+    respx.get(HOLIDAY_MASTER_URL).mock(return_value=httpx.Response(200, json={"RENAMED": []}))
+
+    with pytest.raises(RuntimeError, match="parsed to zero days"):
+        await sync_calendar(db_session, deps, DAY)
+
+    # The job failed; it did not quietly empty the calendar.
+    assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
+
+
+@respx.mock
+async def test_sync_calendar_succeeds_when_nothing_is_new(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Re-running against the same payload is a success, not a failure."""
+    payload = json.loads((FIX / "holiday_master.json").read_text())
+    respx.get(HOLIDAY_MASTER_URL).mock(return_value=httpx.Response(200, json=payload))
+    assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
     assert await sync_calendar(db_session, deps, DAY) == "holidays=3"
     assert await db_session.scalar(select(func.count()).select_from(CalendarRow)) == 3
 
@@ -123,7 +206,9 @@ async def test_eod_ingest_writes_candles_with_delivery(
         )
     )
     detail = await eod_ingest(db_session, deps, DAY)
-    assert detail == "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4"
+    assert detail == (
+        "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4 source=nse_bhavcopy"
+    )
     assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
 
 
@@ -135,7 +220,7 @@ async def test_eod_ingest_without_delivery_file(db_session: AsyncSession, deps: 
         )
     )
     respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
-    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0")
+    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0 source=nse_bhavcopy")
 
 
 @respx.mock
@@ -164,3 +249,145 @@ async def test_backfill_day_ingests_legacy_format(db_session: AsyncSession, deps
     )
     respx.get(delivery_url(day)).mock(return_value=httpx.Response(404))
     assert (await backfill_day(db_session, deps, day)).startswith("written=3")
+
+
+@respx.mock
+async def test_delivery_backfill_fills_missing_delivery(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    from paperbull.market_data.jobs import delivery_backfill
+
+    respx.get(bhavcopy_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
+        )
+    )
+    respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
+    await eod_ingest(db_session, deps, DAY)
+    respx.get(delivery_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=(FIX / "sec_bhavdata_full_11092026.csv").read_bytes()
+        )
+    )
+    assert await delivery_backfill(db_session, deps, DAY) == "delivery_updated=3"
+    row = await db_session.scalar(
+        select(CandleDaily)
+        .join(Instrument, Instrument.id == CandleDaily.instrument_id)
+        .where(Instrument.symbol == "RELIANCE")
+    )
+    assert row is not None and row.delivery_pct == Decimal("54.50")
+
+
+async def test_delivery_backfill_fails_retryably_when_nothing_stored_yet(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # DAY is a trading day with no candles stored yet -- this must be a
+    # retryable failure (run_job records it as "failed", which the next
+    # Beat tick retries), not a terminal SkipJob, or delivery data for a
+    # late-publishing day would be silently lost forever.
+    from paperbull.market_data.jobs import delivery_backfill
+
+    with pytest.raises(RuntimeError, match="no candles stored"):
+        await delivery_backfill(db_session, deps, DAY)
+
+
+async def test_delivery_backfill_skips_non_trading_day(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    from paperbull.market_data.jobs import delivery_backfill
+
+    with pytest.raises(SkipJob, match="not a trading day"):
+        await delivery_backfill(db_session, deps, date(2026, 9, 12))  # Saturday
+
+
+@respx.mock
+async def test_market_series_job_writes_indices_vix_and_pcr(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(200, content=fo_zip_bytes())
+    )
+
+    detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
+    assert "indices=" in detail and "pcr=" in detail
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+    assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert latest[keys.PCR_NIFTY].value == Decimal("1.006200")
+
+
+@respx.mock
+async def test_market_series_job_skips_when_nse_has_not_published(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob):
+        await sync_market_series(db_session, deps, date(2026, 9, 11))
+
+
+@respx.mock
+async def test_flows_job_uses_the_payloads_own_date(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    detail = await sync_market_flows(db_session, deps, date(2026, 9, 19))
+    assert "fii=-1468.58" in detail
+    latest = await latest_points(db_session, [keys.FII_NET])
+    assert latest[keys.FII_NET].trade_date == date(2026, 9, 18)  # not the job's trading date
+
+
+async def test_global_cues_job_is_a_no_op_without_yfinance(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    detail = await sync_global_cues(db_session, deps, date(2026, 9, 11))
+    assert detail == "skipped=yfinance unavailable"
+
+
+async def test_global_cues_job_reports_partial_success_when_one_ticker_fails(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # The binding decision for this job is that no single ticker can sink the
+    # whole run -- a network hiccup on one of five must still write the other
+    # four and report an honest partial count, not raise.
+    bad_ticker = "BZ=F"  # maps to keys.BRENT
+    yahoo = YFinanceAdapter(download=FailOneTickerDownload(bad_ticker), clock=deps.clock)
+    deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
+
+    detail = await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
+    assert detail == "cues=4/5"
+
+    latest = await latest_points(db_session, list(keys.GLOBAL_TICKERS.values()))
+    assert len(latest) == 4
+    assert keys.BRENT not in latest  # BZ=F is the failing ticker
+
+
+@respx.mock
+async def test_market_series_job_writes_indices_when_pcr_is_not_yet_published(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # Decision: a missing F&O bhavcopy is a gap, not a job failure -- the
+    # index/VIX rows (already published) must still be written.
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+
+    detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
+    assert "pcr=unavailable" in detail
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+    assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert keys.PCR_NIFTY not in latest

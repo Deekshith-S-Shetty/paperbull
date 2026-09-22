@@ -11,6 +11,7 @@ from paperbull.accounts.errors import CsrfFailed, NotAuthenticated
 from paperbull.accounts.rate_limit import LoginRateLimiter
 from paperbull.accounts.service import AccountsService, SessionContext
 from paperbull.config import Settings
+from paperbull.market_data.live.store import TickStore
 from paperbull.platform.clock import Clock
 
 SESSION_COOKIE = "pb_session"
@@ -42,11 +43,10 @@ async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
+ClockDep = Annotated[Clock, Depends(get_clock)]
 
 
-def get_accounts(
-    db: DbSession, clock: Annotated[Clock, Depends(get_clock)], settings: AppSettings
-) -> AccountsService:
+def get_accounts(db: DbSession, clock: ClockDep, settings: AppSettings) -> AccountsService:
     return AccountsService(db, clock, timedelta(days=settings.session_ttl_days))
 
 
@@ -67,14 +67,27 @@ async def current_session(request: Request, accounts: Accounts) -> SessionContex
     return ctx
 
 
-async def require_csrf(
-    request: Request, ctx: Annotated[SessionContext, Depends(current_session)]
-) -> SessionContext:
+Authed = Annotated[SessionContext, Depends(current_session)]
+
+
+async def require_csrf(request: Request, ctx: Authed) -> SessionContext:
     sent = request.headers.get(CSRF_HEADER, "")
     if not hmac.compare_digest(sent, ctx.csrf_token):
         raise CsrfFailed("Missing or invalid CSRF token")
     return ctx
 
 
-ClockDep = Annotated[Clock, Depends(get_clock)]
-Authed = Annotated[SessionContext, Depends(current_session)]
+def get_tick_store(
+    redis: Annotated[Redis, Depends(get_redis)],
+    clock: ClockDep,
+    settings: AppSettings,
+) -> TickStore:
+    return TickStore(
+        redis,
+        clock,
+        quote_ttl_seconds=settings.live_quote_ttl_seconds,
+        interest_ttl_seconds=settings.live_interest_ttl_seconds,
+    )
+
+
+TickStoreDep = Annotated[TickStore, Depends(get_tick_store)]

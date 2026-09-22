@@ -48,8 +48,9 @@ async def run_backfill(
     end: date,
     *,
     include_reference_data: bool,
+    assets: NseHttp,
 ) -> BackfillSummary:
-    deps = JobDeps(http=http, clock=clock)
+    deps = JobDeps(http=http, clock=clock, assets=assets)
     if include_reference_data:
         today = clock.now().astimezone(IST).date()
         await run_job(
@@ -57,13 +58,13 @@ async def run_backfill(
         )
         for year in range(start.year, end.year + 1):
             window = (max(start, date(year, 1, 1)), min(end, date(year, 12, 31)))
-            # Key the job by the actual window start, not a fixed Jan 1 --
-            # otherwise a narrower run marks the whole year done and a later,
-            # wider run for the same year silently skips the extra days.
+            # Key the job by the actual window, not a fixed Jan 1 -- otherwise a
+            # narrower run marks the whole year done and a later, wider run for
+            # the same year silently skips the extra days.
             await run_job(
                 sm,
                 clock,
-                "corporate_actions_backfill",
+                f"corporate_actions_backfill_{window[1]:%Y%m%d}",
                 window[0],
                 partial(_actions_range, deps=deps, start=window[0], end=window[1]),
             )
@@ -90,9 +91,14 @@ async def _main(start: date, end: date, include_reference_data: bool) -> Backfil
     settings = get_settings()
     engine = make_engine(settings.database_url)
     try:
-        async with NseHttp(
-            settings.cache_dir, min_interval=settings.nse_min_interval_seconds
-        ) as http:
+        async with (
+            NseHttp(settings.cache_dir, min_interval=settings.nse_min_interval_seconds) as http,
+            NseHttp(
+                settings.cache_dir / "assets",
+                min_interval=settings.nse_min_interval_seconds,
+                headers={"User-Agent": "PaperBull/1.0 (+market data sync)", "Accept": "*/*"},
+            ) as assets,
+        ):
             return await run_backfill(
                 make_sessionmaker(engine),
                 SystemClock(),
@@ -100,6 +106,7 @@ async def _main(start: date, end: date, include_reference_data: bool) -> Backfil
                 start,
                 end,
                 include_reference_data=include_reference_data,
+                assets=assets,
             )
     finally:
         await engine.dispose()

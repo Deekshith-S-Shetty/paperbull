@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -42,6 +43,23 @@ def _is_valid_body(url: str, body: bytes) -> bool:
     return len(body) > 0
 
 
+def cache_key(url: str) -> str:
+    """A filesystem-safe cache filename for `url`, distinct per query string.
+
+    Dated archive URLs (bhavcopy, delivery, indices) carry no query string, so
+    this returns exactly the old bare filename for them -- the on-disk cache
+    layout for those is unchanged. A query string is folded in as a short
+    hash suffix so two URLs that only differ by query (e.g. a date-ranged API
+    call) never collide on the same cache file.
+    """
+    parsed = urlsplit(url)
+    stem = Path(parsed.path).name or parsed.path.strip("/").replace("/", "_") or "root"
+    if parsed.query:
+        digest = hashlib.sha256(parsed.query.encode()).hexdigest()[:10]
+        return f"{stem}.{digest}"
+    return stem
+
+
 class NseHttp:
     def __init__(
         self,
@@ -49,19 +67,21 @@ class NseHttp:
         *,
         min_interval: float = 0.5,
         max_attempts: int = 3,
+        headers: Mapping[str, str] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._cache = cache_dir / "nse"
         self._min_interval = min_interval
         self._max_attempts = max_attempts
+        self._headers = dict(headers) if headers is not None else dict(_HEADERS)
         self._sleep = sleep
         self._monotonic = monotonic
         self._last_request: float | None = None
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> Self:
-        self._client = httpx.AsyncClient(headers=_HEADERS, timeout=30.0, follow_redirects=True)
+        self._client = httpx.AsyncClient(headers=self._headers, timeout=30.0, follow_redirects=True)
         return self
 
     async def __aexit__(
@@ -74,7 +94,7 @@ class NseHttp:
             await self._client.aclose()
 
     async def get_bytes(self, url: str, *, cache: bool) -> bytes:
-        path = self._cache / Path(urlparse(url).path).name
+        path = self._cache / cache_key(url)
         if cache and path.exists():
             cached = await asyncio.to_thread(path.read_bytes)
             if _is_valid_body(url, cached):

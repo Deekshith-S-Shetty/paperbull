@@ -46,6 +46,17 @@ def with_reliance(p: ParsedBhavcopy, row: BhavRow) -> ParsedBhavcopy:
     return ParsedBhavcopy([row if r.symbol == "RELIANCE" else r for r in p.rows], p.malformed)
 
 
+def padded_with_extra_valid_row(modified: ParsedBhavcopy) -> ParsedBhavcopy:
+    # The demo bhavcopy only has 4 rows, so a single legitimate rejection is
+    # 25% of the file -- above MALFORMED_ALARM_RATIO on its own. Pad with one
+    # extra synthetic valid row (cloned from the untouched original RELIANCE
+    # row, not the modified one) so these rejection tests exercise "one bad
+    # row among several" without tripping the format-drift alarm meant for
+    # files that are mostly unusable.
+    extra = replace(reliance(parsed()), isin="INE000PAD001", symbol="PADROW")
+    return ParsedBhavcopy([*modified.rows, extra], modified.malformed)
+
+
 async def candle_for(session: AsyncSession, symbol: str) -> CandleDaily:
     row = await session.scalar(
         select(CandleDaily)
@@ -143,11 +154,10 @@ async def test_reingest_is_idempotent(db_session: AsyncSession) -> None:
 async def test_rejected_row_never_overwrites_good_candle(db_session: AsyncSession) -> None:
     await ingest_day(db_session, CLOCK, DAY, parsed(), delivery(), "nse_bhavcopy")
     broken = replace(reliance(parsed()), high=Decimal("1"), low=Decimal("2"))
-    result = await ingest_day(
-        db_session, CLOCK, DAY, with_reliance(parsed(), broken), {}, "nse_bhavcopy"
-    )
+    padded = padded_with_extra_valid_row(with_reliance(parsed(), broken))
+    result = await ingest_day(db_session, CLOCK, DAY, padded, {}, "nse_bhavcopy")
     await db_session.commit()
-    assert (result.written, result.rejected) == (3, 1)
+    assert (result.written, result.rejected) == (4, 1)
     assert (await candle_for(db_session, "RELIANCE")).high == Decimal("1267.40")
     q = await db_session.scalar(select(QuarantinedRow))
     assert q is not None and q.kind == "rejected" and q.reason == "high below low"
@@ -156,9 +166,8 @@ async def test_rejected_row_never_overwrites_good_candle(db_session: AsyncSessio
 
 async def test_wrong_trade_date_is_rejected(db_session: AsyncSession) -> None:
     moved = replace(reliance(parsed()), trade_date=date(2026, 9, 10))
-    result = await ingest_day(
-        db_session, CLOCK, DAY, with_reliance(parsed(), moved), {}, "nse_bhavcopy"
-    )
+    padded = padded_with_extra_valid_row(with_reliance(parsed(), moved))
+    result = await ingest_day(db_session, CLOCK, DAY, padded, {}, "nse_bhavcopy")
     assert result.rejected == 1
     q = await db_session.scalar(select(QuarantinedRow))
     assert q is not None and q.reason == "trade date does not match file date"
@@ -174,3 +183,68 @@ async def test_flagged_row_is_written_and_recorded(db_session: AsyncSession) -> 
     assert (await candle_for(db_session, "RELIANCE")).close == Decimal("1600")
     q = await db_session.scalar(select(QuarantinedRow))
     assert q is not None and q.kind == "flagged"
+
+
+async def test_mostly_malformed_file_raises_format_drift(db_session: AsyncSession) -> None:
+    from paperbull.market_data.candles.ingest import FormatDrift
+
+    good = parsed().rows[:1]
+    junk = [MalformedRow({"ISIN": f"X{i}"}, "missing column: TckrSymb") for i in range(9)]
+    with pytest.raises(FormatDrift, match="90"):
+        await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(good, junk), {}, "nse_bhavcopy")
+
+
+async def test_many_flagged_rows_do_not_trigger_format_drift(db_session: AsyncSession) -> None:
+    # A crash day or budget day can legitimately move most symbols >20% --
+    # that must not be confused with a malformed/rejected file. Only
+    # malformed + rejected rows count toward the drift ratio; flagged rows
+    # are good data that is written and merely recorded for review.
+    p = parsed()
+
+    def spiked(row: BhavRow) -> BhavRow:
+        bumped = row.prev_close * Decimal("1.3")
+        return replace(row, high=bumped, close=bumped)
+
+    rows = [spiked(r) if r.symbol in {"INFY", "3IINFOLTD"} else r for r in p.rows]
+    result = await ingest_day(
+        db_session, CLOCK, DAY, ParsedBhavcopy(rows, p.malformed), {}, "nse_bhavcopy"
+    )
+    assert (result.written, result.rejected, result.flagged) == (4, 0, 2)
+
+
+def _synthetic_row(i: int) -> BhavRow:
+    template = reliance(parsed())
+    return replace(
+        template,
+        isin=f"INE{i:04d}A0101",
+        symbol=f"SYM{i:04d}",
+    )
+
+
+async def test_ingest_writes_more_rows_than_one_chunk(db_session: AsyncSession) -> None:
+    """The real bhavcopy is ~2,600 rows; the chunked INSERT path must be exercised."""
+    rows = [_synthetic_row(i) for i in range(2_500)]
+    result = await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(rows, []), {}, "nse_bhavcopy")
+    await db_session.commit()
+    assert result.written == 2_500
+    stored = await db_session.scalar(
+        select(func.count()).select_from(CandleDaily).where(CandleDaily.trade_date == DAY)
+    )
+    assert stored == 2_500
+
+
+async def test_format_drift_rolls_back_cleanly(db_session: AsyncSession) -> None:
+    # run_job (the real caller) rolls back its session on any exception, so
+    # a FormatDrift raised before any candle/quarantine write must leave
+    # nothing behind once that rollback happens -- including the instrument
+    # rows flushed (but not committed) while resolving ISINs.
+    from paperbull.market_data.candles.ingest import FormatDrift
+
+    good = parsed().rows[:1]
+    junk = [MalformedRow({"ISIN": f"X{i}"}, "missing column: TckrSymb") for i in range(9)]
+    with pytest.raises(FormatDrift):
+        await ingest_day(db_session, CLOCK, DAY, ParsedBhavcopy(good, junk), {}, "nse_bhavcopy")
+    await db_session.rollback()
+    assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 0
+    assert await db_session.scalar(select(func.count()).select_from(QuarantinedRow)) == 0
+    assert await db_session.scalar(select(func.count()).select_from(Instrument)) == 0

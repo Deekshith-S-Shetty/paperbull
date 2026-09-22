@@ -20,15 +20,47 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.instruments_sync",
         "schedule": crontab(minute=0, hour=8),
     },
+    "instrument-details-daily": {
+        "task": "paperbull.instrument_details_sync",
+        "schedule": crontab(minute=20, hour=8),
+    },
     "eod-ingest-1830": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=30, hour=18)},
     "eod-ingest-retries": {
         "task": "paperbull.eod_ingest",
         "schedule": crontab(minute="0,30", hour="19-22"),
     },
     "eod-ingest-2300": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=0, hour=23)},
+    "delivery-backfill-2015": {
+        "task": "paperbull.delivery_backfill",
+        "schedule": crontab(minute=15, hour=20),
+    },
+    "delivery-backfill-2245": {
+        "task": "paperbull.delivery_backfill",
+        "schedule": crontab(minute=45, hour=22),
+    },
     "purge-sessions-daily": {
         "task": "paperbull.purge_sessions",
         "schedule": crontab(minute=15, hour=3),
+    },
+    "market-series-1900": {
+        "task": "paperbull.market_series_sync",
+        "schedule": crontab(minute=0, hour=19),
+    },
+    "market-series-retry-2130": {
+        "task": "paperbull.market_series_sync",
+        "schedule": crontab(minute=30, hour=21),
+    },
+    "market-flows-1945": {
+        "task": "paperbull.market_flows_sync",
+        "schedule": crontab(minute=45, hour=19),
+    },
+    "market-flows-retry-2200": {
+        "task": "paperbull.market_flows_sync",
+        "schedule": crontab(minute=0, hour=22),
+    },
+    "global-cues-0600": {
+        "task": "paperbull.global_cues_sync",
+        "schedule": crontab(minute=0, hour=6),
     },
 }
 

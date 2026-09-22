@@ -17,6 +17,9 @@ dependencies = [
   "tzdata>=2024.1",
   "httpx>=0.28",
   "celery>=5.6",
+  "yfinance>=1.7",
+  "protobuf>=7.36",
+  "websockets>=17",
 ]
 
 [dependency-groups]
@@ -31,6 +34,7 @@ dev = [
   "mypy>=1.11",
   "types-pyyaml>=6.0",
   "respx>=0.23",
+  "grpcio-tools>=1.84",
 ]
 
 [build-system]
@@ -43,6 +47,7 @@ packages = ["src/paperbull"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["src/paperbull/market_data/upstox/feed_pb2.py", "src/paperbull/market_data/upstox/feed_pb2.pyi"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
@@ -73,8 +78,35 @@ module = ["paperbull.worker.*"]
 disallow_untyped_decorators = false
 disallow_any_unimported = false
 
+[[tool.mypy.overrides]]
+module = ["yfinance.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["pandas"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["paperbull.market_data.upstox.feed_pb2"]
+ignore_errors = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+filterwarnings = [
+  # starlette.testclient is the only way to drive a WebSocket from tests, and
+  # both of these fire at import time inside starlette itself.
+  "ignore:Using `httpx` with `starlette.testclient` is deprecated:",
+  "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]
+
+[tool.coverage.run]
+# SQLAlchemy's asyncio extension runs Core/ORM execution through a greenlet
+# (`greenlet_spawn`) even for a fully async driver like asyncpg, so any code
+# reached via `AsyncSession` -- most FastAPI endpoint bodies -- executes on a
+# greenlet stack. Coverage's default tracer only follows the main thread's
+# stack, so without this it silently under-reports those lines as uncovered
+# even when a test genuinely exercises them.
+concurrency = ["greenlet", "thread"]

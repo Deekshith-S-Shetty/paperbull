@@ -47,6 +47,7 @@ export function StockSearch({ debounceMs = 250 }: { debounceMs?: number }) {
         aria-label="Search stocks"
         aria-expanded={showList}
         aria-controls="stock-search-results"
+        aria-autocomplete="list"
         placeholder="Search any NSE stock…"
         value={text}
         onChange={(e) => {
@@ -79,7 +80,11 @@ export function StockSearch({ debounceMs = 250 }: { debounceMs?: number }) {
               <span className="truncate text-slate-500">{instrument.name}</span>
             </li>
           ))}
-          {!isFetching && data.length === 0 && <li className="px-3 py-2 text-sm text-slate-500">No matches</li>}
+          {!isFetching && data.length === 0 && (
+            <li role="presentation" className="px-3 py-2 text-sm text-slate-500">
+              No matches
+            </li>
+          )}
         </ul>
       )}
     </div>

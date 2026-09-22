@@ -3,7 +3,7 @@ import io
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from paperbull.market_data.nse.urls import uses_udiff
@@ -112,6 +112,16 @@ def _optional_decimal(column: str, value: str) -> Decimal | None:
     if not parsed.is_finite():
         raise ParseError(f"{column}: non-finite number {value!r}")
     return parsed
+
+
+def _lenient_decimal(column: str, value: str) -> Decimal | None:
+    """Like `_optional_decimal`, but a malformed value is treated as missing
+    rather than raising -- used by parsers that must skip a bad row instead
+    of aborting the whole file."""
+    try:
+        return _optional_decimal(column, value)
+    except ParseError:
+        return None
 
 
 def _records(text: str) -> Iterator[dict[str, str]]:
@@ -255,3 +265,87 @@ def dedupe_by_isin(rows: Sequence[BhavRow]) -> list[BhavRow]:
         if current is None or _SERIES_RANK[row.series] < _SERIES_RANK[current.series]:
             best[row.isin] = row
     return list(best.values())
+
+
+@dataclass(frozen=True)
+class IndexRow:
+    name: str
+    day: date
+    open: Decimal | None
+    high: Decimal | None
+    low: Decimal | None
+    close: Decimal
+
+
+@dataclass(frozen=True)
+class FlowRow:
+    category: str
+    day: date
+    net_value: Decimal
+
+
+def parse_index_close(text: str) -> list[IndexRow]:
+    rows: list[IndexRow] = []
+    for record in _records(text):
+        name = record.get("Index Name", "")
+        raw_day = record.get("Index Date", "")
+        if not name or not raw_day:
+            continue
+        try:
+            day = datetime.strptime(raw_day, "%d-%m-%Y").date()
+        except ValueError:
+            continue
+        close = _lenient_decimal("Closing Index Value", record.get("Closing Index Value", ""))
+        if close is None:
+            continue
+        rows.append(
+            IndexRow(
+                name=name,
+                day=day,
+                open=_lenient_decimal("Open Index Value", record.get("Open Index Value", "")),
+                high=_lenient_decimal("High Index Value", record.get("High Index Value", "")),
+                low=_lenient_decimal("Low Index Value", record.get("Low Index Value", "")),
+                close=close,
+            )
+        )
+    return rows
+
+
+def parse_fo_pcr(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
+    text = read_zip_csv(data)
+    call_oi = put_oi = Decimal(0)
+    for record in csv.DictReader(io.StringIO(text)):
+        if (record.get("TckrSymb") or "").strip() != symbol:
+            continue
+        if not (record.get("FinInstrmTp") or "").strip().startswith("OPTIDX"):
+            continue
+        oi = _lenient_decimal("OpnIntrst", (record.get("OpnIntrst") or "").strip()) or Decimal(0)
+        option_type = (record.get("OptnTp") or "").strip().upper()
+        if option_type == "CE":
+            call_oi += oi
+        elif option_type == "PE":
+            put_oi += oi
+    if call_oi == 0:
+        return None
+    return (put_oi / call_oi).quantize(Decimal("0.0001"))
+
+
+def parse_fii_dii(payload: object) -> list[FlowRow]:
+    if not isinstance(payload, list):
+        raise ParseError("unexpected fii/dii payload")
+    categories = {"FII/FPI": "fii", "FII": "fii", "DII": "dii"}
+    rows: list[FlowRow] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        category = categories.get(str(entry.get("category", "")).strip())
+        net = _lenient_decimal("netValue", str(entry.get("netValue", "")).strip())
+        raw_day = str(entry.get("date", "")).strip()
+        if category is None or net is None or not raw_day:
+            continue
+        try:
+            day = datetime.strptime(raw_day, "%d-%b-%Y").date()
+        except ValueError:
+            continue
+        rows.append(FlowRow(category=category, day=day, net_value=net))
+    return rows

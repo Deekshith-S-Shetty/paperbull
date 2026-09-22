@@ -9,9 +9,18 @@ const me = () => ({
   body: { user: { id: "u1", email: "a@example.com" }, csrf_token: "csrf-123" },
 });
 
+// AppShell renders TokenBanner (GET /market/feed) and the Dashboard renders
+// MarketMood (GET /market/mood) on every route, so every full-app render
+// needs both mocked even when a test isn't exercising either feature.
+const noFeed = () => ({
+  status: 200,
+  body: { state: "off", source: "", mode: null, since: null, detail: "", market_open: null, delayed: true, upstox_token_expires_on: null, upstox_token_days_left: null },
+});
+const noMood = () => ({ status: 200, body: { as_of: null, points: [] } });
+
 describe("app shell", () => {
   it("shows sidebar navigation and the signed-in email", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me });
+    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
     renderApp("/");
     const nav = await screen.findByRole("navigation", { name: "Main" });
     for (const label of [
@@ -29,7 +38,7 @@ describe("app shell", () => {
   });
 
   it("navigates to a later-milestone page", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me });
+    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
     renderApp("/");
     await userEvent.setup().click(await screen.findByRole("link", { name: "Track record" }));
     expect(await screen.findByRole("heading", { name: "Track record" })).toBeInTheDocument();
@@ -39,6 +48,8 @@ describe("app shell", () => {
   it("logs out with the CSRF token and returns to login", async () => {
     const fetchFn = mockFetch({
       "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/market/mood": noMood,
       "POST /api/v1/auth/logout": () => ({ status: 204 }),
     });
     renderApp("/");
@@ -46,5 +57,18 @@ describe("app shell", () => {
     expect(await screen.findByRole("heading", { name: "Log in to PaperBull" })).toBeInTheDocument();
     const logoutCall = fetchFn.mock.calls.find(([url]) => url === "/api/v1/auth/logout");
     expect((logoutCall?.[1]?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-123");
+  });
+
+  it("warns when the Upstox token is about to expire", async () => {
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": () => ({
+        status: 200,
+        body: { state: "live", source: "upstox_ws", mode: "live", since: null, detail: "", market_open: true, delayed: false, upstox_token_expires_on: "2026-10-01", upstox_token_days_left: 12 },
+      }),
+      "GET /api/v1/market/mood": noMood,
+    });
+    renderApp("/");
+    expect(await screen.findByRole("alert")).toHaveTextContent("expires in 12 days");
   });
 });

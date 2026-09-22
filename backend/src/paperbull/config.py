@@ -1,3 +1,4 @@
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PAPERBULL_",
         env_file=(_REPO_ROOT_ENV_FILE, ".env"),
+        env_ignore_empty=True,
         extra="ignore",
     )
 
@@ -27,10 +29,26 @@ class Settings(BaseSettings):
     cache_dir: Path = _BACKEND_ROOT / "var" / "cache"
     nse_min_interval_seconds: float = 0.5
     celery_broker_url: str = "redis://localhost:6379/1"
+    upstox_access_token: str = ""
+    upstox_base_url: str = "https://api.upstox.com"
+    upstox_token_expires_on: date | None = None
+    live_quote_ttl_seconds: int = 900
+    live_interest_ttl_seconds: int = 300
+    live_source: Literal["auto", "replay", "off"] = "auto"
+    live_poll_interval_seconds: float = 3.0
+    stream_stale_after_seconds: int = 90
 
     @property
     def sync_database_url(self) -> str:
         return self.database_url.replace("+asyncpg", "+psycopg", 1)
+
+    @property
+    def upstox_enabled(self) -> bool:
+        return bool(self.upstox_access_token)
+
+    @property
+    def expose_job_errors(self) -> bool:
+        return self.env != "prod"
 
 
 @lru_cache
