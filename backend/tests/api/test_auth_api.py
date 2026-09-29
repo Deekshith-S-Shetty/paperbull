@@ -1,3 +1,4 @@
+import time
 from datetime import timedelta
 
 from tests.api.conftest import PASSWORD, ApiHarness, signup
@@ -94,3 +95,28 @@ async def test_session_expires(api: ApiHarness) -> None:
     await signup(api.client, "a@example.com")
     api.clock.advance(timedelta(days=14, seconds=1))
     assert (await api.client.get("/api/v1/auth/me")).status_code == 401
+
+
+async def test_session_cookie_survives_real_wall_clock_time(api: ApiHarness) -> None:
+    """Regression for the harness's fake clock drifting away from real time.
+
+    The session cookie's `expires` is computed from the *fake* clock
+    (`session_ttl_days` after it), but httpx's cookie jar discards cookies
+    against *real* wall-clock time. A harness clock hardcoded to a fixed
+    calendar date eventually falls more than `session_ttl_days` behind real
+    time, at which point every cookie is issued already-expired from the
+    jar's point of view and every authenticated request in the suite starts
+    401ing -- silently, since each test looks like an auth bug rather than a
+    stale fixture. This must keep passing no matter when CI happens to run.
+    """
+    await signup(api.client, "a@example.com")
+
+    session_cookies = [c for c in api.client.cookies.jar if c.name == "pb_session"]
+    assert len(session_cookies) == 1, "signup must set exactly one pb_session cookie"
+    [cookie] = session_cookies
+    assert cookie.expires is not None
+    assert cookie.expires > time.time(), "session cookie must not be expired against real time"
+
+    resp = await api.client.get("/api/v1/auth/me")
+    assert resp.status_code == 200
+    assert "pb_session" in api.client.cookies
