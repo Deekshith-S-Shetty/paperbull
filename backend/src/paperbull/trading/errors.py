@@ -1,0 +1,25 @@
+from paperbull.platform.errors import DomainError
+
+
+class PortfolioNotFound(DomainError):
+    code, status_code = "portfolio_not_found", 404
+
+
+class NotYourPortfolio(DomainError):
+    code, status_code = "forbidden", 403
+
+
+class OrderRejected(DomainError):
+    code, status_code = "order_rejected", 422
+
+
+class OrderNotFound(DomainError):
+    code, status_code = "order_not_found", 404
+
+
+class OrderNotCancellable(DomainError):
+    code, status_code = "order_not_cancellable", 409
+
+
+class OrderNotFillable(DomainError):
+    code, status_code = "order_not_fillable", 409
