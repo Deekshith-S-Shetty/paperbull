@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Date,
     DateTime,
     ForeignKey,
     Identity,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Text,
     Uuid,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from paperbull.platform.db import Base
@@ -44,4 +46,13 @@ class CashLedgerEntry(Base):
     type: Mapped[str] = mapped_column(String(16))
     ref_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
     ref_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ChargeRate(Base):
+    __tablename__ = "charge_rates"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    effective_from: Mapped[date] = mapped_column(Date, unique=True)
+    rates: Mapped[dict[str, str]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

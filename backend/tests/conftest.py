@@ -50,13 +50,17 @@ async def redis_client(redis_url: str) -> AsyncIterator[Redis]:
 
 
 def _truncate_all(sync_url: str) -> None:
+    # charge_rates holds migration-seeded reference data (like alembic_version,
+    # not per-test fixtures) that fills look up by effective date; truncating
+    # it every test would erase the seeded row the app relies on always being
+    # present.
     engine = create_engine(sync_url)
     with engine.begin() as conn:
         tables = (
             conn.execute(
                 text(
                     "SELECT tablename FROM pg_tables WHERE schemaname='public' "
-                    "AND tablename <> 'alembic_version'"
+                    "AND tablename NOT IN ('alembic_version', 'charge_rates')"
                 )
             )
             .scalars()
