@@ -3,7 +3,8 @@ from dataclasses import dataclass
 
 import pytest
 from redis.asyncio import Redis
-from sqlalchemy import create_engine, text
+from sqlalchemy import Date, DateTime, bindparam, create_engine, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
@@ -49,18 +50,45 @@ async def redis_client(redis_url: str) -> AsyncIterator[Redis]:
     await client.aclose()
 
 
-def _truncate_all(sync_url: str) -> None:
-    # charge_rates holds migration-seeded reference data (like alembic_version,
-    # not per-test fixtures) that fills look up by effective date; truncating
-    # it every test would erase the seeded row the app relies on always being
-    # present.
+_CHARGE_RATES_INSERT = text(
+    "INSERT INTO charge_rates (effective_from, rates, created_at) "
+    "VALUES (:effective_from, :rates, :created_at)"
+).bindparams(
+    bindparam("effective_from", type_=Date()),
+    bindparam("rates", type_=JSONB()),
+    bindparam("created_at", type_=DateTime(timezone=True)),
+)
+
+
+@pytest.fixture(scope="session")
+def _charge_rates_seed(pg_urls: PgUrls) -> list[dict]:
+    """The rows migrations seeded into charge_rates, captured once right after
+
+    `run_migrations` so `_truncate_all` can restore them after every test's
+    truncate. This gives charge_rates the same per-test isolation as every
+    other table, rather than exempting it from truncation — an exemption
+    would leave any rate row a test *commits* (the dominant idiom in this
+    suite) leaking into later tests with nothing to reclaim it.
+    """
+    engine = create_engine(pg_urls.sync_url)
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT effective_from, rates, created_at FROM charge_rates")
+            ).mappings()
+            return [dict(row) for row in rows]
+    finally:
+        engine.dispose()
+
+
+def _truncate_all(sync_url: str, charge_rates_seed: list[dict]) -> None:
     engine = create_engine(sync_url)
     with engine.begin() as conn:
         tables = (
             conn.execute(
                 text(
                     "SELECT tablename FROM pg_tables WHERE schemaname='public' "
-                    "AND tablename NOT IN ('alembic_version', 'charge_rates')"
+                    "AND tablename <> 'alembic_version'"
                 )
             )
             .scalars()
@@ -68,12 +96,16 @@ def _truncate_all(sync_url: str) -> None:
         )
         if tables:
             conn.execute(text(f"TRUNCATE {', '.join(tables)} RESTART IDENTITY CASCADE"))
+        if charge_rates_seed:
+            conn.execute(_CHARGE_RATES_INSERT, charge_rates_seed)
     engine.dispose()
 
 
 @pytest.fixture
-async def db_session(pg_urls: PgUrls) -> AsyncIterator[AsyncSession]:
-    _truncate_all(pg_urls.sync_url)
+async def db_session(
+    pg_urls: PgUrls, _charge_rates_seed: list[dict]
+) -> AsyncIterator[AsyncSession]:
+    _truncate_all(pg_urls.sync_url, _charge_rates_seed)
     engine = make_engine(pg_urls.async_url)
     async with make_sessionmaker(engine)() as session:
         yield session

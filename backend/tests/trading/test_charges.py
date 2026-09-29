@@ -126,3 +126,30 @@ async def test_a_later_row_supersedes_an_earlier_one(db_session) -> None:
 async def test_no_applicable_rates_raises(db_session) -> None:
     with pytest.raises(LookupError):
         await rates_for(db_session, date(2019, 1, 1))
+
+
+# The next two tests pin a real leak scenario: a committed (not just flushed)
+# future-dated rate row must not survive into another test. They rely on
+# running in this order, which is pytest's default within a module. The
+# second test queries a date on/after the first test's row's effective_from,
+# so it would see the leaked rate (not the seeded one) if per-test isolation
+# for charge_rates were ever broken again.
+async def test_a_future_rate_row_is_committed_by_this_test(db_session) -> None:
+    from paperbull.trading.models import ChargeRate
+
+    db_session.add(
+        ChargeRate(
+            effective_from=date(2026, 10, 1),
+            rates={**RATES.to_json(), "stt_pct": "0.999"},
+            created_at=datetime(2026, 9, 28, tzinfo=UTC),
+        )
+    )
+    await db_session.commit()
+
+
+async def test_the_seeded_rates_are_unaffected_by_the_previous_tests_commit(
+    db_session,
+) -> None:
+    rates = await rates_for(db_session, date(2026, 10, 5))
+    assert rates.stt_pct == Decimal("0.001")
+    assert rates.dp_charge == Decimal("15.34")
