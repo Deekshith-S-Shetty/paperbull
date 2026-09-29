@@ -47,6 +47,13 @@ class Throttle:
         """Seconds until one more request fits in every window (0 if it already does)."""
         wait = 0.0
         for limit in self._limits:
+            if limit.requests <= 0:
+                # A non-positive `requests` means this window imposes no
+                # limit at all (see `sustainable_interval` for why this
+                # reading was chosen over rejecting the value outright).
+                # `len(hits) >= limit.requests` would otherwise be true even
+                # for an empty deque, making `hits[0]` raise IndexError.
+                continue
             hits = self._hits[limit.per_seconds]
             if len(hits) >= limit.requests:
                 wait = max(wait, limit.per_seconds - (now - hits[0]))
@@ -66,9 +73,18 @@ class Throttle:
     def sustainable_interval(self, requests_per_cycle: int) -> float:
         if requests_per_cycle <= 0:
             return 0.0
-        return max(
-            requests_per_cycle * limit.per_seconds / limit.requests for limit in self._limits
-        )
+        # `RateLimit(requests=0, ...)` is treated as "this window imposes no
+        # limit" rather than rejected at construction: `PAPERBULL_UPSTOX_RATE_
+        # PER_SECOND=0` is a natural way for an operator to try to disable a
+        # window, and this makes that actually happen instead of crashing the
+        # streamer (division by zero here, IndexError in `_wait_for`). A
+        # limit with no positive-requests windows at all imposes no floor.
+        intervals = [
+            requests_per_cycle * limit.per_seconds / limit.requests
+            for limit in self._limits
+            if limit.requests > 0
+        ]
+        return max(intervals, default=0.0)
 
     def in_flight_window(self) -> dict[float, int]:
         self._prune(self._clock.now().timestamp())

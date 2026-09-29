@@ -191,8 +191,19 @@ class Streamer:
         done = 0
         failures = 0
         while iterations is None or done < iterations:
+            interval = self.config.poll_interval
             try:
                 await self.poll_once()
+                if self.throttle is not None:
+                    # Only paid for when a throttle is configured (the `auto`
+                    # branch, where Upstox is in play): replay and test paths
+                    # take the fixed `interval` above and cost no extra store
+                    # round-trip. This call shares the same try/except as
+                    # `poll_once` -- a Redis/DB blip here must degrade the
+                    # same way a blip inside `poll_once` does, not crash the
+                    # loop on the first occurrence and bypass the ceiling.
+                    watching = len(await self.store.interested())
+                    interval = self.poll_interval_for(watching)
             except Exception:
                 # Degrade, don't die: a Redis/DB blip inside poll_once (market_open,
                 # store.interested, store.set_status) must not take down the whole
@@ -208,14 +219,7 @@ class Streamer:
             else:
                 failures = 0
             done += 1
-            if self.throttle is None:
-                await self.sleep(self.config.poll_interval)
-            else:
-                # Only paid for when a throttle is configured (the `auto`
-                # branch, where Upstox is in play): replay and test paths take
-                # the branch above and cost no extra store round-trip.
-                watching = len(await self.store.interested())
-                await self.sleep(self.poll_interval_for(watching))
+            await self.sleep(interval)
 
     async def flush_once(self) -> int:
         rows = self._aggregator.drain(before=minute_bucket(self.clock.now()))

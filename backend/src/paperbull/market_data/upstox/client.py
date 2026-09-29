@@ -1,4 +1,5 @@
 import asyncio
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -26,6 +27,14 @@ def _retry_after(response: httpx.Response) -> float:
     try:
         seconds = float(raw)
     except ValueError:
+        seconds = 1.0
+    # `float("nan")` parses without raising, and every comparison against nan
+    # is False -- so `min(max(nan, 0.0), 60.0)` returns nan unchanged, the cap
+    # silently does not apply, and sleeping for nan can schedule a callback
+    # that never fires, wedging the client indefinitely. `inf` has the same
+    # failure mode in `max` (though not `min`), so reject every non-finite
+    # value the same way as an unparseable header.
+    if not math.isfinite(seconds):
         seconds = 1.0
     return min(max(seconds, 0.0), _MAX_RETRY_AFTER)
 

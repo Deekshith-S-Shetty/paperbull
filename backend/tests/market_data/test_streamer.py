@@ -318,6 +318,52 @@ async def test_poll_loop_survives_an_infrastructure_failure(redis_client, db_ses
     await streamer.poll_loop(iterations=3)  # must not raise
 
 
+async def test_poll_loop_tolerates_a_failure_on_the_interval_path(
+    redis_client, db_sessionmaker
+) -> None:
+    """`poll_loop`'s throttle-aware interval calculation calls `store.interested()`
+
+    a second time, after `poll_once()` has already returned successfully, to size
+    the next wait. That call must share `poll_once`'s try/except -- a Redis blip
+    there must degrade the same way a blip inside `poll_once` does (this
+    iteration counts as a failure, the loop keeps going) rather than escape as an
+    unhandled exception and bypass the consecutive-failure ceiling entirely.
+    """
+
+    class FlakyIntervalStore(TickStore):
+        calls = 0
+
+        async def interested(self) -> set[int]:
+            FlakyIntervalStore.calls += 1
+            # The first call each iteration is poll_once()'s own lookup
+            # (empty interest set, so it short-circuits cleanly); the second
+            # is the interval calculation this fix added, which fails every
+            # time -- so every iteration is a failure.
+            if FlakyIntervalStore.calls % 2 == 1:
+                return set()
+            raise RuntimeError("redis blip computing the poll interval")
+
+    clock = FakeClock(OPEN)
+    throttle = Throttle([RateLimit(requests=120, per_seconds=60.0)], clock)
+    streamer = Streamer(
+        store=FlakyIntervalStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [], clock),
+        config=StreamerConfig(poll_interval=0.01, max_consecutive_failures=3),
+        sleep=no_sleep,
+        always_on=True,
+        throttle=throttle,
+    )
+
+    # If the interval call escaped the try/except, this would raise a bare
+    # RuntimeError on the very first iteration instead of StreamerUnhealthy
+    # after the ceiling is reached.
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.poll_loop(iterations=10)
+    assert FlakyIntervalStore.calls == 6  # 3 failing iterations x 2 calls each
+
+
 async def test_feed_seeds_its_initial_subscription_from_the_interest_set(
     redis_client, db_sessionmaker, db_session
 ) -> None:

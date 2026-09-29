@@ -192,3 +192,23 @@ async def test_a_missing_or_absurd_retry_after_is_capped() -> None:
     async with UpstoxClient("token", clock=clock, sleep=sleep) as client:
         await client.ltp([RELIANCE])
     assert sleep.slept == [pytest.approx(60.0)]
+
+
+@respx.mock
+async def test_a_nan_retry_after_falls_back_to_the_default() -> None:
+    """`float("nan")` parses without raising, and every nan comparison is False,
+
+    so `min(max(nan, 0.0), 60.0)` used to return nan unchanged -- the 60s cap
+    silently did not apply, and sleeping for nan could wedge the client
+    indefinitely instead of merely being capped like an absurd numeric value.
+    """
+    clock = FakeClock(datetime(2026, 9, 28, 4, 0, tzinfo=UTC))
+    sleep = AdvancingSleep(clock)
+    route = respx.get(f"{BASE}/v3/market-quote/ltp")
+    route.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "nan"}, json={"status": "error"}),
+        httpx.Response(200, json={"status": "success", "data": {}}),
+    ]
+    async with UpstoxClient("token", clock=clock, sleep=sleep) as client:
+        await client.ltp([RELIANCE])
+    assert sleep.slept == [pytest.approx(1.0)]

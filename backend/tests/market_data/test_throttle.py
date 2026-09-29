@@ -74,3 +74,38 @@ def test_sustainable_interval_is_set_by_the_most_restrictive_window() -> None:
 def test_sustainable_interval_of_zero_requests_is_zero() -> None:
     throttle = Throttle([RateLimit(requests=10, per_seconds=1.0)], FakeClock(START))
     assert throttle.sustainable_interval(0) == 0.0
+
+
+async def test_a_non_positive_limit_never_gates_admission() -> None:
+    """`requests=0` is a natural way to try to disable a window (e.g.
+
+    `PAPERBULL_UPSTOX_RATE_PER_SECOND=0`); it must not crash `acquire` by
+    treating an always-empty deque as always "full" (`len(hits) >= 0`).
+    """
+    clock = FakeClock(START)
+    sleep = AdvancingSleep(clock)
+    throttle = Throttle(
+        [RateLimit(requests=0, per_seconds=1.0), RateLimit(requests=3, per_seconds=60.0)],
+        clock,
+        sleep=sleep,
+    )
+    for _ in range(3):
+        await throttle.acquire()
+    assert sleep.slept == []  # the disabled per-second window never gates
+    # the real per-minute window still governs normally
+    await throttle.acquire()
+    assert sleep.slept == [pytest.approx(60.0)]
+
+
+def test_sustainable_interval_ignores_non_positive_limits() -> None:
+    throttle = Throttle(
+        [RateLimit(requests=0, per_seconds=1.0), RateLimit(requests=800, per_seconds=1800.0)],
+        FakeClock(START),
+    )
+    # Would divide by zero if the disabled window were not skipped.
+    assert throttle.sustainable_interval(6) == pytest.approx(6 * 1800.0 / 800)
+
+
+def test_sustainable_interval_is_zero_when_every_window_is_disabled() -> None:
+    throttle = Throttle([RateLimit(requests=0, per_seconds=1.0)], FakeClock(START))
+    assert throttle.sustainable_interval(10) == 0.0
