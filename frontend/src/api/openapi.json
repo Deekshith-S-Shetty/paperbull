@@ -298,6 +298,10 @@
       },
       "InstrumentOut": {
         "properties": {
+          "asset_class": {
+            "title": "Asset Class",
+            "type": "string"
+          },
           "id": {
             "title": "Id",
             "type": "integer"
@@ -382,7 +386,8 @@
           "last_traded_on",
           "tick_size",
           "surveillance",
-          "is_suspended"
+          "is_suspended",
+          "asset_class"
         ],
         "title": "InstrumentOut",
         "type": "object"

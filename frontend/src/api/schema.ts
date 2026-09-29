@@ -330,6 +330,8 @@ export interface components {
         };
         /** InstrumentOut */
         InstrumentOut: {
+            /** Asset Class */
+            asset_class: string;
             /** Id */
             id: number;
             /** In Equity Master */

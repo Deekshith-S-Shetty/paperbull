@@ -40,6 +40,7 @@ async def test_search(api: ApiHarness) -> None:
             "tick_size": None,
             "surveillance": None,
             "is_suspended": False,
+            "asset_class": "nse_equity",
         }
     ]
 

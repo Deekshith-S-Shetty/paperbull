@@ -10,20 +10,20 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.config import Settings
-from paperbull.market_data.calendar.repository import load_calendar
 from paperbull.market_data.candles.queries import write_minute_candles
 from paperbull.market_data.live.aggregator import MinuteAggregator, minute_bucket
 from paperbull.market_data.live.keymap import KeyMap, load_keymap
 from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
+from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.market_data.sources.protocols import IntradayCandle, LiveQuoteSource
 from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.throttle import Throttle, upstox_limits
 from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
-from paperbull.platform.clock import IST, Clock, SystemClock
+from paperbull.platform.clock import Clock, SystemClock
 
 log = logging.getLogger(__name__)
 
@@ -43,8 +43,6 @@ class StreamerConfig:
     poll_interval: float = 3.0
     flush_interval: float = 60.0
     max_keys_per_request: int = 500
-    pre_open_grace: timedelta = timedelta(minutes=10)
-    post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
     # A websocket connection only counts as recovered once it has been
     # delivering this long. A server that accepts the handshake and closes it
@@ -89,17 +87,8 @@ class Streamer:
         if self.always_on:
             return True
         async with self.sessionmaker() as session:
-            calendar = await load_calendar(session)
-        now = self.clock.now()
-        # The calendar is keyed by IST trading day; `session()` returns UTC boundaries.
-        session_today = calendar.session(now.astimezone(IST).date())
-        if session_today is None:
-            return False
-        return (
-            session_today.opens_at - self.config.pre_open_grace
-            <= now
-            < session_today.closes_at + self.config.post_close_grace
-        )
+            sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+        return sessions.is_open(self.clock.now())
 
     def poll_interval_for(self, id_count: int) -> float:
         """How long to wait before the next poll cycle.
