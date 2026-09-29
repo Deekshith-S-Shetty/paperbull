@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from math import ceil
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -18,6 +19,7 @@ from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
 from paperbull.market_data.sources.protocols import IntradayCandle, LiveQuoteSource
 from paperbull.market_data.sources.router import SourceRouter
+from paperbull.market_data.throttle import Throttle, upstox_limits
 from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
@@ -40,6 +42,7 @@ class StreamerUnhealthy(RuntimeError):
 class StreamerConfig:
     poll_interval: float = 3.0
     flush_interval: float = 60.0
+    max_keys_per_request: int = 500
     pre_open_grace: timedelta = timedelta(minutes=10)
     post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
@@ -78,6 +81,7 @@ class Streamer:
     config: StreamerConfig = field(default_factory=StreamerConfig)
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     always_on: bool = False
+    throttle: Throttle | None = None
     _aggregator: MinuteAggregator = field(default_factory=MinuteAggregator)
     _feed_healthy: bool = False
 
@@ -96,6 +100,18 @@ class Streamer:
             <= now
             < session_today.closes_at + self.config.post_close_grace
         )
+
+    def poll_interval_for(self, id_count: int) -> float:
+        """How long to wait before the next poll cycle.
+
+        A poll costs one Upstox request per batch of instrument keys, so a large
+        interest set has to poll less often to stay inside the rate limits. The
+        configured interval is the floor, never the ceiling.
+        """
+        if self.throttle is None:
+            return self.config.poll_interval
+        requests = max(1, ceil(id_count / self.config.max_keys_per_request))
+        return max(self.config.poll_interval, self.throttle.sustainable_interval(requests))
 
     async def _record(self, quotes: Sequence[Quote]) -> None:
         for quote in quotes:
@@ -192,7 +208,14 @@ class Streamer:
             else:
                 failures = 0
             done += 1
-            await self.sleep(self.config.poll_interval)
+            if self.throttle is None:
+                await self.sleep(self.config.poll_interval)
+            else:
+                # Only paid for when a throttle is configured (the `auto`
+                # branch, where Upstox is in play): replay and test paths take
+                # the branch above and cost no extra store round-trip.
+                watching = len(await self.store.interested())
+                await self.sleep(self.poll_interval_for(watching))
 
     async def flush_once(self) -> int:
         rows = self._aggregator.drain(before=minute_bucket(self.clock.now()))
@@ -390,11 +413,17 @@ def build_streamer(
     async def keymap(ids: Sequence[int]) -> KeyMap:
         return await load_keymap(sessionmaker, ids)
 
+    throttle = Throttle(upstox_limits(settings), clock)
     sources: list[LiveQuoteSource] = []
     feed: UpstoxFeed | None = None
     if settings.live_source == "auto":
         if settings.upstox_enabled:
-            client = UpstoxClient(settings.upstox_access_token, base_url=settings.upstox_base_url)
+            client = UpstoxClient(
+                settings.upstox_access_token,
+                base_url=settings.upstox_base_url,
+                throttle=throttle,
+                clock=clock,
+            )
             sources.append(UpstoxPoller(client, keymap, clock))
             feed = UpstoxFeed(FeedConfig(token=settings.upstox_access_token), clock=clock)
         sources.append(YahooPoller(YFinanceAdapter(clock=clock), keymap))
@@ -415,4 +444,5 @@ def build_streamer(
         feed=feed,
         config=StreamerConfig(poll_interval=settings.live_poll_interval_seconds),
         always_on=settings.live_source == "replay",
+        throttle=throttle if settings.live_source == "auto" else None,
     )

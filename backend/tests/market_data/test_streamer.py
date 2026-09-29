@@ -21,6 +21,7 @@ from paperbull.market_data.live.streamer import (
 from paperbull.market_data.live.ticks import Tick
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.sources.router import SourceRouter
+from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
 
@@ -116,7 +117,7 @@ async def no_sleep(_seconds: float) -> None:
 
 
 def make_streamer(
-    redis_client, clock, pollers, *, always_on=True, sessionmaker=None, feed=None
+    redis_client, clock, pollers, *, always_on=True, sessionmaker=None, feed=None, throttle=None
 ) -> Streamer:
     return Streamer(
         store=TickStore(redis_client, clock),
@@ -127,6 +128,7 @@ def make_streamer(
         config=StreamerConfig(poll_interval=0.01, flush_interval=0.01),
         sleep=no_sleep,
         always_on=always_on,
+        throttle=throttle,
     )
 
 
@@ -728,3 +730,40 @@ async def test_a_stable_connection_resets_the_feed_failure_count(
     await streamer.feed_loop(iterations=10)  # never trips the ceiling
 
     assert StableThenGone.opened == 10
+
+
+async def test_poll_interval_scales_with_the_interest_set(redis_client, db_sessionmaker) -> None:
+    clock = FakeClock(OPEN)
+    throttle = Throttle(
+        [RateLimit(requests=120, per_seconds=60.0), RateLimit(requests=800, per_seconds=1800.0)],
+        clock,
+    )
+    # Built directly (not via `make_streamer`'s 0.01s test-speed floor): a
+    # single request under this throttle needs 2.25s of spacing (the
+    # half-hour window's 1800/800), so testing the floor branch honestly
+    # needs a floor above that -- the real default, 3.0s, is what production
+    # actually uses.
+    streamer = Streamer(
+        store=TickStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [FakePoller("upstox_rest", "live", [[]])], clock),
+        throttle=throttle,
+    )
+    # One request's worth of instruments stays on the configured floor.
+    assert streamer.poll_interval_for(10) == pytest.approx(streamer.config.poll_interval)
+    # 2,668 instruments is six batched requests per cycle, which the half-hour
+    # window only sustains every 13.5s -- above the 3.0s default floor.
+    assert streamer.poll_interval_for(2668) == pytest.approx(13.5)
+
+
+async def test_without_a_throttle_the_interval_is_the_configured_one(
+    redis_client, db_sessionmaker
+) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(OPEN),
+        [FakePoller("upstox_rest", "live", [[]])],
+        sessionmaker=db_sessionmaker,
+    )
+    assert streamer.poll_interval_for(5000) == pytest.approx(streamer.config.poll_interval)

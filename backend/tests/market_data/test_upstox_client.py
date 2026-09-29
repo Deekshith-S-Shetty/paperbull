@@ -6,7 +6,10 @@ import pytest
 import respx
 
 from paperbull.market_data.sources.protocols import SourceUnavailable
+from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.client import UpstoxClient, UpstoxError
+from paperbull.platform.clock import FakeClock
+from tests.market_data.test_throttle import AdvancingSleep
 
 BASE = "https://api.upstox.com"
 RELIANCE = "NSE_EQ|INE002A01018"
@@ -131,3 +134,61 @@ async def test_naive_candle_timestamps_are_treated_as_ist() -> None:
         candles = await client.candles(RELIANCE, "1m", date(2026, 9, 11), date(2026, 9, 11))
     # 09:15:00 IST = 03:45:00 UTC
     assert candles[0].ts == datetime(2026, 9, 11, 3, 45, tzinfo=UTC)
+
+
+async def test_every_request_passes_through_the_throttle() -> None:
+    clock = FakeClock(datetime(2026, 9, 28, 4, 0, tzinfo=UTC))
+    throttle = Throttle(
+        [RateLimit(requests=1, per_seconds=1.0)], clock, sleep=AdvancingSleep(clock)
+    )
+    with respx.mock:
+        respx.get(f"{BASE}/v3/market-quote/ltp").mock(
+            return_value=httpx.Response(200, json={"status": "success", "data": {}})
+        )
+        async with UpstoxClient("token", throttle=throttle) as client:
+            await client.ltp([RELIANCE])
+            await client.ltp([INFY])
+    # Two requests, one per second allowed: the second had to wait.
+    assert throttle.in_flight_window() == {1.0: 1}
+
+
+@respx.mock
+async def test_a_429_is_retried_after_retry_after_then_succeeds() -> None:
+    clock = FakeClock(datetime(2026, 9, 28, 4, 0, tzinfo=UTC))
+    sleep = AdvancingSleep(clock)
+    route = respx.get(f"{BASE}/v3/market-quote/ltp")
+    route.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "3"}, json={"status": "error"}),
+        httpx.Response(200, json={"status": "success", "data": {}}),
+    ]
+    async with UpstoxClient("token", clock=clock, sleep=sleep) as client:
+        assert await client.ltp([RELIANCE]) == {}
+    assert sleep.slept == [pytest.approx(3.0)]
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_a_persistent_429_raises_after_the_retry_budget() -> None:
+    clock = FakeClock(datetime(2026, 9, 28, 4, 0, tzinfo=UTC))
+    respx.get(f"{BASE}/v3/market-quote/ltp").mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "1"}, json={"status": "error"})
+    )
+    async with UpstoxClient(
+        "token", clock=clock, sleep=AdvancingSleep(clock), max_retries=2
+    ) as client:
+        with pytest.raises(UpstoxError, match="rate limit"):
+            await client.ltp([RELIANCE])
+
+
+@respx.mock
+async def test_a_missing_or_absurd_retry_after_is_capped() -> None:
+    clock = FakeClock(datetime(2026, 9, 28, 4, 0, tzinfo=UTC))
+    sleep = AdvancingSleep(clock)
+    route = respx.get(f"{BASE}/v3/market-quote/ltp")
+    route.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "99999"}, json={"status": "error"}),
+        httpx.Response(200, json={"status": "success", "data": {}}),
+    ]
+    async with UpstoxClient("token", clock=clock, sleep=sleep) as client:
+        await client.ltp([RELIANCE])
+    assert sleep.slept == [pytest.approx(60.0)]
