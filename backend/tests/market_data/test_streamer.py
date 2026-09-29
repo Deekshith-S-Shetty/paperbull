@@ -202,6 +202,85 @@ async def test_closed_market_parks_the_loop(redis_client, db_sessionmaker) -> No
     assert status.state == "off" and status.market_open is False
 
 
+PRE_OPEN_GRACE_INSIDE = datetime(2026, 9, 11, 3, 40, tzinfo=UTC)  # 09:10 IST
+PRE_OPEN_GRACE_OUTSIDE = datetime(2026, 9, 11, 3, 30, tzinfo=UTC)  # 09:00 IST
+POST_CLOSE_GRACE_INSIDE = datetime(2026, 9, 11, 10, 5, tzinfo=UTC)  # 15:35 IST
+POST_CLOSE_GRACE_OUTSIDE = datetime(2026, 9, 11, 10, 15, tzinfo=UTC)  # 15:45 IST
+NON_TRADING_DAY_DAYTIME = datetime(2026, 9, 12, 5, 0, tzinfo=UTC)  # Saturday, 10:30 IST
+
+
+async def test_market_open_true_inside_the_pre_open_grace(redis_client, db_sessionmaker) -> None:
+    """The streamer's own tolerance for connecting early -- not a business rule
+    `MarketSessions.is_open` should answer -- so this pins `market_open()`,
+    not `sessions.py`. Regular session opens 09:15 IST (03:45 UTC); the
+    default 10-minute grace makes 09:10 IST count as open so the pre-open
+    session's first ticks are not missed.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(PRE_OPEN_GRACE_INSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is True
+
+
+async def test_market_open_false_outside_the_pre_open_grace(redis_client, db_sessionmaker) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(PRE_OPEN_GRACE_OUTSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
+
+
+async def test_market_open_true_inside_the_post_close_grace(redis_client, db_sessionmaker) -> None:
+    """Closing-auction prints land shortly after 15:30 IST; the default
+    10-minute grace keeps the poller subscribed past the bell to catch them.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(POST_CLOSE_GRACE_INSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is True
+
+
+async def test_market_open_false_outside_the_post_close_grace(
+    redis_client, db_sessionmaker
+) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(POST_CLOSE_GRACE_OUTSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
+
+
+async def test_market_open_false_on_a_non_trading_day_despite_daytime_hours(
+    redis_client, db_sessionmaker
+) -> None:
+    """A weekend/holiday has no session at all, so no grace window applies
+    regardless of the clock time -- `session_bounds` returns None and
+    `market_open` must not crash trying to widen a bound that doesn't exist.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(NON_TRADING_DAY_DAYTIME),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
+
+
 async def test_flush_writes_completed_minutes(redis_client, db_sessionmaker, db_session) -> None:
     inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
     clock = FakeClock(OPEN)

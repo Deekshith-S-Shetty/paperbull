@@ -23,7 +23,7 @@ from paperbull.market_data.throttle import Throttle, upstox_limits
 from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
-from paperbull.platform.clock import Clock, SystemClock
+from paperbull.platform.clock import IST, Clock, SystemClock
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +43,13 @@ class StreamerConfig:
     poll_interval: float = 3.0
     flush_interval: float = 60.0
     max_keys_per_request: int = 500
+    # The streamer's own tolerance for connecting early and lingering late --
+    # not a business rule, so it lives here rather than in `MarketSessions`.
+    # NSE runs a pre-open session from about 09:00 IST and closing-auction
+    # prints land shortly after 15:30; without this buffer the poller would
+    # start at exactly 09:15 and stop at exactly 15:30, missing both edges.
+    pre_open_grace: timedelta = timedelta(minutes=10)
+    post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
     # A websocket connection only counts as recovered once it has been
     # delivering this long. A server that accepts the handshake and closes it
@@ -88,7 +95,15 @@ class Streamer:
             return True
         async with self.sessionmaker() as session:
             sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
-        return sessions.is_open(self.clock.now())
+        now = self.clock.now()
+        # `session_bounds` is keyed by IST trading day and returns UTC bounds.
+        bounds = sessions.session_bounds(now.astimezone(IST).date())
+        if bounds is None:
+            return False
+        opens_at, closes_at = bounds
+        return (
+            opens_at - self.config.pre_open_grace <= now < closes_at + self.config.post_close_grace
+        )
 
     def poll_interval_for(self, id_count: int) -> float:
         """How long to wait before the next poll cycle.
