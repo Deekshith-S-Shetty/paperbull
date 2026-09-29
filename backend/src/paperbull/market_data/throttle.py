@@ -14,6 +14,23 @@ class RateLimit:
     requests: int
     per_seconds: float
 
+    def __post_init__(self) -> None:
+        if self.requests <= 0:
+            # This guard exists specifically so the throttle cannot trip
+            # Upstox's own rate limiting -- silently treating a non-positive
+            # value as "no limit" would hand an operator's typo (or a
+            # deliberate but wrong attempt to "disable" a window) an
+            # *unlimited* request rate to the broker, which is the exact
+            # failure this class exists to prevent. Fail loud instead: a
+            # caller who genuinely wants "effectively unlimited" should pass
+            # a very large `requests` value, not zero or a negative number.
+            raise ValueError(
+                f"RateLimit requires requests > 0 (got {self.requests} for the "
+                f"{self.per_seconds}s window); use a very large number instead "
+                "of 0 to mean 'effectively unlimited' -- 0 would disable rate "
+                "limiting entirely, not just this window."
+            )
+
 
 class Throttle:
     """Sliding-window rate limiter for an outbound API.
@@ -48,11 +65,10 @@ class Throttle:
         wait = 0.0
         for limit in self._limits:
             if limit.requests <= 0:
-                # A non-positive `requests` means this window imposes no
-                # limit at all (see `sustainable_interval` for why this
-                # reading was chosen over rejecting the value outright).
-                # `len(hits) >= limit.requests` would otherwise be true even
-                # for an empty deque, making `hits[0]` raise IndexError.
+                # Unreachable via the public API -- `RateLimit.__post_init__`
+                # rejects this -- but kept as defence in depth: without it,
+                # `len(hits) >= limit.requests` would be True even for an
+                # empty deque, making `hits[0]` raise IndexError.
                 continue
             hits = self._hits[limit.per_seconds]
             if len(hits) >= limit.requests:
@@ -73,12 +89,11 @@ class Throttle:
     def sustainable_interval(self, requests_per_cycle: int) -> float:
         if requests_per_cycle <= 0:
             return 0.0
-        # `RateLimit(requests=0, ...)` is treated as "this window imposes no
-        # limit" rather than rejected at construction: `PAPERBULL_UPSTOX_RATE_
-        # PER_SECOND=0` is a natural way for an operator to try to disable a
-        # window, and this makes that actually happen instead of crashing the
-        # streamer (division by zero here, IndexError in `_wait_for`). A
-        # limit with no positive-requests windows at all imposes no floor.
+        # The `limit.requests > 0` filter is unreachable via the public API
+        # -- `RateLimit.__post_init__` rejects a non-positive value -- but is
+        # kept as defence in depth: without it this would divide by zero, and
+        # `max()` on an empty sequence (every limit filtered out) would raise
+        # instead of returning "no floor imposed".
         intervals = [
             requests_per_cycle * limit.per_seconds / limit.requests
             for limit in self._limits
@@ -92,8 +107,18 @@ class Throttle:
 
 
 def upstox_limits(settings: Settings) -> list[RateLimit]:
-    return [
-        RateLimit(requests=settings.upstox_rate_per_second, per_seconds=1.0),
-        RateLimit(requests=settings.upstox_rate_per_minute, per_seconds=60.0),
-        RateLimit(requests=settings.upstox_rate_per_half_hour, per_seconds=1800.0),
-    ]
+    # Named so a misconfigured `.env` value fails with the env var it came
+    # from, not an opaque "RateLimit requires requests > 0" deep inside
+    # streamer startup with no clue which of the three settings is at fault.
+    windows = (
+        ("PAPERBULL_UPSTOX_RATE_PER_SECOND", settings.upstox_rate_per_second, 1.0),
+        ("PAPERBULL_UPSTOX_RATE_PER_MINUTE", settings.upstox_rate_per_minute, 60.0),
+        ("PAPERBULL_UPSTOX_RATE_PER_HALF_HOUR", settings.upstox_rate_per_half_hour, 1800.0),
+    )
+    limits = []
+    for env_name, requests, per_seconds in windows:
+        try:
+            limits.append(RateLimit(requests=requests, per_seconds=per_seconds))
+        except ValueError as exc:
+            raise ValueError(f"{env_name}={requests} is invalid: {exc}") from exc
+    return limits

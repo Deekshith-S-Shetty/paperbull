@@ -2,7 +2,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from paperbull.market_data.throttle import RateLimit, Throttle
+from paperbull.config import Settings
+from paperbull.market_data.throttle import RateLimit, Throttle, upstox_limits
 from paperbull.platform.clock import FakeClock
 
 START = datetime(2026, 9, 28, 4, 0, tzinfo=UTC)
@@ -76,36 +77,29 @@ def test_sustainable_interval_of_zero_requests_is_zero() -> None:
     assert throttle.sustainable_interval(0) == 0.0
 
 
-async def test_a_non_positive_limit_never_gates_admission() -> None:
-    """`requests=0` is a natural way to try to disable a window (e.g.
+def test_a_zero_requests_limit_is_rejected_at_construction() -> None:
+    """`requests=0` must fail loud, not fail open.
 
-    `PAPERBULL_UPSTOX_RATE_PER_SECOND=0`); it must not crash `acquire` by
-    treating an always-empty deque as always "full" (`len(hits) >= 0`).
+    Treating it as "this window imposes no limit" would hand an operator's
+    typo (`PAPERBULL_UPSTOX_RATE_PER_SECOND=0`, most likely meaning "block
+    this" or "clamp it") an *unlimited* request rate to Upstox -- the exact
+    failure this guard exists to prevent. The error must name the offending
+    window and say what to do instead.
     """
-    clock = FakeClock(START)
-    sleep = AdvancingSleep(clock)
-    throttle = Throttle(
-        [RateLimit(requests=0, per_seconds=1.0), RateLimit(requests=3, per_seconds=60.0)],
-        clock,
-        sleep=sleep,
-    )
-    for _ in range(3):
-        await throttle.acquire()
-    assert sleep.slept == []  # the disabled per-second window never gates
-    # the real per-minute window still governs normally
-    await throttle.acquire()
-    assert sleep.slept == [pytest.approx(60.0)]
+    with pytest.raises(ValueError, match=r"requests > 0.*1\.0s window.*large number"):
+        RateLimit(requests=0, per_seconds=1.0)
 
 
-def test_sustainable_interval_ignores_non_positive_limits() -> None:
-    throttle = Throttle(
-        [RateLimit(requests=0, per_seconds=1.0), RateLimit(requests=800, per_seconds=1800.0)],
-        FakeClock(START),
-    )
-    # Would divide by zero if the disabled window were not skipped.
-    assert throttle.sustainable_interval(6) == pytest.approx(6 * 1800.0 / 800)
+def test_a_negative_requests_limit_is_rejected_at_construction() -> None:
+    with pytest.raises(ValueError, match=r"requests > 0.*60\.0s window"):
+        RateLimit(requests=-1, per_seconds=60.0)
 
 
-def test_sustainable_interval_is_zero_when_every_window_is_disabled() -> None:
-    throttle = Throttle([RateLimit(requests=0, per_seconds=1.0)], FakeClock(START))
-    assert throttle.sustainable_interval(10) == 0.0
+def test_upstox_limits_names_the_offending_setting() -> None:
+    """A zero in `.env` must surface as which setting is wrong, not an opaque
+
+    'RateLimit requires requests > 0' with no clue which of the three windows
+    caused it, deep inside streamer startup.
+    """
+    with pytest.raises(ValueError, match="PAPERBULL_UPSTOX_RATE_PER_SECOND=0"):
+        upstox_limits(Settings(upstox_rate_per_second=0))
