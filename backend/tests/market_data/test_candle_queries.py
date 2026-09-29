@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -6,8 +6,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.ingest import ingest_day
-from paperbull.market_data.candles.models import QuarantinedRow
-from paperbull.market_data.candles.queries import Candle, apply_price_factors, load_candles
+from paperbull.market_data.candles.models import CandleDaily, QuarantinedRow
+from paperbull.market_data.candles.queries import (
+    Candle,
+    apply_price_factors,
+    average_daily_traded,
+    load_candles,
+)
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.nse.parsers import parse_udiff
@@ -16,6 +21,51 @@ from paperbull.platform.clock import FakeClock
 
 DEMO = Path(__file__).resolve().parents[2] / "data" / "demo"
 CLOCK = FakeClock(datetime(2026, 9, 15, 13, 0, tzinfo=UTC))
+
+
+# No shared instrument/candle factory exists in this test package (there is no
+# tests/market_data/factories.py) -- these are minimal local stand-ins for the
+# brief's `make_instrument`/`make_candle` helpers, scoped to this module.
+async def make_instrument(db_session: AsyncSession, *, symbol: str, isin: str) -> Instrument:
+    instrument = Instrument(
+        isin=isin,
+        symbol=symbol,
+        name=symbol,
+        series="EQ",
+        symbol_as_of=date(2026, 9, 10),
+        created_at=CLOCK.now(),
+        updated_at=CLOCK.now(),
+    )
+    db_session.add(instrument)
+    await db_session.flush()
+    return instrument
+
+
+async def make_candle(
+    db_session: AsyncSession,
+    instrument_id: int,
+    trade_date: date,
+    *,
+    close: str,
+    volume: int = 0,
+    turnover: str = "0",
+) -> CandleDaily:
+    price = Decimal(close)
+    candle = CandleDaily(
+        instrument_id=instrument_id,
+        trade_date=trade_date,
+        open=price,
+        high=price,
+        low=price,
+        close=price,
+        prev_close=price,
+        volume=volume,
+        turnover=Decimal(turnover),
+        source="test",
+    )
+    db_session.add(candle)
+    await db_session.flush()
+    return candle
 
 
 def c(day: int, close: str, volume: int = 1000) -> Candle:
@@ -133,3 +183,38 @@ async def test_data_freshness_counts_quarantined_rows(db_session: AsyncSession) 
     await _quarantine(db_session, kind="flagged", count=2)
     fresh = await data_freshness(db_session, CLOCK)
     assert (fresh.rejected_last_7d, fresh.flagged_last_7d) == (3, 2)
+
+
+async def test_average_daily_traded_over_the_last_twenty_candles(db_session: AsyncSession) -> None:
+    inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
+    # 25 candles: the newest 20 average to a known number, the oldest 5 must be ignored.
+    for offset in range(25):
+        await make_candle(
+            db_session,
+            inst.id,
+            date(2026, 9, 28) - timedelta(days=offset),
+            close="1250",
+            volume=1_000_000 if offset < 20 else 9_999_999,
+            turnover="1250000000",
+        )
+    stats = await average_daily_traded(db_session, inst.id, date(2026, 9, 28))
+    assert stats is not None
+    assert stats.days == 20
+    assert stats.volume == 1_000_000
+    assert stats.turnover == Decimal("1250000000.00")
+
+
+async def test_average_daily_traded_reports_a_short_window_honestly(
+    db_session: AsyncSession,
+) -> None:
+    inst = await make_instrument(db_session, symbol="NEWCO", isin="INE999Z01011")
+    await make_candle(
+        db_session, inst.id, date(2026, 9, 28), close="100", volume=500, turnover="50000"
+    )
+    stats = await average_daily_traded(db_session, inst.id, date(2026, 9, 28))
+    assert stats is not None and stats.days == 1
+
+
+async def test_average_daily_traded_is_none_without_candles(db_session: AsyncSession) -> None:
+    inst = await make_instrument(db_session, symbol="EMPTY", isin="INE888Z01011")
+    assert await average_daily_traded(db_session, inst.id, date(2026, 9, 28)) is None
