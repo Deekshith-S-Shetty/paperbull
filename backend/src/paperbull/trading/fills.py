@@ -71,7 +71,7 @@ async def execute_fill(
     now = clock.now()
     today = now.astimezone(IST).date()
     price = price.quantize(_PRICE, rounding=ROUND_HALF_UP)
-    turnover = (order.qty * price).quantize(_PAISE)
+    turnover = (order.qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
 
     dp_applies = order.side == OrderSide.SELL and await dp_charge_applies(
         session, portfolio_id=order.portfolio_id, instrument_id=order.instrument_id, on=today
@@ -127,6 +127,11 @@ async def execute_fill(
     else:
         if holding is None:
             raise OrderNotFillable(f"Nothing held of instrument {order.instrument_id} to sell.")
+        if order.qty > holding.qty:
+            raise OrderNotFillable(
+                f"Order {order.id} sells {order.qty} of instrument "
+                f"{order.instrument_id} but only {holding.qty} is held."
+            )
         await ledger.append(
             session,
             portfolio_id=order.portfolio_id,
@@ -136,8 +141,10 @@ async def execute_fill(
             ref_type="order",
             ref_id=order.id,
         )
-        gross = ((price - holding.avg_cost) * order.qty).quantize(_PAISE)
-        holding.realised_pnl = (holding.realised_pnl + gross - charges.total).quantize(_PAISE)
+        gross = ((price - holding.avg_cost) * order.qty).quantize(_PAISE, rounding=ROUND_HALF_UP)
+        holding.realised_pnl = (holding.realised_pnl + gross - charges.total).quantize(
+            _PAISE, rounding=ROUND_HALF_UP
+        )
         holding.qty = holding.qty - order.qty
         if holding.qty == 0:
             holding.avg_cost = Decimal("0.0000")

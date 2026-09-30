@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import holdings as holdings_module
@@ -9,7 +10,7 @@ from paperbull.trading import ledger
 from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.errors import OrderNotFillable
 from paperbull.trading.fills import dp_charge_applies, execute_fill
-from paperbull.trading.models import Order
+from paperbull.trading.models import Fill, Order
 from paperbull.trading.portfolios import STARTING_CAPITAL
 
 from .test_charges import RATES
@@ -242,6 +243,116 @@ async def test_an_order_that_is_not_pending_cannot_fill(db_session) -> None:
             data_quality=DataQuality.LIVE,
             rates=RATES,
         )
+
+
+async def test_buy_turnover_rounds_half_up_at_a_paisa_boundary(db_session) -> None:
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250.1250"
+    )
+    fill = await execute_fill(
+        db_session,
+        clock,
+        order=order,
+        price=Decimal("1250.1250"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    # Turnover (qty 1 x price 1250.1250) sits exactly on a half-paisa
+    # boundary. ROUND_HALF_UP takes it to 1250.13; the Decimal context's
+    # default ROUND_HALF_EVEN would instead round down to 1250.12 (2 is
+    # even) -- silently understating both the ledger debit and the cash
+    # spent. Charges total the same (1.49) either way, so this isolates
+    # the turnover rounding itself rather than being masked by it.
+    assert await ledger.balance(db_session, portfolio.id) == (
+        STARTING_CAPITAL - Decimal("1250.13") - fill.charges_total
+    )
+
+
+async def test_sell_gross_rounds_half_up_at_a_paisa_boundary(db_session) -> None:
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    # avg_cost 1000.0060 and sell price 1250.1310 each round to an
+    # unambiguous paisa on their own; their difference (250.1250) does not.
+    buy = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1000.0060"
+    )
+    await execute_fill(
+        db_session,
+        clock,
+        order=buy,
+        price=Decimal("1000.0060"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="1", price="1250.1310"
+    )
+    fill = await execute_fill(
+        db_session,
+        clock,
+        order=sell,
+        price=Decimal("1250.1310"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    holding = await holdings_module.holding_for(
+        db_session, portfolio_id=portfolio.id, instrument_id=inst.id
+    )
+    assert holding is not None
+    # Gross (250.1250) sits exactly on a half-paisa boundary. ROUND_HALF_UP
+    # takes it to 250.13; ROUND_HALF_EVEN would round down to 250.12 (2 is
+    # even), silently understating realised P&L.
+    assert holding.realised_pnl == Decimal("250.13") - fill.charges_total
+
+
+async def test_selling_more_than_the_locked_holding_is_not_fillable(db_session) -> None:
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    buy = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="100", price="1250"
+    )
+    await execute_fill(
+        db_session,
+        clock,
+        order=buy,
+        price=Decimal("1250.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+    balance_before = await ledger.balance(db_session, portfolio.id)
+
+    oversell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="150", price="1300"
+    )
+    with pytest.raises(OrderNotFillable):
+        await execute_fill(
+            db_session,
+            clock,
+            order=oversell,
+            price=Decimal("1300.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    # Rejected before anything was staged: order still pending, holding
+    # untouched, cash unchanged, and no fill row -- not an IntegrityError
+    # from the database's non-negative check after the fact.
+    assert oversell.status == OrderStatus.PENDING
+    assert await ledger.balance(db_session, portfolio.id) == balance_before
+    holding = await holdings_module.holding_for(
+        db_session, portfolio_id=portfolio.id, instrument_id=inst.id
+    )
+    assert holding is not None
+    assert holding.qty == Decimal("100")
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == oversell.id))
+    assert fill_row is None
 
 
 async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
