@@ -5,7 +5,7 @@ import pytest
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import ledger
 from paperbull.trading.enums import PortfolioStatus
-from paperbull.trading.errors import NotYourPortfolio, PortfolioNotFound
+from paperbull.trading.errors import NotYourPortfolio, PortfolioAlreadyArchived, PortfolioNotFound
 from paperbull.trading.portfolios import (
     STARTING_CAPITAL,
     get_portfolio,
@@ -46,6 +46,16 @@ async def test_reset_archives_the_old_portfolio_and_funds_a_new_one(db_session) 
     assert await ledger.balance(db_session, fresh.id) == STARTING_CAPITAL
     # The archived portfolio keeps its history rather than being deleted.
     assert await ledger.balance(db_session, original.id) == Decimal("500000.00")
+
+
+async def test_reset_refuses_an_already_archived_portfolio(db_session) -> None:
+    clock = FakeClock(NOW)
+    original = await make_portfolio(db_session)
+    await reset_portfolio(db_session, clock, original)
+    assert original.status == PortfolioStatus.ARCHIVED
+
+    with pytest.raises(PortfolioAlreadyArchived):
+        await reset_portfolio(db_session, clock, original)
 
 
 async def test_list_returns_active_before_archived(db_session) -> None:

@@ -72,3 +72,24 @@ async def test_reserve_and_release_are_sign_safe(db_session) -> None:
 
 async def test_balance_of_an_empty_portfolio_is_zero_not_none(db_session) -> None:
     assert await ledger.balance(db_session, 999_999) == Decimal("0.00")
+
+
+async def test_balances_batches_many_portfolios_and_zeroes_out_the_empty_ones(db_session) -> None:
+    a = await make_portfolio(db_session, "a@example.com")
+    b = await make_portfolio(db_session, "b@example.com")
+    clock = FakeClock(NOW)
+    await ledger.append(
+        db_session,
+        portfolio_id=a.id,
+        amount=Decimal("-125000.00"),
+        kind=LedgerType.BUY,
+        clock=clock,
+    )
+
+    result = await ledger.balances(db_session, [a.id, b.id, 999_999])
+
+    assert result[a.id] == Decimal("875000.00")
+    assert result[b.id] == STARTING_CAPITAL
+    # A portfolio id with no ledger entries at all comes back as zero, not missing.
+    assert result[999_999] == Decimal("0.00")
+    assert await ledger.balances(db_session, []) == {}

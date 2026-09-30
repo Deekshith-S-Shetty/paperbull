@@ -9,6 +9,10 @@ class NotYourPortfolio(DomainError):
     code, status_code = "forbidden", 403
 
 
+class PortfolioAlreadyArchived(DomainError):
+    code, status_code = "portfolio_already_archived", 409
+
+
 class OrderRejected(DomainError):
     code, status_code = "order_rejected", 422
 

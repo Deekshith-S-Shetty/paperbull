@@ -504,6 +504,8 @@ export interface components {
         HoldingOut: {
             /** Avg Cost */
             avg_cost: string;
+            /** Data Quality */
+            data_quality: string | null;
             /** Instrument Id */
             instrument_id: number;
             /** Last Price */

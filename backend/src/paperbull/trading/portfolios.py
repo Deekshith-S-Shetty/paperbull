@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.platform.clock import Clock
 from paperbull.trading import ledger
 from paperbull.trading.enums import LedgerType, PortfolioKind, PortfolioStatus
-from paperbull.trading.errors import NotYourPortfolio, PortfolioNotFound
+from paperbull.trading.errors import NotYourPortfolio, PortfolioAlreadyArchived, PortfolioNotFound
 from paperbull.trading.models import Portfolio
 
 STARTING_CAPITAL = Decimal("1000000.00")  # ₹10 lakh, per spec §4.5
@@ -66,6 +66,8 @@ async def list_portfolios(session: AsyncSession, user_id: UUID) -> list[Portfoli
 
 async def reset_portfolio(session: AsyncSession, clock: Clock, portfolio: Portfolio) -> Portfolio:
     """Archive this portfolio read-only and hand back a freshly funded one (§4.5)."""
+    if portfolio.status != PortfolioStatus.ACTIVE:
+        raise PortfolioAlreadyArchived(f"Portfolio {portfolio.id} is already {portfolio.status}.")
     portfolio.status = PortfolioStatus.ARCHIVED
     await session.flush()
     fresh = await create_portfolio(

@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.market_data.live.store import Quote, TickStore
+from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
 from paperbull.platform.clock import IST
 
 from .conftest import ApiHarness, signup
@@ -174,6 +174,7 @@ async def test_placing_a_market_buy_fills_and_shows_up_in_holdings(
     assert holdings[0]["symbol"] == inst.symbol
     # A price is known, so market value and unrealised P&L are real numbers.
     assert holdings[0]["market_value"] is not None
+    assert holdings[0]["data_quality"] == "live"
 
 
 async def test_an_unaffordable_order_is_rejected_with_a_usable_message(
@@ -199,6 +200,39 @@ async def test_an_unaffordable_order_is_rejected_with_a_usable_message(
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "order_rejected"
     assert "cash" in response.json()["error"]["message"]
+    # Rejected for a reason unrelated to the instrument -- the instrument
+    # itself is real, so the streamer must still pick it up.
+    assert inst.id in await TickStore(redis_client, api.clock).interested()
+
+
+async def test_placing_an_order_for_an_unknown_instrument_registers_no_interest(
+    api: ApiHarness, redis_client
+) -> None:
+    """The bogus-id hole `market_data/live_routes.py` already guards against:
+
+    `pb:interest` is a shared set the streamer key-maps on every poll, so an
+    id that names no instrument must never land in it, or any logged-in
+    client could pad the set without bound.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+
+    response = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": 999_999,
+            "side": "buy",
+            "type": "market",
+            "qty": "1",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "order_rejected"
+    assert await TickStore(redis_client, api.clock).interested() == set()
 
 
 async def test_placing_an_order_registers_interest_so_the_streamer_subscribes(
@@ -305,3 +339,406 @@ async def test_reset_archives_the_old_portfolio(api: ApiHarness) -> None:
     assert fresh.json()["id"] != portfolio["id"]
     old = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}")).json()
     assert old["status"] == "archived"
+
+
+async def test_you_cannot_reset_an_already_archived_portfolio(api: ApiHarness) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    await api.client.post(
+        f"/api/v1/portfolios/{portfolio['id']}/reset", headers={"X-CSRF-Token": csrf}
+    )
+
+    again = await api.client.post(
+        f"/api/v1/portfolios/{portfolio['id']}/reset", headers={"X-CSRF-Token": csrf}
+    )
+    assert again.status_code == 409
+    assert again.json()["error"]["code"] == "portfolio_already_archived"
+
+
+async def test_ownership_enforced_on_every_portfolio_scoped_route(api: ApiHarness) -> None:
+    """Every route that takes a portfolio id (in the path, or in the body for
+
+    order placement) must check ownership itself -- not rely on the caller
+    happening to pass their own id. A later "optimisation" that filtered a
+    query on the path parameter instead of calling `get_portfolio` would stay
+    green without this.
+    """
+    owner = await signup(api.client, "owner@example.com")
+    portfolio = await create_portfolio(api, owner["csrf_token"])
+    await api.client.post("/api/v1/auth/logout")
+    intruder = await signup(api.client, "intruder@example.com")
+    csrf = intruder["csrf_token"]
+
+    checks = [
+        ("get", f"/api/v1/portfolios/{portfolio['id']}", None, {}),
+        ("get", f"/api/v1/portfolios/{portfolio['id']}/holdings", None, {}),
+        ("get", f"/api/v1/portfolios/{portfolio['id']}/orders", None, {}),
+        ("get", f"/api/v1/portfolios/{portfolio['id']}/fills", None, {}),
+        ("post", f"/api/v1/portfolios/{portfolio['id']}/reset", None, {"X-CSRF-Token": csrf}),
+        (
+            "post",
+            "/api/v1/orders",
+            {
+                "portfolio_id": portfolio["id"],
+                "instrument_id": 1,
+                "side": "buy",
+                "type": "market",
+                "qty": "1",
+                "validity": "DAY",
+            },
+            {"X-CSRF-Token": csrf},
+        ),
+    ]
+    for method, path, body, headers in checks:
+        response = await api.client.request(method, path, json=body, headers=headers)
+        assert response.status_code == 403, f"{method} {path}"
+        assert response.json()["error"]["code"] == "forbidden"
+
+
+async def test_listing_portfolios_only_shows_your_own(api: ApiHarness) -> None:
+    owner = await signup(api.client, "owner@example.com")
+    await create_portfolio(api, owner["csrf_token"], name="Owner's")
+    await api.client.post("/api/v1/auth/logout")
+    intruder = await signup(api.client, "intruder@example.com")
+    await create_portfolio(api, intruder["csrf_token"], name="Intruder's")
+
+    listed = (await api.client.get("/api/v1/portfolios")).json()
+    assert [p["name"] for p in listed] == ["Intruder's"]
+
+
+async def test_the_status_filter_on_orders_actually_filters(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    filled = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "market",
+                "qty": "1",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    pending = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "limit",
+                "qty": "1",
+                "limit_price": "1000.00",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    assert filled["order"]["status"] == "filled"
+    assert pending["order"]["status"] == "pending"
+
+    only_pending = (
+        await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?status=pending")
+    ).json()
+    assert [o["id"] for o in only_pending] == [pending["order"]["id"]]
+
+    only_filled = (
+        await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?status=filled")
+    ).json()
+    assert [o["id"] for o in only_filled] == [filled["order"]["id"]]
+
+
+async def test_orders_and_fills_break_ties_by_id_not_arbitrarily(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Under the harness's fake clock, two orders placed back to back share
+
+    one `placed_at`/`filled_at` instant, so an ordering that only sorts on
+    that timestamp leaves the tie to whatever Postgres feels like -- measured
+    coming back oldest-first, the opposite of "most recent first".
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    first = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "market",
+                "qty": "1",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    second = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "market",
+                "qty": "1",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    assert first["order"]["id"] != second["order"]["id"]
+
+    orders = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders")).json()
+    assert [o["id"] for o in orders] == [second["order"]["id"], first["order"]["id"]]
+
+    fills = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/fills")).json()
+    assert [f["order_id"] for f in fills] == [second["order"]["id"], first["order"]["id"]]
+
+
+async def test_the_same_order_serialises_identically_from_both_endpoints(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """`POST /orders` and `GET .../orders` must agree string-for-string, or a
+
+    frontend caching one response and refetching the other sees the same
+    order change shape underneath it.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    placed = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "limit",
+                "qty": "10",
+                "limit_price": "1000.00",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+
+    listed = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders")).json()
+    assert len(listed) == 1
+    assert listed[0]["qty"] == placed["order"]["qty"] == "10.00000000"
+    assert listed[0]["limit_price"] == placed["order"]["limit_price"] == "1000.0000"
+
+
+async def test_the_same_fill_serialises_identically_from_both_endpoints(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    placed = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "buy",
+                "type": "market",
+                "qty": "10",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    assert placed["fill"] is not None
+
+    fills = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/fills")).json()
+    assert len(fills) == 1
+    assert fills[0]["qty"] == placed["fill"]["qty"] == "10.00000000"
+    assert fills[0]["price"] == placed["fill"]["price"]
+    assert fills[0]["charges_total"] == placed["fill"]["charges_total"]
+
+
+async def test_selling_a_holding_reduces_it_and_charges_a_dp_fee(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Nothing else at route level exercises the sell path: a different
+
+    charge breakdown (the depository charge applies) and holdings reduction
+    rather than accumulation.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    sold = (
+        await api.client.post(
+            "/api/v1/orders",
+            json={
+                "portfolio_id": portfolio["id"],
+                "instrument_id": inst.id,
+                "side": "sell",
+                "type": "market",
+                "qty": "4",
+                "validity": "DAY",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+    ).json()
+    assert sold["order"]["status"] == "filled"
+    assert sold["fill"] is not None
+    # A sell's charge breakdown includes the depository charge; a buy's does not.
+    assert Decimal(sold["fill"]["charges"]["dp"]) > 0
+
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert holdings[0]["qty"] == "6.00000000"
+
+
+async def test_when_no_price_is_known_value_and_pnl_and_data_quality_are_all_null(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """A missing price is not a zero price: market value, unrealised P&L and
+
+    data quality all stay null together -- collapsing any one of them to a
+    default would misreport a holding with no known price as worth nothing,
+    or as confidently priced.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    # The tick expires (or the feed drops it): no price is known any more.
+    await redis_client.delete(LTP_KEY.format(instrument_id=inst.id))
+
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert holdings[0]["last_price"] is None
+    assert holdings[0]["market_value"] is None
+    assert holdings[0]["unrealised_pnl"] is None
+    assert holdings[0]["data_quality"] is None
+
+
+async def test_a_delayed_price_labels_the_holding_delayed_not_live(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    # Republish the same instrument's quote in delayed mode.
+    store = TickStore(redis_client, api.clock)
+    await store.publish(
+        [
+            Quote(
+                instrument_id=inst.id,
+                last_price=PRICE,
+                close_price=PRICE,
+                volume=None,
+                ts=api.clock.now(),
+                source="upstox_ws",
+                mode="delayed",
+            )
+        ]
+    )
+
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert holdings[0]["data_quality"] == "delayed"
+    assert holdings[0]["market_value"] is not None
+
+
+async def test_an_asset_class_with_no_registered_sessions_fails_honestly_not_with_a_500(
+    api: ApiHarness, db_session
+) -> None:
+    """`sessions_for` raises for an asset class nothing has registered
+
+    `MarketSessions` for. `POST /orders` is the first caller that can reach
+    that seam; it must fail as a clean 422, not an unhandled 500.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+
+    now = api.clock.now()
+    inst = Instrument(
+        isin="INE999999999",
+        symbol="CRYPTOX",
+        name="Crypto X",
+        series="EQ",
+        symbol_as_of=now.date(),
+        created_at=now,
+        updated_at=now,
+        tick_size_paise=5,
+        asset_class="crypto",
+    )
+    db_session.add(inst)
+    await db_session.commit()
+
+    response = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "1",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "unknown_asset_class"

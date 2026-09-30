@@ -354,6 +354,17 @@
             "title": "Avg Cost",
             "type": "string"
           },
+          "data_quality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Quality"
+          },
           "instrument_id": {
             "title": "Instrument Id",
             "type": "integer"
@@ -423,6 +434,7 @@
           "last_price",
           "market_value",
           "unrealised_pnl",
+          "data_quality",
           "opened_at"
         ],
         "title": "HoldingOut",

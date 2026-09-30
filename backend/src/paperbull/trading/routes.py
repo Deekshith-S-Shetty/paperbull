@@ -32,14 +32,36 @@ from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
+from paperbull.trading.enums import DataQuality
 from paperbull.trading.errors import OrderNotFound
 from paperbull.trading.models import Fill, Order, Portfolio
 from paperbull.trading.validation import OrderRequest
 
 router = APIRouter(tags=["trading"])
 
-_PAISE = Decimal("0.01")
-_PRICE = Decimal("0.0001")
+# Column scales, matched on the way out regardless of what scale the ORM
+# object in memory happens to be holding (e.g. a freshly-created row still
+# carrying the exact Decimal a client sent, before Postgres's own NUMERIC
+# scale has round-tripped through a refresh). Quantizing every money/price/
+# quantity field through one of these three, rather than case-by-case, is
+# what makes the same order/fill/holding serialise identically no matter
+# which endpoint served it.
+_PAISE = Decimal("0.01")  # NUMERIC(_, 2): starting_capital, cash, reserved_amount, realised_pnl,
+# charges, charges_total, market_value, unrealised_pnl
+_PRICE = Decimal("0.0001")  # NUMERIC(14, 4): limit_price, avg_cost, fill price, last_price
+_QTY = Decimal("0.00000001")  # NUMERIC(18, 8): order qty, fill qty, holding qty
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(_PAISE, rounding=ROUND_HALF_UP)
+
+
+def _price(value: Decimal) -> Decimal:
+    return value.quantize(_PRICE, rounding=ROUND_HALF_UP)
+
+
+def _qty(value: Decimal) -> Decimal:
+    return value.quantize(_QTY, rounding=ROUND_HALF_UP)
 
 
 class PortfolioIn(BaseModel):
@@ -65,6 +87,11 @@ class HoldingOut(BaseModel):
     last_price: Decimal | None
     market_value: Decimal | None
     unrealised_pnl: Decimal | None
+    # "live" or "delayed", matching FillOut.data_quality / QuoteOut.mode; None
+    # alongside the other three nulls when no price is known at all. A
+    # delayed price backing a money figure must never be indistinguishable
+    # from a live one -- that is a headline requirement of this project.
+    data_quality: str | None
     opened_at: datetime
 
 
@@ -110,17 +137,21 @@ class PlaceOrderOut(BaseModel):
     warnings: list[str]
 
 
-async def _portfolio_out(db: AsyncSession, portfolio: Portfolio) -> PortfolioOut:
-    cash = await ledger.balance(db, portfolio.id)
+def _portfolio_out_with_cash(portfolio: Portfolio, cash: Decimal) -> PortfolioOut:
     return PortfolioOut(
         id=portfolio.id,
         name=portfolio.name,
         kind=portfolio.kind,
         status=portfolio.status,
-        starting_capital=portfolio.starting_capital,
-        cash=cash,
+        starting_capital=_money(portfolio.starting_capital),
+        cash=_money(cash),
         created_at=portfolio.created_at,
     )
+
+
+async def _portfolio_out(db: AsyncSession, portfolio: Portfolio) -> PortfolioOut:
+    cash = await ledger.balance(db, portfolio.id)
+    return _portfolio_out_with_cash(portfolio, cash)
 
 
 def _order_out_with_symbol(order: Order, symbol: str) -> OrderOut:
@@ -130,11 +161,13 @@ def _order_out_with_symbol(order: Order, symbol: str) -> OrderOut:
         symbol=symbol,
         side=order.side,
         type=order.type,
-        qty=order.qty,
-        limit_price=order.limit_price,
+        qty=_qty(order.qty),
+        limit_price=_price(order.limit_price) if order.limit_price is not None else None,
         validity=order.validity,
         status=order.status,
-        reserved_amount=order.reserved_amount,
+        reserved_amount=(
+            _money(order.reserved_amount) if order.reserved_amount is not None else None
+        ),
         rejection_reason=order.rejection_reason,
         placed_at=order.placed_at,
         expires_at=order.expires_at,
@@ -149,19 +182,29 @@ async def _order_out(db: AsyncSession, order: Order) -> OrderOut:
     by `place_order` on this same session -- this costs nothing extra.
     """
     instrument = await db.get(Instrument, order.instrument_id)
-    return _order_out_with_symbol(order, instrument.symbol if instrument is not None else "")
+    # `orders.instrument_id` is a RESTRICT FK: the instrument an order points
+    # to can never have been deleted out from under it.
+    assert instrument is not None
+    return _order_out_with_symbol(order, instrument.symbol)
 
 
 def _fill_out(fill: Fill) -> FillOut:
     return FillOut(
         order_id=fill.order_id,
-        qty=fill.qty,
-        price=fill.price,
-        charges={component: Decimal(amount) for component, amount in fill.charges.items()},
-        charges_total=fill.charges_total,
+        qty=_qty(fill.qty),
+        price=_price(fill.price),
+        charges={component: _money(Decimal(amount)) for component, amount in fill.charges.items()},
+        charges_total=_money(fill.charges_total),
         data_quality=fill.data_quality,
         filled_at=fill.filled_at,
     )
+
+
+def _holding_data_quality(mode: str) -> str:
+    # Anything but a genuinely live tick is reported delayed, matching
+    # `pricing.reference_quote` and `TickStore.decode`: a corrupt, forged, or
+    # merely non-live payload must never reach the client labelled live.
+    return DataQuality.LIVE if mode == "live" else DataQuality.DELAYED
 
 
 async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -> list[HoldingOut]:
@@ -177,29 +220,28 @@ async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -
     out = []
     for holding in rows:
         quote = quotes.get(holding.instrument_id)
-        # A missing price is not a zero price: market value and unrealised
-        # P&L stay None along with it rather than silently reporting zero.
-        last_price = quote.last_price.quantize(_PRICE) if quote is not None else None
-        market_value = (
-            (holding.qty * last_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
-            if last_price is not None
-            else None
-        )
+        # A missing price is not a zero price: market value, unrealised P&L
+        # and data quality all stay None together rather than silently
+        # reporting zero (or a live/delayed label with nothing behind it).
+        last_price = _price(quote.last_price) if quote is not None else None
+        market_value = _money(holding.qty * last_price) if last_price is not None else None
         unrealised_pnl = (
-            ((last_price - holding.avg_cost) * holding.qty).quantize(_PAISE, rounding=ROUND_HALF_UP)
+            _money((last_price - holding.avg_cost) * holding.qty)
             if last_price is not None
             else None
         )
         out.append(
             HoldingOut(
                 instrument_id=holding.instrument_id,
-                symbol=symbols.get(holding.instrument_id, ""),
-                qty=holding.qty,
-                avg_cost=holding.avg_cost,
-                realised_pnl=holding.realised_pnl,
+                # RESTRICT FK: a holding's instrument can never be missing.
+                symbol=symbols[holding.instrument_id],
+                qty=_qty(holding.qty),
+                avg_cost=_price(holding.avg_cost),
+                realised_pnl=_money(holding.realised_pnl),
                 last_price=last_price,
                 market_value=market_value,
                 unrealised_pnl=unrealised_pnl,
+                data_quality=_holding_data_quality(quote.mode) if quote is not None else None,
                 opened_at=holding.opened_at,
             )
         )
@@ -223,7 +265,11 @@ async def create_portfolio(
 @router.get("/portfolios")
 async def list_portfolios(db: DbSession, ctx: Authed) -> list[PortfolioOut]:
     rows = await portfolios_module.list_portfolios(db, ctx.user.id)
-    return [await _portfolio_out(db, row) for row in rows]
+    # One grouped query for every portfolio's cash, not one `SELECT sum(...)`
+    # per row -- `list_portfolios` never deletes an archived portfolio, so
+    # this list only grows, and so would the query count without this.
+    cash_by_id = await ledger.balances(db, [row.id for row in rows])
+    return [_portfolio_out_with_cash(row, cash_by_id[row.id]) for row in rows]
 
 
 @router.get("/portfolios/{portfolio_id}")
@@ -267,7 +313,10 @@ async def get_orders(
         select(Order, Instrument.symbol)
         .join(Instrument, Instrument.id == Order.instrument_id)
         .where(Order.portfolio_id == portfolio.id)
-        .order_by(Order.placed_at.desc())
+        # `id` breaks ties: under a fake (or merely coarse) clock, multiple
+        # orders can share one `placed_at` instant, and `placed_at.desc()`
+        # alone leaves their relative order to whatever Postgres feels like.
+        .order_by(Order.placed_at.desc(), Order.id.desc())
     )
     if status is not None:
         statement = statement.where(Order.status == status)
@@ -282,7 +331,7 @@ async def get_fills(portfolio_id: int, db: DbSession, ctx: Authed) -> list[FillO
         select(Fill)
         .join(Order, Order.id == Fill.order_id)
         .where(Order.portfolio_id == portfolio.id)
-        .order_by(Fill.filled_at.desc())
+        .order_by(Fill.filled_at.desc(), Fill.id.desc())
     )
     return [_fill_out(fill) for fill in rows]
 
@@ -311,8 +360,15 @@ async def create_order(
     sessions = await sessions_for(asset_class, db)
     # Register interest before placing, exactly as the quote endpoints do, so
     # the streamer subscribes to something the user just traded even if the
-    # order ends up rejected.
-    await store.register_interest([body.instrument_id])
+    # order ends up rejected for a reason unrelated to the instrument (e.g.
+    # insufficient cash). But only for an id that actually names an
+    # instrument: `pb:interest` is a shared set the streamer key-maps on
+    # every poll (see live_routes.py), so registering an unvalidated id lets
+    # any logged-in client pad it without bound with fresh, bogus ids --
+    # `place_order` will reject a nonexistent instrument on its own moments
+    # later regardless.
+    if instrument is not None:
+        await store.register_interest([body.instrument_id])
     placed = await orders_module.place_order(
         db,
         clock,

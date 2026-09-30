@@ -17,10 +17,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.calendar.repository import load_calendar
+from paperbull.platform.errors import DomainError
 
 
-class UnknownAssetClass(Exception):
-    pass
+class UnknownAssetClass(DomainError):
+    """An instrument's `asset_class` has no registered `MarketSessions`.
+
+    A `DomainError` (422), not a bare exception: `POST /orders` is the first
+    caller that can reach this, and a config gap here is a client-fixable
+    "PaperBull cannot trade this yet" -- not a 500.
+    """
+
+    code, status_code = "unknown_asset_class", 422
 
 
 class AssetClass:

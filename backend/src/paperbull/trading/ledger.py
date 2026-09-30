@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -41,6 +42,28 @@ async def balance(session: AsyncSession, portfolio_id: int) -> Decimal:
         )
     )
     return Decimal(total or 0).quantize(_PAISE)
+
+
+async def balances(session: AsyncSession, portfolio_ids: Sequence[int]) -> dict[int, Decimal]:
+    """The same aggregate as `balance`, for many portfolios in one query.
+
+    Every id in `portfolio_ids` comes back in the result -- `Decimal("0.00")`
+    for one with no ledger entries at all, matching `balance`'s own "empty
+    portfolio is zero, not missing" contract. `list_portfolios` (which grows
+    by one archived row every reset, forever) is exactly the caller this
+    exists for: N portfolios must never cost N queries.
+    """
+    if not portfolio_ids:
+        return {}
+    result: dict[int, Decimal] = dict.fromkeys(portfolio_ids, Decimal("0.00"))
+    rows = await session.execute(
+        select(CashLedgerEntry.portfolio_id, func.sum(CashLedgerEntry.amount))
+        .where(CashLedgerEntry.portfolio_id.in_(list(portfolio_ids)))
+        .group_by(CashLedgerEntry.portfolio_id)
+    )
+    for portfolio_id, total in rows:
+        result[portfolio_id] = Decimal(total or 0).quantize(_PAISE)
+    return result
 
 
 async def reserve(
