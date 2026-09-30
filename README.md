@@ -93,3 +93,86 @@ PAPERBULL_LIVE_SOURCE=off docker compose up -d --force-recreate api worker strea
 `PAPERBULL_LIVE_SOURCE` is `auto` by default: Upstox if a token exists, else
 yfinance, else replay. See `.env.example` for the poll interval, quote/interest
 TTLs and the stale-after threshold that control how the feed behaves.
+
+## Paper trading (M2a)
+
+Every portfolio starts with ₹10,00,000 of virtual cash. Cash is never a stored
+column -- it is the running sum of an append-only ledger, so no code path can
+silently drift a balance that no database constraint protects. `POST
+/portfolios/{id}/reset` archives the old portfolio read-only (its orders and
+fills stay visible, but nothing can trade through it again) and hands back a
+freshly funded one under the same name; resetting a portfolio that is already
+archived is refused rather than quietly minting a second fresh one.
+
+**Orders.** Market and limit orders are supported, DAY or GTC (30 days), for
+NSE delivery equity only: there is no intraday product, and a sell can never
+exceed the quantity you hold -- short selling is not supported. An order fills
+for its full quantity or not at all; there are no partial fills. Placing an
+order while the market is closed is not an error: it is accepted and left
+`pending` until the next session opens.
+
+**A pending order does not fill on its own.** Nothing in this milestone acts
+on an order once it goes `pending` -- a market order fills immediately when
+placed during market hours, and a limit order fills immediately if it already
+crosses the market, but an order that cannot fill at that instant just sits
+there. The next milestone (M2b) adds session-open fills for orders placed
+while the market was closed, plus tick-driven stop-loss/target/exit-date
+triggers.
+
+**Fill pricing and slippage.** A fill prices off the latest live tick if the
+streamer has one, or the last daily close otherwise -- the same source
+`reference_quote` uses everywhere prices are shown (see *Live market data*
+above). A market order also pays slippage: `0.05% + 10% x (order value /
+20-day average traded value)`, capped at 3%, always **against** the trader --
+a buy's price moves up, a sell's moves down, never in the trader's favour. The
+slipped price is then aligned to the instrument's tick size, again always
+against the trader (a buy rounds up to the next tick, a sell rounds down). A
+limit order never slips: it either crosses the market and fills at its own
+limit or better, or stays pending.
+
+**Charges** model a real, zero-brokerage discount broker on NSE delivery
+equity:
+
+| Charge | Rate | Side |
+|---|---|---|
+| Brokerage | ₹0 | both |
+| STT | 0.1% | both |
+| Exchange transaction charge | 0.00297% | both |
+| IPFT | 0.0001% | both |
+| SEBI turnover fee | ₹10 per crore | both |
+| Stamp duty | 0.015% | buy only |
+| GST | 18% of (brokerage + exchange + IPFT + SEBI) | both |
+| DP charge | ₹15.34 | sell only, once per scrip per portfolio per day |
+
+Rates live in the `charge_rates` table, effective-dated and seeded by
+migration `0013` from 2020-01-01 -- a rate change, or an entirely different
+broker's fee schedule, is a new row rather than a code change. Every
+component is quantized to paise before the total is summed, so a stored
+charge breakdown always adds up to exactly what the fill deducted from the
+ledger.
+
+The rates were verified on 2026-09-28 against two public broker charge pages,
+which disagreed until reconciled: one quotes a combined 0.00307% NSE
+transaction charge, the other splits it into a 0.00297% transaction charge
+plus a separate 0.0001% IPFT line -- `0.00297 + 0.0001 = 0.00307`, so both
+components are stored separately here and the total matches either
+presentation.
+
+**Worked example**, taken from the golden test in `backend/tests/trading/test_charges.py`
+so you can check the arithmetic yourself.
+
+A ₹125,000 buy:
+
+| STT | Exchange | IPFT | SEBI | Stamp | GST | DP | **Total** |
+|---|---|---|---|---|---|---|---|
+| 125.00 | 3.71 | 0.13 | 0.13 | 18.75 | 0.71 | 0.00 | **148.43** |
+
+A ₹130,000 sell -- the first sell of that scrip in that portfolio today, so
+the DP charge applies:
+
+| STT | Exchange | IPFT | SEBI | Stamp | GST | DP | **Total** |
+|---|---|---|---|---|---|---|---|
+| 130.00 | 3.86 | 0.13 | 0.13 | 0.00 | 0.74 | 15.34 | **150.20** |
+
+A second sell of the same scrip in the same portfolio on the same day owes no
+further DP charge: the same breakdown without it totals ₹134.86.
