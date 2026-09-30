@@ -73,6 +73,23 @@ class TradingCalendar:
                 return s.opens_at
         raise LookupError(f"no session opening within {_MAX_SEARCH_DAYS} days of {at}")
 
+    def next_session_close(self, at: datetime) -> datetime:
+        """The first session close strictly after `at`, skipping any trading
+
+        day whose timings are announced-but-not-yet-known (`session()` is
+        `None` even though `is_trading_day()` is true, e.g. a Muhurat session
+        before NSE publishes its hours) -- `is_trading_day` alone is not
+        enough to find a real close to expire an order at.
+        """
+        if at.tzinfo is None:
+            raise ValueError("TradingCalendar requires timezone-aware datetimes")
+        day = at.astimezone(IST).date()
+        for offset in range(_MAX_SEARCH_DAYS + 1):
+            s = self.session(day + timedelta(days=offset))
+            if s is not None and s.closes_at > at:
+                return s.closes_at
+        raise LookupError(f"no session closing within {_MAX_SEARCH_DAYS} days of {at}")
+
     def _search(self, start: date, step: int) -> date:
         for offset in range(1, _MAX_SEARCH_DAYS + 1):
             candidate = start + timedelta(days=offset * step)

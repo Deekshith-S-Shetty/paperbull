@@ -58,17 +58,17 @@ def _expires_at(now: datetime, sessions: MarketSessions, validity: str) -> datet
     """
     if validity == Validity.GTC:
         return now + timedelta(days=GTC_DAYS)
-    today = now.astimezone(IST).date()
-    bounds = sessions.session_bounds(today)
-    if bounds is not None and now < bounds[1]:
-        return bounds[1]
-    # Placed after the close, or on a non-trading day: the next session's close.
-    # `next_trading_day` owns its own search bound and raises `LookupError` if
-    # the calendar is missing that far out -- a config fault, not a 422 the
-    # user placing the order could do anything about.
-    bounds = sessions.session_bounds(sessions.next_trading_day(today))
-    assert bounds is not None  # next_trading_day guarantees a session exists
-    return bounds[1]
+    # `next_session_close` already covers every DAY case in one call: in
+    # session (today's close is the first one after `now`), after hours or on
+    # a non-trading day (rolls forward), and a trading day whose timings
+    # aren't announced yet -- e.g. a Muhurat session before NSE publishes its
+    # hours, which is a real trading day but has no `session_bounds` to read.
+    # A hand-rolled search here would have to rediscover that skip itself;
+    # `next_session_close` owns it (and its own bounded search, raising
+    # `LookupError` -- a config fault, not a 422 -- if the calendar is
+    # missing that far out), so there is nothing left for this function to do
+    # but ask.
+    return sessions.next_session_close(now)
 
 
 async def place_order(
@@ -132,13 +132,10 @@ async def place_order(
         dp_applies=request.side == OrderSide.SELL,
     ).total
 
-    held = await holdings_module.holding_qty(
-        session, portfolio_id=portfolio.id, instrument_id=instrument.id
-    )
-
     # Lock portfolio-then-order (matching cancel_order and expire_due_orders)
-    # before the balance is read, so two concurrent orders can never both see
-    # the portfolio solvent and both spend it. A fresh, locked re-read also
+    # before anything the validation context depends on is read, so two
+    # concurrent orders can never both see the portfolio solvent (or a
+    # holding available) and both spend it. A fresh, locked re-read also
     # catches a portfolio archived by `reset_portfolio` after `portfolio` was
     # loaded -- placing an order is the one write path into a portfolio, so
     # it is where that promise has to be kept.
@@ -152,6 +149,9 @@ async def place_order(
         status = locked_portfolio.status if locked_portfolio is not None else "missing"
         raise OrderRejected(f"This portfolio is {status} and cannot trade.")
 
+    held = await holdings_module.holding_qty(
+        session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    )
     available = await ledger.balance(session, portfolio.id)
     market_open = sessions.is_open(now)
 

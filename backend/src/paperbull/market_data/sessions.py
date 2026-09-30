@@ -39,7 +39,7 @@ class MarketSessions(Protocol):
 
     def previous_trading_day(self, before: date) -> date: ...
 
-    def next_trading_day(self, after: date) -> date: ...
+    def next_session_close(self, at: datetime) -> datetime: ...
 
 
 class NseSessions:
@@ -67,8 +67,8 @@ class NseSessions:
     def previous_trading_day(self, before: date) -> date:
         return self._calendar.previous_trading_day(before)
 
-    def next_trading_day(self, after: date) -> date:
-        return self._calendar.next_trading_day(after)
+    def next_session_close(self, at: datetime) -> datetime:
+        return self._calendar.next_session_close(at)
 
 
 async def sessions_for(asset_class: str, session: AsyncSession) -> MarketSessions:

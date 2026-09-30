@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from paperbull.market_data.calendar.domain import TradingCalendar
+from paperbull.market_data.calendar.domain import CalendarDay, TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
@@ -147,6 +147,35 @@ async def test_day_expiry_skips_a_non_trading_day(db_session, redis_client) -> N
 
     assert placed.order.status == OrderStatus.PENDING
     assert placed.order.expires_at == datetime(2026, 10, 5, 10, 0, tzinfo=UTC)  # Monday 15:30 IST
+
+
+async def test_day_expiry_skips_a_trading_day_with_unannounced_timings(
+    db_session, redis_client
+) -> None:
+    """NSE announces a Muhurat session as a trading day before it publishes
+
+    that day's hours, so `is_trading_day` is true while `session_bounds` is
+    still `None` -- a DAY order placed after the preceding close must roll
+    past it to the next day that actually has a close, not blow up on it.
+    """
+    muhurat_unknown = CalendarDay(date(2026, 11, 8), True, note="Muhurat")  # a Sunday
+    clock = FakeClock(datetime(2026, 11, 6, 13, 0, tzinfo=UTC))  # Friday 18:30 IST, after close
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(inst),
+        sessions=NseSessions(TradingCalendar([muhurat_unknown])),
+    )
+
+    assert placed.order.status == OrderStatus.PENDING
+    assert placed.order.expires_at == datetime(2026, 11, 9, 10, 0, tzinfo=UTC)  # Monday 15:30 IST
 
 
 async def test_a_limit_buy_below_the_market_stays_pending(db_session, redis_client) -> None:
@@ -514,33 +543,32 @@ async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, red
         request=limit_buy("10", "1000.00", Validity.GTC),
         sessions=sessions(),
     )
-    # A second portfolio's own pending order pins the sweep's scope: it must
-    # never be touched by a sweep working on a different portfolio's orders.
-    other = await place_order(
+    # A second portfolio with its own *due* DAY order makes the per-portfolio
+    # loop load-bearing: a sweep that only ever looked at the first due
+    # portfolio would still pass every assertion below except this one.
+    other_day = await place_order(
         db_session,
         clock,
         store,
         portfolio=other_portfolio,
-        request=limit_buy("10", "1000.00", Validity.GTC),
+        request=limit_buy("10", "1000.00", Validity.DAY),
         sessions=sessions(),
     )
 
     clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST
-    assert await expire_due_orders(db_session, clock) == 1  # only the DAY order is due
+    assert await expire_due_orders(db_session, clock) == 2  # both DAY orders, in both portfolios
 
     await db_session.refresh(day.order)
     await db_session.refresh(gtc.order)
-    await db_session.refresh(other.order)
+    await db_session.refresh(other_day.order)
     assert day.order.status == OrderStatus.EXPIRED
     assert gtc.order.status == OrderStatus.PENDING
     assert gtc.order.reserved_amount is not None
-    assert other.order.status == OrderStatus.PENDING
+    assert other_day.order.status == OrderStatus.EXPIRED
     assert await ledger.balance(db_session, portfolio.id) == (
         STARTING_CAPITAL - gtc.order.reserved_amount
     )
-    assert await ledger.balance(db_session, other_portfolio.id) == (
-        STARTING_CAPITAL - other.order.reserved_amount
-    )
+    assert await ledger.balance(db_session, other_portfolio.id) == STARTING_CAPITAL
 
 
 async def test_two_concurrent_market_buys_cannot_overspend_the_portfolio(
