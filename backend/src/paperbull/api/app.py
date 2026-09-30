@@ -15,6 +15,7 @@ from paperbull.market_data.ws import router as ws_router
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.logging import configure_logging
+from paperbull.trading.routes import router as trading_router
 
 
 def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
@@ -51,5 +52,6 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> 
     api.include_router(live_router)
     api.include_router(ws_router)
     api.include_router(system_router)
+    api.include_router(trading_router)
     app.include_router(api)
     return app
