@@ -4,11 +4,17 @@ trading module (pricing, validation, charges, fills, ledger) meets. Nothing
 calls this yet -- the HTTP API arrives in a later task -- but `expire_due_orders`
 ships tested now so DAY and GTC validity are not a promise the code cannot
 keep once a scheduler starts calling it in M2b.
+
+Cash is derived by summing the ledger rather than stored, so no database
+constraint can ever catch an overdrawn portfolio -- a row lock is the only
+mechanism available, and it has to be taken every time before cash (or a
+reservation) is read or written. All three entry points below lock
+portfolio-then-order, so none of them can deadlock against each other.
 """
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,13 +29,14 @@ from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.charges import charge_breakdown
-from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, PortfolioStatus, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
 from paperbull.trading.pricing import apply_slippage, reference_quote, slippage_fraction
 from paperbull.trading.validation import OrderContext, OrderRequest, cash_required, validate
 
 GTC_DAYS = 30
+_PAISE = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -43,22 +50,25 @@ def _crossed(side: str, reference: Decimal, limit: Decimal) -> bool:
     return reference <= limit if side == OrderSide.BUY else reference >= limit
 
 
-def _expires_at(clock: Clock, sessions: MarketSessions, validity: str) -> datetime:
-    now = clock.now()
+def _expires_at(now: datetime, sessions: MarketSessions, validity: str) -> datetime:
+    """Pure in `now` (not a `Clock`) so `placed_at` and this can never read two
+
+    different instants under a real clock, and so the DAY rollover is directly
+    testable without a fake session for every calendar case.
+    """
     if validity == Validity.GTC:
         return now + timedelta(days=GTC_DAYS)
     today = now.astimezone(IST).date()
     bounds = sessions.session_bounds(today)
     if bounds is not None and now < bounds[1]:
         return bounds[1]
-    # Placed after the close (or on a holiday): expires at the next session's close.
-    probe = today
-    for _ in range(367):
-        probe = probe + timedelta(days=1)
-        bounds = sessions.session_bounds(probe)
-        if bounds is not None:
-            return bounds[1]
-    raise OrderRejected("No trading session found in the next year for a DAY order.")
+    # Placed after the close, or on a non-trading day: the next session's close.
+    # `next_trading_day` owns its own search bound and raises `LookupError` if
+    # the calendar is missing that far out -- a config fault, not a 422 the
+    # user placing the order could do anything about.
+    bounds = sessions.session_bounds(sessions.next_trading_day(today))
+    assert bounds is not None  # next_trading_day guarantees a session exists
+    return bounds[1]
 
 
 async def place_order(
@@ -102,9 +112,10 @@ async def place_order(
     # understate what a limit sell can raise, for no reason connected to what
     # the order can actually do. `min`/`max` need no branch on whether the
     # order happens to cross today: when it does, crossing already required
-    # `estimated_price <= limit` for a buy (`>=` for a sell), so the worst
-    # case collapses to the price actually paid; a market order has no limit
-    # at all, so its worst case stays the slipped price unchanged.
+    # `quote.price <= limit` for a buy (`>=` for a sell), and `estimated_price`
+    # moves the same direction as `quote.price` relative to the limit, so the
+    # worst case collapses to the price actually paid; a market order has no
+    # limit at all, so its worst case stays the slipped price unchanged.
     worst_case_price = estimated_price
     if request.limit_price is not None:
         if request.side == OrderSide.BUY:
@@ -113,9 +124,10 @@ async def place_order(
             worst_case_price = max(estimated_price, request.limit_price)
 
     rates = await rates_for(session, as_of)
+    estimated_turnover = (request.qty * worst_case_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
     estimated_charges = charge_breakdown(
         side=request.side,
-        turnover=request.qty * worst_case_price,
+        turnover=estimated_turnover,
         rates=rates,
         dp_applies=request.side == OrderSide.SELL,
     ).total
@@ -123,6 +135,23 @@ async def place_order(
     held = await holdings_module.holding_qty(
         session, portfolio_id=portfolio.id, instrument_id=instrument.id
     )
+
+    # Lock portfolio-then-order (matching cancel_order and expire_due_orders)
+    # before the balance is read, so two concurrent orders can never both see
+    # the portfolio solvent and both spend it. A fresh, locked re-read also
+    # catches a portfolio archived by `reset_portfolio` after `portfolio` was
+    # loaded -- placing an order is the one write path into a portfolio, so
+    # it is where that promise has to be kept.
+    locked_portfolio = await session.scalar(
+        select(Portfolio)
+        .where(Portfolio.id == portfolio.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_portfolio is None or locked_portfolio.status != PortfolioStatus.ACTIVE:
+        status = locked_portfolio.status if locked_portfolio is not None else "missing"
+        raise OrderRejected(f"This portfolio is {status} and cannot trade.")
+
     available = await ledger.balance(session, portfolio.id)
     market_open = sessions.is_open(now)
 
@@ -141,10 +170,15 @@ async def place_order(
 
     # Crossing is a question about the market -- did the raw reference clear
     # the limit -- not about the price the order ends up paying, so it stays
-    # on `quote.price` even though the fill itself books at `estimated_price`.
-    fills_now = market_open and (
-        is_market or _crossed(request.side, quote.price, request.limit_price or Decimal(0))
-    )
+    # on `quote.price` even though the fill itself books at `worst_case_price`.
+    fills_now = False
+    if market_open:
+        if is_market:
+            fills_now = True
+        else:
+            assert request.limit_price is not None  # validate() already required this
+            fills_now = _crossed(request.side, quote.price, request.limit_price)
+
     order = Order(
         portfolio_id=portfolio.id,
         instrument_id=instrument.id,
@@ -155,27 +189,19 @@ async def place_order(
         validity=request.validity,
         status=OrderStatus.PENDING,
         placed_at=now,
-        expires_at=_expires_at(clock, sessions, request.validity),
+        expires_at=_expires_at(now, sessions, request.validity),
     )
     session.add(order)
     await session.flush()
 
     if fills_now:
-        # `estimated_price` is the tick-aligned reference (slippage is zero
-        # for a limit order, so this is just the reference rounded to a
-        # tradeable price). The raw reference itself need not sit on a tick
-        # -- it can come from a delayed feed or an end-of-day close -- so
-        # booking a fill at it could book an illegal price. This can't push a
-        # limit order outside its limit either: validation already rejects a
-        # limit price that isn't a whole multiple of the tick, so for a buy
-        # whose raw reference is at or below the limit, the nearest tick at
-        # or above that reference is still at or below the limit (and
-        # symmetrically for a sell).
+        # `worst_case_price` is the tick-aligned reference clamped into the
+        # limit, so this can never book a fill off-tick or outside the limit.
         fill = await fills_module.execute_fill(
             session,
             clock,
             order=order,
-            price=estimated_price,
+            price=worst_case_price,
             data_quality=quote.data_quality,
             rates=rates,
         )
@@ -198,47 +224,94 @@ async def place_order(
 
 
 async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order) -> Order:
-    if order.status != OrderStatus.PENDING:
-        raise OrderNotCancellable(f"This order is {order.status} and can no longer be cancelled.")
-    if order.reserved_amount:
+    # Portfolio-then-order, matching place_order and expire_due_orders. The
+    # order is re-read FOR UPDATE here rather than trusting the caller's
+    # (possibly stale, possibly already-committed-elsewhere) object --
+    # `populate_existing` forces this session's identity map to pick up
+    # whatever another transaction just committed, which is what makes
+    # "pending only" airtight and the release idempotent against a concurrent
+    # cancel or expiry.
+    await session.execute(
+        select(Portfolio.id).where(Portfolio.id == order.portfolio_id).with_for_update()
+    )
+    fresh = await session.scalar(
+        select(Order)
+        .where(Order.id == order.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if fresh is None:
+        raise OrderNotCancellable(f"Order {order.id} no longer exists.")
+    if fresh.status != OrderStatus.PENDING:
+        raise OrderNotCancellable(f"This order is {fresh.status} and can no longer be cancelled.")
+    if fresh.reserved_amount:
         await ledger.release(
             session,
-            portfolio_id=order.portfolio_id,
-            amount=order.reserved_amount,
+            portfolio_id=fresh.portfolio_id,
+            amount=fresh.reserved_amount,
             clock=clock,
             ref_type="order",
-            ref_id=order.id,
+            ref_id=fresh.id,
         )
-        order.reserved_amount = None
-    order.status = OrderStatus.CANCELLED
+        fresh.reserved_amount = None
+    fresh.status = OrderStatus.CANCELLED
     await session.commit()
-    return order
+    return fresh
 
 
 async def expire_due_orders(session: AsyncSession, clock: Clock) -> int:
     """Expire pending orders past their validity, releasing any reserved cash.
 
     M2b schedules this; it lives here so DAY and GTC mean something today.
+
+    The due orders are found with a plain, unlocked read and then grouped by
+    portfolio, so the lock order stays portfolio-then-order (matching
+    place_order and cancel_order -- inverting it here would trade a sweep's
+    three concurrency bugs for a deadlock against a concurrent cancel).
+    Committing after each portfolio also means a sweep never holds a lock on
+    every affected row across every portfolio at once, only on the one it is
+    currently expiring.
     """
     now = clock.now()
     due = list(
-        await session.scalars(
-            select(Order)
-            .where(Order.status == OrderStatus.PENDING, Order.expires_at <= now)
-            .with_for_update()
+        await session.execute(
+            select(Order.id, Order.portfolio_id).where(
+                Order.status == OrderStatus.PENDING, Order.expires_at <= now
+            )
         )
     )
-    for order in due:
-        if order.reserved_amount:
-            await ledger.release(
-                session,
-                portfolio_id=order.portfolio_id,
-                amount=order.reserved_amount,
-                clock=clock,
-                ref_type="order",
-                ref_id=order.id,
+    if not due:
+        return 0
+
+    expired = 0
+    for portfolio_id in sorted({portfolio_id for _, portfolio_id in due}):
+        await session.execute(
+            select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+        )
+        orders = list(
+            await session.scalars(
+                select(Order)
+                .where(
+                    Order.portfolio_id == portfolio_id,
+                    Order.status == OrderStatus.PENDING,
+                    Order.expires_at <= now,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            order.reserved_amount = None
-        order.status = OrderStatus.EXPIRED
-    await session.commit()
-    return len(due)
+        )
+        for order in orders:
+            if order.reserved_amount:
+                await ledger.release(
+                    session,
+                    portfolio_id=order.portfolio_id,
+                    amount=order.reserved_amount,
+                    clock=clock,
+                    ref_type="order",
+                    ref_id=order.id,
+                )
+                order.reserved_amount = None
+            order.status = OrderStatus.EXPIRED
+            expired += 1
+        await session.commit()
+    return expired

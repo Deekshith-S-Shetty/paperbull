@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -9,10 +10,11 @@ from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import ledger
-from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
-from paperbull.trading.orders import cancel_order, expire_due_orders, place_order
-from paperbull.trading.portfolios import STARTING_CAPITAL
+from paperbull.trading.models import Order
+from paperbull.trading.orders import PlacedOrder, cancel_order, expire_due_orders, place_order
+from paperbull.trading.portfolios import STARTING_CAPITAL, reset_portfolio
 from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import make_portfolio
@@ -26,7 +28,9 @@ def sessions() -> NseSessions:
     return NseSessions(TradingCalendar([]))
 
 
-async def seed_price(db_session, store: TickStore, inst, price: str = "1250.00") -> None:
+async def seed_price(
+    db_session, store: TickStore, inst, price: str = "1250.00", mode: str = "live"
+) -> None:
     await store.publish(
         [
             Quote(
@@ -36,7 +40,7 @@ async def seed_price(db_session, store: TickStore, inst, price: str = "1250.00")
                 volume=None,
                 ts=OPEN,
                 source="upstox_ws",
-                mode="live",
+                mode=mode,
             )
         ]
     )
@@ -86,7 +90,8 @@ async def test_a_market_buy_fills_immediately_while_open(db_session, redis_clien
 
     assert placed.order.status == OrderStatus.FILLED
     assert placed.fill is not None
-    # 0.05% slippage on 1250 is 1250.625, rounded up to the 5-paise tick.
+    # fraction = 0.0005 + 0.10 * (125,000 / 1,250,000,000) = 0.000510;
+    # 1250 * 1.000510 = 1250.6375, rounded up to the 5-paise tick = 1250.65.
     assert placed.fill.price == Decimal("1250.6500")
     assert placed.warnings == []
 
@@ -112,11 +117,36 @@ async def test_a_market_buy_while_closed_stays_pending_and_reserves_cash(
     assert placed.order.status == OrderStatus.PENDING
     assert placed.fill is None
     assert any("pending" in w.lower() for w in placed.warnings)
-    assert placed.order.reserved_amount is not None
+    # Turnover 100 x 1250.65 = 125,065.00; STT 125.07, exchange 3.71, IPFT
+    # 0.13, SEBI 0.13, stamp 18.76, GST 0.71 -> charges 148.51;
+    # 125,065.00 x 1.005 + 148.51 = 125,838.835 -> 125,838.84.
+    assert placed.order.reserved_amount == Decimal("125838.84")
     # The reservation left the ledger, so the cash is no longer available.
     assert await ledger.balance(db_session, portfolio.id) == (
         STARTING_CAPITAL - placed.order.reserved_amount
     )
+    # 18:30 IST is after the close, so this walks to the next session's close.
+    assert placed.order.expires_at == datetime(2026, 9, 29, 10, 0, tzinfo=UTC)  # 15:30 IST
+
+
+async def test_day_expiry_skips_a_non_trading_day(db_session, redis_client) -> None:
+    clock = FakeClock(datetime(2026, 10, 3, 5, 0, tzinfo=UTC))  # Saturday
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(inst),
+        sessions=sessions(),
+    )
+
+    assert placed.order.status == OrderStatus.PENDING
+    assert placed.order.expires_at == datetime(2026, 10, 5, 10, 0, tzinfo=UTC)  # Monday 15:30 IST
 
 
 async def test_a_limit_buy_below_the_market_stays_pending(db_session, redis_client) -> None:
@@ -139,6 +169,182 @@ async def test_a_limit_buy_below_the_market_stays_pending(db_session, redis_clie
     )
     assert placed.order.status == OrderStatus.PENDING
     assert placed.fill is None
+    # A pending limit buy reserves against its own limit, not the market it is
+    # waiting to reach: worst case min(1250, 1200) = 1200.00, turnover 12,000.00;
+    # STT 12.00, exchange 0.36, IPFT 0.01, SEBI 0.01, stamp 1.80, GST 0.07, DP
+    # nil -> charges 14.25; 12,000 x 1.005 + 14.25 = 12,074.25. Reserving at the
+    # market instead (~1250.65) would have booked 12,577.34 here -- this assertion
+    # is what makes that regression unmissable.
+    assert placed.order.reserved_amount == Decimal("12074.25")
+
+
+async def test_a_limit_buy_fills_at_the_tick_aligned_reference_not_the_raw_one(
+    db_session, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.03")  # not a multiple of the 5-paise tick
+
+    request = OrderRequest(
+        instrument_id=inst.id,
+        side=OrderSide.BUY,
+        type=OrderType.LIMIT,
+        qty=Decimal("10"),
+        limit_price=Decimal("1300.00"),
+        validity=Validity.DAY,
+    )
+    placed = await place_order(
+        db_session, clock, store, portfolio=portfolio, request=request, sessions=sessions()
+    )
+    assert placed.order.status == OrderStatus.FILLED
+    assert placed.fill is not None
+    # 1250.03 is not on a 5-paise tick; the fill must book the aligned price
+    # (1250.05), never the raw reference.
+    assert placed.fill.price == Decimal("1250.0500")
+
+
+async def test_a_limit_buy_never_fills_above_its_own_limit_even_with_an_unknown_tick(
+    db_session, redis_client
+) -> None:
+    """With no tick size on record, validation can't police a limit's precision
+
+    and tick alignment falls back to a plain paise ceiling -- so the fill price
+    must be clamped into the limit directly, or a limit this tight can be
+    breached by rounding alone.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session, symbol="NOTICK", isin="INE888Z01019")
+    inst.tick_size_paise = None  # e.g. a bhavcopy-only instrument, no Upstox sync
+    await db_session.flush()
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1249.9998")
+
+    request = OrderRequest(
+        instrument_id=inst.id,
+        side=OrderSide.BUY,
+        type=OrderType.LIMIT,
+        qty=Decimal("10"),
+        limit_price=Decimal("1249.9999"),
+        validity=Validity.DAY,
+    )
+    placed = await place_order(
+        db_session, clock, store, portfolio=portfolio, request=request, sessions=sessions()
+    )
+    assert placed.order.status == OrderStatus.FILLED
+    assert placed.fill is not None
+    assert placed.fill.price <= request.limit_price
+    assert placed.fill.price == Decimal("1249.9999")
+
+
+async def test_a_limit_sell_above_the_market_stays_pending_and_reserves_nothing(
+    db_session, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    bought = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(inst, "50"),
+        sessions=sessions(),
+    )
+    assert bought.order.status == OrderStatus.FILLED
+
+    request = OrderRequest(
+        instrument_id=inst.id,
+        side=OrderSide.SELL,
+        type=OrderType.LIMIT,
+        qty=Decimal("50"),
+        limit_price=Decimal("1300.00"),
+        validity=Validity.DAY,
+    )
+    placed = await place_order(
+        db_session, clock, store, portfolio=portfolio, request=request, sessions=sessions()
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    assert placed.fill is None
+    assert placed.order.reserved_amount is None
+
+
+async def test_a_delayed_tick_is_recorded_as_delayed_not_live(db_session, redis_client) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, mode="delayed")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(inst),
+        sessions=sessions(),
+    )
+    assert placed.fill is not None
+    assert placed.fill.data_quality == DataQuality.DELAYED
+
+
+async def test_an_end_of_day_fallback_price_is_recorded_as_delayed(
+    db_session, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)  # no live tick published at all
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=date(2026, 9, 25),
+            open=Decimal("1250.00"),
+            high=Decimal("1250.00"),
+            low=Decimal("1250.00"),
+            close=Decimal("1250.00"),
+            prev_close=Decimal("1250.00"),
+            volume=1_000_000,
+            turnover=Decimal("1250000000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.flush()
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(inst),
+        sessions=sessions(),
+    )
+    assert placed.fill is not None
+    assert placed.fill.data_quality == DataQuality.DELAYED
+
+
+async def test_placing_against_an_archived_portfolio_is_rejected(db_session, redis_client) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    await reset_portfolio(db_session, clock, portfolio)  # archives `portfolio` in place
+
+    with pytest.raises(OrderRejected, match="archived"):
+        await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=market_buy(inst),
+            sessions=sessions(),
+        )
 
 
 async def test_a_limit_buy_above_the_market_fills_at_the_market_price(
@@ -277,6 +483,120 @@ async def test_cancelling_a_filled_order_is_refused(db_session, redis_client) ->
 async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, redis_client) -> None:
     clock = FakeClock(OPEN)
     portfolio = await make_portfolio(db_session)
+    other_portfolio = await make_portfolio(db_session, email="b@example.com")
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    def limit_buy(qty: str, limit: str, validity: str) -> OrderRequest:
+        return OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal(qty),
+            limit_price=Decimal(limit),
+            validity=validity,
+        )
+
+    day = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=limit_buy("10", "1000.00", Validity.DAY),
+        sessions=sessions(),
+    )
+    gtc = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=limit_buy("10", "1000.00", Validity.GTC),
+        sessions=sessions(),
+    )
+    # A second portfolio's own pending order pins the sweep's scope: it must
+    # never be touched by a sweep working on a different portfolio's orders.
+    other = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=other_portfolio,
+        request=limit_buy("10", "1000.00", Validity.GTC),
+        sessions=sessions(),
+    )
+
+    clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST
+    assert await expire_due_orders(db_session, clock) == 1  # only the DAY order is due
+
+    await db_session.refresh(day.order)
+    await db_session.refresh(gtc.order)
+    await db_session.refresh(other.order)
+    assert day.order.status == OrderStatus.EXPIRED
+    assert gtc.order.status == OrderStatus.PENDING
+    assert gtc.order.reserved_amount is not None
+    assert other.order.status == OrderStatus.PENDING
+    assert await ledger.balance(db_session, portfolio.id) == (
+        STARTING_CAPITAL - gtc.order.reserved_amount
+    )
+    assert await ledger.balance(db_session, other_portfolio.id) == (
+        STARTING_CAPITAL - other.order.reserved_amount
+    )
+
+
+async def test_two_concurrent_market_buys_cannot_overspend_the_portfolio(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """Cash is derived by summing the ledger, so nothing but a lock on the
+
+    portfolio row can stop two concurrent orders from both reading it solvent
+    and both spending it. Each buy here is affordable alone (~₹566k against a
+    ₹10 lakh portfolio) but not together, so this fails without serialization.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    await db_session.commit()  # make the fixture visible to the other connections
+
+    request = market_buy(inst, "450")
+
+    async def attempt() -> PlacedOrder | OrderRejected:
+        async with db_sessionmaker() as session:
+            try:
+                return await place_order(
+                    session,
+                    clock,
+                    store,
+                    portfolio=portfolio,
+                    request=request,
+                    sessions=sessions(),
+                )
+            except OrderRejected as exc:
+                return exc
+
+    first, second = await asyncio.gather(attempt(), attempt())
+    results = [first, second]
+    successes = [r for r in results if isinstance(r, PlacedOrder)]
+    rejections = [r for r in results if isinstance(r, OrderRejected)]
+
+    assert len(successes) == 1, "exactly one of the two buys should be affordable"
+    assert len(rejections) == 1
+    assert "cash" in str(rejections[0]).lower()
+
+    fill = successes[0].fill
+    assert fill is not None
+    turnover = (fill.qty * fill.price).quantize(Decimal("0.01"))
+    balance = await ledger.balance(db_session, portfolio.id)
+    assert balance == STARTING_CAPITAL - turnover - fill.charges_total
+    assert balance >= 0
+
+
+async def test_two_concurrent_cancels_of_the_same_order_do_not_double_release(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst, "1250.00")
@@ -295,9 +615,73 @@ async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, red
         ),
         sessions=sessions(),
     )
+    order_id = placed.order.id
 
-    clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST
-    assert await expire_due_orders(db_session, clock) == 1
-    await db_session.refresh(placed.order)
-    assert placed.order.status == OrderStatus.EXPIRED
+    async def attempt() -> Order | OrderNotCancellable:
+        async with db_sessionmaker() as session:
+            order = await session.get(Order, order_id)
+            assert order is not None
+            try:
+                return await cancel_order(session, clock, order=order)
+            except OrderNotCancellable as exc:
+                return exc
+
+    first, second = await asyncio.gather(attempt(), attempt())
+    results = [first, second]
+    successes = [r for r in results if isinstance(r, Order)]
+    refusals = [r for r in results if isinstance(r, OrderNotCancellable)]
+
+    assert len(successes) == 1, "only the first cancel should succeed"
+    assert len(refusals) == 1
+    # A doubly-released reserve would fabricate cash here.
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_expiry_racing_a_cancel_does_not_double_release(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1000.00"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    order_id = placed.order.id
+    clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST: now due to expire
+
+    async def attempt_cancel() -> Order | OrderNotCancellable:
+        async with db_sessionmaker() as session:
+            order = await session.get(Order, order_id)
+            assert order is not None
+            try:
+                return await cancel_order(session, clock, order=order)
+            except OrderNotCancellable as exc:
+                return exc
+
+    async def attempt_expire() -> int:
+        async with db_sessionmaker() as session:
+            return await expire_due_orders(session, clock)
+
+    cancel_result, expired_count = await asyncio.gather(attempt_cancel(), attempt_expire())
+
+    # Whichever operation lost the race found nothing left to release; either
+    # way the reservation is released exactly once.
+    if isinstance(cancel_result, OrderNotCancellable):
+        assert expired_count == 1
+    else:
+        assert expired_count == 0
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL

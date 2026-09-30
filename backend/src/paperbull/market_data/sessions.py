@@ -39,6 +39,8 @@ class MarketSessions(Protocol):
 
     def previous_trading_day(self, before: date) -> date: ...
 
+    def next_trading_day(self, after: date) -> date: ...
+
 
 class NseSessions:
     """NSE cash market: 09:15-15:30 IST on calendar trading days."""
@@ -64,6 +66,9 @@ class NseSessions:
 
     def previous_trading_day(self, before: date) -> date:
         return self._calendar.previous_trading_day(before)
+
+    def next_trading_day(self, after: date) -> date:
+        return self._calendar.next_trading_day(after)
 
 
 async def sessions_for(asset_class: str, session: AsyncSession) -> MarketSessions:
