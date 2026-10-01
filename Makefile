@@ -1,4 +1,6 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer seed-calendar seed-demo backfill backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+
+DEV_STACK = docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full
 
 up:
 	docker compose up -d --wait postgres redis
@@ -25,6 +27,23 @@ dev-beat: up
 
 streamer:
 	docker compose up -d streamer && docker compose logs -f streamer
+
+# The containerised stack with autoreload: edits under backend/src restart the
+# affected service without a rebuild. See docker-compose.dev.yml for how.
+dev-stack:
+	$(DEV_STACK) up -d
+	@echo "api on :8000 -- edits under backend/src reload automatically."
+	@echo "logs: make dev-stack-logs   stop: make dev-stack-down"
+
+dev-stack-logs:
+	$(DEV_STACK) logs -f
+
+dev-stack-down:
+	$(DEV_STACK) down
+
+# Dependencies changed, so the image's venv has to be rebuilt.
+dev-stack-build:
+	$(DEV_STACK) build
 
 seed-demo: up
 	cd backend && uv run alembic upgrade head && uv run python -m paperbull.market_data.demo_seed

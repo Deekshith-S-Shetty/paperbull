@@ -28,6 +28,28 @@ the first `make check` a redundant `npm ci`.
 make dev-api   # terminal 1: API on http://localhost:8000
 make dev-web   # terminal 2: app on http://localhost:5173
 ```
+Both reload on save. `make dev-api` runs `alembic upgrade head` first, so a fresh
+database gets its schema; `make dev-web` is Vite, so the browser hot-reloads.
+Postgres and Redis come up in Docker (`make up`), everything else runs on the host.
+
+### Or the whole stack in containers, also reloading
+```bash
+make dev-stack        # api, worker, beat and streamer, with autoreload
+make dev-stack-logs   # tail them
+make dev-stack-down   # stop
+make dev-stack-build  # only needed when dependencies change
+```
+This mounts `backend/` into each container and installs the project editable, so a
+saved file restarts the affected service without a rebuild — uvicorn reloads itself,
+and the Celery worker, beat and the streamer are wrapped in `watchfiles` because
+Celery dropped its own reloader in 4.x. See the comments in `docker-compose.dev.yml`
+for why the virtualenv has to live outside `/app` for this to work.
+
+Plain `docker compose --profile full up -d` still runs the production-shaped
+images with no mounts and no reloading.
+
+**Stop the containerised API before `make check`** — Playwright starts its own
+server on port 8000 and the two will collide.
 
 ## Quality gate
 ```bash

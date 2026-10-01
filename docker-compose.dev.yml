@@ -1,0 +1,74 @@
+# Autoreload overlay for the containerised services.
+#
+# Deliberately NOT named docker-compose.override.yml, which Compose would load
+# automatically: that would put the production-shaped path into reload mode for
+# everyone, including the e2e suite. Opt in explicitly:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full up -d
+#
+# or just `make dev-stack`, which is the same thing.
+#
+# Two things make this work, and both matter:
+#
+#   * the host's ./backend is mounted over /app, and `uv sync` installs the
+#     project editable (site-packages holds a .pth pointing at /app/src), so the
+#     container imports your working tree rather than the copy baked into the
+#     image -- no rebuild per edit;
+#   * the virtualenv lives at /opt/venv (set in backend/Dockerfile), outside the
+#     mount, so mounting over /app cannot hide it.
+#
+# `--no-sync` keeps `uv run` from trying to re-resolve /opt/venv against the
+# mounted lockfile on every start. Rebuild the image (`make dev-stack-build`)
+# when dependencies actually change.
+#
+# Only uvicorn has a built-in reloader. Celery's was removed in 4.x, so the
+# worker, beat and the streamer are wrapped in `watchfiles`, which restarts the
+# process on a change under src/. It ships with uvicorn[standard], already a
+# runtime dependency, so nothing new is installed to get this.
+
+services:
+  api:
+    volumes:
+      - ./backend:/app
+    command:
+      - sh
+      - -c
+      - >-
+        uv run --no-sync alembic upgrade head &&
+        uv run --no-sync uvicorn --factory paperbull.api.app:create_app
+        --host 0.0.0.0 --port 8000 --reload --reload-dir src
+
+  worker:
+    volumes:
+      - ./backend:/app
+      - nsecache:/app/var/cache
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - celery -A paperbull.worker.celery_app worker -l INFO --concurrency 2
+      - src
+
+  beat:
+    volumes:
+      - ./backend:/app
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - celery -A paperbull.worker.celery_app beat -l INFO --schedule /tmp/celerybeat-schedule
+      - src
+
+  streamer:
+    volumes:
+      - ./backend:/app
+      - nsecache:/app/var/cache
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - python -m paperbull.market_data.live
+      - src
