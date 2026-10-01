@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import batched
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,3 +146,48 @@ async def load_minute_candles(
         .order_by(CandleMinute.ts)
     )
     return list(result)
+
+
+@dataclass(frozen=True)
+class AverageDailyTraded:
+    """Mean turnover (rupees) and volume (shares) over the candles actually found."""
+
+    turnover: Decimal
+    volume: int
+    days: int
+
+
+async def average_daily_traded(
+    session: AsyncSession, instrument_id: int, as_of: date, *, days: int = 20
+) -> AverageDailyTraded | None:
+    """Mean turnover and volume over the most recent `days` stored daily candles
+
+    at or before `as_of`. `days` is the requested window; the returned `days`
+    is how many candles were actually found, so a newly listed stock is
+    reported honestly rather than silently averaged over fewer days than
+    requested.
+    """
+    recent = (
+        select(CandleDaily.turnover, CandleDaily.volume)
+        .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date <= as_of)
+        .order_by(CandleDaily.trade_date.desc())
+        .limit(days)
+        .subquery()
+    )
+    row = (
+        await session.execute(
+            select(
+                func.avg(recent.c.turnover),
+                func.avg(recent.c.volume),
+                func.count(),
+            )
+        )
+    ).one()
+    turnover, volume, found = row
+    if not found:
+        return None
+    return AverageDailyTraded(
+        turnover=Decimal(turnover or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        volume=int(volume or 0),
+        days=int(found),
+    )

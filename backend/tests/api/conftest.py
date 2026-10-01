@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -17,6 +17,28 @@ from paperbull.platform.clock import FakeClock
 PASSWORD = "long enough pw"
 
 
+def _harness_clock_start() -> datetime:
+    """Pick a "now" for the fake clock that stays valid forever.
+
+    Two invariants must hold: (1) it sits inside an NSE trading session --
+    09:15-15:30 IST on a trading day -- so order-fill tests can rely on
+    "market is open" behaving correctly, and (2) it is close enough to real
+    wall-clock time that session cookies (Settings.session_ttl_days) issued
+    against it are still unexpired when httpx's cookie jar checks them.
+
+    A hardcoded date can only satisfy #2 for as long as session_ttl_days
+    allows (see the incident this fixed: a clock hardcoded to 2026-09-15
+    quietly expired every test cookie once real time passed 2026-09-29).
+    Anchoring to the real date -- stepped back to the most recent weekday --
+    satisfies both permanently. The test trading calendar is normally empty,
+    so any weekday counts as a trading day; no holiday logic is needed.
+    """
+    today = datetime.now(UTC).date()
+    while today.weekday() >= 5:  # Saturday=5, Sunday=6 -> step back to Friday
+        today -= timedelta(days=1)
+    return datetime(today.year, today.month, today.day, 4, 0, tzinfo=UTC)  # 09:30 IST
+
+
 @dataclass
 class ApiHarness:
     client: AsyncClient
@@ -31,7 +53,7 @@ async def api(
     r = Redis.from_url(redis_url)
     await r.flushdb()
     await r.aclose()
-    clock = FakeClock(datetime(2026, 9, 15, 4, 0, tzinfo=UTC))
+    clock = FakeClock(_harness_clock_start())
     app = create_app(settings.model_copy(update={"login_max_attempts": 3}), clock=clock)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:

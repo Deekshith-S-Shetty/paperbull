@@ -4,20 +4,22 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from math import ceil
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.config import Settings
-from paperbull.market_data.calendar.repository import load_calendar
 from paperbull.market_data.candles.queries import write_minute_candles
 from paperbull.market_data.live.aggregator import MinuteAggregator, minute_bucket
 from paperbull.market_data.live.keymap import KeyMap, load_keymap
 from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
+from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.market_data.sources.protocols import IntradayCandle, LiveQuoteSource
 from paperbull.market_data.sources.router import SourceRouter
+from paperbull.market_data.throttle import Throttle, upstox_limits
 from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
@@ -40,6 +42,12 @@ class StreamerUnhealthy(RuntimeError):
 class StreamerConfig:
     poll_interval: float = 3.0
     flush_interval: float = 60.0
+    max_keys_per_request: int = 500
+    # The streamer's own tolerance for connecting early and lingering late --
+    # not a business rule, so it lives here rather than in `MarketSessions`.
+    # NSE runs a pre-open session from about 09:00 IST and closing-auction
+    # prints land shortly after 15:30; without this buffer the poller would
+    # start at exactly 09:15 and stop at exactly 15:30, missing both edges.
     pre_open_grace: timedelta = timedelta(minutes=10)
     post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
@@ -78,6 +86,7 @@ class Streamer:
     config: StreamerConfig = field(default_factory=StreamerConfig)
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     always_on: bool = False
+    throttle: Throttle | None = None
     _aggregator: MinuteAggregator = field(default_factory=MinuteAggregator)
     _feed_healthy: bool = False
 
@@ -85,17 +94,28 @@ class Streamer:
         if self.always_on:
             return True
         async with self.sessionmaker() as session:
-            calendar = await load_calendar(session)
+            sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
         now = self.clock.now()
-        # The calendar is keyed by IST trading day; `session()` returns UTC boundaries.
-        session_today = calendar.session(now.astimezone(IST).date())
-        if session_today is None:
+        # `session_bounds` is keyed by IST trading day and returns UTC bounds.
+        bounds = sessions.session_bounds(now.astimezone(IST).date())
+        if bounds is None:
             return False
+        opens_at, closes_at = bounds
         return (
-            session_today.opens_at - self.config.pre_open_grace
-            <= now
-            < session_today.closes_at + self.config.post_close_grace
+            opens_at - self.config.pre_open_grace <= now < closes_at + self.config.post_close_grace
         )
+
+    def poll_interval_for(self, id_count: int) -> float:
+        """How long to wait before the next poll cycle.
+
+        A poll costs one Upstox request per batch of instrument keys, so a large
+        interest set has to poll less often to stay inside the rate limits. The
+        configured interval is the floor, never the ceiling.
+        """
+        if self.throttle is None:
+            return self.config.poll_interval
+        requests = max(1, ceil(id_count / self.config.max_keys_per_request))
+        return max(self.config.poll_interval, self.throttle.sustainable_interval(requests))
 
     async def _record(self, quotes: Sequence[Quote]) -> None:
         for quote in quotes:
@@ -175,8 +195,19 @@ class Streamer:
         done = 0
         failures = 0
         while iterations is None or done < iterations:
+            interval = self.config.poll_interval
             try:
                 await self.poll_once()
+                if self.throttle is not None:
+                    # Only paid for when a throttle is configured (the `auto`
+                    # branch, where Upstox is in play): replay and test paths
+                    # take the fixed `interval` above and cost no extra store
+                    # round-trip. This call shares the same try/except as
+                    # `poll_once` -- a Redis/DB blip here must degrade the
+                    # same way a blip inside `poll_once` does, not crash the
+                    # loop on the first occurrence and bypass the ceiling.
+                    watching = len(await self.store.interested())
+                    interval = self.poll_interval_for(watching)
             except Exception:
                 # Degrade, don't die: a Redis/DB blip inside poll_once (market_open,
                 # store.interested, store.set_status) must not take down the whole
@@ -192,7 +223,7 @@ class Streamer:
             else:
                 failures = 0
             done += 1
-            await self.sleep(self.config.poll_interval)
+            await self.sleep(interval)
 
     async def flush_once(self) -> int:
         rows = self._aggregator.drain(before=minute_bucket(self.clock.now()))
@@ -390,11 +421,17 @@ def build_streamer(
     async def keymap(ids: Sequence[int]) -> KeyMap:
         return await load_keymap(sessionmaker, ids)
 
+    throttle = Throttle(upstox_limits(settings), clock)
     sources: list[LiveQuoteSource] = []
     feed: UpstoxFeed | None = None
     if settings.live_source == "auto":
         if settings.upstox_enabled:
-            client = UpstoxClient(settings.upstox_access_token, base_url=settings.upstox_base_url)
+            client = UpstoxClient(
+                settings.upstox_access_token,
+                base_url=settings.upstox_base_url,
+                throttle=throttle,
+                clock=clock,
+            )
             sources.append(UpstoxPoller(client, keymap, clock))
             feed = UpstoxFeed(FeedConfig(token=settings.upstox_access_token), clock=clock)
         sources.append(YahooPoller(YFinanceAdapter(clock=clock), keymap))
@@ -415,4 +452,5 @@ def build_streamer(
         feed=feed,
         config=StreamerConfig(poll_interval=settings.live_poll_interval_seconds),
         always_on=settings.live_source == "replay",
+        throttle=throttle if settings.live_source == "auto" else None,
     )

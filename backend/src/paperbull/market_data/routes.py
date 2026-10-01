@@ -32,6 +32,7 @@ class InstrumentOut(BaseModel):
     tick_size: Decimal | None
     surveillance: str | None
     is_suspended: bool
+    asset_class: str
 
 
 def _instrument_out(inst: Instrument) -> InstrumentOut:
@@ -48,6 +49,7 @@ def _instrument_out(inst: Instrument) -> InstrumentOut:
         tick_size=inst.tick_size_rupees,
         surveillance=inst.surveillance,
         is_suspended=inst.is_suspended,
+        asset_class=inst.asset_class,
     )
 
 

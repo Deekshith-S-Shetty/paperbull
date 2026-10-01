@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     upstox_access_token: str = ""
     upstox_base_url: str = "https://api.upstox.com"
     upstox_token_expires_on: date | None = None
+    upstox_rate_per_second: int = 10
+    upstox_rate_per_minute: int = 120
+    upstox_rate_per_half_hour: int = 800
     live_quote_ttl_seconds: int = 900
     live_interest_ttl_seconds: int = 300
     live_source: Literal["auto", "replay", "off"] = "auto"

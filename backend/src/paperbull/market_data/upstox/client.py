@@ -1,4 +1,5 @@
 import asyncio
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -10,13 +11,32 @@ from typing import Any, Self
 import httpx
 
 from paperbull.market_data.sources.protocols import IntradayCandle, SourceUnavailable
-from paperbull.platform.clock import IST
+from paperbull.market_data.throttle import Throttle
+from paperbull.platform.clock import IST, Clock
 
 _UNITS: dict[str, tuple[str, int]] = {"1m": ("minutes", 1), "1d": ("days", 1)}
+_MAX_RETRY_AFTER = 60.0
 
 
 class UpstoxError(Exception):
     pass
+
+
+def _retry_after(response: httpx.Response) -> float:
+    raw = response.headers.get("Retry-After", "")
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 1.0
+    # `float("nan")` parses without raising, and every comparison against nan
+    # is False -- so `min(max(nan, 0.0), 60.0)` returns nan unchanged, the cap
+    # silently does not apply, and sleeping for nan can schedule a callback
+    # that never fires, wedging the client indefinitely. `inf` has the same
+    # failure mode in `max` (though not `min`), so reject every non-finite
+    # value the same way as an unparseable header.
+    if not math.isfinite(seconds):
+        seconds = 1.0
+    return min(max(seconds, 0.0), _MAX_RETRY_AFTER)
 
 
 @dataclass(frozen=True)
@@ -52,12 +72,18 @@ class UpstoxClient:
         *,
         base_url: str = "https://api.upstox.com",
         max_keys_per_request: int = 500,
+        throttle: Throttle | None = None,
+        clock: Clock | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        max_retries: int = 2,
     ) -> None:
         self._token = token
         self._base_url = base_url.rstrip("/")
         self._max_keys = max_keys_per_request
+        self._throttle = throttle
+        self._clock = clock
         self._sleep = sleep
+        self._max_retries = max_retries
         self._client: httpx.AsyncClient | None = None
 
     @property
@@ -96,16 +122,23 @@ class UpstoxClient:
             # context-manager protocol. `__aenter__` shares this same
             # construction so Task 5's `async with` callers are unaffected.
             self._client = self._new_client()
-        response = await self._client.get(f"{self._base_url}{path}", params=params)
-        if response.status_code in (401, 403):
-            raise UpstoxError(_message(response.json()))
-        if response.status_code == 429:
-            raise UpstoxError("upstox rate limit reached")
-        response.raise_for_status()
-        payload = response.json()
-        if isinstance(payload, dict) and payload.get("status") == "error":
-            raise UpstoxError(_message(payload))
-        return payload
+        for attempt in range(self._max_retries + 1):
+            if self._throttle is not None:
+                await self._throttle.acquire()
+            response = await self._client.get(f"{self._base_url}{path}", params=params)
+            if response.status_code == 429:
+                if attempt == self._max_retries:
+                    raise UpstoxError("upstox rate limit reached")
+                await self._sleep(_retry_after(response))
+                continue
+            if response.status_code in (401, 403):
+                raise UpstoxError(_message(response.json()))
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("status") == "error":
+                raise UpstoxError(_message(payload))
+            return payload
+        raise UpstoxError("upstox rate limit reached")  # unreachable; satisfies the type checker
 
     async def ltp(self, keys: Sequence[str]) -> dict[str, UpstoxQuote]:
         if not self.enabled:

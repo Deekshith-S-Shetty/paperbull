@@ -97,6 +97,43 @@ def test_next_session_open_skips_unannounced_special_session() -> None:
     assert cal.next_session_open(ist(2026, 11, 6, 16, 0)) == ist(2026, 11, 9, 9, 15).astimezone(UTC)
 
 
+def test_next_session_close_before_close_is_the_same_day(cal: TradingCalendar) -> None:
+    assert cal.next_session_close(ist(2026, 9, 15, 8, 0)) == ist(2026, 9, 15, 15, 30).astimezone(
+        UTC
+    )
+
+
+def test_next_session_close_at_or_after_close_goes_to_next_session(cal: TradingCalendar) -> None:
+    # Strict `>`, matching is_market_open's own `< closes_at`: exactly at the
+    # close is not still inside the session, so this rolls forward too.
+    assert cal.next_session_close(ist(2026, 9, 15, 15, 30, 0)) == ist(
+        2026, 9, 16, 15, 30
+    ).astimezone(UTC)
+    assert cal.next_session_close(ist(2026, 4, 2, 16, 0)) == ist(2026, 4, 6, 15, 30).astimezone(UTC)
+
+
+def test_next_session_close_skips_unannounced_special_session() -> None:
+    cal = TradingCalendar([MUHURAT_UNKNOWN])
+    # Friday 6 Nov after close -> Sunday special (no timings) skipped -> Monday 9 Nov
+    assert cal.next_session_close(ist(2026, 11, 6, 16, 0)) == ist(2026, 11, 9, 15, 30).astimezone(
+        UTC
+    )
+
+
+def test_next_session_close_requires_timezone_aware() -> None:
+    cal = TradingCalendar([])
+    with pytest.raises(ValueError, match="timezone-aware"):
+        cal.next_session_close(datetime(2026, 9, 15, 8, 0))
+
+
+def test_next_session_close_search_is_bounded() -> None:
+    start = date(2026, 1, 1)
+    closed = [CalendarDay(start + timedelta(days=i), False) for i in range(0, 400)]
+    cal = TradingCalendar(closed)
+    with pytest.raises(LookupError):
+        cal.next_session_close(ist(2026, 1, 1, 8, 0))
+
+
 def test_search_is_bounded() -> None:
     start = date(2026, 1, 1)
     closed = [CalendarDay(start + timedelta(days=i), False) for i in range(1, 400)]

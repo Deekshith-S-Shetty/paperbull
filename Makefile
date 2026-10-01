@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer seed-calendar seed-demo backfill backend-check coverage-market-data frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer seed-calendar seed-demo backfill backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
 
 up:
 	docker compose up -d --wait postgres redis
@@ -37,8 +37,9 @@ backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \
 	uv run pytest --cov=paperbull --cov-report=term-missing
 
-coverage-market-data:
-	cd backend && uv run pytest --cov=paperbull.market_data --cov-fail-under=90 -q
+coverage-domain:
+	cd backend && uv run pytest --cov=paperbull.market_data --cov=paperbull.trading \
+	  --cov-report=term-missing --cov-fail-under=90
 
 frontend-check:
 	cd frontend && npm run typecheck && npm test
@@ -46,7 +47,7 @@ frontend-check:
 e2e: up
 	cd frontend && npx playwright test
 
-check: backend-check coverage-market-data api-types-check frontend-check e2e
+check: backend-check coverage-domain api-types-check frontend-check e2e
 
 api-types:
 	cd backend && uv run python scripts/export_openapi.py ../frontend/src/api/openapi.json

@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 from datetime import timedelta
+from decimal import ROUND_HALF_UP
 from typing import Any, Protocol
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -114,7 +115,7 @@ class TickRelay:
         return {
             "type": "tick",
             "instrument_id": quote.instrument_id,
-            "price": str(quote.last_price.quantize(PRICE_QUANTUM)),
+            "price": str(quote.last_price.quantize(PRICE_QUANTUM, rounding=ROUND_HALF_UP)),
             "change_pct": None if quote.change_pct is None else str(quote.change_pct),
             "ts": quote.ts.isoformat(),
             "mode": quote.mode,

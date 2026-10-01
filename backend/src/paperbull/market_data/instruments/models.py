@@ -13,10 +13,12 @@ from sqlalchemy import (
     String,
     Text,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from paperbull.market_data.nse.parsers import SME_SERIES, T2T_SERIES
+from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.db import Base
 
 
@@ -43,6 +45,9 @@ class Instrument(Base):
     is_suspended: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     surveillance: Mapped[str | None] = mapped_column(String(32), nullable=True)
     surveillance_as_of: Mapped[date | None] = mapped_column(Date, nullable=True)
+    asset_class: Mapped[str] = mapped_column(
+        String(16), default=AssetClass.NSE_EQUITY, server_default=text("'nse_equity'"), index=True
+    )
 
     @property
     def is_t2t(self) -> bool:

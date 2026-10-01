@@ -1,7 +1,10 @@
+from datetime import timedelta
+
 from sqlalchemy import select
 
 from paperbull.market_data.demo_seed import seed_demo
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.platform.clock import IST
 from tests.api.conftest import ApiHarness, signup
 
 
@@ -37,6 +40,7 @@ async def test_search(api: ApiHarness) -> None:
             "tick_size": None,
             "surveillance": None,
             "is_suspended": False,
+            "asset_class": "nse_equity",
         }
     ]
 
@@ -58,7 +62,9 @@ async def test_candles_default_range(api: ApiHarness) -> None:
     resp = await api.client.get(f"/api/v1/instruments/{reliance_id}/candles")
     assert resp.status_code == 200
     body = resp.json()
-    assert (body["start"], body["end"], body["adjusted"]) == ("2025-09-15", "2026-09-15", True)
+    end = api.clock.now().astimezone(IST).date()
+    start = end - timedelta(days=365)
+    assert (body["start"], body["end"], body["adjusted"]) == (str(start), str(end), True)
     assert [c["trade_date"] for c in body["candles"]] == ["2026-09-09", "2026-09-10", "2026-09-11"]
     last = body["candles"][-1]
     assert float(last["close"]) == 1257.5 and last["volume"] == 8777736

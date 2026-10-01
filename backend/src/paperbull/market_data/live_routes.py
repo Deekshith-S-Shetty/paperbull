@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Query
@@ -78,8 +78,10 @@ class MarketMoodOut(BaseModel):
 def _quote_out(quote: Quote) -> QuoteOut:
     return QuoteOut(
         instrument_id=quote.instrument_id,
-        price=quote.last_price.quantize(PRICE_QUANTUM),
-        close=None if quote.close_price is None else quote.close_price.quantize(PRICE_QUANTUM),
+        price=quote.last_price.quantize(PRICE_QUANTUM, rounding=ROUND_HALF_UP),
+        close=None
+        if quote.close_price is None
+        else quote.close_price.quantize(PRICE_QUANTUM, rounding=ROUND_HALF_UP),
         change_pct=quote.change_pct,
         volume=quote.volume,
         ts=quote.ts,
@@ -195,7 +197,7 @@ async def get_mood(db: DbSession, clock: ClockDep, _: Authed) -> MarketMoodOut:
         change = None
         if previous is not None and previous.value != 0:
             change = ((last.value - previous.value) / previous.value * 100).quantize(
-                Decimal("0.01")
+                Decimal("0.01"), rounding=ROUND_HALF_UP
             )
         points.append(
             MoodPointOut(

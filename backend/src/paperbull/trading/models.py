@@ -1,0 +1,115 @@
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import (
+    BigInteger,
+    Date,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    Uuid,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from paperbull.platform.db import Base
+
+
+class Portfolio(Base):
+    __tablename__ = "portfolios"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    user_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(8))
+    strategy_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    name: Mapped[str] = mapped_column(Text)
+    starting_capital: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    status: Mapped[str] = mapped_column(String(8))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CashLedgerEntry(Base):
+    __tablename__ = "cash_ledger"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    type: Mapped[str] = mapped_column(String(16))
+    ref_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ref_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ChargeRate(Base):
+    __tablename__ = "charge_rates"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    effective_from: Mapped[date] = mapped_column(Date, unique=True)
+    rates: Mapped[dict[str, str]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    instrument_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("instruments.id", ondelete="RESTRICT")
+    )
+    side: Mapped[str] = mapped_column(String(4))
+    type: Mapped[str] = mapped_column(String(6))
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    validity: Mapped[str] = mapped_column(String(3))
+    status: Mapped[str] = mapped_column(String(10))
+    reserved_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    trigger_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    exit_plan_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recommendation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Fill(Base):
+    __tablename__ = "fills"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    order_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("orders.id", ondelete="CASCADE"), unique=True
+    )
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    price: Mapped[Decimal] = mapped_column(Numeric(14, 4))
+    charges: Mapped[dict[str, str]] = mapped_column(JSONB)
+    charges_total: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    data_quality: Mapped[str] = mapped_column(String(10))
+    filled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Holding(Base):
+    __tablename__ = "holdings"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    instrument_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("instruments.id", ondelete="RESTRICT")
+    )
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    avg_cost: Mapped[Decimal] = mapped_column(Numeric(14, 4))
+    realised_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"))
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

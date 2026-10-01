@@ -21,6 +21,7 @@ from paperbull.market_data.live.streamer import (
 from paperbull.market_data.live.ticks import Tick
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.sources.router import SourceRouter
+from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
 
@@ -116,7 +117,7 @@ async def no_sleep(_seconds: float) -> None:
 
 
 def make_streamer(
-    redis_client, clock, pollers, *, always_on=True, sessionmaker=None, feed=None
+    redis_client, clock, pollers, *, always_on=True, sessionmaker=None, feed=None, throttle=None
 ) -> Streamer:
     return Streamer(
         store=TickStore(redis_client, clock),
@@ -127,6 +128,7 @@ def make_streamer(
         config=StreamerConfig(poll_interval=0.01, flush_interval=0.01),
         sleep=no_sleep,
         always_on=always_on,
+        throttle=throttle,
     )
 
 
@@ -198,6 +200,85 @@ async def test_closed_market_parks_the_loop(redis_client, db_sessionmaker) -> No
     assert poller.seen == []
     status = await TickStore(redis_client, clock).status()
     assert status.state == "off" and status.market_open is False
+
+
+PRE_OPEN_GRACE_INSIDE = datetime(2026, 9, 11, 3, 40, tzinfo=UTC)  # 09:10 IST
+PRE_OPEN_GRACE_OUTSIDE = datetime(2026, 9, 11, 3, 30, tzinfo=UTC)  # 09:00 IST
+POST_CLOSE_GRACE_INSIDE = datetime(2026, 9, 11, 10, 5, tzinfo=UTC)  # 15:35 IST
+POST_CLOSE_GRACE_OUTSIDE = datetime(2026, 9, 11, 10, 15, tzinfo=UTC)  # 15:45 IST
+NON_TRADING_DAY_DAYTIME = datetime(2026, 9, 12, 5, 0, tzinfo=UTC)  # Saturday, 10:30 IST
+
+
+async def test_market_open_true_inside_the_pre_open_grace(redis_client, db_sessionmaker) -> None:
+    """The streamer's own tolerance for connecting early -- not a business rule
+    `MarketSessions.is_open` should answer -- so this pins `market_open()`,
+    not `sessions.py`. Regular session opens 09:15 IST (03:45 UTC); the
+    default 10-minute grace makes 09:10 IST count as open so the pre-open
+    session's first ticks are not missed.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(PRE_OPEN_GRACE_INSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is True
+
+
+async def test_market_open_false_outside_the_pre_open_grace(redis_client, db_sessionmaker) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(PRE_OPEN_GRACE_OUTSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
+
+
+async def test_market_open_true_inside_the_post_close_grace(redis_client, db_sessionmaker) -> None:
+    """Closing-auction prints land shortly after 15:30 IST; the default
+    10-minute grace keeps the poller subscribed past the bell to catch them.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(POST_CLOSE_GRACE_INSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is True
+
+
+async def test_market_open_false_outside_the_post_close_grace(
+    redis_client, db_sessionmaker
+) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(POST_CLOSE_GRACE_OUTSIDE),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
+
+
+async def test_market_open_false_on_a_non_trading_day_despite_daytime_hours(
+    redis_client, db_sessionmaker
+) -> None:
+    """A weekend/holiday has no session at all, so no grace window applies
+    regardless of the clock time -- `session_bounds` returns None and
+    `market_open` must not crash trying to widen a bound that doesn't exist.
+    """
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(NON_TRADING_DAY_DAYTIME),
+        [],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+    )
+    assert await streamer.market_open() is False
 
 
 async def test_flush_writes_completed_minutes(redis_client, db_sessionmaker, db_session) -> None:
@@ -314,6 +395,52 @@ async def test_poll_loop_survives_an_infrastructure_failure(redis_client, db_ses
     )
 
     await streamer.poll_loop(iterations=3)  # must not raise
+
+
+async def test_poll_loop_tolerates_a_failure_on_the_interval_path(
+    redis_client, db_sessionmaker
+) -> None:
+    """`poll_loop`'s throttle-aware interval calculation calls `store.interested()`
+
+    a second time, after `poll_once()` has already returned successfully, to size
+    the next wait. That call must share `poll_once`'s try/except -- a Redis blip
+    there must degrade the same way a blip inside `poll_once` does (this
+    iteration counts as a failure, the loop keeps going) rather than escape as an
+    unhandled exception and bypass the consecutive-failure ceiling entirely.
+    """
+
+    class FlakyIntervalStore(TickStore):
+        calls = 0
+
+        async def interested(self) -> set[int]:
+            FlakyIntervalStore.calls += 1
+            # The first call each iteration is poll_once()'s own lookup
+            # (empty interest set, so it short-circuits cleanly); the second
+            # is the interval calculation this fix added, which fails every
+            # time -- so every iteration is a failure.
+            if FlakyIntervalStore.calls % 2 == 1:
+                return set()
+            raise RuntimeError("redis blip computing the poll interval")
+
+    clock = FakeClock(OPEN)
+    throttle = Throttle([RateLimit(requests=120, per_seconds=60.0)], clock)
+    streamer = Streamer(
+        store=FlakyIntervalStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [], clock),
+        config=StreamerConfig(poll_interval=0.01, max_consecutive_failures=3),
+        sleep=no_sleep,
+        always_on=True,
+        throttle=throttle,
+    )
+
+    # If the interval call escaped the try/except, this would raise a bare
+    # RuntimeError on the very first iteration instead of StreamerUnhealthy
+    # after the ceiling is reached.
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.poll_loop(iterations=10)
+    assert FlakyIntervalStore.calls == 6  # 3 failing iterations x 2 calls each
 
 
 async def test_feed_seeds_its_initial_subscription_from_the_interest_set(
@@ -728,3 +855,40 @@ async def test_a_stable_connection_resets_the_feed_failure_count(
     await streamer.feed_loop(iterations=10)  # never trips the ceiling
 
     assert StableThenGone.opened == 10
+
+
+async def test_poll_interval_scales_with_the_interest_set(redis_client, db_sessionmaker) -> None:
+    clock = FakeClock(OPEN)
+    throttle = Throttle(
+        [RateLimit(requests=120, per_seconds=60.0), RateLimit(requests=800, per_seconds=1800.0)],
+        clock,
+    )
+    # Built directly (not via `make_streamer`'s 0.01s test-speed floor): a
+    # single request under this throttle needs 2.25s of spacing (the
+    # half-hour window's 1800/800), so testing the floor branch honestly
+    # needs a floor above that -- the real default, 3.0s, is what production
+    # actually uses.
+    streamer = Streamer(
+        store=TickStore(redis_client, clock),
+        sessionmaker=db_sessionmaker,
+        clock=clock,
+        poll_router=SourceRouter("quotes", [FakePoller("upstox_rest", "live", [[]])], clock),
+        throttle=throttle,
+    )
+    # One request's worth of instruments stays on the configured floor.
+    assert streamer.poll_interval_for(10) == pytest.approx(streamer.config.poll_interval)
+    # 2,668 instruments is six batched requests per cycle, which the half-hour
+    # window only sustains every 13.5s -- above the 3.0s default floor.
+    assert streamer.poll_interval_for(2668) == pytest.approx(13.5)
+
+
+async def test_without_a_throttle_the_interval_is_the_configured_one(
+    redis_client, db_sessionmaker
+) -> None:
+    streamer = make_streamer(
+        redis_client,
+        FakeClock(OPEN),
+        [FakePoller("upstox_rest", "live", [[]])],
+        sessionmaker=db_sessionmaker,
+    )
+    assert streamer.poll_interval_for(5000) == pytest.approx(streamer.config.poll_interval)
