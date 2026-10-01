@@ -10,7 +10,14 @@ from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import ledger
-from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.enums import (
+    DataQuality,
+    LedgerType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Validity,
+)
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
 from paperbull.trading.models import Order
 from paperbull.trading.orders import PlacedOrder, cancel_order, expire_due_orders, place_order
@@ -713,3 +720,58 @@ async def test_expiry_racing_a_cancel_does_not_double_release(
     else:
         assert expired_count == 0
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_a_penny_sell_cannot_overdraw_the_portfolio(db_session, redis_client) -> None:
+    """The whole-branch review's Critical, as an end-to-end regression test.
+
+    A sale's net effect on cash is proceeds *minus* charges, and the depository
+    charge is a flat ₹15.34 per scrip per day. Selling one share of a ₹2.00
+    scrip therefore costs ₹13.34 rather than raising anything -- and before the
+    guards went in, doing that with the cash spent down drove the derived
+    balance to -11.36, breaking spec §4.7's first invariant. Nothing in the
+    database could have caught it: cash is the running sum of the ledger.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    penny = await make_instrument(db_session, symbol="PENNY", isin="INE000002A01")
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, penny, "2.00")
+
+    await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(penny, "30"),
+        sessions=sessions(),
+    )
+    # Spend the portfolio down to less than the DP charge, the way a user who
+    # goes all-in does, without replaying the review's full sequence.
+    balance = await ledger.balance(db_session, portfolio.id)
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio.id,
+        amount=-(balance - Decimal("5.00")),
+        kind=LedgerType.CHARGES,
+        clock=clock,
+    )
+    assert await ledger.balance(db_session, portfolio.id) == Decimal("5.00")
+
+    with pytest.raises(OrderRejected, match="charges"):
+        await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=penny.id,
+                side=OrderSide.SELL,
+                type=OrderType.MARKET,
+                qty=Decimal("1"),
+                limit_price=None,
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+    assert await ledger.balance(db_session, portfolio.id) >= 0

@@ -11,7 +11,7 @@ against. See the plan's Verified facts and the deferred-items note.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass
@@ -68,7 +68,9 @@ def cash_required(qty: Decimal, price: Decimal, charges: Decimal) -> Decimal:
     order -- the two must never compute this differently, or a reservation
     and its validation would disagree on how much an order needs.
     """
-    return (qty * price * (Decimal(1) + CASH_BUFFER) + charges).quantize(_PAISE)
+    return (qty * price * (Decimal(1) + CASH_BUFFER) + charges).quantize(
+        _PAISE, rounding=ROUND_HALF_UP
+    )
 
 
 def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
@@ -125,6 +127,22 @@ def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
             raise OrderRejected(
                 f"Not enough cash for this order: ₹{needed} needed, "
                 f"₹{ctx.available_cash} available (short by ₹{shortfall})."
+            )
+    else:
+        # A sale is not automatically affordable. Its net effect on cash is
+        # proceeds *minus* charges, and the depository charge is a flat ₹15.34
+        # per scrip on any day you sell it -- so a small sale of a cheap scrip
+        # costs more than it raises, and with little cash on hand it would
+        # overdraw the portfolio. Nothing in the database would catch that,
+        # because cash is the running sum of the ledger rather than a column.
+        proceeds = (request.qty * ctx.estimated_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+        if ctx.available_cash + proceeds < ctx.estimated_charges:
+            shortfall = (ctx.estimated_charges - ctx.available_cash - proceeds).quantize(_PAISE)
+            raise OrderRejected(
+                f"The charges on this sale come to ₹{ctx.estimated_charges}, more than the "
+                f"₹{proceeds} it raises, and there is only ₹{ctx.available_cash} of cash to "
+                f"cover the difference (short by ₹{shortfall}). The ₹15.34 depository charge "
+                f"applies once per scrip on any day you sell it."
             )
 
     warnings: list[str] = []

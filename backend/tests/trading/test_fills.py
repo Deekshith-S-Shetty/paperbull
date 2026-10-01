@@ -7,7 +7,14 @@ from sqlalchemy import select
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
-from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.enums import (
+    DataQuality,
+    LedgerType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Validity,
+)
 from paperbull.trading.errors import OrderNotFillable
 from paperbull.trading.fills import dp_charge_applies, execute_fill
 from paperbull.trading.models import Fill, Order
@@ -352,6 +359,99 @@ async def test_selling_more_than_the_locked_holding_is_not_fillable(db_session) 
     assert holding is not None
     assert holding.qty == Decimal("100")
     fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == oversell.id))
+    assert fill_row is None
+
+
+async def test_a_sell_whose_charges_exceed_its_proceeds_is_not_fillable_without_cash_to_cover_it(
+    db_session,
+) -> None:
+    # Reproduces the Critical from the whole-branch review: a sale's net cash
+    # effect is +proceeds - charges, not +proceeds. The flat Rs 15.34 DP
+    # charge alone dwarfs the Rs 2.00 a single penny share raises, so filling
+    # this sell with almost no other cash on hand would drive derived cash
+    # negative -- exactly what spec Section 4.7's first invariant forbids.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    buy = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="2.00"
+    )
+    await execute_fill(
+        db_session,
+        clock,
+        order=buy,
+        price=Decimal("2.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+    # Drain the portfolio down to a sliver of cash -- standing in for the
+    # reviewer's "go nearly all-in" reproduction without replaying it step by
+    # step here.
+    almost_all = await ledger.balance(db_session, portfolio.id) - Decimal("10.00")
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio.id,
+        amount=-almost_all,
+        kind=LedgerType.CHARGES,
+        clock=clock,
+    )
+    balance_before = await ledger.balance(db_session, portfolio.id)
+    assert balance_before == Decimal("10.00")
+
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="1", price="2.00"
+    )
+    with pytest.raises(OrderNotFillable):
+        await execute_fill(
+            db_session,
+            clock,
+            order=sell,
+            price=Decimal("2.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    # Rejected before anything was staged -- same contract as the oversell
+    # guard: order still pending, holding untouched, cash unchanged, no fill.
+    assert sell.status == OrderStatus.PENDING
+    assert await ledger.balance(db_session, portfolio.id) == balance_before
+    holding = await holdings_module.holding_for(
+        db_session, portfolio_id=portfolio.id, instrument_id=inst.id
+    )
+    assert holding is not None
+    assert holding.qty == Decimal("1")
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == sell.id))
+    assert fill_row is None
+
+
+async def test_a_buy_that_would_overdraw_cash_is_not_fillable(db_session) -> None:
+    # `validate` already stops this in the normal placement path, but M2b's
+    # background fill path calls `execute_fill` directly with no validation
+    # in front of it -- so the guard has to live here too, not just upstream.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="100000", price="1250"
+    )
+
+    with pytest.raises(OrderNotFillable):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    assert order.status == OrderStatus.PENDING
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+    holding = await holdings_module.holding_for(
+        db_session, portfolio_id=portfolio.id, instrument_id=inst.id
+    )
+    assert holding is None
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
     assert fill_row is None
 
 

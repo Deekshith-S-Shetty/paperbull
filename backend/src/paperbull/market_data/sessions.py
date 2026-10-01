@@ -1,13 +1,30 @@
 """Market sessions behind one interface, so the trading engine never asks the
 NSE calendar directly.
 
-Adding an asset class (crypto, say) is additive and touches nothing in
-`trading/`: add a constant to `AssetClass`, write a `MarketSessions`
-implementation for it (a 24/7 market answers True to `is_open` and
-`is_trading_day` and returns whole-day `session_bounds`), register it in
-`sessions_for`, and add its quantity and price rules to
-`trading/validation.py`. Orders, fills, holdings and P&L need no changes:
-quantity is already NUMERIC and instruments already carry an asset class.
+Adding an asset class (crypto, say) is additive, and the order lifecycle
+itself needs no changes: `orders.py`, `fills.py`, `holdings.py` and
+`ledger.py` carry no asset-class branch at all, quantity is already
+NUMERIC(18,8), sessions arrive as a `MarketSessions` parameter, and
+instruments already carry an asset class. The four touch points are:
+
+1. a constant in `AssetClass`;
+2. a `MarketSessions` implementation (a 24/7 market answers True to `is_open`
+   and `is_trading_day`, returns whole-day `session_bounds`, and takes
+   `next_session_close` to the next midnight);
+3. registration in `sessions_for`;
+4. quantity and price rules in `trading/validation.py` -- note that an asset
+   class missing from its `_QUANTITY_RULES` table is rejected outright, so a
+   fractional instrument cannot silently inherit whole-share semantics.
+
+**Charges are the one place the seam is absent rather than present.**
+`charge_rates` is keyed on `effective_from` alone (uniquely), `rates_for`
+takes only a date, and every `ChargeRates` field is an NSE-equity concept
+(`stt_pct`, `stamp_duty_pct`, `dp_charge`, ...). Nothing today can reach it
+with a non-equity instrument, because validation rejects an unknown asset
+class first -- but a per-asset-class fee schedule needs a schema change, as
+`effective_from` would have to become a composite key with the asset class.
+Build that before the first non-equity fill, or it will be charged securities
+transaction tax and a depository fee.
 """
 
 from datetime import date, datetime

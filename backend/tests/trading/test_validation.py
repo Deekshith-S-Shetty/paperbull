@@ -102,6 +102,44 @@ def test_selling_exactly_the_holding_is_allowed() -> None:
     assert validate(sell, context(holding_qty=Decimal("5"))) == []
 
 
+def test_a_sell_whose_charges_exceed_its_proceeds_is_rejected_without_cash_to_cover_it() -> None:
+    # One penny share at Rs 2.00 raises Rs 2.00; the flat Rs 15.34 DP charge
+    # alone dwarfs that, and there is no other cash to make up the gap.
+    sell = buy(side=OrderSide.SELL, qty=Decimal("1"))
+    ctx = context(
+        holding_qty=Decimal("1"),
+        available_cash=Decimal("0.00"),
+        estimated_price=Decimal("2.00"),
+        estimated_charges=Decimal("15.34"),
+    )
+    with pytest.raises(OrderRejected, match="charges"):
+        validate(sell, ctx)
+
+
+def test_a_sell_whose_charges_exceed_proceeds_is_allowed_when_cash_covers_the_gap() -> None:
+    sell = buy(side=OrderSide.SELL, qty=Decimal("1"))
+    ctx = context(
+        holding_qty=Decimal("1"),
+        available_cash=Decimal("20.00"),
+        estimated_price=Decimal("2.00"),
+        estimated_charges=Decimal("15.34"),
+    )
+    assert validate(sell, ctx) == []
+
+
+def test_a_sell_exactly_covering_its_own_charges_shortfall_is_allowed() -> None:
+    # available_cash + proceeds == estimated_charges exactly: the check is
+    # strictly "<", so this boundary is accepted, not rejected.
+    sell = buy(side=OrderSide.SELL, qty=Decimal("1"))
+    ctx = context(
+        holding_qty=Decimal("1"),
+        available_cash=Decimal("13.34"),
+        estimated_price=Decimal("2.00"),
+        estimated_charges=Decimal("15.34"),
+    )
+    assert validate(sell, ctx) == []
+
+
 def test_a_limit_price_off_tick_is_rejected() -> None:
     order = buy(type=OrderType.LIMIT, limit_price=Decimal("1250.03"))
     with pytest.raises(OrderRejected, match="tick"):

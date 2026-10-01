@@ -56,6 +56,26 @@ async def dp_charge_applies(
     return not bool(already)
 
 
+async def _refuse_if_it_overdraws(session: AsyncSession, order: Order, *, delta: Decimal) -> None:
+    """Refuse a fill that would drive derived cash negative (spec §4.7).
+
+    Cash is the running sum of `cash_ledger`, not a column, so no database
+    constraint can catch an overdraw -- this check is the only thing standing
+    between a fill and a negative balance. A sell needs it as much as a buy:
+    its net effect is proceeds minus charges, and the flat depository charge
+    alone exceeds what a small sale of a cheap scrip raises.
+
+    The caller holds the portfolio row lock, so the balance read here cannot
+    race another fill.
+    """
+    balance = await ledger.balance(session, order.portfolio_id)
+    if balance + delta < 0:
+        raise OrderNotFillable(
+            f"Filling order {order.id} would leave cash at "
+            f"{(balance + delta).quantize(_PAISE, rounding=ROUND_HALF_UP)}, below zero."
+        )
+
+
 async def execute_fill(
     session: AsyncSession,
     clock: Clock,
@@ -88,6 +108,13 @@ async def execute_fill(
     )
 
     if order.side == OrderSide.BUY:
+        # Any reservation is released below and funds part of the purchase, so
+        # it counts toward what this fill can afford.
+        await _refuse_if_it_overdraws(
+            session,
+            order,
+            delta=(order.reserved_amount or Decimal(0)) - turnover - charges.total,
+        )
         if order.reserved_amount:
             await ledger.release(
                 session,
@@ -132,6 +159,9 @@ async def execute_fill(
                 f"Order {order.id} sells {order.qty} of instrument "
                 f"{order.instrument_id} but only {holding.qty} is held."
             )
+        # Checked after the oversell guard so selling what you do not hold is
+        # still reported as that, rather than as a cash problem.
+        await _refuse_if_it_overdraws(session, order, delta=turnover - charges.total)
         await ledger.append(
             session,
             portfolio_id=order.portfolio_id,

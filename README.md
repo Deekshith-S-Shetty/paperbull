@@ -151,6 +151,13 @@ component is quantized to paise before the total is summed, so a stored
 charge breakdown always adds up to exactly what the fill deducted from the
 ledger.
 
+A sale whose charges come to more than its own proceeds -- almost always the
+flat DP charge landing on a small, low-priced sale -- is refused unless there
+is enough other cash on hand to cover the difference. This is where PaperBull
+deliberately parts ways with a real broker, which would let the trade settle
+and leave you owing the shortfall: cash here can never go negative, so the
+order is rejected instead.
+
 The rates were verified on 2026-09-28 against two public broker charge pages,
 which disagreed until reconciled: one quotes a combined 0.00307% NSE
 transaction charge, the other splits it into a 0.00297% transaction charge

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +23,7 @@ async def append(
 ) -> CashLedgerEntry:
     entry = CashLedgerEntry(
         portfolio_id=portfolio_id,
-        amount=amount.quantize(_PAISE),
+        amount=amount.quantize(_PAISE, rounding=ROUND_HALF_UP),
         type=kind,
         ref_type=ref_type,
         ref_id=ref_id,
@@ -41,7 +41,7 @@ async def balance(session: AsyncSession, portfolio_id: int) -> Decimal:
             CashLedgerEntry.portfolio_id == portfolio_id
         )
     )
-    return Decimal(total or 0).quantize(_PAISE)
+    return Decimal(total or 0).quantize(_PAISE, rounding=ROUND_HALF_UP)
 
 
 async def balances(session: AsyncSession, portfolio_ids: Sequence[int]) -> dict[int, Decimal]:
@@ -62,7 +62,7 @@ async def balances(session: AsyncSession, portfolio_ids: Sequence[int]) -> dict[
         .group_by(CashLedgerEntry.portfolio_id)
     )
     for portfolio_id, total in rows:
-        result[portfolio_id] = Decimal(total or 0).quantize(_PAISE)
+        result[portfolio_id] = Decimal(total or 0).quantize(_PAISE, rounding=ROUND_HALF_UP)
     return result
 
 

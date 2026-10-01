@@ -49,7 +49,11 @@ def align_to_tick(price: Decimal, tick: Decimal | None, *, direction: str) -> De
     if tick is None or tick <= 0:
         return price.quantize(_PAISE, rounding=rounding)
     steps = (price / tick).quantize(Decimal("1"), rounding=rounding)
-    return (steps * tick).quantize(_PAISE)
+    # Same direction as `steps` above, not the context default: `steps * tick`
+    # is normally already exact at paisa precision, but if a future tick size
+    # were not itself a whole number of paise, only reusing this rounding
+    # keeps the "always away from the trader" promise in that edge case too.
+    return (steps * tick).quantize(_PAISE, rounding=rounding)
 
 
 def apply_slippage(
@@ -111,7 +115,7 @@ async def reference_quote(
     if close is None:
         return None
     return ReferenceQuote(
-        price=Decimal(close).quantize(_PRICE),
+        price=Decimal(close).quantize(_PRICE, rounding=ROUND_HALF_UP),
         data_quality=DataQuality.DELAYED,
         source="eod_close",
     )

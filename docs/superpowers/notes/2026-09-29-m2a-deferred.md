@@ -34,6 +34,16 @@
   24/7 asset class's day boundary is not IST. If a day-boundary hook is ever
   added to `MarketSessions`, those are the call sites.
 
+- **The charge path has no asset-class dimension.** `charge_rates` is keyed on
+  `effective_from` alone (uniquely), `rates_for` takes only a date, and every
+  `ChargeRates` field is an NSE-equity concept (`stt_pct`, `stamp_duty_pct`,
+  `dp_charge`, ...). Nothing can reach it with a non-equity instrument today,
+  because validation rejects an unknown asset class first — but a per-asset-class
+  fee schedule needs a schema change, since `effective_from` would have to become
+  a composite key with the asset class. Build it before the first non-equity
+  fill, or that fill will be charged securities transaction tax and a depository
+  fee. The recipe in `market_data/sessions.py`'s module docstring now says so.
+
 ## Performance, when it starts to matter
 - **`market_open()` reloads the whole trading calendar from Postgres on every
   streamer poll cycle** (roughly every three seconds). Pre-dates M2a. Cache it
@@ -69,6 +79,30 @@
 - `portfolio_snapshots` and the Nifty 50 benchmark comparison.
 - `order_update` / `fill` / `trigger_fired` WebSocket events.
 
+## Spec §4 requirements not built and not otherwise listed
+
+Found by reading §4 against the code at the end of the milestone, so that a
+reader of this note is not left believing M2a covered §4 completely.
+
+- **Cumulative charges per portfolio (§4.5) are never exposed.** The figure is
+  derivable -- sum the ledger's `charges` entries -- but no API field carries
+  it, so the Portfolio screen cannot show "you have paid ₹X in charges" without
+  a new query. Cheap to add whenever that screen wants it.
+- **A suspended or delisted holding has no explanatory badge (§4.5).** The
+  engine half holds: such an instrument is not sellable (validation rejects it)
+  and the holding is valued at its last known price. The missing half is the UI
+  that tells the user *why* the position is frozen, which belongs with the M2c
+  holdings screen.
+- **Model portfolios (§4.6) are infrastructure only.** `portfolios.kind` and
+  `PortfolioKind.MODEL` exist and the engine is indifferent to which kind it is
+  trading, but nothing creates a model portfolio: that needs the Strategy Arena
+  entrants of §5.7, a later milestone.
+- **Invariant 2 is the unadjusted form.** §4.7 states it as "holding qty = Σ buy
+  fill qty − Σ sell fill qty (adjusted for corporate actions)". M2a models no
+  corporate actions at all, so the property test asserts the unadjusted
+  equality. When bonuses and splits arrive, that invariant and the property
+  test both need the adjustment term.
+
 ## Test-shape notes, for whoever touches these next
 - The invariant property test's cash reconstruction re-derives turnover with the
   same formula as `fills.py`, and because both seeded prices are round rupee
@@ -78,6 +112,19 @@
   advances); it is covered in `test_orders.py`.
 - `ChargeBreakdown.to_json` is exercised only indirectly, through the stored
   `Fill.charges` column.
+
+- The invariant property test trades two instruments (₹1,250 and ₹2.00) and
+  funnels cash down, and it does reach balances as low as ₹3.25 -- below the
+  ₹13.34 at which a one-share sale of the cheap scrip overdraws a portfolio.
+  But it does **not** reliably generate the sale at that moment: with both
+  negative-cash guards deliberately removed, 400 examples still passed. The
+  guards are therefore pinned by deterministic tests
+  (`test_a_penny_sell_cannot_overdraw_the_portfolio` end to end, plus unit
+  tests on `validate` and `execute_fill`), all three verified to fail when the
+  guards are removed. Treat the property test as cover for *unknown* bugs of
+  this class, not as the guard for this one.
+- Migration downgrades are not exercised by any test. All four of 0011-0014
+  drop in correct dependency order by inspection, but nothing runs them.
 
 ## Carried from M1b
 - Cross-process source health on the status page.
