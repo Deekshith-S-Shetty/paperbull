@@ -124,13 +124,6 @@ async def place_order(
             worst_case_price = max(estimated_price, request.limit_price)
 
     rates = await rates_for(session, as_of)
-    estimated_turnover = (request.qty * worst_case_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
-    estimated_charges = charge_breakdown(
-        side=request.side,
-        turnover=estimated_turnover,
-        rates=rates,
-        dp_applies=request.side == OrderSide.SELL,
-    ).total
 
     # Lock portfolio-then-order (matching cancel_order and expire_due_orders)
     # before anything the validation context depends on is read, so two
@@ -154,6 +147,22 @@ async def place_order(
     )
     available = await ledger.balance(session, portfolio.id)
     market_open = sessions.is_open(now)
+
+    # Ask the same authority the fill will: the depository charge is once per
+    # scrip per day, so assuming it always applies would overstate a second
+    # same-day sale's charges by ₹15.34 -- and since those charges now gate a
+    # rejection, that overstatement would refuse a sale the fill would have
+    # been happy to make, with a message naming a charge it would never levy.
+    estimated_turnover = (request.qty * worst_case_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    estimated_charges = charge_breakdown(
+        side=request.side,
+        turnover=estimated_turnover,
+        rates=rates,
+        dp_applies=request.side == OrderSide.SELL
+        and await fills_module.dp_charge_applies(
+            session, portfolio_id=portfolio.id, instrument_id=instrument.id, on=as_of
+        ),
+    ).total
 
     warnings = validate(
         request,

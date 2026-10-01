@@ -775,3 +775,63 @@ async def test_a_penny_sell_cannot_overdraw_the_portfolio(db_session, redis_clie
             sessions=sessions(),
         )
     assert await ledger.balance(db_session, portfolio.id) >= 0
+
+
+async def test_a_second_sale_the_same_day_is_not_rejected_for_a_charge_it_will_not_pay(
+    db_session, redis_client
+) -> None:
+    """The DP charge is once per scrip per day, and the estimate must say so.
+
+    Assuming it always applies overstates a second same-day sale's charges by
+    ₹15.34. That was harmless until those charges began gating a rejection --
+    at which point it would refuse a sale the fill would happily make, naming
+    a charge it would never levy.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    penny = await make_instrument(db_session, symbol="PENNY", isin="INE000002A01")
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, penny, "2.00")
+
+    await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_buy(penny, "30"),
+        sessions=sessions(),
+    )
+
+    def sell_one() -> OrderRequest:
+        return OrderRequest(
+            instrument_id=penny.id,
+            side=OrderSide.SELL,
+            type=OrderType.MARKET,
+            qty=Decimal("1"),
+            limit_price=None,
+            validity=Validity.DAY,
+        )
+
+    # The first sale of the day pays the DP charge, so it needs cash behind it.
+    first = await place_order(
+        db_session, clock, store, portfolio=portfolio, request=sell_one(), sessions=sessions()
+    )
+    assert first.fill is not None
+    assert Decimal(first.fill.charges["dp"]) == Decimal("15.34")
+
+    # Now drain to well under ₹15.34. A second sale owes no DP charge, so it
+    # is affordable -- and must be accepted.
+    balance = await ledger.balance(db_session, portfolio.id)
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio.id,
+        amount=-(balance - Decimal("0.50")),
+        kind=LedgerType.CHARGES,
+        clock=clock,
+    )
+    second = await place_order(
+        db_session, clock, store, portfolio=portfolio, request=sell_one(), sessions=sessions()
+    )
+    assert second.fill is not None
+    assert Decimal(second.fill.charges["dp"]) == Decimal("0.00")
+    assert await ledger.balance(db_session, portfolio.id) > Decimal("0.50")

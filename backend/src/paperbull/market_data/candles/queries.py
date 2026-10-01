@@ -187,7 +187,7 @@ async def average_daily_traded(
     if not found:
         return None
     return AverageDailyTraded(
-        turnover=Decimal(turnover or 0).quantize(Decimal("0.01")),
+        turnover=Decimal(turnover or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         volume=int(volume or 0),
         days=int(found),
     )

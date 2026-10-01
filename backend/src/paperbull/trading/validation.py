@@ -123,7 +123,7 @@ def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
     if request.side == OrderSide.BUY:
         needed = cash_required(request.qty, ctx.estimated_price, ctx.estimated_charges)
         if ctx.available_cash < needed:
-            shortfall = (needed - ctx.available_cash).quantize(_PAISE)
+            shortfall = (needed - ctx.available_cash).quantize(_PAISE, rounding=ROUND_HALF_UP)
             raise OrderRejected(
                 f"Not enough cash for this order: ₹{needed} needed, "
                 f"₹{ctx.available_cash} available (short by ₹{shortfall})."
@@ -137,7 +137,9 @@ def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
         # because cash is the running sum of the ledger rather than a column.
         proceeds = (request.qty * ctx.estimated_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
         if ctx.available_cash + proceeds < ctx.estimated_charges:
-            shortfall = (ctx.estimated_charges - ctx.available_cash - proceeds).quantize(_PAISE)
+            shortfall = (ctx.estimated_charges - ctx.available_cash - proceeds).quantize(
+                _PAISE, rounding=ROUND_HALF_UP
+            )
             raise OrderRejected(
                 f"The charges on this sale come to ₹{ctx.estimated_charges}, more than the "
                 f"₹{proceeds} it raises, and there is only ₹{ctx.available_cash} of cash to "
