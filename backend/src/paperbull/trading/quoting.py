@@ -8,12 +8,16 @@ lie about what a trade costs. So the arithmetic lives here, and both
 `POST /orders/preview` and `place_order` call it.
 
 This function reads and validates; it writes nothing and takes no locks. The
-caller that intends to *place* the order takes the portfolio lock first and
-passes the locked portfolio in, so a quote used for a placement is computed
-under the same lock as the placement.
+caller that intends to *place* the order locks the portfolio row first and
+only calls this afterwards, so the balance and holding reads below run under
+that lock -- a quote used for a placement is computed under the same lock as
+the placement. `quote_order` itself only ever reads `portfolio.id`, never a
+field that could be stale, so it does not matter that the object passed in
+need not be the freshly locked one.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,8 +71,16 @@ async def quote_order(
     instrument: Instrument,
     request: OrderRequest,
     sessions: MarketSessions,
+    now: datetime | None = None,
 ) -> OrderQuote:
-    now = clock.now()
+    # `place_order` passes its own `now` so that `placed_at`/`expires_at` and
+    # everything this function reads (the trading date, whether the market is
+    # open) come from one instant, not two separate `clock.now()` reads that a
+    # real clock could straddle a session boundary or midnight between. The
+    # preview endpoint has no second reading to agree with, so it omits `now`
+    # and this just asks the clock itself.
+    if now is None:
+        now = clock.now()
     as_of = now.astimezone(IST).date()
 
     quote = await reference_quote(session, store, instrument.id, as_of=as_of)
@@ -132,8 +144,23 @@ async def quote_order(
         ),
     )
 
+    # Crossing is a question about the market -- did the raw reference clear
+    # the limit -- not about the price the order ends up paying, so it stays
+    # on `quote.price` even though the fill itself books at `worst_case_price`.
+    #
+    # `request.limit_price is not None` is checked explicitly rather than
+    # defaulting a missing limit to zero: `validate()` only rejects a
+    # mismatched type/limit_price for `market` and `limit` specifically, so a
+    # request whose `type` is neither carries no limit at all and must not be
+    # treated as one that has already crossed -- for a sell, "cleared a limit
+    # of zero" is true of any positive price, which would claim an immediate,
+    # unprotected fill that nothing validated.
     fills_now = market_open and (
-        is_market or _crossed(request.side, quote.price, request.limit_price or Decimal(0))
+        is_market
+        or (
+            request.limit_price is not None
+            and _crossed(request.side, quote.price, request.limit_price)
+        )
     )
 
     return OrderQuote(

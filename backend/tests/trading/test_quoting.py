@@ -10,6 +10,7 @@ from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import DataQuality, OrderSide, OrderType, Validity
 from paperbull.trading.errors import OrderRejected
+from paperbull.trading.models import Holding
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
@@ -206,3 +207,133 @@ async def test_an_instrument_with_no_price_cannot_be_quoted(db_session, redis_cl
             request=market_buy(ghost),
             sessions=sessions(),
         )
+
+
+async def test_an_order_type_that_is_neither_market_nor_limit_never_claims_an_unprotected_fill(
+    db_session, redis_client
+) -> None:
+    """`validate()` only rejects a type/limit_price mismatch for "market" and
+
+    "limit" specifically, so a request whose `type` is neither carries no
+    limit at all. Fix round 1, item 2: the refactor had briefly defaulted a
+    missing limit to zero for the crossing check, which made a sell with no
+    limit "cross" any positive price and report an immediate, unprotected
+    fill. This pins `fills_now is False` for exactly that case.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed(db_session, store, inst)
+
+    # A sell needs a holding, or `validate()` would reject it as short
+    # selling before the crossing check is ever reached.
+    db_session.add(
+        Holding(
+            portfolio_id=portfolio.id,
+            instrument_id=inst.id,
+            qty=Decimal("10"),
+            avg_cost=Decimal("1000.0000"),
+            realised_pnl=Decimal("0.00"),
+            opened_at=OPEN,
+            updated_at=OPEN,
+        )
+    )
+    await db_session.flush()
+
+    quote = await quote_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=inst,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.SELL,
+            type="stop",
+            qty=Decimal("1"),
+            limit_price=None,
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+
+    assert quote.fills_now is False
+
+
+async def test_turnover_on_a_half_paisa_boundary_rounds_up_not_to_the_even_side(
+    db_session, redis_client
+) -> None:
+    """`quoting.py` quantizes turnover with an explicit ROUND_HALF_UP.
+
+    Every other test's turnover already lands on a whole paisa, so deleting
+    that rounding argument reddens nothing elsewhere -- this pins the one
+    case where the rounding mode is the only thing deciding the answer.
+
+    An instrument with no known tick skips the off-tick check entirely, so a
+    limit price is free to carry a third decimal: qty=1 at ₹166.665 is a
+    turnover exactly half a paisa between ₹166.66 and ₹166.67. ROUND_HALF_UP
+    takes that half up to .67; Python's default (banker's) rounding would
+    instead take the even .66 -- and against migration 0013's real STT rate,
+    those two turnovers charge different totals (₹0.20 vs ₹0.19), so this is
+    not a rounding difference that happens to wash out downstream.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    inst.tick_size_paise = None
+    await db_session.flush()
+    store = TickStore(redis_client, clock)
+    await seed(db_session, store, inst)
+
+    quote = await quote_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=inst,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("1"),
+            limit_price=Decimal("166.665"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+
+    assert quote.worst_case_price == Decimal("166.665")
+    assert quote.charges.total == Decimal("0.20")
+
+
+async def test_quote_order_honours_an_explicit_now_over_a_fresh_clock_read(
+    db_session, redis_client
+) -> None:
+    """Fix round 1, item 1: `place_order` passes its own `now` through so
+
+    that `placed_at` and everything this function reads off the clock (the
+    trading date, whether the market is open) agree on one instant, rather
+    than `quote_order` taking a second, independent `clock.now()` reading
+    that a real clock could advance past a session boundary or midnight.
+    The clock here would say "open"; an explicit `now` during closed hours
+    must still win.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed(db_session, store, inst)
+
+    quote = await quote_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=inst,
+        request=market_buy(inst),
+        sessions=sessions(),
+        now=CLOSED,
+    )
+
+    assert quote.market_open is False

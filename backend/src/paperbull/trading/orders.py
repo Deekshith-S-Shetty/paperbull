@@ -94,7 +94,10 @@ async def place_order(
         raise OrderRejected(f"This portfolio is {status} and cannot trade.")
 
     # One calculation, shared with POST /orders/preview, so the figure the
-    # ticket showed is the figure this order books.
+    # ticket showed is the figure this order books. `now` is passed through
+    # rather than left for `quote_order` to read again, so `placed_at` below
+    # and everything this quote computes from the clock (the trading date,
+    # whether the market is open) come from the same instant.
     quote = await quote_order(
         session,
         clock,
@@ -103,6 +106,7 @@ async def place_order(
         instrument=instrument,
         request=request,
         sessions=sessions,
+        now=now,
     )
 
     order = Order(
@@ -121,8 +125,8 @@ async def place_order(
     await session.flush()
 
     if quote.fills_now:
-        # `worst_case_price` is the tick-aligned reference clamped into the
-        # limit, so this can never book a fill off-tick or outside the limit.
+        # `quote.worst_case_price` is the tick-aligned reference clamped into
+        # the limit, so this can never book a fill off-tick or outside the limit.
         fill = await fills_module.execute_fill(
             session,
             clock,
