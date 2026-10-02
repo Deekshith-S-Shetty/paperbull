@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import { DASH, formatMoney, formatPct, formatPrice, formatQty, formatSignedMoney } from "./money";
+
+describe("formatMoney", () => {
+  it("renders a decimal string as rupees with two places", () => {
+    expect(formatMoney("1234.5")).toBe("₹1,234.50");
+    expect(formatMoney("1000000.00")).toBe("₹10,00,000.00");
+  });
+
+  it("renders a missing value as a dash, never as zero", () => {
+    expect(formatMoney(null)).toBe(DASH);
+  });
+
+  it("keeps paise exactly as sent rather than re-rounding", () => {
+    expect(formatMoney("148.43")).toBe("₹148.43");
+    expect(formatMoney("125838.84")).toBe("₹1,25,838.84");
+  });
+});
+
+describe("formatQty", () => {
+  it("drops the trailing zeros the eight-decimal column carries", () => {
+    expect(formatQty("10.00000000")).toBe("10");
+    expect(formatQty("0.50000000")).toBe("0.5");
+  });
+
+  it("renders a missing quantity as a dash", () => {
+    expect(formatQty(null)).toBe(DASH);
+  });
+});
+
+describe("formatPrice", () => {
+  it("renders a four-decimal price to paise", () => {
+    expect(formatPrice("1250.6500")).toBe("₹1,250.65");
+  });
+});
+
+describe("formatSignedMoney", () => {
+  it("marks a loss down and uses a real minus sign", () => {
+    expect(formatSignedMoney("-3.90")).toEqual({ text: "−₹3.90", direction: "down" });
+  });
+
+  it("marks a gain up with an explicit plus", () => {
+    expect(formatSignedMoney("4849.80")).toEqual({ text: "+₹4,849.80", direction: "up" });
+  });
+
+  it("treats exact zero as flat with no sign", () => {
+    expect(formatSignedMoney("0.00")).toEqual({ text: "₹0.00", direction: "flat" });
+  });
+
+  it("renders a missing value as a flat dash", () => {
+    expect(formatSignedMoney(null)).toEqual({ text: DASH, direction: "flat" });
+  });
+});
+
+describe("formatPct", () => {
+  it("signs and suffixes a percentage", () => {
+    expect(formatPct("-0.88")).toEqual({ text: "−0.88%", direction: "down" });
+    expect(formatPct("7.19")).toEqual({ text: "+7.19%", direction: "up" });
+  });
+});
