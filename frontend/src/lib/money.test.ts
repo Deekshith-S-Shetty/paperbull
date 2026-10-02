@@ -23,6 +23,23 @@ describe("formatQty", () => {
     expect(formatQty("0.50000000")).toBe("0.5");
   });
 
+  it("handles integer part ending in zero without leaving a trailing dot", () => {
+    // This tests the `\.?` in the regex: without the optional dot, `/0+$/` would leave "100."
+    expect(formatQty("100.00000000")).toBe("100");
+  });
+
+  it("never drops a significant digit", () => {
+    expect(formatQty("10.10000000")).toBe("10.1");
+  });
+
+  it("leaves values unchanged if they do not end in zero", () => {
+    expect(formatQty("1.00000001")).toBe("1.00000001");
+  });
+
+  it("renders zero as zero", () => {
+    expect(formatQty("0.00000000")).toBe("0");
+  });
+
   it("renders a missing quantity as a dash", () => {
     expect(formatQty(null)).toBe(DASH);
   });
@@ -31,6 +48,10 @@ describe("formatQty", () => {
 describe("formatPrice", () => {
   it("renders a four-decimal price to paise", () => {
     expect(formatPrice("1250.6500")).toBe("₹1,250.65");
+  });
+
+  it("renders a missing price as a dash", () => {
+    expect(formatPrice(null)).toBe(DASH);
   });
 });
 
@@ -47,6 +68,10 @@ describe("formatSignedMoney", () => {
     expect(formatSignedMoney("0.00")).toEqual({ text: "₹0.00", direction: "flat" });
   });
 
+  it("treats negative zero as flat, not a loss", () => {
+    expect(formatSignedMoney("-0.00")).toEqual({ text: "₹0.00", direction: "flat" });
+  });
+
   it("renders a missing value as a flat dash", () => {
     expect(formatSignedMoney(null)).toEqual({ text: DASH, direction: "flat" });
   });
@@ -56,5 +81,13 @@ describe("formatPct", () => {
   it("signs and suffixes a percentage", () => {
     expect(formatPct("-0.88")).toEqual({ text: "−0.88%", direction: "down" });
     expect(formatPct("7.19")).toEqual({ text: "+7.19%", direction: "up" });
+  });
+
+  it("treats zero percentage as flat with no sign", () => {
+    expect(formatPct("0.00")).toEqual({ text: "0.00%", direction: "flat" });
+  });
+
+  it("renders a missing percentage as a flat dash", () => {
+    expect(formatPct(null)).toEqual({ text: DASH, direction: "flat" });
   });
 });

@@ -1,8 +1,8 @@
 // Money and quantities arrive from the API as Decimal strings so no precision
-// is lost in transit. These helpers format *from the string*: a value is parsed
-// only to decide a sign or to group digits, never to be stored or sent back.
-// Anything that needs arithmetic on money belongs on the server, where the
-// Decimal type and the charge rates live.
+// is lost in transit. These helpers format *from the string*: parsing is for
+// rendering (digit grouping, sign decisions) and detecting sign, never for
+// arithmetic that gets stored or sent back. This is safe for the rupee
+// magnitudes involved. Anything that needs arithmetic belongs on the server.
 
 export const DASH = "—";
 const MINUS = "−"; // U+2212, not a hyphen: it aligns with digits
