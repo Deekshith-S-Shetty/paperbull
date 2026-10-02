@@ -33,8 +33,9 @@ from paperbull.trading import ledger
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
 from paperbull.trading.enums import DataQuality
-from paperbull.trading.errors import OrderNotFound
+from paperbull.trading.errors import OrderNotFound, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
+from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
 router = APIRouter(tags=["trading"])
@@ -134,6 +135,21 @@ class OrderIn(BaseModel):
 class PlaceOrderOut(BaseModel):
     order: OrderOut
     fill: FillOut | None
+    warnings: list[str]
+
+
+class OrderPreviewOut(BaseModel):
+    reference_price: Decimal
+    estimated_price: Decimal
+    slippage_pct: Decimal  # the fraction as a percentage, for display
+    charges: dict[str, str]  # the stored breakdown shape, component -> rupees
+    charges_total: Decimal
+    cash_required: Decimal
+    available_cash: Decimal
+    holding_qty: Decimal
+    data_quality: str
+    market_open: bool
+    fills_now: bool
     warnings: list[str]
 
 
@@ -388,6 +404,65 @@ async def create_order(
         order=await _order_out(db, placed.order),
         fill=_fill_out(placed.fill) if placed.fill else None,
         warnings=placed.warnings,
+    )
+
+
+@router.post("/orders/preview")
+async def preview_order(
+    body: OrderIn,
+    db: DbSession,
+    clock: ClockDep,
+    store: TickStoreDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> OrderPreviewOut:
+    """What this order would cost, without placing it.
+
+    Runs the same `quote_order` the placement runs, so the breakdown shown in
+    the ticket is the breakdown the fill books. Writes nothing and registers no
+    tick-store interest: nothing has been traded yet, so there is no lock to
+    take and no reason to grow the streamer's interest set over an order that
+    may never be placed.
+    """
+    portfolio = await portfolios_module.get_portfolio(db, body.portfolio_id, user_id=ctx.user.id)
+    instrument = await InstrumentsService(db, clock).get(body.instrument_id)
+    if instrument is None:
+        raise OrderRejected(f"No instrument with id {body.instrument_id}")
+    sessions = await sessions_for(instrument.asset_class, db)
+
+    # No `now=` passed: unlike `place_order`, a preview has no placement
+    # instant of its own to keep in step with, so `quote_order` just reads
+    # the clock itself.
+    quote = await quote_order(
+        db,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=instrument,
+        request=OrderRequest(
+            instrument_id=body.instrument_id,
+            side=body.side,
+            type=body.type,
+            qty=body.qty,
+            limit_price=body.limit_price,
+            validity=body.validity,
+        ),
+        sessions=sessions,
+    )
+    return OrderPreviewOut(
+        reference_price=_price(quote.reference_price),
+        estimated_price=_price(quote.estimated_price),
+        slippage_pct=(quote.slippage_fraction * 100).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        ),
+        charges=quote.charges.to_json(),
+        charges_total=_money(quote.charges.total),
+        cash_required=_money(quote.cash_required),
+        available_cash=_money(quote.available_cash),
+        holding_qty=_qty(quote.holding_qty),
+        data_quality=quote.data_quality,
+        market_open=quote.market_open,
+        fills_now=quote.fills_now,
+        warnings=quote.warnings,
     )
 
 

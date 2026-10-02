@@ -742,3 +742,213 @@ async def test_an_asset_class_with_no_registered_sessions_fails_honestly_not_wit
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "unknown_asset_class"
+
+
+async def test_previewing_an_order_returns_the_figures_the_fill_will_use(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    body = {
+        "portfolio_id": portfolio["id"],
+        "instrument_id": inst.id,
+        "side": "buy",
+        "type": "market",
+        "qty": "10",
+        "validity": "DAY",
+    }
+    preview = await api.client.post(
+        "/api/v1/orders/preview", json=body, headers={"X-CSRF-Token": csrf}
+    )
+    assert preview.status_code == 200, preview.text
+    quoted = preview.json()
+    assert Decimal(quoted["charges_total"]) > 0
+    assert quoted["market_open"] is True
+    assert quoted["fills_now"] is True
+    assert quoted["available_cash"] == "1000000.00"
+    assert set(quoted["charges"]) >= {"stt", "exchange_txn", "gst", "stamp_duty"}
+    # A market order always slips, if only by the 0.05% base -- nothing else
+    # proves `slippage_pct` is wired to the real fraction rather than stubbed.
+    assert Decimal(quoted["slippage_pct"]) > 0
+    # Pin the two largest individual components, not just their total: a
+    # positive total survives a wrong rate on any one component.
+    assert quoted["charges"]["stt"] == "12.51"
+    assert quoted["charges"]["stamp_duty"] == "1.88"
+    # Every money field must be a JSON string, never a number -- a float
+    # would silently lose paise. Checked on the wire, not on the Pydantic
+    # model, which would pass even if encoding regressed.
+    assert isinstance(preview.json()["charges_total"], str)
+
+    # The promise this endpoint exists to keep: placing the order books exactly
+    # what the preview quoted.
+    placed = await api.client.post("/api/v1/orders", json=body, headers={"X-CSRF-Token": csrf})
+    assert placed.status_code == 201, placed.text
+    fill = placed.json()["fill"]
+    assert fill["price"] == quoted["estimated_price"]
+    assert fill["charges_total"] == quoted["charges_total"]
+
+
+async def test_a_preview_writes_nothing(api: ApiHarness, db_session, redis_client) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    before = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}")).json()["cash"]
+    await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    after = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}")).json()
+    assert after["cash"] == before
+    assert (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders")).json() == []
+
+
+async def test_an_unaffordable_preview_explains_why_rather_than_succeeding(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    response = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "100000",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "order_rejected"
+    assert "cash" in response.json()["error"]["message"]
+
+
+async def test_you_cannot_preview_against_someone_elses_portfolio(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    owner = await signup(api.client, "owner@example.com")
+    mine = await create_portfolio(api, owner["csrf_token"])
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await api.client.post("/api/v1/auth/logout")
+    intruder = await signup(api.client, "intruder@example.com")
+
+    response = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": mine["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "1",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": intruder["csrf_token"]},
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+async def test_the_preview_route_needs_a_session_and_a_csrf_token(api: ApiHarness) -> None:
+    unauthenticated = await api.client.post("/api/v1/orders/preview", json={})
+    assert unauthenticated.status_code == 401
+
+    await signup(api.client, "a@example.com")
+    bare = await api.client.post(
+        "/api/v1/orders/preview",
+        json={},
+        headers={"X-CSRF-Token": ""},
+    )
+    assert bare.status_code == 403
+    assert bare.json()["error"]["code"] == "csrf_failed"
+
+
+async def test_a_limit_orders_preview_reports_no_slippage(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """A limit order either fills at its own limit or not at all, so
+
+    `quote_order` passes it `fraction=Decimal(0)` instead of running the
+    market-order slippage formula. Nothing else distinguishes the two order
+    types' slippage, so pin the limit side here to match the market side
+    pinned in `test_previewing_an_order_returns_the_figures_the_fill_will_use`.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    response = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "limit",
+            "qty": "10",
+            "limit_price": "1200.00",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["slippage_pct"] == "0.0000"
+
+
+async def test_previewing_a_sell_reports_the_quantity_you_actually_hold(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """`holding_qty` on the quote must reflect a real holding, not a stub
+
+    zero: buy first so a holding exists, then preview a sell and check the
+    figure that comes back is what was actually bought, not the portfolio's
+    pre-trade (zero) holding.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    preview = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "sell",
+            "type": "market",
+            "qty": "4",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["holding_qty"] == "10.00000000"

@@ -215,6 +215,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orders/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Order
+         * @description What this order would cost, without placing it.
+         *
+         *     Runs the same `quote_order` the placement runs, so the breakdown shown in
+         *     the ticket is the breakdown the fill books. Writes nothing and registers no
+         *     tick-store interest: nothing has been traded yet, so there is no lock to
+         *     take and no reason to grow the streamer's interest set over an order that
+         *     may never be placed.
+         */
+        post: operations["preview_order_api_v1_orders_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orders/{order_id}/cancel": {
         parameters: {
             query?: never;
@@ -678,6 +704,35 @@ export interface components {
             /** Validity */
             validity: string;
         };
+        /** OrderPreviewOut */
+        OrderPreviewOut: {
+            /** Available Cash */
+            available_cash: string;
+            /** Cash Required */
+            cash_required: string;
+            /** Charges */
+            charges: {
+                [key: string]: string;
+            };
+            /** Charges Total */
+            charges_total: string;
+            /** Data Quality */
+            data_quality: string;
+            /** Estimated Price */
+            estimated_price: string;
+            /** Fills Now */
+            fills_now: boolean;
+            /** Holding Qty */
+            holding_qty: string;
+            /** Market Open */
+            market_open: boolean;
+            /** Reference Price */
+            reference_price: string;
+            /** Slippage Pct */
+            slippage_pct: string;
+            /** Warnings */
+            warnings: string[];
+        };
         /** PlaceOrderOut */
         PlaceOrderOut: {
             fill: components["schemas"]["FillOut"] | null;
@@ -1097,6 +1152,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlaceOrderOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_order_api_v1_orders_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderPreviewOut"];
                 };
             };
             /** @description Validation Error */

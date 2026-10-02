@@ -884,6 +884,87 @@
         "title": "OrderOut",
         "type": "object"
       },
+      "OrderPreviewOut": {
+        "properties": {
+          "available_cash": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Available Cash",
+            "type": "string"
+          },
+          "cash_required": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Cash Required",
+            "type": "string"
+          },
+          "charges": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Charges",
+            "type": "object"
+          },
+          "charges_total": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Charges Total",
+            "type": "string"
+          },
+          "data_quality": {
+            "title": "Data Quality",
+            "type": "string"
+          },
+          "estimated_price": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Estimated Price",
+            "type": "string"
+          },
+          "fills_now": {
+            "title": "Fills Now",
+            "type": "boolean"
+          },
+          "holding_qty": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Holding Qty",
+            "type": "string"
+          },
+          "market_open": {
+            "title": "Market Open",
+            "type": "boolean"
+          },
+          "reference_price": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Reference Price",
+            "type": "string"
+          },
+          "slippage_pct": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Slippage Pct",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "reference_price",
+          "estimated_price",
+          "slippage_pct",
+          "charges",
+          "charges_total",
+          "cash_required",
+          "available_cash",
+          "holding_qty",
+          "data_quality",
+          "market_open",
+          "fills_now",
+          "warnings"
+        ],
+        "title": "OrderPreviewOut",
+        "type": "object"
+      },
       "PlaceOrderOut": {
         "properties": {
           "fill": {
@@ -1624,6 +1705,48 @@
           }
         },
         "summary": "Create Order",
+        "tags": [
+          "trading"
+        ]
+      }
+    },
+    "/api/v1/orders/preview": {
+      "post": {
+        "description": "What this order would cost, without placing it.\n\nRuns the same `quote_order` the placement runs, so the breakdown shown in\nthe ticket is the breakdown the fill books. Writes nothing and registers no\ntick-store interest: nothing has been traded yet, so there is no lock to\ntake and no reason to grow the streamer's interest set over an order that\nmay never be placed.",
+        "operationId": "preview_order_api_v1_orders_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderPreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Order",
         "tags": [
           "trading"
         ]
