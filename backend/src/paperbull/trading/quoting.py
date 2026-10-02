@@ -147,6 +147,10 @@ async def quote_order(
     # Crossing is a question about the market -- did the raw reference clear
     # the limit -- not about the price the order ends up paying, so it stays
     # on `quote.price` even though the fill itself books at `worst_case_price`.
+    # Swapping in `worst_case_price` here would not merely compare a different
+    # price, it would be tautological: that value is `min`/`max`-clamped to the
+    # limit a few lines above, so it clears the limit by construction and every
+    # limit order would report as crossed.
     #
     # `request.limit_price is not None` is checked explicitly rather than
     # defaulting a missing limit to zero: `validate()` only rejects a
