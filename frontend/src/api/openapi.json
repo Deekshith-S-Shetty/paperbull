@@ -922,7 +922,6 @@
             "type": "boolean"
           },
           "holding_qty": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
             "title": "Holding Qty",
             "type": "string"
           },

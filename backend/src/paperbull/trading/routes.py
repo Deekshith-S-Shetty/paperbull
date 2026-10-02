@@ -32,7 +32,7 @@ from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
-from paperbull.trading.enums import DataQuality
+from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.errors import OrderNotFound, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
 from paperbull.trading.quoting import quote_order
@@ -63,6 +63,44 @@ def _price(value: Decimal) -> Decimal:
 
 def _qty(value: Decimal) -> Decimal:
     return value.quantize(_QTY, rounding=ROUND_HALF_UP)
+
+
+# Percentages are displayed, not stored, so they get their own scale rather
+# than borrowing a column's.
+_PCT = Decimal("0.0001")
+
+
+def _order_request(body: "OrderIn") -> OrderRequest:
+    """The engine's request object from the HTTP body.
+
+    Shared by placement and preview so the two can never drift in what they hand
+    the quote -- which would defeat the point of their computing it once.
+    """
+    return OrderRequest(
+        instrument_id=body.instrument_id,
+        side=body.side,
+        type=body.type,
+        qty=body.qty,
+        limit_price=body.limit_price,
+        validity=body.validity,
+    )
+
+
+def _plain(value: Decimal) -> str:
+    """Format a Decimal without scientific notation.
+
+    `Decimal.__str__` switches to exponent form once the adjusted exponent
+    drops below -6, so a *zero* at the quantity column's eight decimals
+    stringifies as "0E-8" -- which fails the numeric pattern these fields
+    publish and reads as nonsense in an order ticket. Quantizing cannot help:
+    `Decimal("0.00000000")` and `Decimal("0E-8")` are the same value, and the
+    exponent *is* the representation. Only the formatting can.
+
+    Only needed where a zero can reach a scale finer than six decimals, which
+    today is the previewed holding quantity: every other quantity on the wire
+    comes from a Postgres NUMERIC or is constrained positive.
+    """
+    return format(value, "f")
 
 
 class PortfolioIn(BaseModel):
@@ -142,11 +180,18 @@ class OrderPreviewOut(BaseModel):
     reference_price: Decimal
     estimated_price: Decimal
     slippage_pct: Decimal  # the fraction as a percentage, for display
-    charges: dict[str, str]  # the stored breakdown shape, component -> rupees
+    # Mirrors the shape stored on a fill, so the ticket and the blotter show the
+    # same map. That shape carries its own `total` key, which duplicates
+    # `charges_total` below -- kept deliberately rather than stripped, so the two
+    # surfaces stay comparable key for key.
+    charges: dict[str, str]
     charges_total: Decimal
     cash_required: Decimal
     available_cash: Decimal
-    holding_qty: Decimal
+    # A string, not a Decimal: this is the one field where a zero can arrive at
+    # eight decimals, and `Decimal.__str__` would render that as "0E-8". See
+    # `_plain`.
+    holding_qty: str
     data_quality: str
     market_open: bool
     fills_now: bool
@@ -390,14 +435,7 @@ async def create_order(
         clock,
         store,
         portfolio=portfolio,
-        request=OrderRequest(
-            instrument_id=body.instrument_id,
-            side=body.side,
-            type=body.type,
-            qty=body.qty,
-            limit_price=body.limit_price,
-            validity=body.validity,
-        ),
+        request=_order_request(body),
         sessions=sessions,
     )
     return PlaceOrderOut(
@@ -424,6 +462,12 @@ async def preview_order(
     may never be placed.
     """
     portfolio = await portfolios_module.get_portfolio(db, body.portfolio_id, user_id=ctx.user.id)
+    # A preview must refuse what a placement would refuse. An archived portfolio
+    # keeps its ledger, so without this it would quote a comfortably affordable
+    # order that `place_order` then rejects outright. A plain read is enough --
+    # a quote is advisory, so there is nothing a lock would protect.
+    if portfolio.status != PortfolioStatus.ACTIVE:
+        raise OrderRejected(f"This portfolio is {portfolio.status} and cannot trade.")
     instrument = await InstrumentsService(db, clock).get(body.instrument_id)
     if instrument is None:
         raise OrderRejected(f"No instrument with id {body.instrument_id}")
@@ -438,27 +482,24 @@ async def preview_order(
         store,
         portfolio=portfolio,
         instrument=instrument,
-        request=OrderRequest(
-            instrument_id=body.instrument_id,
-            side=body.side,
-            type=body.type,
-            qty=body.qty,
-            limit_price=body.limit_price,
-            validity=body.validity,
-        ),
+        request=_order_request(body),
         sessions=sessions,
     )
     return OrderPreviewOut(
         reference_price=_price(quote.reference_price),
-        estimated_price=_price(quote.estimated_price),
-        slippage_pct=(quote.slippage_fraction * 100).quantize(
-            Decimal("0.0001"), rounding=ROUND_HALF_UP
-        ),
-        charges=quote.charges.to_json(),
+        # `worst_case_price`, not `estimated_price`: for a limit order that is
+        # not crossing, the slipped reference is a price the order can never
+        # execute at, and every other figure here (charges, cash_required) is
+        # already derived from the clamped one. Showing the reference instead
+        # would leave the ticket's own numbers failing to reconcile. The two are
+        # identical for every market order and every crossing limit.
+        estimated_price=_price(quote.worst_case_price),
+        slippage_pct=(quote.slippage_fraction * 100).quantize(_PCT, rounding=ROUND_HALF_UP),
+        charges={k: str(_money(Decimal(v))) for k, v in quote.charges.to_json().items()},
         charges_total=_money(quote.charges.total),
         cash_required=_money(quote.cash_required),
         available_cash=_money(quote.available_cash),
-        holding_qty=_qty(quote.holding_qty),
+        holding_qty=_plain(_qty(quote.holding_qty)),
         data_quality=quote.data_quality,
         market_open=quote.market_open,
         fills_now=quote.fills_now,

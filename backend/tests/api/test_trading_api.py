@@ -87,6 +87,7 @@ async def test_every_trading_route_needs_a_session(api: ApiHarness) -> None:
         ("get", "/api/v1/portfolios/1/orders"),
         ("get", "/api/v1/portfolios/1/fills"),
         ("post", "/api/v1/orders"),
+        ("post", "/api/v1/orders/preview"),
         ("post", "/api/v1/orders/1/cancel"),
     ]:
         response = await api.client.request(method, path, json={})
@@ -106,6 +107,18 @@ async def test_mutating_trading_routes_reject_a_session_without_csrf(api: ApiHar
         (
             "post",
             "/api/v1/orders",
+            {
+                "portfolio_id": 1,
+                "instrument_id": 1,
+                "side": "buy",
+                "type": "market",
+                "qty": "1",
+                "validity": "DAY",
+            },
+        ),
+        (
+            "post",
+            "/api/v1/orders/preview",
             {
                 "portfolio_id": 1,
                 "instrument_id": 1,
@@ -772,7 +785,14 @@ async def test_previewing_an_order_returns_the_figures_the_fill_will_use(
     assert set(quoted["charges"]) >= {"stt", "exchange_txn", "gst", "stamp_duty"}
     # A market order always slips, if only by the 0.05% base -- nothing else
     # proves `slippage_pct` is wired to the real fraction rather than stubbed.
-    assert Decimal(quoted["slippage_pct"]) > 0
+    # Pinned exactly, not just "> 0": the impact term is otherwise invisible,
+    # because 1250 x 1.000501 = 1250.62625 and the base-only 1250.625 both ceil
+    # to the same 1250.65 tick, so every charge figure is identical with or
+    # without it. 0.0005 + 0.10 x (12,500 / 1.25e9) = 0.000501 -> 0.0501%.
+    assert quoted["slippage_pct"] == "0.0501"
+    # Nothing is held, and a zero quantity must still render as a plain number:
+    # Decimal would stringify eight-decimal zero as "0E-8".
+    assert quoted["holding_qty"] == "0.00000000"
     # Pin the two largest individual components, not just their total: a
     # positive total survives a wrong rate on any one component.
     assert quoted["charges"]["stt"] == "12.51"
@@ -952,3 +972,112 @@ async def test_previewing_a_sell_reports_the_quantity_you_actually_hold(
     )
     assert preview.status_code == 200, preview.text
     assert preview.json()["holding_qty"] == "10.00000000"
+
+
+async def test_a_preview_registers_no_tick_store_interest(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """`pb:interest` is a shared set the streamer key-maps on every poll, and
+    `POST /orders` grows it deliberately. A preview must not: otherwise any
+    authenticated client could pad a third-party request by quoting orders it
+    never places.
+    """
+    from paperbull.market_data.live.store import TickStore
+
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    response = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert await TickStore(redis_client, api.clock).interested() == set()
+
+
+async def test_you_cannot_preview_against_an_archived_portfolio(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """An archived portfolio keeps its ledger, so without a status check the
+    preview would quote a comfortably affordable order that placement then
+    refuses outright -- a ticket showing a price for something unplaceable.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    reset = await api.client.post(
+        f"/api/v1/portfolios/{portfolio['id']}/reset", headers={"X-CSRF-Token": csrf}
+    )
+    assert reset.status_code == 201, reset.text
+
+    body = {
+        "portfolio_id": portfolio["id"],
+        "instrument_id": inst.id,
+        "side": "buy",
+        "type": "market",
+        "qty": "10",
+        "validity": "DAY",
+    }
+    preview = await api.client.post(
+        "/api/v1/orders/preview", json=body, headers={"X-CSRF-Token": csrf}
+    )
+    assert preview.status_code == 422
+    assert preview.json()["error"]["code"] == "order_rejected"
+    assert "archived" in preview.json()["error"]["message"]
+
+    # And it refuses for the same reason placement does, with the same message.
+    placed = await api.client.post("/api/v1/orders", json=body, headers={"X-CSRF-Token": csrf})
+    assert placed.status_code == 422
+    assert placed.json()["error"]["message"] == preview.json()["error"]["message"]
+
+
+async def test_a_non_crossing_limit_preview_shows_the_price_it_could_execute_at(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """A limit buy below the market cannot execute at the market, so quoting the
+    slipped reference would show a price the order can never get -- and would
+    not reconcile with the charges and cash requirement beside it, which are
+    both computed from the limit.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    preview = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "limit",
+            "qty": "10",
+            "limit_price": "1200.00",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert preview.status_code == 200, preview.text
+    quoted = preview.json()
+    assert quoted["fills_now"] is False
+    assert quoted["estimated_price"] == "1200.0000"
+    # The market is still reported separately, so the ticket can show both.
+    assert quoted["reference_price"] == "1250.0000"
+    # Charges and the cash requirement reconcile with the price shown: STT is
+    # 0.1% of 10 x 1200 = 12.00, and 12,000 x 1.005 + 14.25 = 12,074.25.
+    assert quoted["charges"]["stt"] == "12.00"
+    assert quoted["cash_required"] == "12074.25"
+    # A limit order never slips.
+    assert quoted["slippage_pct"] == "0.0000"
