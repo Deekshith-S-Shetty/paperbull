@@ -19,3 +19,13 @@ export type Holding = components["schemas"]["HoldingOut"];
 export type Order = components["schemas"]["OrderOut"];
 export type Fill = components["schemas"]["FillOut"];
 export type PlacedOrder = components["schemas"]["PlaceOrderOut"];
+export type OrderPreview = components["schemas"]["OrderPreviewOut"];
+export type WatchlistItem = components["schemas"]["WatchlistItemOut"];
+export type OrderIn = components["schemas"]["OrderIn"];
+// The generated OrderOut types `status` as a plain string; these unions are the
+// values the backend's enums actually emit, and narrowing them here keeps every
+// screen's switch statements exhaustive.
+export type OrderStatus = "pending" | "filled" | "cancelled" | "rejected" | "expired";
+export type OrderSide = OrderIn["side"];
+export type OrderType = OrderIn["type"];
+export type Validity = NonNullable<OrderIn["validity"]>;
