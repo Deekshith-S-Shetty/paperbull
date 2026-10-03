@@ -48,6 +48,7 @@ Named here so no task tries to build them and no reviewer reports them missing:
 - `backend/src/paperbull/trading/watchlist.py` *(new)* — watchlist repository.
 - `backend/src/paperbull/trading/models.py` *(modify)* — `WatchlistEntry`.
 - `backend/alembic/versions/0015_watchlist.py` *(new)*.
+- `backend/src/paperbull/market_data/last_known.py` *(new, Task 15)* — the batched last-known-price resolver, so a screen shows a price when the market is closed. See Task 15, which is **executed after Task 4 and before Task 5** because every price-showing frontend task consumes it.
 
 **Frontend:**
 
@@ -3440,3 +3441,426 @@ git commit -m "docs: document the trading screens and record M2c's deferred item
 8. Ownership is enforced on every new route: previewing or trading against another user's portfolio is a 403, and one user's watchlist is invisible to another.
 9. Every mutating route requires a CSRF token, with a test that proves it.
 10. No money arithmetic that is stored or sent was computed in TypeScript — the only client-side computation is display-only market value and unrealised P&L, derived from a server-supplied price.
+
+---
+
+## Task 15: Show a price when the market is closed
+
+> **Ordering: execute this after Task 4 and before Task 5.** It is numbered last so the
+> earlier task numbers stay stable, but every frontend task that shows a price depends on
+> it. Added after the plan was written, in response to the screens showing nothing outside
+> market hours.
+
+**Files:**
+- Create: `backend/src/paperbull/market_data/last_known.py`, `backend/tests/market_data/test_last_known.py`
+- Modify: `backend/src/paperbull/market_data/live_routes.py`, `backend/src/paperbull/trading/routes.py`
+- Test: `backend/tests/api/test_live_api.py`, `backend/tests/api/test_trading_api.py`
+
+**Interfaces:**
+- Consumes: `TickStore.get_many` (`market_data/live/store.py`), `Quote`, `CandleDaily`.
+- Produces `paperbull.market_data.last_known`:
+  - `async def last_known_quotes(session, store, instrument_ids: Sequence[int], *, as_of: date) -> dict[int, Quote]`
+
+### The problem
+
+The Indian market is open for six and a quarter hours on roughly 250 days a year, so **a user is looking at a closed market most of the time**. Right now the screens show nothing then:
+
+- `GET /quotes` (`live_routes.py:159`) reads only the tick store and silently **omits** any instrument without a cached tick. The tick store's TTL is `live_quote_ttl_seconds` = 900, so fifteen minutes after the last tick the response is an empty list.
+- `GET /instruments/{id}/quote` returns **404 "No live price for instrument N yet"** for a stock whose close is sitting in Postgres.
+- `HoldingOut.last_price` reads only the tick store, so `market_value` and `unrealised_pnl` come back `null` — the M2a deferred note records this and asks for a *batched* fallback.
+
+Meanwhile the trading engine already does the right thing: `trading/pricing.py:reference_quote` falls back to the last stored daily close, labelled delayed. So PaperBull can **price a fill** against a closed market but cannot **show** that price. This task closes that gap, which is also what every brokerage app does.
+
+### The approach, and the one rule
+
+**Synthesise a `Quote` from the last daily candle.** Not a new response shape, not a new field — the same frozen dataclass the tick store returns. Every existing serialiser (`_quote_out`, `HoldingOut`) then works unchanged, `Quote.change_pct` computes the real day change from the candle's own `prev_close`, and the frontend's existing "amber chip when `mode != 'live'`" handling applies for free.
+
+**The rule: a fallback price is never labelled live.** `mode="delayed"` and `source="eod_close"`, matching `reference_quote` exactly. A closed-market price is honest and useful; a closed-market price wearing a green badge is a lie, and the spec forbids it. The `ts` carries the candle's own close instant so a client can say "as of the 1 Oct close" rather than implying it is current.
+
+- [ ] **Step 1: Write the failing tests**
+
+`backend/tests/market_data/test_last_known.py`:
+```python
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.last_known import last_known_quotes
+from paperbull.market_data.live.store import Quote, TickStore
+from paperbull.platform.clock import FakeClock
+
+NOW = datetime(2026, 10, 2, 5, 0, tzinfo=UTC)
+AS_OF = date(2026, 10, 2)
+
+
+def candle(instrument_id: int, day: date, close: str, prev_close: str) -> CandleDaily:
+    return CandleDaily(
+        instrument_id=instrument_id,
+        trade_date=day,
+        open=Decimal(close),
+        high=Decimal(close),
+        low=Decimal(close),
+        close=Decimal(close),
+        prev_close=Decimal(prev_close),
+        volume=1_000,
+        turnover=Decimal("1000000"),
+        source="nse_bhavcopy",
+    )
+
+
+async def test_a_live_tick_wins_over_a_stored_close(db_session, redis_client) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    await store.publish(
+        [
+            Quote(
+                instrument_id=1,
+                last_price=Decimal("1300.00"),
+                close_price=Decimal("1250.00"),
+                volume=5,
+                ts=NOW,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+    db_session.add(candle(1, date(2026, 10, 1), "1250.00", "1200.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1], as_of=AS_OF)
+    assert found[1].last_price == Decimal("1300.00")
+    assert found[1].mode == "live"
+
+
+async def test_with_no_tick_the_last_close_is_used_and_labelled_delayed(
+    db_session, redis_client
+) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    db_session.add(candle(1, date(2026, 10, 1), "1250.00", "1200.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1], as_of=AS_OF)
+    assert found[1].last_price == Decimal("1250.00")
+    # Never live: a stored close is not a stream.
+    assert found[1].mode == "delayed"
+    assert found[1].source == "eod_close"
+
+
+async def test_the_day_change_comes_from_the_candles_own_previous_close(
+    db_session, redis_client
+) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    db_session.add(candle(1, date(2026, 10, 1), "1250.00", "1200.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1], as_of=AS_OF)
+    # (1250 - 1200) / 1200 = 4.1666... -> 4.17
+    assert found[1].change_pct == Decimal("4.17")
+
+
+async def test_the_most_recent_close_wins_and_the_future_is_ignored(
+    db_session, redis_client
+) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    db_session.add(candle(1, date(2026, 9, 30), "1100.00", "1050.00"))
+    db_session.add(candle(1, date(2026, 10, 1), "1250.00", "1100.00"))
+    # Dated after `as_of`: must not be used, so a backfill cannot leak a price
+    # from the future into a historical view.
+    db_session.add(candle(1, date(2026, 10, 5), "9999.00", "1250.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1], as_of=AS_OF)
+    assert found[1].last_price == Decimal("1250.00")
+
+
+async def test_an_instrument_with_no_price_at_all_is_absent(db_session, redis_client) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    found = await last_known_quotes(db_session, store, [42], as_of=AS_OF)
+    assert found == {}
+
+
+async def test_a_mix_of_ticked_and_unticked_instruments_all_resolve(
+    db_session, redis_client
+) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    await store.publish(
+        [
+            Quote(
+                instrument_id=1,
+                last_price=Decimal("1300.00"),
+                close_price=Decimal("1250.00"),
+                volume=5,
+                ts=NOW,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+    db_session.add(candle(2, date(2026, 10, 1), "500.00", "490.00"))
+    db_session.add(candle(3, date(2026, 10, 1), "75.50", "75.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1, 2, 3, 4], as_of=AS_OF)
+    assert set(found) == {1, 2, 3}
+    assert found[1].mode == "live"
+    assert found[2].last_price == Decimal("500.00")
+    assert found[3].last_price == Decimal("75.50")
+
+
+async def test_many_unticked_instruments_cost_one_query(db_session, redis_client) -> None:
+    """A holdings or watchlist screen must not issue a query per row."""
+    from sqlalchemy import event
+
+    store = TickStore(redis_client, FakeClock(NOW))
+    for i in range(1, 11):
+        db_session.add(candle(i, date(2026, 10, 1), "100.00", "99.00"))
+    await db_session.flush()
+
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    engine = db_session.get_bind().engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        found = await last_known_quotes(db_session, store, list(range(1, 11)), as_of=AS_OF)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert len(found) == 10
+    selects = [s for s in statements if "candles_daily" in s.lower()]
+    assert len(selects) == 1, f"expected one candle query, got {len(selects)}"
+
+
+async def test_duplicate_ids_are_asked_for_once(db_session, redis_client) -> None:
+    store = TickStore(redis_client, FakeClock(NOW))
+    db_session.add(candle(1, date(2026, 10, 1), "1250.00", "1200.00"))
+    await db_session.flush()
+
+    found = await last_known_quotes(db_session, store, [1, 1, 1], as_of=AS_OF)
+    assert set(found) == {1}
+```
+
+- [ ] **Step 2: Run to verify failure**
+
+Run: `cd backend && uv run pytest tests/market_data/test_last_known.py -v`
+Expected: FAIL — `paperbull.market_data.last_known` does not exist.
+
+- [ ] **Step 3: Implement the resolver**
+
+`backend/src/paperbull/market_data/last_known.py`:
+```python
+"""The last price we can honestly show for an instrument.
+
+The NSE cash market is open for six and a quarter hours on about 250 days a
+year, so a user is usually looking at a closed market -- and the tick store
+keeps a quote for only `live_quote_ttl_seconds`. Reading it alone therefore
+shows nothing most of the time, which is why every screen needs this instead.
+
+The trading engine already solved the single-instrument case in
+`trading/pricing.py:reference_quote`; this is the batched form the screens
+need, and it labels its fallback the same way: a stored close is `delayed`,
+never `live`.
+"""
+
+from collections.abc import Sequence
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.calendar.domain import REGULAR_CLOSE
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.live.store import Quote, TickStore
+from paperbull.platform.clock import IST
+
+EOD_SOURCE = "eod_close"
+
+
+def _close_instant(day: date) -> datetime:
+    """The day's regular close, as a UTC instant.
+
+    Cosmetic precision: this timestamp exists so a client can say "as of the
+    1 Oct close" rather than implying the price is current. It deliberately
+    uses the regular close rather than looking up a special session's own
+    hours -- it labels a day, not a tick.
+    """
+    return datetime.combine(day, REGULAR_CLOSE, tzinfo=IST).astimezone(UTC)
+
+
+async def last_known_quotes(
+    session: AsyncSession,
+    store: TickStore,
+    instrument_ids: Sequence[int],
+    *,
+    as_of: date,
+) -> dict[int, Quote]:
+    """A live tick where we have one, the last stored close otherwise.
+
+    An instrument with neither is absent from the result rather than present
+    with a zero -- a missing price is not a zero price, and every caller has
+    to render that difference.
+    """
+    ids = list(dict.fromkeys(instrument_ids))
+    if not ids:
+        return {}
+
+    quotes = dict(await store.get_many(ids))
+    missing = [i for i in ids if i not in quotes]
+    if not missing:
+        return quotes
+
+    # One query for every instrument that had no tick, however many that is:
+    # `DISTINCT ON` is Postgres's "latest row per group", so a holdings or
+    # watchlist screen costs one round trip rather than one per row.
+    rows = await session.execute(
+        select(
+            CandleDaily.instrument_id,
+            CandleDaily.trade_date,
+            CandleDaily.close,
+            CandleDaily.prev_close,
+            CandleDaily.volume,
+        )
+        .where(CandleDaily.instrument_id.in_(missing), CandleDaily.trade_date <= as_of)
+        .order_by(CandleDaily.instrument_id, CandleDaily.trade_date.desc())
+        .distinct(CandleDaily.instrument_id)
+    )
+    for instrument_id, trade_date, close, prev_close, volume in rows:
+        quotes[instrument_id] = Quote(
+            instrument_id=instrument_id,
+            last_price=Decimal(close),
+            # The candle's own previous close, so `Quote.change_pct` reports the
+            # real day change exactly as it would for a live tick.
+            close_price=None if prev_close is None else Decimal(prev_close),
+            volume=volume,
+            ts=_close_instant(trade_date),
+            source=EOD_SOURCE,
+            mode="delayed",
+        )
+    return quotes
+```
+
+- [ ] **Step 4: Use it in the three places that read the tick store directly**
+
+**`GET /quotes`** (`market_data/live_routes.py`) — replace `found = await store.get_many(ids)` with:
+```python
+    found = await last_known_quotes(
+        db, store, ids, as_of=clock.now().astimezone(IST).date()
+    )
+```
+Nothing else in that route changes: `_quote_out` already renders a `Quote`, and the `feed` block still reports the *stream's* state, which is a separate question from whether an individual price is fresh.
+
+**`GET /instruments/{instrument_id}/quote`** — it currently 404s when the store is empty. Use the resolver, and keep the 404 only for an instrument with no price at all:
+```python
+    found = await last_known_quotes(
+        db, store, [instrument_id], as_of=clock.now().astimezone(IST).date()
+    )
+    quote = found.get(instrument_id)
+    if quote is None:
+        raise InstrumentNotFound(f"No price for instrument {instrument_id} yet")
+    return _quote_out(quote)
+```
+
+**`HoldingOut`** (`trading/routes.py`, `_holdings_out`) — swap `store.get_many` for `last_known_quotes`. This closes the M2a deferred item: a holding now shows `market_value` and `unrealised_pnl` against the last close when the market is shut, with `data_quality` reporting `delayed`. Keep all three `None` together when the instrument has no price at all; the existing test for that must still pass unchanged.
+
+- [ ] **Step 5: Write the route tests**
+
+Append to `backend/tests/api/test_live_api.py`:
+```python
+async def test_quotes_fall_back_to_the_last_close_when_the_market_is_shut(
+    api, db_session, redis_client
+) -> None:
+    """The common case: no tick cached, but a stored close exists. A screen must
+    show that price rather than nothing.
+    """
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    body = (await api.client.get(f"/api/v1/quotes?instrument_ids={inst.id}")).json()
+    assert len(body["quotes"]) == 1
+    quote = body["quotes"][0]
+    assert quote["price"] is not None
+    assert quote["mode"] == "delayed"
+    assert quote["source"] == "eod_close"
+
+
+async def test_a_single_quote_no_longer_404s_on_a_closed_market(
+    api, db_session, redis_client
+) -> None:
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 200, response.text
+    assert response.json()["mode"] == "delayed"
+
+
+async def test_an_instrument_with_no_price_at_all_still_404s(api, db_session) -> None:
+    """The honest case is preserved: no tick and no candle is genuinely no price."""
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_without_any_price(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 404
+```
+Read `tests/api/test_live_api.py` first and reuse its existing seeding helpers; add the two named above only if nothing equivalent exists, and follow the file's own naming.
+
+Append to `backend/tests/api/test_trading_api.py`:
+```python
+async def test_a_holding_is_valued_against_the_last_close_when_the_market_is_shut(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Previously `market_value` came back null outside market hours, because the
+    holdings route read only the tick store. A position must still be worth
+    something when the market is closed -- labelled delayed, never live.
+    """
+    from paperbull.market_data.live.store import TickStore
+
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    placed = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert placed.status_code == 201, placed.text
+
+    # Drop the cached tick: this is the state fifteen minutes after any close.
+    await TickStore(redis_client, api.clock).publish([])
+    await redis_client.delete(f"pb:ltp:{inst.id}")
+
+    holdings = (
+        await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")
+    ).json()
+    assert len(holdings) == 1
+    assert holdings[0]["last_price"] is not None
+    assert holdings[0]["market_value"] is not None
+    assert holdings[0]["unrealised_pnl"] is not None
+    assert holdings[0]["data_quality"] == "delayed"
+```
+
+- [ ] **Step 6: Run the gate and regenerate types**
+
+Run: `cd backend && uv run pytest -v && uv run mypy && uv run ruff check . && uv run ruff format --check .`
+Every pre-existing test must still pass **unchanged** — in particular the holdings test asserting all three fields are `None` for an instrument with no price at all, which must keep passing because that case is unaffected.
+
+Then from the repo root: `make api-types`. The response shapes do not change, so expect no schema diff; if `schema.ts` does change, say what changed and why in your report.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add backend/src/paperbull/market_data/last_known.py backend/tests/market_data/test_last_known.py \
+  backend/src/paperbull/market_data/live_routes.py backend/src/paperbull/trading/routes.py \
+  backend/tests/api frontend/src/api
+git commit -m "feat(market-data): show the last close when the market is shut"
+```
