@@ -6,7 +6,7 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
 from paperbull.platform.clock import IST
 
-from .conftest import ApiHarness, signup
+from .conftest import PASSWORD, ApiHarness, signup
 
 PRICE = Decimal("1250.00")
 
@@ -1178,3 +1178,43 @@ async def test_the_watchlist_routes_need_a_session(api: ApiHarness) -> None:
     ]:
         response = await api.client.request(method, path, json={})
         assert response.status_code == 401, f"{method} {path} was not protected"
+
+
+async def test_you_cannot_delete_another_users_watchlist_entry(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Removal is scoped to the caller, so one user cannot drop another's row.
+
+    `remove()` filters on both `user_id` and `instrument_id`, which makes this
+    structurally impossible rather than merely checked -- but that is exactly
+    why it needs pinning: a later refactor that widened the WHERE clause would
+    turn a 404 into someone else's entry disappearing, and nothing else here
+    would notice.
+    """
+    owner = await signup(api.client, "owner@example.com")
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": inst.id},
+        headers={"X-CSRF-Token": owner["csrf_token"]},
+    )
+    await api.client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": owner["csrf_token"]})
+
+    intruder = await signup(api.client, "intruder@example.com")
+    refused = await api.client.request(
+        "delete",
+        f"/api/v1/watchlist/{inst.id}",
+        headers={"X-CSRF-Token": intruder["csrf_token"]},
+    )
+    assert refused.status_code == 404
+    await api.client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": intruder["csrf_token"]})
+
+    # The owner's entry is still there.
+    back = await api.client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@example.com", "password": PASSWORD},
+    )
+    assert back.status_code == 200, back.text
+    assert [row["instrument_id"] for row in (await api.client.get("/api/v1/watchlist")).json()] == [
+        inst.id
+    ]
