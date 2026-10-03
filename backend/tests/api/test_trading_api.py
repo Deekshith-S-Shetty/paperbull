@@ -1,6 +1,8 @@
 from datetime import timedelta
 from decimal import Decimal
 
+from sqlalchemy import delete
+
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
@@ -671,8 +673,15 @@ async def test_when_no_price_is_known_value_and_pnl_and_data_quality_are_all_nul
         },
         headers={"X-CSRF-Token": csrf},
     )
-    # The tick expires (or the feed drops it): no price is known any more.
+    # Remove *every* source of a price, not just the live one. The shared
+    # fixture seeds a daily candle too (`average_daily_traded` needs one to
+    # price the order above), and since the holdings route falls back to the
+    # last close, deleting only the tick would leave this instrument priced --
+    # which is the whole point of that fallback, and would make this test's
+    # premise false rather than its subject wrong.
     await redis_client.delete(LTP_KEY.format(instrument_id=inst.id))
+    await db_session.execute(delete(CandleDaily).where(CandleDaily.instrument_id == inst.id))
+    await db_session.commit()
 
     holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
     assert holdings[0]["last_price"] is None
