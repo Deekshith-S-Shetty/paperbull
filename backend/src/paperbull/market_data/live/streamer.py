@@ -63,6 +63,14 @@ class StreamerConfig:
     # a permanently broken dependency restarts the process instead of logging
     # forever. One success resets the counter.
     max_consecutive_failures: int = 20
+    # A tick older than this when it arrives is not a live observation, no
+    # matter what the frame claims -- Upstox replays the last traded price
+    # verbatim (genuine stale `ts` included) in its `initial_feed` snapshot on
+    # every websocket reconnect. Reuses `Settings.stream_stale_after_seconds`
+    # rather than inventing a second threshold: that setting already encodes
+    # exactly this judgement at the feed-status level, so `build_streamer`
+    # copies it in here the same way it copies `poll_interval`.
+    stream_stale_after_seconds: float = 90.0
     # `feed_loop` gets its own, deliberately much larger ceiling. A websocket
     # outage is exactly what the Upstox-REST and Yahoo fallbacks cover: while
     # the stream is down `_feed_healthy` is False, so `poll_once` takes over and
@@ -343,25 +351,39 @@ class Streamer:
         def wanted_keys() -> set[str]:
             return set(keymap_cache.upstox_keys())
 
+        # Upstox reports segment status in separate `market_info` frames, not
+        # on every tick frame -- so a tick frame that carries no status of its
+        # own (`market_open=None`) says nothing either way, and the *last*
+        # frame that did say something must keep governing until a fresher
+        # one arrives. Checking only the current frame misses exactly the
+        # tick frame that follows a closed-segment notice.
+        segment_open: bool | None = None
         async for message in self.feed.stream(wanted_keys):
             ids = await self.store.interested()
             if ids != cached_ids:
                 keymap_cache = await load_keymap(self.sessionmaker, sorted(ids))
                 cached_ids = ids
             by_key = keymap_cache.upstox_keys()
-            if message.market_open is False:
+            if message.market_open is not None:
+                segment_open = message.market_open
+            if segment_open is False:
                 self._feed_healthy = False
                 await self.store.set_status(
                     FeedStatus(
                         state="off",
                         source="upstox_ws",
-                        mode="live",
+                        # Nothing is delivering, so there is no mode to report
+                        # -- `mode="live"` here produced the self-contradicting
+                        # `{"state": "off", "mode": "live", "delayed": false}`,
+                        # since `feed_out` derives `delayed` from `mode`.
+                        mode=None,
                         since=self.clock.now(),
                         detail="exchange reports the segment closed",
                         market_open=False,
                     )
                 )
                 continue
+            now = self.clock.now()
             quotes = [
                 Quote(
                     instrument_id=by_key[tick.upstox_key],
@@ -370,7 +392,17 @@ class Streamer:
                     volume=tick.volume,
                     ts=tick.ts,
                     source=tick.source,
-                    mode="live",
+                    # Demoted, never dropped: Upstox replays the last traded
+                    # price verbatim (genuine stale ts included) on every
+                    # reconnect, and `reference_quote` maps a live tick
+                    # straight onto `Fill.data_quality` -- a stale reconnect
+                    # replay must not be written into the ledger as live. An
+                    # illiquid stock's last trade can legitimately be minutes
+                    # old during an open market, so the tick is still
+                    # published, just honestly labelled.
+                    mode="live"
+                    if (now - tick.ts).total_seconds() <= self.config.stream_stale_after_seconds
+                    else "delayed",
                 )
                 for tick in message.ticks
                 if tick.upstox_key in by_key
@@ -450,7 +482,10 @@ def build_streamer(
         clock=clock,
         poll_router=SourceRouter("live_quotes", sources, clock),
         feed=feed,
-        config=StreamerConfig(poll_interval=settings.live_poll_interval_seconds),
+        config=StreamerConfig(
+            poll_interval=settings.live_poll_interval_seconds,
+            stream_stale_after_seconds=settings.stream_stale_after_seconds,
+        ),
         always_on=settings.live_source == "replay",
         throttle=throttle if settings.live_source == "auto" else None,
     )

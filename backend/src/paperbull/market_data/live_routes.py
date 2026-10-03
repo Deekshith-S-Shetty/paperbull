@@ -160,7 +160,9 @@ async def get_quotes(
     # A live tick where one exists, the last stored close otherwise -- a
     # user is looking at a closed market most of the time, and the tick
     # store alone would show nothing then.
-    found = await last_known_quotes(db, store, ids, as_of=clock.now().astimezone(IST).date())
+    found = await last_known_quotes(
+        db, store, ids, as_of=clock.now().astimezone(IST).date(), clock=clock
+    )
     return QuotesOut(
         quotes=[_quote_out(found[i]) for i in ids if i in found],
         feed=feed_out(await store.status(), settings, clock),
@@ -175,7 +177,7 @@ async def get_quote(
         raise InstrumentNotFound(f"No instrument with id {instrument_id}")
     await store.register_interest([instrument_id])
     found = await last_known_quotes(
-        db, store, [instrument_id], as_of=clock.now().astimezone(IST).date()
+        db, store, [instrument_id], as_of=clock.now().astimezone(IST).date(), clock=clock
     )
     quote = found.get(instrument_id)
     if quote is None:

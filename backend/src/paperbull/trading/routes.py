@@ -30,7 +30,7 @@ from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import AssetClass, sessions_for
-from paperbull.platform.clock import IST
+from paperbull.platform.clock import IST, Clock
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger, watchlist
 from paperbull.trading import orders as orders_module
@@ -282,7 +282,7 @@ def _holding_data_quality(mode: str) -> str:
 
 
 async def _holdings_out(
-    db: AsyncSession, store: TickStore, portfolio_id: int, *, as_of: date
+    db: AsyncSession, store: TickStore, portfolio_id: int, *, as_of: date, clock: Clock
 ) -> list[HoldingOut]:
     rows = await holdings_module.list_holdings(db, portfolio_id)
     if not rows:
@@ -294,7 +294,7 @@ async def _holdings_out(
     # round trip for every held instrument -- not one per row, and not just
     # the tick store, so a holding still has a value when the market is
     # shut (the M2a deferred item this closes).
-    quotes = await last_known_quotes(db, store, instrument_ids, as_of=as_of)
+    quotes = await last_known_quotes(db, store, instrument_ids, as_of=as_of, clock=clock)
 
     out = []
     for holding in rows:
@@ -376,7 +376,7 @@ async def get_holdings(
 ) -> list[HoldingOut]:
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
     as_of = clock.now().astimezone(IST).date()
-    return await _holdings_out(db, store, portfolio.id, as_of=as_of)
+    return await _holdings_out(db, store, portfolio.id, as_of=as_of, clock=clock)
 
 
 @router.get("/portfolios/{portfolio_id}/orders")

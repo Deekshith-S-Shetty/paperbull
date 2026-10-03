@@ -12,7 +12,7 @@ never `live`.
 """
 
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -21,9 +21,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.calendar.domain import REGULAR_CLOSE
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.live.store import Quote, TickStore
-from paperbull.platform.clock import IST
+from paperbull.platform.clock import IST, Clock
 
 EOD_SOURCE = "eod_close"
+
+# A second, independent check on top of the streamer's own publish-time age
+# guard (`StreamerConfig.stream_stale_after_seconds`, default 90s) -- this
+# resolver's own docstring promises "the last price we can honestly show", so
+# a tick that reached here somehow still labelled "live" well past that
+# window (a bug upstream of here, or a stale entry from before that guard
+# existed) must not be trusted at face value either. This constant mirrors
+# that setting's default rather than reading the live setting itself: it is
+# a coarse backstop, not the primary enforcement point, so it does not need
+# to track a deployment's override of that value precisely.
+STALE_LIVE_TICK_SECONDS = 90
+
+# A close older than this isn't a price worth showing as "the last known
+# price" any more, and without a bound the query scans and sorts every row
+# ever recorded for an instrument -- on five years of history and a 100-row
+# watchlist that's roughly 125k rows per request, versus 2.7ms unbounded on
+# today's ~47k-row table. The bound also gives Timescale chunk exclusion on
+# `candles_daily`'s time dimension.
+MAX_CANDLE_AGE = timedelta(days=30)
 
 
 def _close_instant(day: date) -> datetime:
@@ -43,6 +62,7 @@ async def last_known_quotes(
     instrument_ids: Sequence[int],
     *,
     as_of: date,
+    clock: Clock,
 ) -> dict[int, Quote]:
     """A live tick where we have one, the last stored close otherwise.
 
@@ -55,13 +75,29 @@ async def last_known_quotes(
         return {}
 
     quotes = dict(await store.get_many(ids))
+    # Defence in depth: the primary guard against a stale tick wearing a
+    # "live" label lives at publish time (`live/streamer.py:_consume_feed`).
+    # This drops one anyway, rather than trusting it, so a surviving stale
+    # entry falls through to the candle fallback below instead of being
+    # treated as "we have a price" -- strictly better than suppressing it,
+    # since the caller still gets the last close, honestly labelled delayed.
+    # A tick already labelled `delayed` is left alone: it never claimed to be
+    # fresh, so there is nothing here to correct.
+    now = clock.now()
+    quotes = {
+        instrument_id: quote
+        for instrument_id, quote in quotes.items()
+        if quote.mode != "live" or (now - quote.ts).total_seconds() <= STALE_LIVE_TICK_SECONDS
+    }
     missing = [i for i in ids if i not in quotes]
     if not missing:
         return quotes
 
     # One query for every instrument that had no tick, however many that is:
     # `DISTINCT ON` is Postgres's "latest row per group", so a holdings or
-    # watchlist screen costs one round trip rather than one per row.
+    # watchlist screen costs one round trip rather than one per row. Bounded
+    # to the last `MAX_CANDLE_AGE`: a close that old isn't worth showing, and
+    # the bound keeps the scan from growing with the table's full history.
     rows = await session.execute(
         select(
             CandleDaily.instrument_id,
@@ -70,7 +106,11 @@ async def last_known_quotes(
             CandleDaily.prev_close,
             CandleDaily.volume,
         )
-        .where(CandleDaily.instrument_id.in_(missing), CandleDaily.trade_date <= as_of)
+        .where(
+            CandleDaily.instrument_id.in_(missing),
+            CandleDaily.trade_date <= as_of,
+            CandleDaily.trade_date >= as_of - MAX_CANDLE_AGE,
+        )
         .order_by(CandleDaily.instrument_id, CandleDaily.trade_date.desc())
         .distinct(CandleDaily.instrument_id)
     )
@@ -79,8 +119,12 @@ async def last_known_quotes(
             instrument_id=instrument_id,
             last_price=Decimal(close),
             # The candle's own previous close, so `Quote.change_pct` reports the
-            # real day change exactly as it would for a live tick.
-            close_price=None if prev_close is None else Decimal(prev_close),
+            # real day change exactly as it would for a live tick. A zero
+            # previous close is not a real reference price (and the model
+            # does not allow a genuine `None` here -- this guard is
+            # defensive), so it serialises as null rather than asserting a
+            # ₹0 close.
+            close_price=None if not prev_close else Decimal(prev_close),
             volume=volume,
             ts=_close_instant(trade_date),
             source=EOD_SOURCE,

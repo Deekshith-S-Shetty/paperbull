@@ -583,6 +583,125 @@ async def test_feed_market_closed_message_does_not_kill_the_connection(
     assert status.state == "live"
 
 
+async def test_feed_market_closed_message_reports_mode_none_not_live(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """`feed_out` derives `delayed = status.mode != "live"`, so writing
+
+    `mode="live"` into a closed-segment status produces the self-contradicting
+    `{"state": "off", "mode": "live", "market_open": false, "delayed": false}`
+    -- nothing is delivering, so the mode must be unknown, not live.
+    """
+    inst = await make_instrument(
+        db_session, symbol="RELIANCE", isin="INE002A01018", upstox_key="NSE_EQ|INE002A01018"
+    )
+    clock = FakeClock(OPEN)
+    fake_feed = FakeFeed([FeedMessage(kind="market_info", ticks=[], market_open=False)])
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=fake_feed)
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    await streamer._consume_feed()
+
+    status = await TickStore(redis_client, clock).status()
+    assert status.state == "off"
+    assert status.mode is None
+
+
+async def test_feed_demotes_a_stale_replayed_tick_instead_of_publishing_it_live(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """Upstox replays the last traded price in its `initial_feed` snapshot on
+
+    every websocket reconnect, with that trade's genuine (possibly stale) ts.
+    Publishing it verbatim as `mode="live"` lies about freshness, and
+    `reference_quote` maps a live tick straight onto `Fill.data_quality` --
+    so a two-day-old reconnect replay can be written into the ledger as live.
+    The tick must still be published (demoted, not dropped): an illiquid
+    stock's last trade can legitimately be minutes old during an open market.
+    """
+    inst = await make_instrument(
+        db_session, symbol="RELIANCE", isin="INE002A01018", upstox_key="NSE_EQ|INE002A01018"
+    )
+    clock = FakeClock(OPEN)
+    stale_ts = OPEN - timedelta(seconds=200)  # older than the default 90s threshold
+    message = FeedMessage(
+        kind="initial", ticks=[tick("NSE_EQ|INE002A01018", "1257.5", ts=stale_ts)], market_open=True
+    )
+    fake_feed = FakeFeed([message])
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=fake_feed)
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    await streamer._consume_feed()
+
+    stored = await TickStore(redis_client, clock).get(inst.id)
+    assert stored is not None
+    # Demoted, not dropped: the price is real, just not live.
+    assert stored.last_price == Decimal("1257.5")
+    assert stored.mode == "delayed"
+
+
+async def test_feed_publishes_a_fresh_tick_as_live(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """The companion to the demotion test above: a tick within the staleness
+
+    window is still published live -- the age guard must not demote
+    everything indiscriminately.
+    """
+    inst = await make_instrument(
+        db_session, symbol="RELIANCE", isin="INE002A01018", upstox_key="NSE_EQ|INE002A01018"
+    )
+    clock = FakeClock(OPEN)
+    message = FeedMessage(
+        kind="live", ticks=[tick("NSE_EQ|INE002A01018", "1257.5", ts=OPEN)], market_open=True
+    )
+    fake_feed = FakeFeed([message])
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=fake_feed)
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    await streamer._consume_feed()
+
+    stored = await TickStore(redis_client, clock).get(inst.id)
+    assert stored is not None and stored.mode == "live"
+
+
+async def test_feed_keeps_suppressing_ticks_after_a_closed_segment_until_told_otherwise(
+    redis_client, db_sessionmaker, db_session
+) -> None:
+    """Upstox reports segment status in separate `market_info` frames, not on
+
+    every tick frame -- the guard that checks `message.market_open is False`
+    on the *current* frame alone misses a tick frame that carries no market
+    info of its own, which arrives right after the segment closes. The closed
+    status must stay remembered until a frame says otherwise.
+    """
+    inst = await make_instrument(
+        db_session, symbol="RELIANCE", isin="INE002A01018", upstox_key="NSE_EQ|INE002A01018"
+    )
+    clock = FakeClock(OPEN)
+    fake_feed = FakeFeed(
+        [
+            FeedMessage(kind="market_info", ticks=[], market_open=False),
+            # This frame says nothing about the segment (`market_open=None`),
+            # so the earlier "closed" signal must still govern it.
+            FeedMessage(
+                kind="live",
+                ticks=[tick("NSE_EQ|INE002A01018", "1257.5", ts=OPEN)],
+                market_open=None,
+            ),
+        ]
+    )
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker, feed=fake_feed)
+    await TickStore(redis_client, clock).register_interest([inst.id])
+
+    await streamer._consume_feed()
+
+    stored = await TickStore(redis_client, clock).get(inst.id)
+    assert stored is None  # the tick must be suppressed, not published
+    status = await TickStore(redis_client, clock).status()
+    assert status.state == "off"
+
+
 class FailingFeed:
     """A feed that delivers one live message -- going `_feed_healthy = True`,
 
