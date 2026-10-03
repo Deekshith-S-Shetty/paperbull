@@ -232,7 +232,7 @@ async def test_a_candle_older_than_the_age_bound_is_not_used(db_session, redis_c
     clock = FakeClock(NOW)
     store = TickStore(redis_client, clock)
     await make_instrument(db_session, 1)
-    db_session.add(candle(1, AS_OF - timedelta(days=45), "1250.00", "1200.00"))
+    db_session.add(candle(1, AS_OF - timedelta(days=400), "1250.00", "1200.00"))
     await db_session.flush()
 
     found = await last_known_quotes(db_session, store, [1], as_of=AS_OF, clock=clock)
@@ -242,7 +242,9 @@ async def test_a_candle_older_than_the_age_bound_is_not_used(db_session, redis_c
 async def test_a_candle_just_inside_the_age_bound_is_still_used(db_session, redis_client) -> None:
     """The companion to the test above: the bound must not be so tight it
 
-    clips a close that is still legitimately "the last known price".
+    clips a close that is still legitimately "the last known price" -- a
+    suspended holding must stay valued at its last print (Section 4.5), and
+    those can be months old.
     """
     clock = FakeClock(NOW)
     store = TickStore(redis_client, clock)

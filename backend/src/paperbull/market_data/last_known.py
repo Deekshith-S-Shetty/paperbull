@@ -36,13 +36,20 @@ EOD_SOURCE = "eod_close"
 # to track a deployment's override of that value precisely.
 STALE_LIVE_TICK_SECONDS = 90
 
-# A close older than this isn't a price worth showing as "the last known
-# price" any more, and without a bound the query scans and sorts every row
-# ever recorded for an instrument -- on five years of history and a 100-row
-# watchlist that's roughly 125k rows per request, versus 2.7ms unbounded on
-# today's ~47k-row table. The bound also gives Timescale chunk exclusion on
-# `candles_daily`'s time dimension.
-MAX_CANDLE_AGE = timedelta(days=30)
+# Without a bound this query scans and sorts every row ever recorded for an
+# instrument -- on five years of history and a 100-row watchlist that is
+# roughly 125k rows per request, versus 2.7ms unbounded on today's ~47k-row
+# table. The bound also gives Timescale chunk exclusion on `candles_daily`'s
+# time dimension.
+#
+# A year rather than a month, because spec Section 4.5 requires a suspended or
+# delisted holding to stay "valued at last traded price", and such an
+# instrument can easily go a month without a print. A tighter bound would
+# blank those positions out entirely, which reads as missing data rather than
+# as the frozen valuation the spec asks for. A year still excludes four fifths
+# of a five-year table from the scan, and a close this old is labelled
+# `delayed` carrying its own `ts` -- honest about its age rather than hidden.
+MAX_CANDLE_AGE = timedelta(days=365)
 
 
 def _close_instant(day: date) -> datetime:
