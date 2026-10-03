@@ -13,7 +13,7 @@ carries its own `status_code` and `code`, and one handler in `api/errors.py`
 turns any of them into the right response.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
 
@@ -27,8 +27,10 @@ from paperbull.api.deps import Authed, ClockDep, DbSession, TickStoreDep, requir
 from paperbull.market_data.errors import InstrumentNotFound
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import AssetClass, sessions_for
+from paperbull.platform.clock import IST
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger, watchlist
 from paperbull.trading import orders as orders_module
@@ -279,15 +281,20 @@ def _holding_data_quality(mode: str) -> str:
     return DataQuality.LIVE if mode == "live" else DataQuality.DELAYED
 
 
-async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -> list[HoldingOut]:
+async def _holdings_out(
+    db: AsyncSession, store: TickStore, portfolio_id: int, *, as_of: date
+) -> list[HoldingOut]:
     rows = await holdings_module.list_holdings(db, portfolio_id)
     if not rows:
         return []
     instrument_ids = [h.instrument_id for h in rows]
     instruments = await db.scalars(select(Instrument).where(Instrument.id.in_(instrument_ids)))
     symbols = {inst.id: inst.symbol for inst in instruments}
-    # One round trip to the tick store for every held instrument, not one per row.
-    quotes = await store.get_many(instrument_ids)
+    # A live tick where one exists, the last stored close otherwise, in one
+    # round trip for every held instrument -- not one per row, and not just
+    # the tick store, so a holding still has a value when the market is
+    # shut (the M2a deferred item this closes).
+    quotes = await last_known_quotes(db, store, instrument_ids, as_of=as_of)
 
     out = []
     for holding in rows:
@@ -365,10 +372,11 @@ async def reset_portfolio(
 
 @router.get("/portfolios/{portfolio_id}/holdings")
 async def get_holdings(
-    portfolio_id: int, db: DbSession, store: TickStoreDep, ctx: Authed
+    portfolio_id: int, db: DbSession, store: TickStoreDep, clock: ClockDep, ctx: Authed
 ) -> list[HoldingOut]:
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
-    return await _holdings_out(db, store, portfolio.id)
+    as_of = clock.now().astimezone(IST).date()
+    return await _holdings_out(db, store, portfolio.id, as_of=as_of)
 
 
 @router.get("/portfolios/{portfolio_id}/orders")

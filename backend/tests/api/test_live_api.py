@@ -4,10 +4,12 @@ from decimal import Decimal
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
 from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import SeriesPoint, upsert_points
+from paperbull.platform.clock import IST
 from tests.api.conftest import ApiHarness, signup
 
 NOW = datetime(2026, 9, 11, 9, 45, tzinfo=UTC)
@@ -42,6 +44,36 @@ async def make_instrument(session: AsyncSession, *, symbol: str, isin: str) -> I
     await session.flush()
     await session.commit()
     return instrument
+
+
+async def seed_instrument_with_candle(api: ApiHarness, session: AsyncSession) -> Instrument:
+    """An instrument priced only by a stored daily close -- no live tick is
+
+    ever published for it, so a route test can exercise the market-closed
+    fallback (`last_known_quotes`) on its own, without a tick to shadow it.
+    """
+    inst = await make_instrument(session, symbol="TATASTEEL", isin="INE081A01020")
+    session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=api.clock.now().astimezone(IST).date(),
+            open=Decimal("150.00"),
+            high=Decimal("150.00"),
+            low=Decimal("150.00"),
+            close=Decimal("150.00"),
+            prev_close=Decimal("148.00"),
+            volume=10_000,
+            turnover=Decimal("1500000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await session.commit()
+    return inst
+
+
+async def seed_instrument_without_any_price(api: ApiHarness, session: AsyncSession) -> Instrument:
+    """An instrument with neither a tick nor a candle: the genuinely-no-price case."""
+    return await make_instrument(session, symbol="NOPRICE", isin="INE000000001")
 
 
 async def test_quotes_require_auth(api: ApiHarness) -> None:
@@ -209,3 +241,43 @@ async def test_minute_candles_are_served_and_capped(
         f"/api/v1/instruments/{inst.id}/candles?interval=1m&from=2026-09-01&to=2026-09-30"
     )
     assert too_wide.status_code == 422
+
+
+async def test_quotes_fall_back_to_the_last_close_when_the_market_is_shut(
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
+) -> None:
+    """The common case: no tick cached, but a stored close exists. A screen must
+
+    show that price rather than nothing.
+    """
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    body = (await api.client.get(f"/api/v1/quotes?instrument_ids={inst.id}")).json()
+    assert len(body["quotes"]) == 1
+    quote_out = body["quotes"][0]
+    assert quote_out["price"] is not None
+    assert quote_out["mode"] == "delayed"
+    assert quote_out["source"] == "eod_close"
+
+
+async def test_a_single_quote_no_longer_404s_on_a_closed_market(
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
+) -> None:
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 200, response.text
+    assert response.json()["mode"] == "delayed"
+
+
+async def test_an_instrument_with_no_price_at_all_still_404s(
+    api: ApiHarness, db_session: AsyncSession
+) -> None:
+    """The honest case is preserved: no tick and no candle is genuinely no price."""
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_without_any_price(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 404

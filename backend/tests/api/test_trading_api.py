@@ -1218,3 +1218,41 @@ async def test_you_cannot_delete_another_users_watchlist_entry(
     assert [row["instrument_id"] for row in (await api.client.get("/api/v1/watchlist")).json()] == [
         inst.id
     ]
+
+
+async def test_a_holding_is_valued_against_the_last_close_when_the_market_is_shut(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Previously `market_value` came back null outside market hours, because the
+
+    holdings route read only the tick store. A position must still be worth
+    something when the market is closed -- labelled delayed, never live.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    placed = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert placed.status_code == 201, placed.text
+
+    # Drop the cached tick: this is the state fifteen minutes after any close.
+    await TickStore(redis_client, api.clock).publish([])
+    await redis_client.delete(f"pb:ltp:{inst.id}")
+
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert len(holdings) == 1
+    assert holdings[0]["last_price"] is not None
+    assert holdings[0]["market_value"] is not None
+    assert holdings[0]["unrealised_pnl"] is not None
+    assert holdings[0]["data_quality"] == "delayed"
