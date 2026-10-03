@@ -89,6 +89,9 @@ async def test_every_trading_route_needs_a_session(api: ApiHarness) -> None:
         ("post", "/api/v1/orders"),
         ("post", "/api/v1/orders/preview"),
         ("post", "/api/v1/orders/1/cancel"),
+        ("get", "/api/v1/watchlist"),
+        ("post", "/api/v1/watchlist"),
+        ("delete", "/api/v1/watchlist/1"),
     ]:
         response = await api.client.request(method, path, json={})
         assert response.status_code == 401, f"{method} {path} was not protected"
@@ -129,8 +132,13 @@ async def test_mutating_trading_routes_reject_a_session_without_csrf(api: ApiHar
             },
         ),
         ("post", "/api/v1/orders/1/cancel", None),
+        ("post", "/api/v1/watchlist", {"instrument_id": 1}),
+        ("delete", "/api/v1/watchlist/1", None),
     ]:
-        response = await getattr(api.client, method)(path, json=body)
+        # `.request(...)`, not `getattr(api.client, method)(...)`: httpx's
+        # `delete()` convenience method takes no body, and `/watchlist/{id}`
+        # is this table's first DELETE entry.
+        response = await api.client.request(method, path, json=body)
         assert response.status_code == 403, f"{method} {path} was not CSRF-protected"
         assert response.json()["error"]["code"] == "csrf_failed"
 
@@ -1081,3 +1089,92 @@ async def test_a_non_crossing_limit_preview_shows_the_price_it_could_execute_at(
     assert quoted["cash_required"] == "12074.25"
     # A limit order never slips.
     assert quoted["slippage_pct"] == "0.0000"
+
+
+async def test_the_watchlist_round_trips(api: ApiHarness, db_session, redis_client) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    assert (await api.client.get("/api/v1/watchlist")).json() == []
+
+    added = await api.client.post(
+        "/api/v1/watchlist", json={"instrument_id": inst.id}, headers={"X-CSRF-Token": csrf}
+    )
+    assert added.status_code == 201
+    assert added.json()["symbol"] == inst.symbol
+
+    assert [row["instrument_id"] for row in (await api.client.get("/api/v1/watchlist")).json()] == [
+        inst.id
+    ]
+
+    # Adding twice leaves one row rather than erroring.
+    assert (
+        await api.client.post(
+            "/api/v1/watchlist", json={"instrument_id": inst.id}, headers={"X-CSRF-Token": csrf}
+        )
+    ).status_code == 201
+    assert len((await api.client.get("/api/v1/watchlist")).json()) == 1
+
+    removed = await api.client.delete(
+        f"/api/v1/watchlist/{inst.id}", headers={"X-CSRF-Token": csrf}
+    )
+    assert removed.status_code == 204
+    assert (await api.client.get("/api/v1/watchlist")).json() == []
+
+    # Removing something not on the list is a 404, not a silent success.
+    assert (
+        await api.client.delete(f"/api/v1/watchlist/{inst.id}", headers={"X-CSRF-Token": csrf})
+    ).status_code == 404
+
+
+async def test_watching_registers_interest_so_the_streamer_subscribes(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": inst.id},
+        headers={"X-CSRF-Token": signed_up["csrf_token"]},
+    )
+    assert inst.id in await TickStore(redis_client, api.clock).interested()
+
+
+async def test_watching_an_unknown_instrument_registers_no_interest(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    response = await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": 999_999},
+        headers={"X-CSRF-Token": signed_up["csrf_token"]},
+    )
+    assert response.status_code == 404
+    assert await TickStore(redis_client, api.clock).interested() == set()
+
+
+async def test_one_users_watchlist_is_invisible_to_another(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    owner = await signup(api.client, "owner@example.com")
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": inst.id},
+        headers={"X-CSRF-Token": owner["csrf_token"]},
+    )
+    await api.client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": owner["csrf_token"]})
+
+    await signup(api.client, "other@example.com")
+    assert (await api.client.get("/api/v1/watchlist")).json() == []
+
+
+async def test_the_watchlist_routes_need_a_session(api: ApiHarness) -> None:
+    for method, path in [
+        ("get", "/api/v1/watchlist"),
+        ("post", "/api/v1/watchlist"),
+        ("delete", "/api/v1/watchlist/1"),
+    ]:
+        response = await api.client.request(method, path, json={})
+        assert response.status_code == 401, f"{method} {path} was not protected"

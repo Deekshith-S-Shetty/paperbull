@@ -1,0 +1,66 @@
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from paperbull.platform.clock import FakeClock
+from paperbull.trading import watchlist
+
+from .test_ledger import NOW, make_portfolio
+from .test_schema import make_instrument
+
+
+async def make_user(db_session, email: str):
+    portfolio = await make_portfolio(db_session, email)
+    return portfolio.user_id
+
+
+async def test_adding_a_stock_puts_it_on_the_list(db_session) -> None:
+    user_id = await make_user(db_session, "a@example.com")
+    inst = await make_instrument(db_session)
+    await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=inst.id)
+    assert await watchlist.list_for(db_session, user_id) == [(inst.id, inst.symbol, inst.name)]
+
+
+async def test_adding_the_same_stock_twice_is_idempotent(db_session) -> None:
+    user_id = await make_user(db_session, "a@example.com")
+    inst = await make_instrument(db_session)
+    clock = FakeClock(NOW)
+    await watchlist.add(db_session, clock, user_id=user_id, instrument_id=inst.id)
+    await watchlist.add(db_session, clock, user_id=user_id, instrument_id=inst.id)
+    assert len(await watchlist.list_for(db_session, user_id)) == 1
+
+
+async def test_removing_reports_whether_it_was_there(db_session) -> None:
+    user_id = await make_user(db_session, "a@example.com")
+    inst = await make_instrument(db_session)
+    await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=inst.id)
+    assert await watchlist.remove(db_session, user_id=user_id, instrument_id=inst.id) is True
+    assert await watchlist.remove(db_session, user_id=user_id, instrument_id=inst.id) is False
+    assert await watchlist.list_for(db_session, user_id) == []
+
+
+async def test_the_list_is_ordered_by_symbol_not_insertion(db_session) -> None:
+    user_id = await make_user(db_session, "a@example.com")
+    zee = await make_instrument(db_session, symbol="ZEEL", isin="INE256A01028")
+    acc = await make_instrument(db_session, symbol="ACC", isin="INE012A01025")
+    clock = FakeClock(NOW)
+    await watchlist.add(db_session, clock, user_id=user_id, instrument_id=zee.id)
+    await watchlist.add(db_session, clock, user_id=user_id, instrument_id=acc.id)
+    assert [row[1] for row in await watchlist.list_for(db_session, user_id)] == ["ACC", "ZEEL"]
+
+
+async def test_one_users_list_is_invisible_to_another(db_session) -> None:
+    mine = await make_user(db_session, "mine@example.com")
+    theirs = await make_user(db_session, "theirs@example.com")
+    inst = await make_instrument(db_session)
+    await watchlist.add(db_session, FakeClock(NOW), user_id=mine, instrument_id=inst.id)
+    assert await watchlist.list_for(db_session, theirs) == []
+
+
+async def test_watching_an_instrument_that_does_not_exist_is_refused_by_the_database(
+    db_session,
+) -> None:
+    user_id = await make_user(db_session, "a@example.com")
+    # `add` executes its INSERT immediately, so the foreign key rejects it here
+    # rather than at a later flush.
+    with pytest.raises(IntegrityError):
+        await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=999_999)

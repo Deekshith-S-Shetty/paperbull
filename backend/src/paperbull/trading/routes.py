@@ -24,12 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.service import SessionContext
 from paperbull.api.deps import Authed, ClockDep, DbSession, TickStoreDep, require_csrf
+from paperbull.market_data.errors import InstrumentNotFound
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.trading import holdings as holdings_module
-from paperbull.trading import ledger
+from paperbull.trading import ledger, watchlist
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
 from paperbull.trading.enums import DataQuality, PortfolioStatus
@@ -158,6 +159,16 @@ class FillOut(BaseModel):
     charges_total: Decimal
     data_quality: str
     filled_at: datetime
+
+
+class WatchlistItemOut(BaseModel):
+    instrument_id: int
+    symbol: str
+    name: str
+
+
+class WatchlistIn(BaseModel):
+    instrument_id: int
 
 
 class OrderIn(BaseModel):
@@ -522,3 +533,42 @@ async def cancel_order(
     await portfolios_module.get_portfolio(db, order.portfolio_id, user_id=ctx.user.id)
     cancelled = await orders_module.cancel_order(db, clock, order=order)
     return await _order_out(db, cancelled)
+
+
+@router.get("/watchlist")
+async def get_watchlist(db: DbSession, ctx: Authed) -> list[WatchlistItemOut]:
+    rows = await watchlist.list_for(db, ctx.user.id)
+    return [WatchlistItemOut(instrument_id=i, symbol=s, name=n) for i, s, n in rows]
+
+
+@router.post("/watchlist", status_code=201)
+async def add_to_watchlist(
+    body: WatchlistIn,
+    db: DbSession,
+    clock: ClockDep,
+    store: TickStoreDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> WatchlistItemOut:
+    instrument = await InstrumentsService(db, clock).get(body.instrument_id)
+    if instrument is None:
+        raise InstrumentNotFound(f"No instrument with id {body.instrument_id}")
+    await watchlist.add(db, clock, user_id=ctx.user.id, instrument_id=instrument.id)
+    # Register interest so the streamer subscribes to something the user is now
+    # watching -- the same reason POST /orders does it, and only for an
+    # instrument that exists (see market_data/live_routes.py).
+    await store.register_interest([instrument.id])
+    await db.commit()
+    return WatchlistItemOut(
+        instrument_id=instrument.id, symbol=instrument.symbol, name=instrument.name
+    )
+
+
+@router.delete("/watchlist/{instrument_id}", status_code=204)
+async def remove_from_watchlist(
+    instrument_id: int,
+    db: DbSession,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> None:
+    if not await watchlist.remove(db, user_id=ctx.user.id, instrument_id=instrument_id):
+        raise InstrumentNotFound(f"Instrument {instrument_id} is not on your watchlist")
+    await db.commit()
