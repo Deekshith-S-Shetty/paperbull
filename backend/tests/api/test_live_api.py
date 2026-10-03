@@ -15,13 +15,22 @@ from tests.api.conftest import ApiHarness, signup
 NOW = datetime(2026, 9, 11, 9, 45, tzinfo=UTC)
 
 
-def quote(instrument_id: int) -> Quote:
+def quote(instrument_id: int, ts: datetime) -> Quote:
+    """A live tick, stamped at an instant the caller supplies.
+
+    `ts` is required rather than defaulting to this module's `NOW`, because a
+    tick's age is now load-bearing: the read path demotes anything older than
+    `stream_stale_after_seconds` to `delayed`, so a frozen constant here would
+    quietly go stale as real time moved past it and fail tests that have
+    nothing to do with staleness. Callers pass `api.clock.now()`; the tests
+    that *are* about staleness set the clock and pass what they mean.
+    """
     return Quote(
         instrument_id=instrument_id,
         last_price=Decimal("1257.5"),
         close_price=Decimal("1274.0"),
         volume=8777736,
-        ts=NOW,
+        ts=ts,
         source="upstox_ws",
         mode="live",
     )
@@ -93,7 +102,7 @@ async def test_quotes_return_cached_prices_and_register_interest(
     real = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
     other = await make_instrument(db_session, symbol="INFY", isin="INE009A01021")
     store = TickStore(redis_client, api.clock)
-    await store.publish([quote(real.id)])
+    await store.publish([quote(real.id, api.clock.now())])
 
     bogus = other.id + 10_000
     body = (
@@ -142,7 +151,7 @@ async def test_quotes_serve_a_repeated_id_once(
 ) -> None:
     await signup(api.client, "a@example.com")
     inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
-    await TickStore(redis_client, api.clock).publish([quote(inst.id)])
+    await TickStore(redis_client, api.clock).publish([quote(inst.id, api.clock.now())])
     ids = f"{inst.id},{inst.id},{inst.id}"
     body = (await api.client.get(f"/api/v1/quotes?instrument_ids={ids}")).json()
     assert [q["instrument_id"] for q in body["quotes"]] == [inst.id]
@@ -161,7 +170,7 @@ async def test_single_quote_registers_interest_and_serves_the_cached_price(
     assert not_yet.status_code == 404
     assert await store.interested() == {inst.id}
 
-    await store.publish([quote(inst.id)])
+    await store.publish([quote(inst.id, api.clock.now())])
     body = (await api.client.get(f"/api/v1/instruments/{inst.id}/quote")).json()
     assert body["instrument_id"] == inst.id
     assert body["price"] == "1257.5000" and body["change_pct"] == "-1.30"
