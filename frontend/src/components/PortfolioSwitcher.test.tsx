@@ -18,6 +18,18 @@ const archived = { ...active, id: 3, name: "Old", status: "archived" };
 const second = { ...active, id: 9, name: "Second" };
 
 describe("PortfolioSwitcher", () => {
+  it("offers nothing while the list is still loading", () => {
+    // A list not yet fetched is not an empty one. Without this, a user with
+    // several portfolios sees "Create a portfolio" flash before the request
+    // settles -- the same empty-versus-unknown conflation as the error case.
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [active, second] }),
+    });
+    const { container } = renderWithPortfolio(<PortfolioSwitcher />);
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByRole("button", { name: /create a portfolio/i })).toBeNull();
+  });
+
   it("hides the picker but keeps the New button when exactly one active portfolio exists", async () => {
     mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [active] }) });
     renderWithPortfolio(<PortfolioSwitcher />);

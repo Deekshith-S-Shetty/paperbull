@@ -3,7 +3,7 @@ import { tradingApi } from "../api/trading";
 import { usePortfolio } from "../portfolio/PortfolioContext";
 
 export function PortfolioSwitcher() {
-  const { portfolios, selectedId, select, isError } = usePortfolio();
+  const { portfolios, selectedId, select, isError, isLoading } = usePortfolio();
   const queryClient = useQueryClient();
   const create = useMutation({
     mutationFn: () => tradingApi.createPortfolio("Practice"),
@@ -17,6 +17,12 @@ export function PortfolioSwitcher() {
   // user who already has portfolios a button that makes a real duplicate, since
   // the backend caps neither their number nor their names.
   if (isError) return null;
+
+  // Nor is a list we have not fetched yet an empty one: rendering the create
+  // button while the request is in flight flashes "Create a portfolio" at a
+  // user who has several. Same conflation as the error case above, one state
+  // over.
+  if (isLoading) return null;
 
   // A picker with exactly one active option is noise, so it is hidden — but the
   // control that adds another stays at every length, because this is the whole
