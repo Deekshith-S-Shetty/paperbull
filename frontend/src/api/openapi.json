@@ -929,6 +929,11 @@
             "title": "Market Open",
             "type": "boolean"
           },
+          "net_cash_effect": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Net Cash Effect",
+            "type": "string"
+          },
           "reference_price": {
             "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
             "title": "Reference Price",
@@ -954,6 +959,7 @@
           "charges",
           "charges_total",
           "cash_required",
+          "net_cash_effect",
           "available_cash",
           "holding_qty",
           "data_quality",

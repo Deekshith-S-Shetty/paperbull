@@ -761,6 +761,8 @@ export interface components {
             holding_qty: string;
             /** Market Open */
             market_open: boolean;
+            /** Net Cash Effect */
+            net_cash_effect: string;
             /** Reference Price */
             reference_price: string;
             /** Slippage Pct */
