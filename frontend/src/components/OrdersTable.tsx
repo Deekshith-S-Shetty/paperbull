@@ -1,0 +1,90 @@
+import { Link } from "react-router";
+import type { Order, OrderStatus } from "../api/types";
+import { DASH, formatMoney, formatPrice, formatQty } from "../lib/money";
+
+// A pending order is *waiting*, not in flight -- nothing fills it in this
+// milestone -- so it reads neutral rather than hopeful. Rejected and expired
+// are terminal and muted; only filled is a success colour.
+const PILL: Record<OrderStatus, string> = {
+  pending: "bg-slate-100 text-slate-700",
+  filled: "bg-emerald-100 text-emerald-800",
+  cancelled: "bg-slate-100 text-slate-500",
+  rejected: "bg-rose-100 text-rose-800",
+  expired: "bg-slate-100 text-slate-500",
+};
+
+export function OrdersTable({
+  orders,
+  onCancel,
+  cancellingId,
+  limit,
+}: {
+  orders: Order[];
+  onCancel?: (id: number) => void;
+  cancellingId?: number | null;
+  limit?: number;
+}) {
+  if (orders.length === 0) return <p className="text-slate-500">No orders yet.</p>;
+  const rows = limit === undefined ? orders : orders.slice(0, limit);
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead className="text-left text-slate-500">
+          <tr>
+            <th scope="col" className="py-2">Stock</th>
+            <th scope="col" className="py-2">Side</th>
+            <th scope="col" className="py-2">Type</th>
+            <th scope="col" className="py-2 text-right">Qty</th>
+            <th scope="col" className="py-2 text-right">Limit</th>
+            <th scope="col" className="py-2">Status</th>
+            <th scope="col" className="py-2 text-right">Reserved</th>
+            <th scope="col" className="py-2" />
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((order) => {
+            const status = order.status as OrderStatus;
+            return (
+              <tr key={order.id} className="border-t border-slate-100">
+                <th scope="row" className="py-2 text-left font-normal">
+                  <Link to={`/stocks/${order.instrument_id}`} className="font-medium text-emerald-700">
+                    {order.symbol}
+                  </Link>
+                </th>
+                <td className="py-2 capitalize">{order.side}</td>
+                <td className="py-2 capitalize">{order.type}</td>
+                <td className="py-2 text-right">{formatQty(order.qty)}</td>
+                <td className="py-2 text-right">
+                  {order.limit_price === null ? DASH : formatPrice(order.limit_price)}
+                </td>
+                <td className="py-2">
+                  <span className={`rounded px-1.5 py-0.5 text-xs capitalize ${PILL[status]}`}>
+                    {status}
+                  </span>
+                  {order.rejection_reason !== null && (
+                    <p className="mt-1 text-xs text-rose-700">{order.rejection_reason}</p>
+                  )}
+                </td>
+                <td className="py-2 text-right">
+                  {order.reserved_amount === null ? DASH : formatMoney(order.reserved_amount)}
+                </td>
+                <td className="py-2 text-right">
+                  {status === "pending" && onCancel !== undefined && (
+                    <button
+                      onClick={() => onCancel(order.id)}
+                      disabled={cancellingId === order.id}
+                      className="rounded border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

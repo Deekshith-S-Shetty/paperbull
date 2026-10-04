@@ -1,0 +1,110 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Order } from "../api/types";
+import { mockFetch } from "../test/fetchMock";
+import { renderWithPortfolio } from "../test/renderApp";
+import { OrdersPage } from "./OrdersPage";
+
+const portfolio = {
+  id: 7,
+  name: "Practice",
+  kind: "user",
+  status: "active",
+  starting_capital: "1000000.00",
+  cash: "987340.86",
+  created_at: "2026-09-30T10:00:00Z",
+};
+
+const order = {
+  id: 11,
+  instrument_id: 7,
+  symbol: "RELIANCE",
+  side: "buy",
+  type: "limit",
+  qty: "10.00000000",
+  limit_price: "1200.0000",
+  validity: "DAY",
+  status: "pending",
+  reserved_amount: "12074.25",
+  rejection_reason: null,
+  placed_at: "2026-09-28T05:00:00Z",
+  expires_at: "2026-09-28T10:00:00Z",
+};
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("OrdersPage", () => {
+  it("lists the selected portfolio's orders", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+  });
+
+  it("says plainly that nothing fills a pending order yet", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByText(/nothing fills a pending order/i)).toBeInTheDocument());
+  });
+
+  it("filters by status when a tab is chosen", async () => {
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "GET /api/v1/portfolios/7/orders?status=filled": () => ({ status: 200, body: [] }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /filled/i }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/portfolios/7/orders?status=filled",
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("cancels a pending order and refetches", async () => {
+    // Annotated explicitly: inferred from the literal alone, `reserved_amount`
+    // would widen to non-nullable `string`, and the reassignment below (which
+    // sets it to null on cancel, matching the real API) would fail to typecheck.
+    let orders: Order[] = [order];
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: orders }),
+      "POST /api/v1/orders/11/cancel": () => {
+        orders = [{ ...order, status: "cancelled", reserved_amount: null }];
+        return { status: 200, body: orders[0] };
+      },
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await userEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.getByText(/cancelled/i)).toBeInTheDocument());
+  });
+
+  it("surfaces a failed cancel instead of silently doing nothing", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "POST /api/v1/orders/11/cancel": () => ({
+        status: 409,
+        body: { error: { code: "order_not_cancellable", message: "This order is filled" } },
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await userEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/filled/i));
+  });
+
+  it("asks the user to make a portfolio when they have none", async () => {
+    mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [] }) });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByText(/create a portfolio/i)).toBeInTheDocument());
+  });
+});
