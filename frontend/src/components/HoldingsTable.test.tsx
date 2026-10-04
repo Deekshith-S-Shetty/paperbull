@@ -1,7 +1,7 @@
-import { screen } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../test/renderApp";
-import { mockWebSocket } from "../test/socketMock";
+import { FakeSocket, mockWebSocket } from "../test/socketMock";
 import { HoldingsTable } from "./HoldingsTable";
 
 const held = {
@@ -18,8 +18,13 @@ const held = {
 };
 
 // HoldingsTable subscribes to live ticks via useLiveTicks, which opens a real
-// WebSocket -- jsdom has none, so every test needs the fake one in place
-// before render, exactly as LivePrice.test.tsx does.
+// WebSocket on mount. This Node runtime actually ships a global WebSocket
+// (jsdom itself does not, but that's not what's in play here), so skipping
+// the mock wouldn't fail loudly -- it would quietly open a real connection to
+// a server that isn't running, which is slow, flaky, and can leak a socket
+// across tests. Every test needs the fake one in place before render, exactly
+// as LivePrice.test.tsx does; src/test/setup.ts also installs a throwing
+// default between tests as a backstop for a forgotten mockWebSocket() call.
 afterEach(() => vi.unstubAllGlobals());
 
 describe("HoldingsTable", () => {
@@ -92,5 +97,51 @@ describe("HoldingsTable", () => {
     const many = [1, 2, 3, 4].map((n) => ({ ...held, instrument_id: n, symbol: `SYM${n}` }));
     renderWithProviders(<HoldingsTable holdings={many} limit={2} />);
     expect(screen.getAllByRole("row")).toHaveLength(3); // header + 2
+  });
+
+  it("layers a live tick over the server's figures, recomputed from the holding's own avg cost and qty", () => {
+    mockWebSocket();
+    // The row starts out saying "live" per data_quality, but the tick that
+    // actually arrives says "delayed" -- if a regression ever let the row's
+    // stale data_quality win instead of the tick's own mode, this would still
+    // render "live" over a price that the feed itself says is not, which is
+    // exactly the lie the marker exists to prevent.
+    renderWithProviders(<HoldingsTable holdings={[{ ...held, data_quality: "live" }]} />);
+
+    const socket = FakeSocket.instances[0];
+    act(() => socket.open());
+    act(() =>
+      socket.emit({
+        type: "tick",
+        instrument_id: 7,
+        price: "1400.00",
+        change_pct: "1.20",
+        ts: "2026-09-30T10:00:00Z",
+        mode: "delayed",
+        source: "yfinance",
+      }),
+    );
+
+    const row = screen.getByRole("row", { name: /RELIANCE/ });
+    // The tick's price replaces the server's last_price...
+    expect(row).toHaveTextContent("₹1,400.00");
+    // ...and market value / unrealised P&L are recomputed from THAT price
+    // with the holding's own avg_cost (1250.65) and qty (10) -- never the
+    // server's now-stale market_value (13000.00) or unrealised_pnl (493.50).
+    expect(row).toHaveTextContent("₹14,000.00"); // 1400.00 * 10
+    expect(screen.getByText("+₹1,493.50")).toBeInTheDocument(); // (1400.00 - 1250.65) * 10
+    // The marker follows the tick's mode, not the row's own data_quality.
+    expect(within(row).getByRole("status")).toHaveTextContent("delayed");
+    expect(row).not.toHaveTextContent(/\blive\b/i);
+  });
+
+  it("shows no quality marker at all for a holding whose price is actually live", () => {
+    mockWebSocket();
+    renderWithProviders(<HoldingsTable holdings={[held]} />); // held.data_quality === "live"
+    const row = screen.getByRole("row", { name: /RELIANCE/ });
+    // Not just "doesn't say delayed" -- no badge element exists for this row
+    // at all, so a regression that swapped the wording (e.g. to "stale")
+    // can't slip past this the way a text-only assertion would.
+    expect(within(row).queryByRole("status")).not.toBeInTheDocument();
   });
 });

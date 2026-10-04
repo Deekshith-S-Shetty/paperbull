@@ -74,7 +74,7 @@ export function HoldingsTable({ holdings, limit }: { holdings: Holding[]; limit?
                     {holding.symbol}
                   </Link>
                   {quality !== null && quality !== "live" && (
-                    <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
+                    <span role="status" className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
                       {quality}
                     </span>
                   )}
