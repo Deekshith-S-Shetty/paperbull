@@ -29,6 +29,22 @@ const holding = {
   opened_at: "2026-09-30T04:05:00Z",
 };
 
+// A second, unrelated active portfolio. Without one, the context's own
+// fallback ("the first active portfolio, else whatever exists") would land
+// on the freshly created portfolio by coincidence whenever it is the only
+// active one left -- masking a PortfolioPage that forgot to select it. With
+// two active portfolios in play, landing on the right *one* is only possible
+// if PortfolioPage's reset handler actually calls select(fresh.id).
+const other = {
+  id: 20,
+  name: "Side",
+  kind: "user",
+  status: "active",
+  starting_capital: "500000.00",
+  cash: "500000.00",
+  created_at: "2026-09-29T10:00:00Z",
+};
+
 const fill = {
   order_id: 11,
   qty: "10.00000000",
@@ -119,20 +135,48 @@ describe("PortfolioPage", () => {
     expect(screen.queryByRole("button", { name: /^reset portfolio$/i })).toBeInTheDocument();
   });
 
-  it("resets only after the confirmation is accepted", async () => {
+  it("resets only after the confirmation is accepted, landing on the freshly created portfolio", async () => {
     mockWebSocket();
-    const fetchMock = routes({
-      "POST /api/v1/portfolios/7/reset": () => ({
-        status: 201,
-        body: { ...portfolio, id: 8, cash: "1000000.00" },
-      }),
+    const fresh = { ...portfolio, id: 8, cash: "1000000.00" };
+    // Starts with two active portfolios (7 and 20). A real reset leaves 20
+    // untouched, archives 7 in place, and adds 8 -- exactly what
+    // list_portfolios would report afterwards.
+    let list: unknown[] = [portfolio, other];
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: list }),
+      "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
+      "GET /api/v1/portfolios/7/fills": () => ({ status: 200, body: [fill] }),
+      "GET /api/v1/portfolios/8": () => ({ status: 200, body: fresh }),
+      "GET /api/v1/portfolios/8/holdings": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/8/fills": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/20": () => ({ status: 200, body: other }),
+      "GET /api/v1/portfolios/20/holdings": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/20/fills": () => ({ status: 200, body: [] }),
+      "POST /api/v1/portfolios/7/reset": () => {
+        // "Side" (20) is deliberately listed before the fresh portfolio (8):
+        // a page that merely fell back to "the first active portfolio"
+        // instead of selecting the new one by id would land on 20, not 8.
+        list = [{ ...portfolio, status: "archived" }, other, fresh];
+        return { status: 201, body: fresh };
+      },
     });
     renderWithPortfolio(<PortfolioPage />);
+    await screen.findByRole("link", { name: "RELIANCE" }); // starts on portfolio 7
     await userEvent.click(await screen.findByRole("button", { name: /reset/i }));
     await userEvent.click(screen.getByRole("button", { name: /^reset portfolio$/i }));
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith("/api/v1/portfolios/7/reset", expect.anything()),
     );
+    // Specifically the new portfolio's own detail endpoint: not staying on
+    // the now-archived 7, and not sliding onto the other pre-existing active
+    // portfolio (20) either.
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith("/api/v1/portfolios/8", expect.anything()),
+    );
+    // Fresh portfolio has no holdings, so Total value and Cash both read
+    // ₹10,00,000.00 -- hence AllBy, not a single unique match.
+    await waitFor(() => expect(screen.getAllByText("₹10,00,000.00").length).toBeGreaterThan(0));
   });
 
   it("surfaces a refused reset rather than failing silently", async () => {

@@ -66,6 +66,19 @@ describe("valuation", () => {
     expect(valuation("0.00", [held]).unpriced).toBe(0);
   });
 
+  // Every case above is a gain. A loss is the ordinary case for a new
+  // trader, and this is now a shared contract the Dashboard (Task 12) also
+  // depends on -- so pin that a negative figure comes through as a negative
+  // figure rather than being absolute-valued somewhere along the way.
+  it("carries a loss through as a negative number, not an absolute value", () => {
+    const losing = { ...held, market_value: "-500.00", unrealised_pnl: "-800.00" };
+    const money = valuation("100.00", [losing]);
+    expect(money.unrealised).toBe("-800.00");
+    expect(money.invested).toBe("-500.00");
+    // 100.00 cash + (-500.00) invested
+    expect(money.total).toBe("-400.00");
+  });
+
   it("handles no holdings at all", () => {
     expect(valuation("1000000.00", [])).toEqual({
       invested: "0.00",
