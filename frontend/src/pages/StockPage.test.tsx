@@ -33,6 +33,11 @@ const quotesFor = (instrumentId: number, price: string, changePct: string | null
   },
 });
 const reliance = { id: 7, isin: "INE002A01018", symbol: "RELIANCE", name: "Reliance Industries Limited", series: "EQ", is_sme: false, is_t2t: false, in_equity_master: true, last_traded_on: "2026-09-11" };
+// The stock page now mounts the order ticket beside the chart, which reads
+// the portfolio list through the same AppShell-level PortfolioProvider as
+// the rest of the app.
+const portfolio = { id: 1, name: "Practice", kind: "user", status: "active", starting_capital: "1000000.00", cash: "1000000.00", created_at: "2026-09-01T00:00:00Z" };
+const portfolios = () => ({ status: 200, body: [portfolio] });
 const candles = (start: string) => ({
   status: 200,
   body: {
@@ -59,6 +64,7 @@ describe("StockPage", () => {
     const fetchFn = mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
@@ -120,6 +126,7 @@ describe("StockPage", () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", null),
       "GET /api/v1/quotes?instrument_ids=9": quotesFor(9, "1512.00", null),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
@@ -171,6 +178,7 @@ describe("StockPage", () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => ({

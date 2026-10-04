@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { useParams } from "react-router";
 import { marketDataApi } from "../api/marketData";
 import { LivePrice } from "../components/LivePrice";
+import { OrderTicket } from "../components/OrderTicket";
 import { PriceChart, toChartData } from "../components/PriceChart";
 import { RANGES, rangeStart, todayIst, type RangeKey } from "../lib/ranges";
 
@@ -66,15 +67,22 @@ export function StockPage() {
           </button>
         ))}
       </div>
-      {candles.isError ? (
-        <p role="alert">{(candles.error as Error).message}</p>
-      ) : candles.isLoading ? (
-        <p className="text-slate-500">Loading chart…</p>
-      ) : rows.length > 0 ? (
-        <PriceChart candles={chartData} />
-      ) : (
-        <p className="text-slate-500">No price history for this range yet.</p>
-      )}
+      {/* The stock page and its order ticket are one panel, not a modal: side
+          by side on wide screens, stacked on narrow ones. */}
+      <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
+        <div>
+          {candles.isError ? (
+            <p role="alert">{(candles.error as Error).message}</p>
+          ) : candles.isLoading ? (
+            <p className="text-slate-500">Loading chart…</p>
+          ) : rows.length > 0 ? (
+            <PriceChart candles={chartData} />
+          ) : (
+            <p className="text-slate-500">No price history for this range yet.</p>
+          )}
+        </div>
+        <OrderTicket instrumentId={id} symbol={inst.symbol} />
+      </div>
       <p className="text-xs text-slate-500">End-of-day NSE data. Prices adjusted for splits and bonuses.</p>
     </section>
   );
