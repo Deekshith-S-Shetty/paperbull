@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError } from "../api/client";
 import { tradingApi } from "../api/trading";
 import type { OrderIn, OrderSide, OrderType, Validity } from "../api/types";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
-import { formatMoney, formatQty } from "../lib/money";
+import { formatMoney, formatQty, formatSignedMoney } from "../lib/money";
 import { usePortfolio } from "../portfolio/PortfolioContext";
 
 // Friendly labels for the charge components the preview endpoint returns.
@@ -36,7 +37,7 @@ function parseValidity(value: string): Validity {
 }
 
 export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; symbol: string }) {
-  const { selectedId, isPending: portfolioPending } = usePortfolio();
+  const { selectedId, isPending: portfolioPending, isError: portfolioError } = usePortfolio();
   const [side, setSide] = useState<OrderSide>("buy");
   const [type, setType] = useState<OrderType>("market");
   const [qty, setQty] = useState("");
@@ -77,6 +78,19 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     retry: false,
   });
 
+  // What the form held right after the last successful placement -- cleared
+  // qty/limitPrice included. The confirmation below is only still true of
+  // what's on screen while the inputs match this snapshot; any edit away
+  // from it means the confirmation now refers to an order that is no longer
+  // the one in the form, so it needs to go.
+  const placedSnapshot = useRef<{
+    side: OrderSide;
+    type: OrderType;
+    qty: string;
+    limitPrice: string;
+    validity: Validity;
+  } | null>(null);
+
   const place = useMutation({
     mutationFn: () => {
       if (body === null) throw new Error("place order ran without a prepared order");
@@ -88,9 +102,42 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       void queryClient.invalidateQueries({ queryKey: ["holdings"] });
       void queryClient.invalidateQueries({ queryKey: ["orders"] });
       setQty("");
+      setLimitPrice("");
+      placedSnapshot.current = { side, type, qty: "", limitPrice: "", validity };
     },
   });
 
+  // Clears a stale confirmation (or rejection) the moment the form stops
+  // describing the order it refers to. Compares against the post-clear
+  // snapshot above, not the submitted values, so the very re-render that
+  // clears qty/limitPrice on success does not immediately look like an edit
+  // and wipe the confirmation it just produced.
+  useEffect(() => {
+    const snapshot = placedSnapshot.current;
+    if (snapshot === null) return;
+    const unchanged =
+      side === snapshot.side &&
+      type === snapshot.type &&
+      qty === snapshot.qty &&
+      limitPrice === snapshot.limitPrice &&
+      validity === snapshot.validity;
+    if (!unchanged) {
+      place.reset();
+      placedSnapshot.current = null;
+    }
+    // `place` itself is intentionally not a dependency: only the inputs the
+    // user edits should retrigger this comparison.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [side, type, qty, limitPrice, validity]);
+
+  if (portfolioError) {
+    return (
+      <p role="alert" className="text-sm text-rose-600">
+        Could not load your portfolios right now, so an order cannot be priced or placed. Try
+        again in a moment.
+      </p>
+    );
+  }
   // Only once the list has definitely finished loading and is definitely
   // empty do we swap the form out for this message -- `usePortfolio` is
   // pending (not yet fetched) on first render for every mount, portfolio or
@@ -108,6 +155,24 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   const calculating = body !== null && (body !== debounced || preview.isFetching);
   const placeDisabled =
     body === null || calculating || preview.isError || !preview.data || place.isPending;
+
+  // A rejection (422 `order_rejected`) is a verdict on this order; anything
+  // else (a 503, a dropped connection) is the system failing to answer at
+  // all. Collapsing the two into one red "something's wrong" slot would make
+  // an infrastructure outage read as a reason the order is bad.
+  const rejected = preview.error instanceof ApiError && preview.error.code === "order_rejected";
+
+  // Pending placement is styled and labelled distinctly -- a market order
+  // confirms in green because it is settled in seconds; a pending order
+  // needs the same attention whether the trader notices the sentence above
+  // the button or not, because nothing in this version ever fills it later.
+  const pendingPlacement = preview.data !== undefined && !preview.data.fills_now;
+  const placeLabel = place.isPending ? "Placing…" : pendingPlacement ? "Place pending order" : "Place order";
+  const placeColor = pendingPlacement
+    ? "bg-amber-500 text-amber-950"
+    : side === "sell"
+      ? "bg-rose-600 text-white"
+      : "bg-emerald-600 text-white";
 
   // Named without a `use` prefix on purpose: this is a plain click handler,
   // not a hook, even though it reads the preview's own numbers.
@@ -199,14 +264,19 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             onChange={(e) => setQty(e.target.value)}
             className="w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
           />
-          <button
-            type="button"
-            onClick={applyTenPercentOfCash}
-            disabled={!preview.data}
-            className="whitespace-nowrap rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
-          >
-            Use 10% of cash
-          </button>
+          {/* Sizing from available cash is meaningless on a sell -- it would
+              size a quantity the backend then rejects for exceeding the
+              holding -- so the helper simply does not apply to that side. */}
+          {side === "buy" && (
+            <button
+              type="button"
+              onClick={applyTenPercentOfCash}
+              disabled={!preview.data}
+              className="whitespace-nowrap rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
+            >
+              Use 10% of cash
+            </button>
+          )}
         </div>
         {preview.data && (
           <p className="mt-1 text-xs text-slate-500">
@@ -232,21 +302,48 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
         </div>
       )}
 
-      <div className="space-y-2 rounded-md bg-slate-50 p-3">
+      {/* `aria-live="polite"` so a screen-reader user is told when these
+          figures move under them -- the sighted path is covered by the
+          "Calculating…" state replacing the panel outright, which is itself
+          an update this announces. */}
+      <div aria-live="polite" className="space-y-2 rounded-md bg-slate-50 p-3">
         {body === null ? (
           <p className="text-sm text-slate-500">Enter an order to see a quote.</p>
         ) : calculating ? (
           <p className="text-sm text-slate-500">Calculating…</p>
         ) : preview.isError ? (
-          <p role="alert" className="text-sm text-rose-600">
-            {preview.error.message}
-          </p>
+          rejected ? (
+            // The preview's verdict on this specific order -- the slot a
+            // total would otherwise occupy.
+            <p role="alert" className="text-sm text-rose-600">
+              {preview.error.message}
+            </p>
+          ) : (
+            // The system failing to answer at all is a different kind of
+            // problem from a bad order, and must not read as one: amber, not
+            // the rejection's red, and worded as the engine being unavailable
+            // rather than a verdict.
+            <p role="alert" className="text-sm text-amber-700">
+              Could not price this order right now: {preview.error.message}
+            </p>
+          )
         ) : preview.data ? (
           <>
             <div className="flex items-center justify-between text-sm">
               <span>Estimated price</span>
-              <span className="font-semibold">{formatMoney(preview.data.estimated_price)}</span>
+              <span className="font-semibold">
+                {formatMoney(preview.data.estimated_price)}
+                {preview.data.data_quality !== "live" && (
+                  <span
+                    role="status"
+                    className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-normal text-amber-800"
+                  >
+                    {preview.data.data_quality}
+                  </span>
+                )}
+              </span>
             </div>
+
             <div className="flex items-center justify-between text-sm text-slate-500">
               <span>Reference price</span>
               <span>{formatMoney(preview.data.reference_price)}</span>
@@ -266,34 +363,57 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             </button>
             {showCharges && (
               <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-                {Object.entries(preview.data.charges).map(([key, value]) => (
-                  <Fragment key={key}>
-                    <dt className="text-slate-500">{chargeLabel(key)}</dt>
-                    <dd className="text-right">{formatMoney(value)}</dd>
-                  </Fragment>
-                ))}
+                {Object.entries(preview.data.charges)
+                  // `total` is a real key in this payload (ChargeBreakdown.to_json()
+                  // carries it, kept deliberately per routes.py so the ticket and the
+                  // blotter stay comparable key for key) -- it duplicates `charges_total`
+                  // shown above, so listing it here would show the server's own total
+                  // as a ninth component instead of the eight that actually sum to it.
+                  .filter(([key]) => key !== "total")
+                  .map(([key, value]) => (
+                    <Fragment key={key}>
+                      <dt className="text-slate-500">{chargeLabel(key)}</dt>
+                      <dd className="text-right">{formatMoney(value)}</dd>
+                    </Fragment>
+                  ))}
               </dl>
             )}
 
-            <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-sm">
-              <span>Total required</span>
-              <span className="font-semibold">{formatMoney(preview.data.cash_required)}</span>
-            </div>
+            {/* Side-dependent, sourced from whichever field is actually true
+                for that side -- never computed here. A buy reserves cash
+                up front (`cash_required`, with its slippage buffer); a sell
+                raises or costs cash depending on whether the flat DP charge
+                exceeds the proceeds, which `net_cash_effect` already signs.
+                Labelled by that sign, not by the side, so a loss-making sale
+                reads as a debit instead of announcing a "credit" of a
+                negative number. */}
+            {side === "sell" ? (
+              <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-sm">
+                <span>
+                  {preview.data.net_cash_effect.startsWith("-") ? "Estimated debit" : "Estimated credit"}
+                </span>
+                <span className="font-semibold">
+                  {formatSignedMoney(preview.data.net_cash_effect).text}
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-sm">
+                <span>Total required</span>
+                <span className="font-semibold">{formatMoney(preview.data.cash_required)}</span>
+              </div>
+            )}
             <div className="flex items-center justify-between text-sm text-slate-500">
               <span>Available cash</span>
               <span>{formatMoney(preview.data.available_cash)}</span>
             </div>
 
-            {/* Said before the user places, not after: nothing in this
-                milestone fills a pending order, so an order that will not
-                fill now would otherwise just sit there unexplained. */}
-            <p className="text-sm text-slate-700">
-              {preview.data.fills_now
-                ? "This order will fill now."
-                : preview.data.market_open
-                  ? "This order will not fill immediately — it will sit pending until it can be matched."
-                  : "The market is closed — this order will sit pending until the next session opens."}
-            </p>
+            {/* Only the filling case stays here as an ordinary line -- there
+                is nothing to warn about. The non-filling case is promoted
+                below, outside this panel, right above the button the user
+                actually touches. */}
+            {preview.data.fills_now && (
+              <p className="text-sm text-slate-700">This order will fill now.</p>
+            )}
 
             {preview.data.warnings.length > 0 && (
               <ul className="list-inside list-disc space-y-1 text-sm text-amber-700">
@@ -306,12 +426,27 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
         ) : null}
       </div>
 
+      {/* Promoted out of the panel and given its own border, tint and
+          role="status": said before the user places, not after, and said
+          where it cannot be mistaken for an ordinary line among the money
+          rows. Nothing in this version fills a pending order -- no
+          session-open fill, no trigger evaluation -- so a user who is not
+          told this in the one place the decision is made has been misled by
+          omission. */}
+      {preview.data && !preview.data.fills_now && (
+        <p role="status" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          {preview.data.market_open ? null : "The market is closed. "}
+          This order will be accepted and left pending. Nothing in this version fills a pending
+          order, so you would need to cancel it and place it again once you want it to trade.
+        </p>
+      )}
+
       <button
         type="submit"
         disabled={placeDisabled}
-        className="w-full rounded-md bg-emerald-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+        className={`w-full rounded-md px-3 py-2 text-sm font-semibold disabled:opacity-50 ${placeColor}`}
       >
-        {place.isPending ? "Placing…" : "Place order"}
+        {placeLabel}
       </button>
 
       {place.isError && (
