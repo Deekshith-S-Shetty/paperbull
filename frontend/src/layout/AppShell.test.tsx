@@ -61,7 +61,12 @@ describe("app shell", () => {
   });
 
   it("navigates to a later-milestone page", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/market/mood": noMood,
+      "GET /api/v1/portfolios": onePortfolio,
+    });
     renderApp("/");
     await userEvent.setup().click(await screen.findByRole("link", { name: "Track record" }));
     expect(await screen.findByRole("heading", { name: "Track record" })).toBeInTheDocument();
@@ -73,6 +78,7 @@ describe("app shell", () => {
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
       "GET /api/v1/market/mood": noMood,
+      "GET /api/v1/portfolios": onePortfolio,
       "POST /api/v1/auth/logout": () => ({ status: 204 }),
     });
     renderApp("/");
@@ -90,6 +96,7 @@ describe("app shell", () => {
         body: { state: "live", source: "upstox_ws", mode: "live", since: null, detail: "", market_open: true, delayed: false, upstox_token_expires_on: "2026-10-01", upstox_token_days_left: 12 },
       }),
       "GET /api/v1/market/mood": noMood,
+      "GET /api/v1/portfolios": onePortfolio,
     });
     renderApp("/");
     expect(await screen.findByRole("alert")).toHaveTextContent("expires in 12 days");

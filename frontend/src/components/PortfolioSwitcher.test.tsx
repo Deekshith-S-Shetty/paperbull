@@ -18,12 +18,48 @@ const archived = { ...active, id: 3, name: "Old", status: "archived" };
 const second = { ...active, id: 9, name: "Second" };
 
 describe("PortfolioSwitcher", () => {
-  it("renders nothing when exactly one active portfolio exists", async () => {
+  it("hides the picker but keeps the New button when exactly one active portfolio exists", async () => {
     mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [active] }) });
+    renderWithPortfolio(<PortfolioSwitcher />);
+    // A picker with one option is noise, but this is the app's only way to
+    // create a portfolio, so hiding it too would make one portfolio a dead end.
+    expect(await screen.findByRole("button", { name: "New" })).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("shows the picker when the only portfolio is archived, so the user can see it cannot trade", async () => {
+    mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [archived] }) });
+    renderWithPortfolio(<PortfolioSwitcher />);
+    const select = await screen.findByRole("combobox", { name: "Portfolio" });
+    expect(screen.getByRole("option", { name: "Old (archived)" })).toBeInTheDocument();
+    expect(select).toHaveValue("3");
+  });
+
+  it("renders nothing when the portfolio list failed, rather than offering to create a duplicate", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({
+        status: 500,
+        body: { error: { code: "internal", message: "boom" } },
+      }),
+    });
     const { container } = renderWithPortfolio(<PortfolioSwitcher />);
-    // A picker with one option is noise; wait for the query to settle, then
-    // confirm the component renders nothing rather than an empty <select>.
+    // The backend caps neither the number of portfolios nor their names, so a
+    // create button shown on a failed list makes a real duplicate.
     await waitFor(() => expect(container).toBeEmptyDOMElement());
+    expect(screen.queryByRole("button", { name: "Create a portfolio" })).not.toBeInTheDocument();
+  });
+
+  it("surfaces a failed creation instead of silently doing nothing", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [active, second] }),
+      "POST /api/v1/portfolios": () => ({
+        status: 503,
+        body: { error: { code: "unavailable", message: "Could not create a portfolio" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioSwitcher />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "New" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not create a portfolio");
   });
 
   it("offers to create a portfolio when the user has none yet", async () => {

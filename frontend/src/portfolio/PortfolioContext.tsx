@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { tradingApi } from "../api/trading";
 import type { Portfolio } from "../api/types";
 
@@ -29,27 +29,56 @@ type PortfolioState = {
   selectedId: number | null;
   select: (id: number) => void;
   isLoading: boolean;
+  isError: boolean;
 };
 
 const Context = createContext<PortfolioState | null>(null);
 
+// Each deliberate pick gets a fresh object, so re-picking the id the provider
+// has already moved on from still registers as a new choice rather than as an
+// identical value React would bail out of re-rendering for.
+type Choice = { id: number };
+
 export function PortfolioProvider({ children }: { children: ReactNode }) {
-  const [chosen, setChosen] = useState<number | null>(() => remembered());
+  const [chosen, setChosen] = useState<Choice | null>(() => {
+    const id = remembered();
+    return id === null ? null : { id };
+  });
   const query = useQuery({ queryKey: ["portfolios"], queryFn: () => tradingApi.portfolios() });
   const portfolios = query.data ?? [];
 
-  // Resolve the selection on every render rather than storing it: the list can
-  // change under us (a reset archives one and creates another), and a stored id
-  // would go stale. Preference order: what the user chose, then any active
-  // portfolio, then whatever exists.
+  // Whether the chosen portfolio has been seen active since it was chosen.
+  // `reset_portfolio` keeps the row and only flips its status to archived, and
+  // `list_portfolios` returns both, so a chosen id never vanishes from the
+  // list. What matters is therefore the active -> archived transition, and the
+  // list on its own cannot show a transition.
+  const seen = useRef<{ choice: Choice | null; active: boolean }>({ choice: null, active: false });
+
   const selected = useMemo(() => {
-    const byChoice = portfolios.find((p) => p.id === chosen);
-    if (byChoice) return byChoice;
+    // Keyed on the choice object rather than its id: a refetch of an unchanged
+    // list keeps the history, while a deliberate pick always starts fresh.
+    if (seen.current.choice !== chosen) seen.current = { choice: chosen, active: false };
+
+    const byChoice = portfolios.find((p) => p.id === chosen?.id);
+    // Active when it was chosen and archived now means it was archived under
+    // us -- a reset in another tab, or on another device -- so move forward to
+    // an active one, because `place_order` refuses an archived portfolio. Two
+    // cases deliberately stay put: a portfolio chosen while already archived,
+    // since reading a reset portfolio's history is legitimate, and a remembered
+    // id after a reload, where `seen` starts empty because the history is
+    // genuinely unknowable. The flag only ever turns on, so a later refetch
+    // cannot re-read an archive-under-us as a deliberate pick.
+    const archivedUnderUs = byChoice?.status === "archived" && seen.current.active;
+    if (byChoice?.status === "active") seen.current.active = true;
+    if (byChoice && !archivedUnderUs) return byChoice;
+
+    // Else the first active portfolio, else whatever exists -- an
+    // archived-only list is still all the history the user has -- else nothing.
     return portfolios.find((p) => p.status === "active") ?? portfolios[0] ?? null;
   }, [portfolios, chosen]);
 
   const select = useCallback((id: number) => {
-    setChosen(id);
+    setChosen({ id });
     remember(id);
   }, []);
 
@@ -60,8 +89,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       selectedId: selected?.id ?? null,
       select,
       isLoading: query.isLoading,
+      // A failed list is not an empty one. Consumers have to be able to tell
+      // them apart, or they offer "create your first portfolio" to a user who
+      // already has several.
+      isError: query.isError,
     }),
-    [portfolios, selected, select, query.isLoading],
+    [portfolios, selected, select, query.isLoading, query.isError],
   );
 
   return <Context.Provider value={value}>{children}</Context.Provider>;
