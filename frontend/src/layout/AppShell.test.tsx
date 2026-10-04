@@ -18,9 +18,32 @@ const noFeed = () => ({
 });
 const noMood = () => ({ status: 200, body: { as_of: null, points: [] } });
 
+// AppShell now also mounts PortfolioProvider, which fetches the portfolio
+// list for the switcher in the header; every full-app render needs this
+// mocked too, same reason as noFeed/noMood above.
+const onePortfolio = () => ({
+  status: 200,
+  body: [
+    {
+      id: 1,
+      name: "Practice",
+      kind: "user",
+      status: "active",
+      starting_capital: "1000000.00",
+      cash: "1000000.00",
+      created_at: "2026-09-30T10:00:00Z",
+    },
+  ],
+});
+
 describe("app shell", () => {
   it("shows sidebar navigation and the signed-in email", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/market/mood": noMood,
+      "GET /api/v1/portfolios": onePortfolio,
+    });
     renderApp("/");
     const nav = await screen.findByRole("navigation", { name: "Main" });
     for (const label of [
