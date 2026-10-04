@@ -3,7 +3,7 @@ import { tradingApi } from "../api/trading";
 import { usePortfolio } from "../portfolio/PortfolioContext";
 
 export function PortfolioSwitcher() {
-  const { portfolios, selectedId, select, isError, isLoading } = usePortfolio();
+  const { portfolios, selectedId, select, isError, isPending } = usePortfolio();
   const queryClient = useQueryClient();
   const create = useMutation({
     mutationFn: () => tradingApi.createPortfolio("Practice"),
@@ -22,7 +22,13 @@ export function PortfolioSwitcher() {
   // button while the request is in flight flashes "Create a portfolio" at a
   // user who has several. Same conflation as the error case above, one state
   // over.
-  if (isLoading) return null;
+  //
+  // `isPending`, not `isLoading`: offline, a first load is paused, so it is
+  // pending without fetching and `isLoading` is false while data is still
+  // undefined. The create button that slipped through would queue a paused
+  // mutation that fires on reconnect -- the duplicate the error guard above
+  // exists to prevent, by a different route.
+  if (isPending) return null;
 
   // A picker with exactly one active option is noise, so it is hidden — but the
   // control that adds another stays at every length, because this is the whole

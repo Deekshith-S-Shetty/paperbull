@@ -1,5 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { tradingApi } from "../api/trading";
 import type { Portfolio } from "../api/types";
 
@@ -29,6 +38,11 @@ type PortfolioState = {
   selectedId: number | null;
   select: (id: number) => void;
   isLoading: boolean;
+  // True whenever no list has arrived yet, whichever reason the fetch is not
+  // running for: paused offline, or a query not enabled yet. `isLoading` is
+  // narrower -- pending *and* fetching -- so a consumer that reads it to decide
+  // whether a list is known mistakes a paused first load for an empty account.
+  isPending: boolean;
   isError: boolean;
 };
 
@@ -57,6 +71,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const selected = useMemo(() => {
     // Keyed on the choice object rather than its id: a refetch of an unchanged
     // list keeps the history, while a deliberate pick always starts fresh.
+    //
+    // This is a render-phase side effect, safe only because nothing in the app
+    // uses `startTransition`: a transition React discards after rendering it
+    // with a different `chosen` would reset the flag below to false, and the
+    // archive-under-us detection would silently stop working. Whoever adopts
+    // transitions has to move this history out of a ref written during render.
     if (seen.current.choice !== chosen) seen.current = { choice: chosen, active: false };
 
     const byChoice = portfolios.find((p) => p.id === chosen?.id);
@@ -77,6 +97,24 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     return portfolios.find((p) => p.status === "active") ?? portfolios[0] ?? null;
   }, [portfolios, chosen]);
 
+  // Moving forward in memory alone leaves the archived id in storage, so the
+  // next page load selects it again and `place_order` refuses it. Written from
+  // an effect rather than from the memo, which already carries one render-phase
+  // side effect.
+  //
+  // The condition pins the move-forward case exactly: whenever the chosen
+  // portfolio is in the list the memo returns it, *unless* it was archived
+  // under us, so a chosen portfolio that is present, archived, and not the one
+  // selected can only be that case. Both deliberate stay-put cases -- picking
+  // an archived portfolio to read its history, and a remembered archived id
+  // after a reload -- keep their own id as the selection, so nothing is
+  // written over them.
+  useEffect(() => {
+    if (chosen === null || selected === null || selected.id === chosen.id) return;
+    const byChoice = portfolios.find((p) => p.id === chosen.id);
+    if (byChoice?.status === "archived") remember(selected.id);
+  }, [chosen, selected, portfolios]);
+
   const select = useCallback((id: number) => {
     setChosen({ id });
     remember(id);
@@ -89,12 +127,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       selectedId: selected?.id ?? null,
       select,
       isLoading: query.isLoading,
+      isPending: query.isPending,
       // A failed list is not an empty one. Consumers have to be able to tell
       // them apart, or they offer "create your first portfolio" to a user who
       // already has several.
       isError: query.isError,
     }),
-    [portfolios, selected, select, query.isLoading, query.isError],
+    [portfolios, selected, select, query.isLoading, query.isPending, query.isError],
   );
 
   return <Context.Provider value={value}>{children}</Context.Provider>;

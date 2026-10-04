@@ -117,6 +117,27 @@ describe("PortfolioProvider", () => {
     await waitFor(() => expect(screen.getByTestId("selected")).toHaveTextContent("Fresh"));
   });
 
+  it("remembers the portfolio it moved forward to, so a reload does not land back on the archived one", async () => {
+    localStorage.setItem("pb_portfolio", "7");
+    let body: unknown[] = [active];
+    mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body }) });
+    renderProbe(
+      <>
+        <Probe />
+        <Refetcher />
+      </>,
+    );
+    await waitFor(() => expect(screen.getByTestId("selected")).toHaveTextContent("Practice"));
+
+    body = [fresh, { ...active, status: "archived" }];
+    await userEvent.setup().click(screen.getByRole("button", { name: "Refetch" }));
+    await waitFor(() => expect(screen.getByTestId("selected")).toHaveTextContent("Fresh"));
+    // Moving forward in memory alone leaves the archived id in storage, so the
+    // next page load selects it again and `place_order` refuses it -- the
+    // original bug, back on the most ordinary action there is.
+    expect(localStorage.getItem("pb_portfolio")).toBe("11");
+  });
+
   it("stays moved forward when the list changes again after an archive under it", async () => {
     localStorage.setItem("pb_portfolio", "7");
     let body: unknown[] = [active];
@@ -232,21 +253,31 @@ describe("PortfolioProvider", () => {
     };
     window.addEventListener("error", onError);
     mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [active, archived] }) });
-    renderProbe(
-      <>
-        <Probe />
-        <Chooser id={3} />
-      </>,
-    );
-    await waitFor(() => expect(screen.getByTestId("selected")).toHaveTextContent("Practice"));
-    // Choosing writes through `remember`, so hostile storage must not break
-    // the selection it cannot persist.
-    await userEvent.setup().click(screen.getByRole("button", { name: "Choose 3" }));
-    expect(screen.getByTestId("selected")).toHaveTextContent("Old");
-    expect(escaped).toEqual([]);
-    window.removeEventListener("error", onError);
-    getItem.mockRestore();
-    setItem.mockRestore();
+    // `setup.ts` unstubs globals but does not restore mocks, so a failed
+    // assertion here would otherwise leak the throwing storage and the error
+    // listener into every later test.
+    try {
+      renderProbe(
+        <>
+          <Probe />
+          <Chooser id={3} />
+        </>,
+      );
+      await waitFor(() => expect(screen.getByTestId("selected")).toHaveTextContent("Practice"));
+      // Choosing writes through `remember`, so hostile storage must not break
+      // the selection it cannot persist.
+      await userEvent.setup().click(screen.getByRole("button", { name: "Choose 3" }));
+      expect(screen.getByTestId("selected")).toHaveTextContent("Old");
+      // The write has to be attempted, not merely survived: without this the
+      // in-memory selection flipping is enough to keep the whole suite green
+      // even if persistence is deleted outright.
+      expect(setItem).toHaveBeenCalledWith("pb_portfolio", "3");
+      expect(escaped).toEqual([]);
+    } finally {
+      window.removeEventListener("error", onError);
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
   });
 
   it("refuses to run outside a provider, so a missing one fails loudly", () => {

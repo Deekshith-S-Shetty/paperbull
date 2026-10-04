@@ -1,4 +1,5 @@
-import { screen, waitFor } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { mockFetch } from "../test/fetchMock";
@@ -28,6 +29,28 @@ describe("PortfolioSwitcher", () => {
     const { container } = renderWithPortfolio(<PortfolioSwitcher />);
     expect(container).toBeEmptyDOMElement();
     expect(screen.queryByRole("button", { name: /create a portfolio/i })).toBeNull();
+  });
+
+  it("offers nothing when a first load is paused offline, where nothing is in flight and no list has arrived", () => {
+    // Offline, a first load reports isLoading false and isFetching false while
+    // data is still undefined, so a guard on isLoading lets it through. Clicking
+    // the create button it then shows queues a paused mutation that fires on
+    // reconnect, making exactly the duplicate the error guard exists to prevent.
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [active, second] }),
+    });
+    onlineManager.setOnline(false);
+    try {
+      const { container } = renderWithPortfolio(<PortfolioSwitcher />);
+      expect(container).toBeEmptyDOMElement();
+      expect(screen.queryByRole("button", { name: /create a portfolio/i })).toBeNull();
+    } finally {
+      // Unmount before going back online, so the resumed fetch cannot land on a
+      // mounted tree, and restore the flag either way so later tests are not
+      // left offline.
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("hides the picker but keeps the New button when exactly one active portfolio exists", async () => {
