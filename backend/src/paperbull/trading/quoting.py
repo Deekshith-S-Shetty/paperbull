@@ -49,6 +49,14 @@ class OrderQuote:
     slippage_fraction: Decimal
     charges: ChargeBreakdown
     cash_required: Decimal
+    # Signed effect on cash if this order fills at the quoted price: negative
+    # when cash leaves the account (a buy), positive when it arrives (a sell).
+    # `cash_required` is a buy-only quantity -- it carries the reservation's
+    # slippage buffer -- so a screen that renders it for a sell tells a seller
+    # they need six figures of cash in order to *receive* six figures of cash.
+    # This is the figure a user is shown; `cash_required` stays the figure a
+    # reservation and its validation agree on.
+    net_cash_effect: Decimal
     available_cash: Decimal
     holding_qty: Decimal
     data_quality: str
@@ -131,6 +139,17 @@ async def quote_order(
         ),
     )
 
+    # Signed effect on cash if this order fills at the quoted price: negative
+    # when cash leaves the account, positive when it arrives. Reuses `turnover`
+    # exactly as computed above for the charge breakdown -- a second rounding
+    # rule here would risk this figure and the charges it nets against
+    # disagreeing on a paise. The sell case can legitimately come out
+    # negative (a small sale where the flat DP charge exceeds the proceeds);
+    # that must stay representable, not be clamped to zero.
+    net_cash_effect = (
+        -(turnover + charges.total) if request.side == OrderSide.BUY else turnover - charges.total
+    )
+
     warnings = validate(
         request,
         OrderContext(
@@ -174,6 +193,7 @@ async def quote_order(
         slippage_fraction=fraction,
         charges=charges,
         cash_required=cash_required(request.qty, worst_case_price, charges.total),
+        net_cash_effect=net_cash_effect,
         available_cash=available,
         holding_qty=held,
         data_quality=quote.data_quality,

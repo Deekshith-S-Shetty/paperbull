@@ -200,6 +200,13 @@ class OrderPreviewOut(BaseModel):
     charges: dict[str, str]
     charges_total: Decimal
     cash_required: Decimal
+    # Signed effect on cash if this order fills at the quoted price: negative
+    # when cash leaves the account (a buy), positive when it arrives (a sell).
+    # `cash_required` is a buy-only quantity -- the figure a reservation and
+    # its validation agree on -- so a sell screen needs this one instead, or
+    # it tells a seller they need six figures of cash in order to *receive*
+    # six figures of cash.
+    net_cash_effect: Decimal
     available_cash: Decimal
     # A string, not a Decimal: this is the one field where a zero can arrive at
     # eight decimals, and `Decimal.__str__` would render that as "0E-8". See
@@ -517,6 +524,7 @@ async def preview_order(
         charges={k: str(_money(Decimal(v))) for k, v in quote.charges.to_json().items()},
         charges_total=_money(quote.charges.total),
         cash_required=_money(quote.cash_required),
+        net_cash_effect=_money(quote.net_cash_effect),
         available_cash=_money(quote.available_cash),
         holding_qty=_plain(_qty(quote.holding_qty)),
         data_quality=quote.data_quality,

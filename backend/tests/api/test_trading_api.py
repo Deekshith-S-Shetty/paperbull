@@ -1,5 +1,5 @@
 from datetime import timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import delete
 
@@ -73,6 +73,63 @@ async def seed_tradeable_instrument(api: ApiHarness, db_session, redis_client) -
             prev_close=PRICE,
             volume=1_000_000,
             turnover=Decimal("1250000000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.commit()
+    return inst
+
+
+async def seed_cheap_instrument(api: ApiHarness, db_session, redis_client) -> Instrument:
+    """A one-rupee instrument -- used to show that a tiny sale's flat ₹15.34
+
+    depository charge can exceed its proceeds, so `net_cash_effect` must stay
+    negative rather than being clamped to zero (same defect class as the
+    negative-cash bug M2a fixed).
+    """
+    now = api.clock.now()
+    inst = Instrument(
+        isin="INE999999999",
+        symbol="PENNY",
+        name="Penny Testco Ltd",
+        series="EQ",
+        symbol_as_of=now.date(),
+        created_at=now,
+        updated_at=now,
+        tick_size_paise=5,
+        asset_class="nse_equity",
+    )
+    db_session.add(inst)
+    await db_session.flush()
+
+    store = TickStore(redis_client, api.clock)
+    price = Decimal("1.00")
+    await store.publish(
+        [
+            Quote(
+                instrument_id=inst.id,
+                last_price=price,
+                close_price=price,
+                volume=None,
+                ts=now,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+
+    trade_date = now.astimezone(IST).date() - timedelta(days=3)
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=trade_date,
+            open=price,
+            high=price,
+            low=price,
+            close=price,
+            prev_close=price,
+            volume=1_000_000,
+            turnover=Decimal("1000000"),
             source="nse_bhavcopy",
         )
     )
@@ -1098,6 +1155,139 @@ async def test_a_non_crossing_limit_preview_shows_the_price_it_could_execute_at(
     assert quoted["cash_required"] == "12074.25"
     # A limit order never slips.
     assert quoted["slippage_pct"] == "0.0000"
+
+
+async def test_a_market_buy_previews_a_negative_net_cash_effect(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """`net_cash_effect` is what actually leaves the account on a buy: the
+
+    order value at the quoted price plus every charge. Computed from the
+    preview's own `estimated_price`/`charges_total` rather than hand-derived,
+    so this fails the moment the two stop agreeing on the formula -- including
+    a sign flip, which a bare `< 0` check would not catch.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    preview = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert preview.status_code == 200, preview.text
+    quoted = preview.json()
+    turnover = (Decimal("10") * Decimal(quoted["estimated_price"])).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    expected = -(turnover + Decimal(quoted["charges_total"]))
+    assert quoted["net_cash_effect"] == str(expected)
+    assert Decimal(quoted["net_cash_effect"]) < 0
+
+
+async def test_a_market_sell_previews_a_positive_net_cash_effect(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """The mirror of the buy case: a seller receives the order value minus
+
+    charges. Assert the exact string (not just `> 0`) -- `turnover -
+    charges.total` and `-(turnover + charges.total)` can both be positive or
+    negative depending on the numbers, so only pinning the precise figure
+    catches a buy/sell branch that got swapped or a sign that flipped.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    preview = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "sell",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert preview.status_code == 200, preview.text
+    quoted = preview.json()
+    turnover = (Decimal("10") * Decimal(quoted["estimated_price"])).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    expected = turnover - Decimal(quoted["charges_total"])
+    assert quoted["net_cash_effect"] == str(expected)
+    assert Decimal(quoted["net_cash_effect"]) > 0
+
+
+async def test_a_tiny_sale_can_show_a_negative_net_cash_effect(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """A sale's flat ₹15.34 depository charge does not scale down with the
+
+    trade: selling 1 share of a ₹1 stock raises about a rupee and costs more
+    than fifteen to charge. `net_cash_effect` must report that loss, not clamp
+    it to zero -- the same defect class M2a's negative-cash fix addressed.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_cheap_instrument(api, db_session, redis_client)
+
+    await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "1",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    preview = await api.client.post(
+        "/api/v1/orders/preview",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "sell",
+            "type": "market",
+            "qty": "1",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert preview.status_code == 200, preview.text
+    quoted = preview.json()
+    # The depository charge alone exceeds a one-rupee sale's proceeds.
+    assert Decimal(quoted["charges"]["dp"]) > 0
+    assert Decimal(quoted["net_cash_effect"]) < 0
 
 
 async def test_the_watchlist_round_trips(api: ApiHarness, db_session, redis_client) -> None:
