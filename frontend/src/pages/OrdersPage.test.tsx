@@ -84,8 +84,8 @@ describe("OrdersPage", () => {
       },
     });
     renderWithPortfolio(<OrdersPage />);
-    await userEvent.click(await screen.findByRole("button", { name: /cancel/i }));
-    await waitFor(() => expect(screen.getByText(/cancelled/i)).toBeInTheDocument());
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("row", { name: /RELIANCE/ })).toHaveTextContent(/cancelled/i));
   });
 
   it("surfaces a failed cancel instead of silently doing nothing", async () => {
@@ -98,7 +98,7 @@ describe("OrdersPage", () => {
       }),
     });
     renderWithPortfolio(<OrdersPage />);
-    await userEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/filled/i));
   });
 

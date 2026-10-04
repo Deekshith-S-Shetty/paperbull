@@ -42,7 +42,7 @@ describe("OrdersTable", () => {
         onCancel={onCancel}
       />,
     );
-    const buttons = screen.getAllByRole("button", { name: /cancel/i });
+    const buttons = screen.getAllByRole("button", { name: "Cancel" });
     expect(buttons).toHaveLength(1);
     await userEvent.click(buttons[0]);
     expect(onCancel).toHaveBeenCalledWith(11);

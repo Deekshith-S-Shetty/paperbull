@@ -5,17 +5,16 @@ import type { OrderStatus } from "../api/types";
 import { OrdersTable } from "../components/OrdersTable";
 import { usePortfolio } from "../portfolio/PortfolioContext";
 
-// Labelled "Withdrawn" rather than "Cancelled": the per-row action that
-// cancels a pending order is itself named "Cancel", and "Cancelled" contains
-// that whole word -- the two would be indistinguishable to anyone (or any
-// test) searching for a control "matching cancel". The order's own status
-// pill still reads the backend's real enum value, "cancelled"; only this
-// tab's label differs from it.
+// Labels match the backend's own status values, which are also the words a
+// trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
+// so a test querying loosely for /cancel/i matches both -- that is the test's
+// problem to state precisely, not a reason to call the status something a
+// brokerage never would.
 const TABS: { label: string; value: OrderStatus | undefined }[] = [
   { label: "All", value: undefined },
   { label: "Pending", value: "pending" },
   { label: "Filled", value: "filled" },
-  { label: "Withdrawn", value: "cancelled" },
+  { label: "Cancelled", value: "cancelled" },
   { label: "Rejected", value: "rejected" },
   { label: "Expired", value: "expired" },
 ];
