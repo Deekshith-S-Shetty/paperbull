@@ -12,6 +12,12 @@ const PILL: Record<OrderStatus, string> = {
   rejected: "bg-rose-100 text-rose-800",
   expired: "bg-slate-100 text-slate-500",
 };
+// `order.status` is cast from a plain string below, so a status the backend
+// emits before this map has caught up would otherwise look up as undefined
+// and leave a stray "undefined" token in the pill's className. Falling back
+// to the same neutral slate used for pending/cancelled/expired keeps that
+// cosmetic -- the raw status text next to it still renders correctly either way.
+const UNKNOWN_PILL = "bg-slate-100 text-slate-500";
 
 export function OrdersTable({
   orders,
@@ -59,7 +65,7 @@ export function OrdersTable({
                   {order.limit_price === null ? DASH : formatPrice(order.limit_price)}
                 </td>
                 <td className="py-2">
-                  <span className={`rounded px-1.5 py-0.5 text-xs capitalize ${PILL[status]}`}>
+                  <span className={`rounded px-1.5 py-0.5 text-xs capitalize ${PILL[status] ?? UNKNOWN_PILL}`}>
                     {status}
                   </span>
                   {order.rejection_reason !== null && (

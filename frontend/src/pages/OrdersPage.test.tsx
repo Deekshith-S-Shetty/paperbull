@@ -75,7 +75,7 @@ describe("OrdersPage", () => {
     // would widen to non-nullable `string`, and the reassignment below (which
     // sets it to null on cancel, matching the real API) would fail to typecheck.
     let orders: Order[] = [order];
-    mockFetch({
+    const fetchMock = mockFetch({
       "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
       "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: orders }),
       "POST /api/v1/orders/11/cancel": () => {
@@ -84,8 +84,16 @@ describe("OrdersPage", () => {
       },
     });
     renderWithPortfolio(<OrdersPage />);
+    const portfolioFetches = () =>
+      fetchMock.mock.calls.filter(([url]) => url === "/api/v1/portfolios").length;
+    await screen.findByRole("link", { name: "RELIANCE" });
+    const fetchesBeforeCancel = portfolioFetches();
     await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.getByRole("row", { name: /RELIANCE/ })).toHaveTextContent(/cancelled/i));
+    // A cancel releases the order's reserved cash, so the portfolio's own
+    // balance changed too -- this should have been refetched, not just the
+    // orders list, or the screen shows a stale balance next to a fresh list.
+    await waitFor(() => expect(portfolioFetches()).toBeGreaterThan(fetchesBeforeCancel));
   });
 
   it("surfaces a failed cancel instead of silently doing nothing", async () => {

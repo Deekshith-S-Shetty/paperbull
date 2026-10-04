@@ -48,6 +48,16 @@ describe("OrdersTable", () => {
     expect(onCancel).toHaveBeenCalledWith(11);
   });
 
+  it.each(["filled", "cancelled", "rejected", "expired"] as const)(
+    "offers no cancel control on a %s order",
+    (status) => {
+      renderWithProviders(
+        <OrdersTable orders={[{ ...pending, status }]} onCancel={vi.fn()} />,
+      );
+      expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    },
+  );
+
   it("explains a rejection rather than just saying rejected", () => {
     renderWithProviders(
       <OrdersTable
