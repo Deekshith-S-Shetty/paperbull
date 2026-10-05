@@ -110,8 +110,9 @@ describe("OrderTicket", () => {
           // moment the session ends, so a closed-market quote never comes
           // from a live tick. `market_open: false` paired with `"live"`
           // (the base fixture's value) is a combination the backend cannot
-          // emit -- and it would also add a second role="status" chip next
-          // to the one this test means to find.
+          // emit. Using the honest value below is what adds a second
+          // role="status" node (the data-quality chip) alongside the one
+          // this test means to find -- see the query scoping below.
           data_quality: "delayed",
           warnings: ["The market is closed -- this order will stay pending until the next session opens."],
         },
@@ -308,14 +309,16 @@ describe("OrderTicket", () => {
   });
 
   it("blanks a cached quote while a refetch of the same key is in flight, not just while debouncing", async () => {
-    // A dedicated, directly-held QueryClient: `body === debounced` while the
-    // figures on screen are stale is otherwise unreachable from a test,
-    // since every genuine edit changes the key. It is reachable in
-    // production though -- this app's QueryClient (main.tsx) takes no
-    // overrides, so the default `refetchOnWindowFocus` refetches the exact
-    // same key in the background on an ordinary tab switch, and `data`
-    // stays the stale value for the duration of that fetch. Forcing that
-    // same refetch here is the test equivalent of a tab switch.
+    // A dedicated, directly-held QueryClient, used only so the test can
+    // force the refetch deterministically -- the guarded state itself is
+    // easily reachable without any test trick. Typing 100 -> 50 -> 100
+    // returns to a quantity whose key is already cached, and this app's
+    // default `staleTime` of 0 refetches it in the background the moment
+    // that key is observed again; `refetchOnWindowFocus` reaches the same
+    // state on an ordinary tab switch, since this app's QueryClient
+    // (main.tsx) takes no overrides. Either way `data` stays the stale
+    // cached value for the duration of that fetch, which is what makes
+    // `|| preview.isFetching` load-bearing rather than defensive.
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     let previewCalls = 0;
@@ -350,9 +353,12 @@ describe("OrderTicket", () => {
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
     await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
 
-    // Force a refetch of the exact key the component is currently observing --
-    // `body`/`debounced` have not changed, so this is the only way to reach
-    // "body === debounced" while a request for that same key is in flight.
+    // Force a refetch of the exact key the component is currently observing.
+    // `body`/`debounced` have not changed, so this reaches "body ===
+    // debounced while a request for that same key is in flight" directly
+    // and deterministically -- the same state a user reaches by retyping an
+    // already-quoted quantity, or by switching windows and back, just
+    // without waiting on either.
     void queryClient.refetchQueries({ queryKey: ["order-preview"] });
 
     await waitFor(() => {
@@ -440,6 +446,47 @@ describe("OrderTicket", () => {
     await waitFor(() => expect(screen.queryByText(/no longer be placed/i)).not.toBeInTheDocument());
   });
 
+  it("disables the quantity input while a placement is in flight, so no edit can land between submit and settle", async () => {
+    // A plain mutable object, not a reassigned `let` -- see the earlier
+    // in-flight-preview test for why.
+    const resolver: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const pending = new Promise<Response>((resolve) => {
+      resolver.resolve = resolve;
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders") return pending;
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    await waitFor(() => expect(qtyInput).toBeDisabled());
+
+    resolver.resolve?.(
+      new Response(
+        JSON.stringify({ order: { id: 21, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+    // Re-enabled once the request settles -- the race this closes is about
+    // the window while a response is outstanding, not a permanent lock.
+    expect(qtyInput).not.toBeDisabled();
+  });
+
   it("toggles aria-pressed on the side buttons between Buy and Sell", async () => {
     routes();
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
@@ -467,14 +514,14 @@ describe("OrderTicket", () => {
 
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
     await waitFor(() => expect(screen.getByText(/estimated credit/i)).toBeInTheDocument());
-    // The label carries the direction; the figure must carry only the
-    // magnitude -- scoped to this row specifically, so a sign leaking back
-    // in (e.g. rendering the raw signed string) is caught here rather than
-    // merely by the label still reading "credit" elsewhere.
+    // The label already says "credit", so the figure must carry no sign at
+    // all -- not even the "+" `formatSignedMoney` would add to a positive
+    // value, which a bare `/[-−]/` check would miss entirely while still
+    // letting the raw signed string leak back in.
     const creditRow = screen.getByText(/estimated credit/i).closest("div");
     if (creditRow === null) throw new Error("expected the sell-side money row");
     expect(creditRow).toHaveTextContent("₹1,24,161.49");
-    expect(creditRow.textContent).not.toMatch(/[-−]/);
+    expect(creditRow.textContent).not.toMatch(/[+\-−]/);
     expect(screen.queryByText(/total required/i)).not.toBeInTheDocument();
     // The submit button follows the side, the same way the side toggle does,
     // once the order will fill now.
@@ -501,7 +548,7 @@ describe("OrderTicket", () => {
     const debitRow = screen.getByText(/estimated debit/i).closest("div");
     if (debitRow === null) throw new Error("expected the sell-side money row");
     expect(debitRow).toHaveTextContent("₹14.39");
-    expect(debitRow.textContent).not.toMatch(/[-−]/);
+    expect(debitRow.textContent).not.toMatch(/[+\-−]/);
     expect(screen.queryByText(/estimated credit/i)).not.toBeInTheDocument();
   });
 

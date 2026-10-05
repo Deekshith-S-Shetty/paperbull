@@ -107,20 +107,23 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       setLimitPrice("");
       placedSnapshot.current = { side, type, qty: "", limitPrice: "", validity };
     },
-    // A rejected placement leaves the inputs exactly as submitted (nothing is
-    // cleared), so the snapshot is the current, still-displayed values --
-    // without this, the error message from a failed placement would survive
-    // every subsequent edit and sit beside an order it no longer describes.
+    // Any failed placement -- a rejection, a network error, the server
+    // being unable to answer -- leaves the inputs exactly as submitted
+    // (nothing is cleared), so the snapshot is the current, still-displayed
+    // values. Without this, the error message from a failed placement
+    // would survive every subsequent edit and sit beside an order it no
+    // longer describes.
     onError: () => {
       placedSnapshot.current = { side, type, qty, limitPrice, validity };
     },
   });
 
-  // Clears a stale confirmation (or rejection) the moment the form stops
-  // describing the order it refers to. Compares against the post-clear
-  // snapshot above, not the submitted values, so the very re-render that
-  // clears qty/limitPrice on success does not immediately look like an edit
-  // and wipe the confirmation it just produced.
+  // Clears a stale confirmation or error the moment the form stops
+  // describing the order it refers to. Compares against the snapshot taken
+  // when the last attempt settled -- the post-clear values on success, the
+  // submitted values unchanged on failure -- so the very re-render that
+  // clears qty/limitPrice on success does not itself look like an edit and
+  // wipe the confirmation it just produced.
   useEffect(() => {
     const snapshot = placedSnapshot.current;
     if (snapshot === null) return;
@@ -211,12 +214,20 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     >
       <h2 className="text-lg font-semibold">Trade {symbol}</h2>
 
+      {/* Every input below is disabled while `place.isPending`: without that,
+          an edit landing between submit and settle (e.g. typing a different
+          quantity while a 100-share order is still in flight) would leave a
+          settle-time snapshot describing an order the form no longer shows.
+          Disabling closes the race at its source, so the existing `onError`/
+          `onSuccess` snapshots -- taken when the request settles -- stay
+          correct without themselves needing to change. */}
       <div role="group" aria-label="Side" className="flex gap-2">
         <button
           type="button"
           aria-pressed={side === "buy"}
           onClick={() => setSide("buy")}
-          className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium ${
+          disabled={place.isPending}
+          className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50 ${
             side === "buy" ? "border-emerald-600 bg-emerald-50 text-emerald-700" : "border-slate-300"
           }`}
         >
@@ -226,7 +237,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
           type="button"
           aria-pressed={side === "sell"}
           onClick={() => setSide("sell")}
-          className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium ${
+          disabled={place.isPending}
+          className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50 ${
             side === "sell" ? "border-rose-600 bg-rose-50 text-rose-700" : "border-slate-300"
           }`}
         >
@@ -243,7 +255,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             id="order-type"
             value={type}
             onChange={(e) => setType(parseOrderType(e.target.value))}
-            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+            disabled={place.isPending}
+            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
           >
             <option value="market">Market</option>
             <option value="limit">Limit</option>
@@ -257,7 +270,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             id="order-validity"
             value={validity}
             onChange={(e) => setValidity(parseValidity(e.target.value))}
-            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+            disabled={place.isPending}
+            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
           >
             <option value="DAY">Day</option>
             <option value="GTC">Good till cancelled</option>
@@ -276,7 +290,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             inputMode="decimal"
             value={qty}
             onChange={(e) => setQty(e.target.value)}
-            className="w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+            disabled={place.isPending}
+            className="w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
           />
           {/* Sizing from available cash is meaningless on a sell -- it would
               size a quantity the backend then rejects for exceeding the
@@ -285,7 +300,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             <button
               type="button"
               onClick={applyTenPercentOfCash}
-              disabled={!preview.data}
+              disabled={!preview.data || place.isPending}
               className="whitespace-nowrap rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
             >
               Use 10% of cash
@@ -311,7 +326,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             required
             value={limitPrice}
             onChange={(e) => setLimitPrice(e.target.value)}
-            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+            disabled={place.isPending}
+            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
           />
         </div>
       )}
