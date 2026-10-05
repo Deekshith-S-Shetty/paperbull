@@ -16,8 +16,22 @@ import { defineConfig, devices } from "@playwright/test";
 const E2E_PG_ADMIN_URL = "postgresql://paperbull:paperbull@localhost:5432/postgres";
 const E2E_DATABASE_URL = "postgresql+asyncpg://paperbull:paperbull@localhost:5432/paperbull_e2e";
 const E2E_REDIS_URL = "redis://localhost:6379/2";
+// Redirected for the same reason as the cache above, even though nothing in
+// `backend/src` enqueues a task today (no `.delay()`, `apply_async` or
+// `send_task` anywhere, and no result backend). Left on the dev stack's db 1,
+// the first task this app ever enqueues from an e2e run would land in the
+// broker the owner's worker is draining, and be executed against the dev
+// database by a process the suite does not control.
+const E2E_CELERY_BROKER_URL = "redis://localhost:6379/3";
 const E2E_API_ORIGIN = "http://localhost:8001";
 
+// Run this suite through `make e2e` or `make check`, not a bare
+// `npx playwright test`: the webServer commands below assume Postgres and
+// Redis are already listening, which the Makefile's `e2e: up` dependency
+// guarantees. Invoked directly with those containers down, the run fails at
+// the first `psql` with a connection error rather than anything that explains
+// itself. (`make up` only starts postgres and redis; it will not recreate or
+// reconfigure a dev stack that is already running.)
 export default defineConfig({
   testDir: "e2e",
   timeout: 30_000,
@@ -51,6 +65,7 @@ export default defineConfig({
       env: {
         PAPERBULL_DATABASE_URL: E2E_DATABASE_URL,
         PAPERBULL_REDIS_URL: E2E_REDIS_URL,
+        PAPERBULL_CELERY_BROKER_URL: E2E_CELERY_BROKER_URL,
         PAPERBULL_STREAM_STALE_AFTER_SECONDS: "3600",
       },
     },

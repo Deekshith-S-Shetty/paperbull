@@ -70,8 +70,13 @@ test("place an order and see it in the portfolio and the blotter", async ({ page
     // than the starting capital -- rather than as the absence of the
     // starting figure, which would also pass if the page had failed to
     // render at all.
+    // Matched as a rupee figure before being parsed: `Number("")` is 0, so a
+    // cash element that rendered empty would otherwise satisfy the
+    // less-than-starting-capital check and read as a pass.
     const cashText = await cash(page).innerText();
+    expect(cashText).toMatch(/^₹[\d,]+\.\d{2}$/);
     const cashAmount = Number(cashText.replace(/[₹,]/g, ""));
+    expect(cashAmount).toBeGreaterThan(0);
     expect(cashAmount).toBeLessThan(1_000_000);
   } else {
     // Outside market hours the order is correctly accepted and left
