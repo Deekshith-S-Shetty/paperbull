@@ -48,8 +48,11 @@ for why the virtualenv has to live outside `/app` for this to work.
 Plain `docker compose --profile full up -d` still runs the production-shaped
 images with no mounts and no reloading.
 
-**Stop the containerised API before `make check`** — Playwright starts its own
-server on port 8000 and the two will collide.
+`make check` (including its e2e specs) runs its own API and Vite server on
+ports 8001/5174, against its own `paperbull_e2e` database and its own Redis
+logical databases — it never touches whatever `make dev-api` / `make
+dev-stack` / `make dev-web` already have running on 8000/5173, so there is
+nothing to stop first.
 
 ## Quality gate
 ```bash
@@ -205,3 +208,57 @@ the DP charge applies:
 
 A second sell of the same scrip in the same portfolio on the same day owes no
 further DP charge: the same breakdown without it totals ₹134.86.
+
+## Screens (M2c)
+
+**Dashboard** -- the landing page. A five-tile summary (portfolio value, cash,
+invested, unrealised, realised), open positions and recent orders, each
+capped to five rows with a link to the full screen. Cash renders the moment
+the portfolio loads, independently of holdings, because it never depends on
+them; the other four tiles wait on holdings and say "Loading..." or
+"Unavailable" rather than a confident number while they do. A holding with no
+known price is left out of the total and named in a note below it, rather
+than silently treated as worth nothing. The equity curve and the "vs Nifty
+50" comparison are not drawn here yet -- see *Deferred*, below.
+
+**Stock page** -- a chart, the live price badge, and the order ticket side by
+side. Watch/unwatch is a toggle next to the symbol.
+
+**Order ticket.** Every figure in it -- reference price, executable price,
+the charge-by-charge breakdown, cash required, the signed cash effect, your
+available cash and current holding -- comes from `POST /orders/preview`,
+which runs the **same pricing and charge calculation** `POST /orders` uses to
+fill the order. Nothing about money is computed in the browser: not a rate,
+not the slippage buffer, not the affordability check. This matters because it
+is the only way the ticket's promise ("this is what it will cost") can be
+kept -- a client-side approximation would drift from the server's rounding
+the moment a rate changed or a rounding mode mattered, and the user would
+have no way to notice. Placing an order always previews it first, so what you
+see is what gets booked.
+
+Outside market hours (or for a limit order that does not cross), the ticket
+says so before you commit: the submit button itself reads "Place pending
+order" rather than "Place order", and a bordered notice above it states
+plainly that **nothing in this milestone fills a pending order** -- that
+arrives with M2b's session-open fills and triggers. An order placed now sits
+in `pending` until you cancel it.
+
+**Orders** -- every order for the selected portfolio, filterable by status,
+each pending row cancellable. The same "nothing fills a pending order yet"
+notice appears here too. Cancelling releases the order's reserved cash back
+to the portfolio exactly.
+
+**Portfolio** -- the same summary tiles as the Dashboard, the full holdings
+table, every fill (not trade: see *Deferred*), and portfolio reset. Resetting
+archives the current portfolio read-only and funds a fresh one; the screen
+follows you onto the new one rather than leaving you looking at the archive.
+
+**Watchlist** -- add or remove instruments from the stock page; see them here
+with a live price and day change. The watchlist is **per user, not per
+portfolio**: it is keyed on the account, so it is the same list no matter
+which portfolio is selected, and it survives a portfolio reset or switch
+untouched.
+
+Across every screen, a holding or quote with no known price renders as a
+dash, never `₹0.00`, and a price sourced from the last close rather than a
+live tick is labelled delayed.

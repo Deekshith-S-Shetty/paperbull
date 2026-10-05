@@ -69,13 +69,20 @@
   until something expires them there. Nothing in M2a can fill those orders, so
   it is inert today, and the ledger still reconciles (the reconstruction counts
   reservations against pending orders regardless of portfolio status).
-- **`HoldingOut.last_price` reads only the tick store**, so a token-less
+- ~~**`HoldingOut.last_price` reads only the tick store**, so a token-less
   deployment can book a fill at an end-of-day close and then show
   `market_value: null` for the resulting holding. The fix is a *batched*
   end-of-day fallback — `pricing.reference_quote` is per-instrument, so using it
   here would trade one tick-store batch for an N+1 on Postgres. It belongs with
   the M2c holdings screen that renders it, and it must arrive with the
-  `data_quality` label so a fallback price is never mistaken for a live one.
+  `data_quality` label so a fallback price is never mistaken for a live one.~~
+  **Closed in M2c** (Task 15): `market_data.last_known.last_known_quotes`
+  synthesises a `Quote` from the last daily candle, batched with one
+  `DISTINCT ON` query regardless of holding count, labelled `delayed` /
+  `eod_close` so the fallback is never mistaken for a live price. The
+  `data_quality` field itself had already landed in one of M2a's own fix
+  rounds; what this milestone closed was the batched fallback and the
+  holdings screen that renders it.
 - `portfolio_snapshots` and the Nifty 50 benchmark comparison.
 - `order_update` / `fill` / `trigger_fired` WebSocket events.
 
