@@ -1,4 +1,5 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { act, cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mockFetch } from "../test/fetchMock";
@@ -142,6 +143,34 @@ describe("WatchlistPage", () => {
     await waitFor(() => expect(screen.getByText(/nothing on your watchlist/i)).toBeInTheDocument());
   });
 
+  it("disables only the row being removed, leaving the other rows usable", async () => {
+    // One shared mutation drives every row's button, so disabling on
+    // `remove.isPending` alone would freeze the whole list while any single
+    // row is in flight. The DELETE here never resolves, holding the mutation
+    // pending so the other row can be inspected mid-flight.
+    // Stubbed directly rather than through mockFetch: its Handler type returns
+    // a response synchronously, so there is no way to express "this request
+    // never settles" through it.
+    const second = { instrument_id: 9, symbol: "TCS", name: "Tata Consultancy Services Ltd" };
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (init?.method === "DELETE") return new Promise<Response>(() => {});
+        if (url === "/api/v1/watchlist") return Promise.resolve(json([item, second]));
+        return Promise.resolve(json(quotes));
+      }),
+    );
+    renderWithProviders(<WatchlistPage />);
+    await userEvent.click(await screen.findByRole("button", { name: /remove RELIANCE/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /remove RELIANCE/i })).toBeDisabled(),
+    );
+    expect(screen.getByRole("button", { name: /remove TCS/i })).not.toBeDisabled();
+  });
+
   it("does not show the empty state while the first load is still pending", async () => {
     // A request that never resolves: mockFetch's handlers are synchronous, so
     // this stubs fetch directly, same as OrderTicket.test.tsx's "slow preview"
@@ -151,6 +180,30 @@ describe("WatchlistPage", () => {
     renderWithProviders(<WatchlistPage />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Watchlist" })).toBeInTheDocument());
     expect(screen.queryByText(/nothing on your watchlist/i)).not.toBeInTheDocument();
+  });
+
+  it("does not show the empty state when a first load is paused offline", () => {
+    // The test above cannot tell `isPending` from `isLoading`: a request that
+    // hangs is genuinely *fetching*, so both flags are true and either guard
+    // passes it. Only a **paused** load separates them -- offline, nothing is
+    // in flight, so `isFetching` is false and therefore `isLoading` is false
+    // too, while `data` is still undefined. That is the state where a guard on
+    // `isLoading` would flash "nothing on your watchlist" at a user who has
+    // stocks on it. Same pattern and same reason as
+    // PortfolioSwitcher.test.tsx's paused-first-load case.
+    mockFetch({ "GET /api/v1/watchlist": () => ({ status: 200, body: [item] }) });
+    onlineManager.setOnline(false);
+    try {
+      renderWithProviders(<WatchlistPage />);
+      expect(screen.getByRole("heading", { name: "Watchlist" })).toBeInTheDocument();
+      expect(screen.queryByText(/nothing on your watchlist/i)).not.toBeInTheDocument();
+    } finally {
+      // Unmount before reconnecting so the resumed fetch cannot land on a
+      // mounted tree, and restore the flag either way so later tests are not
+      // left offline.
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("surfaces a failed watchlist load", async () => {

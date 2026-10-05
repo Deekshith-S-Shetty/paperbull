@@ -75,6 +75,32 @@ describe("WatchToggle", () => {
     expect(await screen.findByRole("button", { name: "Watch" })).toBeDisabled();
   });
 
+  it("survives a failed watchlist load instead of taking the stock page down with it", async () => {
+    // The guard that covers this is the `|| watchlist.isError` half: without
+    // it, `watchlist.data` is undefined on a failed load and `.some(...)`
+    // throws during render. There is no error boundary anywhere in this app,
+    // so that throw does not degrade the toggle -- it blanks the whole
+    // StockPage, taking the chart, the quote and the order ticket with it.
+    // A watchlist outage must cost the user one button, not the ability to
+    // trade.
+    mockFetch({
+      "GET /api/v1/watchlist": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Watchlist unavailable" } },
+      }),
+    });
+    renderWithProviders(<WatchToggle instrumentId={7} symbol="RELIANCE" />);
+    // Waits on the tooltip the error branch alone renders. Asserting only
+    // "disabled and no aria-pressed" would be satisfied by the *pending*
+    // state, which appears first -- so the assertions would pass before the
+    // failure ever landed, and the test would survive the isError guard being
+    // removed. Verified: it does fail without that guard.
+    const button = await screen.findByTitle(/watchlist unavailable/i);
+    expect(button).toBeDisabled();
+    // Still refusing to claim it knows whether this stock is watched.
+    expect(button).not.toHaveAttribute("aria-pressed");
+  });
+
   it("surfaces a failed watch and leaves the label unchanged", async () => {
     mockFetch({
       "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),

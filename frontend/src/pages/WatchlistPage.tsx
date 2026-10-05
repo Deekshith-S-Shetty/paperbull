@@ -25,6 +25,10 @@ export function WatchlistPage() {
     mutationFn: (instrumentId: number) => tradingApi.unwatch(instrumentId),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["watchlist"] }),
   });
+  // Which row is in flight, so one removal does not disable the others.
+  // `remove.variables` holds the last id passed to mutate, which is only the
+  // in-flight one while `isPending`.
+  const removingId = remove.isPending ? remove.variables ?? null : null;
 
   const byId = useMemo(() => {
     const map = new Map<number, Live>();
@@ -102,7 +106,12 @@ export function WatchlistPage() {
                       <button
                         aria-label={`Remove ${row.symbol}`}
                         onClick={() => remove.mutate(row.instrument_id)}
-                        disabled={remove.isPending}
+                        // Only the row being removed is disabled, not all of
+                        // them: one shared mutation would otherwise freeze
+                        // every Remove button on the page because a different
+                        // row is mid-flight. Same per-row shape as
+                        // OrdersTable's `cancellingId`.
+                        disabled={removingId === row.instrument_id}
                         className="rounded border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-100"
                       >
                         Remove

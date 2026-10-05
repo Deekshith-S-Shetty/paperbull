@@ -26,9 +26,17 @@ export function WatchToggle({ instrumentId, symbol }: { instrumentId: number; sy
   // not actually know whether this instrument is watched, so the button
   // stays disabled rather than guessing "Watch" and flipping once the real
   // answer lands -- the same lie one state over.
+  // The two states are distinguished only by the tooltip, not by the label or
+  // the disabled state, because the user's options are identical either way.
+  // A failed load says so rather than staying silently inert: a button that
+  // never enables and never explains itself reads as a broken feature.
   if (watchlist.isPending || watchlist.isError) {
     return (
-      <button disabled className="rounded-md border border-slate-300 px-3 py-1 text-sm text-slate-400">
+      <button
+        disabled
+        title={watchlist.isError ? "Watchlist unavailable — try again shortly" : undefined}
+        className="rounded-md border border-slate-300 px-3 py-1 text-sm text-slate-400"
+      >
         Watch
       </button>
     );
