@@ -1,5 +1,6 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Handler } from "../test/fetchMock";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
@@ -36,6 +37,25 @@ function routes(overrides: Record<string, () => { status: number; body?: unknown
     "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
     "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
     ...overrides,
+  });
+}
+
+// mockFetch's handlers resolve synchronously, which can't reproduce "the
+// portfolio has landed but holdings haven't" -- that gap is exactly what C1
+// lives in. This stubs fetch directly so one named route can be held up by a
+// real delay while every other route resolves as usual.
+function delayedFetch(routes: Record<string, Handler>, delayedRoute: string, delayMs: number) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const key = `${init?.method ?? "GET"} ${url}`;
+    if (key === delayedRoute) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const handler = routes[key];
+    if (!handler) throw new Error(`Unmocked fetch: ${key}`);
+    const { status, body } = handler(init);
+    return new Response(status === 204 ? null : JSON.stringify(body ?? {}), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
   });
 }
 
@@ -159,5 +179,90 @@ describe("DashboardPage", () => {
     expect(screen.queryByRole("link", { name: "ORD5" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "View portfolio" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "View all orders" })).toBeInTheDocument();
+  });
+
+  it("never shows the cash-only figure in the Portfolio value tile while holdings are still loading", async () => {
+    vi.stubGlobal(
+      "fetch",
+      delayedFetch(
+        {
+          "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+          "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
+          "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
+          "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
+          "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
+        },
+        "GET /api/v1/portfolios/7/holdings",
+        50,
+      ),
+    );
+    renderWithPortfolio(<DashboardPage />);
+
+    // The portfolio (and its cash figure) resolves well before the holdings
+    // request does. Cash's own tile legitimately shows ₹9,87,340.86, so this
+    // has to be checked against the Portfolio value tile specifically.
+    const dt = await screen.findByText("Portfolio value");
+    expect(dt.nextElementSibling).not.toHaveTextContent("₹9,87,340.86");
+
+    // Once holdings land, the real total takes over.
+    await waitFor(() => expect(dt.nextElementSibling).toHaveTextContent("₹10,00,340.86"));
+  });
+
+  it("carries an alert inside the figures block when holdings fail, with no derived tile reading as zero", async () => {
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<DashboardPage />);
+
+    const dt = await screen.findByText("Portfolio value");
+    const dl = dt.closest("dl");
+    if (dl === null) throw new Error("figures dl not found");
+    await waitFor(() => expect(dl.nextElementSibling).toHaveAttribute("role", "alert"));
+    expect(dl.nextElementSibling).toHaveTextContent(/unavailable/i);
+    // A failed fetch is not a zero-holdings portfolio -- none of the four
+    // tiles that need holdings should settle on a confident ₹0.00.
+    expect(screen.queryByText("₹0.00")).not.toBeInTheDocument();
+  });
+
+  it("still shows cash when holdings have failed, since cash doesn't depend on them", async () => {
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<DashboardPage />);
+    await waitFor(() => expect(screen.getByText("₹9,87,340.86")).toBeInTheDocument());
+  });
+
+  it("surfaces a failed holdings fetch under Open positions", async () => {
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<DashboardPage />);
+    const heading = await screen.findByRole("heading", { name: "Open positions" });
+    const section = heading.closest(".space-y-2");
+    if (!(section instanceof HTMLElement)) throw new Error("Open positions section not found");
+    await waitFor(() => expect(within(section).getByRole("alert")).toHaveTextContent(/unavailable/i));
+  });
+
+  it("surfaces a failed orders fetch under Recent orders", async () => {
+    routes({
+      "GET /api/v1/portfolios/7/orders": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Orders are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<DashboardPage />);
+    const heading = await screen.findByRole("heading", { name: "Recent orders" });
+    const section = heading.closest(".space-y-2");
+    if (!(section instanceof HTMLElement)) throw new Error("Recent orders section not found");
+    await waitFor(() => expect(within(section).getByRole("alert")).toHaveTextContent(/unavailable/i));
   });
 });

@@ -80,9 +80,19 @@ export function DashboardPage() {
     );
   }
 
-  const money = portfolio.data ? valuation(portfolio.data.cash, holdings.data ?? []) : null;
+  // Holdings must actually be in hand before valuation runs on them -- a
+  // defaulted empty array here would let a holdings request that is still in
+  // flight, or one that failed outright, pass for a portfolio with no
+  // positions, understating the total with nothing on screen to say so.
+  const money = portfolio.data && holdings.data ? valuation(portfolio.data.cash, holdings.data) : null;
   const unrealised = money ? formatSignedMoney(money.unrealised) : null;
   const realised = money ? formatSignedMoney(money.realised) : null;
+  // Shown in place of a figure that needs holdings but hasn't gotten them yet.
+  // Never a number, and never DASH -- DASH is this codebase's "no known
+  // value" (an unpriced holding, a null limit price), which would read here
+  // as a confident zero rather than "still arriving" or "something went
+  // wrong", exactly the conflation this fix exists to remove.
+  const derivedPlaceholder = holdings.isError ? "Unavailable" : "Loading…";
 
   return (
     <section className="space-y-6">
@@ -93,51 +103,71 @@ export function DashboardPage() {
         <p role="alert" className="text-rose-600">
           {portfolio.error.message}
         </p>
-      ) : money && portfolio.data && unrealised && realised ? (
+      ) : portfolio.data ? (
         <>
           <dl className="grid grid-cols-2 gap-4 md:grid-cols-5">
             <div>
               <dt className="text-sm text-slate-500">Portfolio value</dt>
-              <dd className="text-xl font-semibold">{formatMoney(money.total)}</dd>
+              <dd className={`text-xl font-semibold ${money ? "" : "text-slate-400"}`}>
+                {money ? formatMoney(money.total) : derivedPlaceholder}
+              </dd>
             </div>
             <div>
               <dt className="text-sm text-slate-500">Cash</dt>
+              {/* Cash comes straight off the portfolio and never depends on
+                  holdings, so it renders the moment the portfolio does --
+                  even while the four figures below it are still waiting on
+                  holdings, or holdings have failed outright. */}
               <dd className="text-xl">{formatMoney(portfolio.data.cash)}</dd>
             </div>
             <div>
               <dt className="text-sm text-slate-500">Invested</dt>
-              <dd className="text-xl">{formatMoney(money.invested)}</dd>
+              <dd className={`text-xl ${money ? "" : "text-slate-400"}`}>
+                {money ? formatMoney(money.invested) : derivedPlaceholder}
+              </dd>
             </div>
             <div>
               <dt className="text-sm text-slate-500">Unrealised</dt>
               <dd
                 className={`text-xl ${
-                  unrealised.direction === "down"
-                    ? "text-rose-600"
-                    : unrealised.direction === "up"
-                      ? "text-emerald-700"
-                      : ""
+                  unrealised === null
+                    ? "text-slate-400"
+                    : unrealised.direction === "down"
+                      ? "text-rose-600"
+                      : unrealised.direction === "up"
+                        ? "text-emerald-700"
+                        : ""
                 }`}
               >
-                {unrealised.text}
+                {unrealised ? unrealised.text : derivedPlaceholder}
               </dd>
             </div>
             <div>
               <dt className="text-sm text-slate-500">Realised</dt>
               <dd
                 className={`text-xl ${
-                  realised.direction === "down"
-                    ? "text-rose-600"
-                    : realised.direction === "up"
-                      ? "text-emerald-700"
-                      : ""
+                  realised === null
+                    ? "text-slate-400"
+                    : realised.direction === "down"
+                      ? "text-rose-600"
+                      : realised.direction === "up"
+                        ? "text-emerald-700"
+                        : ""
                 }`}
               >
-                {realised.text}
+                {realised ? realised.text : derivedPlaceholder}
               </dd>
             </div>
           </dl>
-          {money.unpriced > 0 && (
+          {holdings.isError && (
+            // Said here too, not only down in "Open positions" -- a user
+            // reading this summary should not have to scroll past it to
+            // learn that four of its five tiles are not actually known.
+            <p role="alert" className="text-rose-600">
+              {holdings.error.message}
+            </p>
+          )}
+          {money && money.unpriced > 0 && (
             // Same rule as PortfolioPage: a missing price is not a zero price,
             // so this says plainly that some positions were left out instead
             // of letting the total above look complete when it understates it.
