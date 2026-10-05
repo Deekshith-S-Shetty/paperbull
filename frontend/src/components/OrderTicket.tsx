@@ -4,7 +4,7 @@ import { ApiError } from "../api/client";
 import { tradingApi } from "../api/trading";
 import type { OrderIn, OrderSide, OrderType, Validity } from "../api/types";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
-import { formatMoney, formatQty, formatSignedMoney } from "../lib/money";
+import { formatMoney, formatQty } from "../lib/money";
 import { usePortfolio } from "../portfolio/PortfolioContext";
 
 // Friendly labels for the charge components the preview endpoint returns.
@@ -78,11 +78,13 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     retry: false,
   });
 
-  // What the form held right after the last successful placement -- cleared
-  // qty/limitPrice included. The confirmation below is only still true of
-  // what's on screen while the inputs match this snapshot; any edit away
-  // from it means the confirmation now refers to an order that is no longer
-  // the one in the form, so it needs to go.
+  // What the form held right after the last placement attempt settled --
+  // success or failure. On success, qty/limitPrice included (they get
+  // cleared); on failure, the inputs exactly as submitted (nothing is
+  // cleared). The confirmation or error below is only still true of what's
+  // on screen while the inputs match this snapshot; any edit away from it
+  // means that message now refers to an order that is no longer the one in
+  // the form, so it needs to go.
   const placedSnapshot = useRef<{
     side: OrderSide;
     type: OrderType;
@@ -104,6 +106,13 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       setQty("");
       setLimitPrice("");
       placedSnapshot.current = { side, type, qty: "", limitPrice: "", validity };
+    },
+    // A rejected placement leaves the inputs exactly as submitted (nothing is
+    // cleared), so the snapshot is the current, still-displayed values --
+    // without this, the error message from a failed placement would survive
+    // every subsequent edit and sit beside an order it no longer describes.
+    onError: () => {
+      placedSnapshot.current = { side, type, qty, limitPrice, validity };
     },
   });
 
@@ -166,7 +175,12 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   // confirms in green because it is settled in seconds; a pending order
   // needs the same attention whether the trader notices the sentence above
   // the button or not, because nothing in this version ever fills it later.
-  const pendingPlacement = preview.data !== undefined && !preview.data.fills_now;
+  // Gated on `!calculating` too: without it, the button and the promoted
+  // block below would keep describing the *previous* order's pending state
+  // while a newer edit is still being priced -- exactly the staleness
+  // `calculating` exists to suppress, even though the button stays disabled
+  // throughout so nothing is actionable in the meantime.
+  const pendingPlacement = !calculating && preview.data !== undefined && !preview.data.fills_now;
   const placeLabel = place.isPending ? "Placing…" : pendingPlacement ? "Place pending order" : "Place order";
   const placeColor = pendingPlacement
     ? "bg-amber-500 text-amber-950"
@@ -386,14 +400,24 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
                 exceeds the proceeds, which `net_cash_effect` already signs.
                 Labelled by that sign, not by the side, so a loss-making sale
                 reads as a debit instead of announcing a "credit" of a
-                negative number. */}
+                negative number. The label carries the direction, so the
+                figure must carry only the magnitude -- rendering the signed
+                string too would print "Estimated debit -₹14.39", a debit of
+                minus ₹14.39, which is a credit and contradicts its own
+                label. Stripping a leading "-" off a string the server sent is
+                not money arithmetic (no Number, no operator), so this stays
+                inside the no-client-arithmetic rule. */}
             {side === "sell" ? (
               <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-sm">
                 <span>
                   {preview.data.net_cash_effect.startsWith("-") ? "Estimated debit" : "Estimated credit"}
                 </span>
                 <span className="font-semibold">
-                  {formatSignedMoney(preview.data.net_cash_effect).text}
+                  {formatMoney(
+                    preview.data.net_cash_effect.startsWith("-")
+                      ? preview.data.net_cash_effect.slice(1)
+                      : preview.data.net_cash_effect,
+                  )}
                 </span>
               </div>
             ) : (
@@ -433,7 +457,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
           session-open fill, no trigger evaluation -- so a user who is not
           told this in the one place the decision is made has been misled by
           omission. */}
-      {preview.data && !preview.data.fills_now && (
+      {!calculating && preview.data && !preview.data.fills_now && (
         <p role="status" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
           {preview.data.market_open ? null : "The market is closed. "}
           This order will be accepted and left pending. Nothing in this version fills a pending

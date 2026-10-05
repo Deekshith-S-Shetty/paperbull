@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
-import { screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tradingApi } from "../api/trading";
+import { PortfolioProvider } from "../portfolio/PortfolioContext";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
 import { OrderTicket } from "./OrderTicket";
@@ -105,19 +106,30 @@ describe("OrderTicket", () => {
           ...preview,
           market_open: false,
           fills_now: false,
+          // Realistic, not just convenient: the streamer stops polling the
+          // moment the session ends, so a closed-market quote never comes
+          // from a live tick. `market_open: false` paired with `"live"`
+          // (the base fixture's value) is a combination the backend cannot
+          // emit -- and it would also add a second role="status" chip next
+          // to the one this test means to find.
+          data_quality: "delayed",
           warnings: ["The market is closed -- this order will stay pending until the next session opens."],
         },
       }),
     });
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
-    // Scoped to the ticket's own promoted, role="status" sentence -- not the
-    // warnings list, which also happens to mention the market being closed.
-    // Nothing in this milestone fills a pending order later, so the sentence
-    // must say that plainly rather than promising a fill that never comes.
-    const status = await screen.findByRole("status");
+    // Scoped by the ticket's own unique wording, not by role: with
+    // `data_quality: "delayed"` there are now two role="status" nodes (the
+    // data-quality chip and this promoted sentence), so a bare
+    // `findByRole("status")` would find both. The warnings list also
+    // mentions the market being closed, but only this sentence is this
+    // specific phrase -- nothing in this milestone fills a pending order,
+    // so it must say that plainly rather than promising a fill that never
+    // comes.
+    const status = await screen.findByText(/nothing.*fills a pending order/i);
+    expect(status).toHaveAttribute("role", "status");
     expect(status).toHaveTextContent(/market is closed/i);
-    expect(status).toHaveTextContent(/nothing.*fills a pending order/i);
   });
 
   it("shows the rejection message in place of a total", async () => {
@@ -137,6 +149,14 @@ describe("OrderTicket", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/not enough cash/i));
     // The rejection is shown instead of a total, not alongside one.
     expect(screen.queryByText(/total required/i)).not.toBeInTheDocument();
+    // "Not enough cash..." alone does not distinguish the rejection (rose)
+    // branch from the system-error (amber) branch, since the amber branch's
+    // "Could not price this order right now: <message>" wording still
+    // substring-matches /not enough cash/i. The rose styling is the hook
+    // only the rejection branch applies -- asserting it is what makes this
+    // test actually exercise `rejected`, not just `preview.isError`.
+    expect(screen.getByRole("alert")).toHaveClass("text-rose-600");
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/could not price this order/i);
   });
 
   it("places exactly what was previewed", async () => {
@@ -153,8 +173,8 @@ describe("OrderTicket", () => {
 
     await waitFor(() => {
       const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
-      expect(call).toBeTruthy();
-      expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
         portfolio_id: 7,
         instrument_id: 7,
         side: "buy",
@@ -204,8 +224,8 @@ describe("OrderTicket", () => {
 
     await waitFor(() => {
       const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
-      expect(call).toBeTruthy();
-      const body = JSON.parse(String((call![1] as RequestInit).body)) as { type: string; limit_price: string };
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      const body = JSON.parse(String((call[1] as RequestInit).body)) as { type: string; limit_price: string };
       expect(body.type).toBe("limit");
       expect(body.limit_price).toBe("1200.00");
     });
@@ -287,6 +307,66 @@ describe("OrderTicket", () => {
     await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
   });
 
+  it("blanks a cached quote while a refetch of the same key is in flight, not just while debouncing", async () => {
+    // A dedicated, directly-held QueryClient: `body === debounced` while the
+    // figures on screen are stale is otherwise unreachable from a test,
+    // since every genuine edit changes the key. It is reachable in
+    // production though -- this app's QueryClient (main.tsx) takes no
+    // overrides, so the default `refetchOnWindowFocus` refetches the exact
+    // same key in the background on an ordinary tab switch, and `data`
+    // stays the stale value for the duration of that fetch. Forcing that
+    // same refetch here is the test equivalent of a tab switch.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    let previewCalls = 0;
+    const resolvers: ((response: Response) => void)[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        previewCalls += 1;
+        if (previewCalls === 1) {
+          return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        // The forced refetch below -- held pending so the stale-vs-calculating
+        // window can be observed before it resolves.
+        return new Promise<Response>((resolve) => resolvers.push(resolve));
+      }
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PortfolioProvider>
+          <OrderTicket instrumentId={7} symbol="RELIANCE" />
+        </PortfolioProvider>
+      </QueryClientProvider>,
+    );
+
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+
+    // Force a refetch of the exact key the component is currently observing --
+    // `body`/`debounced` have not changed, so this is the only way to reach
+    // "body === debounced" while a request for that same key is in flight.
+    void queryClient.refetchQueries({ queryKey: ["order-preview"] });
+
+    await waitFor(() => {
+      expect(screen.getByText(/calculating/i)).toBeInTheDocument();
+      expect(screen.queryByText("₹1,250.65")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    const resolve = resolvers[0];
+    if (resolve === undefined) throw new Error("expected the forced refetch to have started");
+    resolve(new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+  });
+
   it("refetches portfolios, holdings and orders after a successful placement", async () => {
     const fetchMock = routes({
       "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [] }),
@@ -339,6 +419,27 @@ describe("OrderTicket", () => {
     await waitFor(() => expect(screen.queryByText(/order filled/i)).not.toBeInTheDocument());
   });
 
+  it("clears a failed placement's error once the form no longer describes the order that failed", async () => {
+    routes({
+      "POST /api/v1/orders": () => ({
+        status: 409,
+        body: { error: { code: "order_not_cancellable", message: "This order can no longer be placed" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/no longer be placed/i));
+
+    // A failed placement, unlike a successful one, leaves qty exactly as
+    // submitted -- so typing more digits is itself the edit that should
+    // clear the error, not a value the snapshot would already match.
+    await userEvent.type(qtyInput, "5");
+    await waitFor(() => expect(screen.queryByText(/no longer be placed/i)).not.toBeInTheDocument());
+  });
+
   it("toggles aria-pressed on the side buttons between Buy and Sell", async () => {
     routes();
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
@@ -365,10 +466,15 @@ describe("OrderTicket", () => {
     expect(screen.queryByRole("button", { name: /10\s*%/i })).not.toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
-    // `formatSignedMoney` prefixes a credit with "+" -- the honest string the
-    // server's figure produces, not a new computation on it.
-    await waitFor(() => expect(screen.getByText("+₹1,24,161.49")).toBeInTheDocument());
-    expect(screen.getByText(/estimated credit/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/estimated credit/i)).toBeInTheDocument());
+    // The label carries the direction; the figure must carry only the
+    // magnitude -- scoped to this row specifically, so a sign leaking back
+    // in (e.g. rendering the raw signed string) is caught here rather than
+    // merely by the label still reading "credit" elsewhere.
+    const creditRow = screen.getByText(/estimated credit/i).closest("div");
+    if (creditRow === null) throw new Error("expected the sell-side money row");
+    expect(creditRow).toHaveTextContent("₹1,24,161.49");
+    expect(creditRow.textContent).not.toMatch(/[-−]/);
     expect(screen.queryByText(/total required/i)).not.toBeInTheDocument();
     // The submit button follows the side, the same way the side toggle does,
     // once the order will fill now.
@@ -377,8 +483,8 @@ describe("OrderTicket", () => {
     await userEvent.click(screen.getByRole("button", { name: /place order/i }));
     await waitFor(() => {
       const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
-      expect(call).toBeTruthy();
-      const body = JSON.parse(String((call![1] as RequestInit).body)) as { side: string };
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      const body = JSON.parse(String((call[1] as RequestInit).body)) as { side: string };
       expect(body.side).toBe("sell");
     });
   });
@@ -390,6 +496,12 @@ describe("OrderTicket", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sell" }));
     await userEvent.type(screen.getByLabelText(/quantity/i), "1");
     await waitFor(() => expect(screen.getByText(/estimated debit/i)).toBeInTheDocument());
+    // The case the debit branch exists for: a debit of minus ₹14.39 would be
+    // a credit, so the row must show the plain magnitude, never a sign.
+    const debitRow = screen.getByText(/estimated debit/i).closest("div");
+    if (debitRow === null) throw new Error("expected the sell-side money row");
+    expect(debitRow).toHaveTextContent("₹14.39");
+    expect(debitRow.textContent).not.toMatch(/[-−]/);
     expect(screen.queryByText(/estimated credit/i)).not.toBeInTheDocument();
   });
 
@@ -421,6 +533,30 @@ describe("OrderTicket", () => {
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
     const button = await screen.findByRole("button", { name: /place pending order/i });
     expect(button).not.toHaveClass("bg-emerald-600");
+  });
+
+  it("does not let the previous order's pending state survive into the calculating window for a newer edit", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: true, fills_now: false, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await screen.findByRole("button", { name: /place pending order/i });
+
+    await userEvent.clear(qtyInput);
+    await userEvent.type(qtyInput, "50");
+    // Checked immediately, before the 300ms debounce fires a new request:
+    // `preview.data` still holds the *previous* order's pending verdict, but
+    // it is no longer the order on screen, so neither the button nor the
+    // promoted block may go on describing it -- even though the button
+    // stays disabled throughout regardless.
+    expect(screen.queryByRole("button", { name: /place pending order/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Place order" })).toBeDisabled();
+    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
   });
 
   it("keeps the plain 'Place order' label when the preview will fill now", async () => {
