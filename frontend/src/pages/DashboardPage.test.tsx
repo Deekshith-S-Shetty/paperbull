@@ -129,6 +129,24 @@ describe("DashboardPage", () => {
     await waitFor(() => expect(screen.getByText(/create a portfolio/i)).toBeInTheDocument());
   });
 
+  it("says the portfolio list failed instead of inviting the user to create another one", async () => {
+    // The list failing is a different branch from one portfolio's fetch
+    // failing, and it is the dangerous one: without its own guard this falls
+    // through to "Create a portfolio to start paper trading", handing a user
+    // who already has portfolios a button that makes a real duplicate. Same
+    // failure the PortfolioSwitcher guard exists to prevent, one screen over.
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Portfolios are unavailable" } },
+      }),
+      "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
+    });
+    renderWithPortfolio(<DashboardPage />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/could not load your portfolios/i));
+    expect(screen.queryByText(/create a portfolio/i)).not.toBeInTheDocument();
+  });
+
   it("surfaces a failed portfolio fetch rather than rendering a blank figures area", async () => {
     routes({
       "GET /api/v1/portfolios/7": () => ({
