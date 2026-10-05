@@ -5,6 +5,7 @@ import { marketDataApi } from "../api/marketData";
 import { LivePrice } from "../components/LivePrice";
 import { OrderTicket } from "../components/OrderTicket";
 import { PriceChart, toChartData } from "../components/PriceChart";
+import { WatchToggle } from "../components/WatchToggle";
 import { RANGES, rangeStart, todayIst, type RangeKey } from "../lib/ranges";
 
 export function StockPage() {
@@ -45,6 +46,7 @@ export function StockPage() {
     <section className="space-y-4">
       <div className="flex flex-wrap items-baseline gap-3">
         <h1 className="text-2xl font-semibold">{inst.symbol}</h1>
+        <WatchToggle instrumentId={id} symbol={inst.symbol} />
         <span className="text-slate-600">{inst.name}</span>
         <span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{inst.series}</span>
         {inst.is_sme && <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">SME</span>}

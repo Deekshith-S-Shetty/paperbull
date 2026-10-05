@@ -88,6 +88,24 @@ describe("app shell", () => {
     expect((logoutCall?.[1]?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-123");
   });
 
+  // The screen existing is not the same as the screen being reachable: the
+  // watchlist route sat on ComingSoonPage after the page itself was built, so
+  // every WatchlistPage test passed while /watchlist still said "coming soon".
+  // This asserts the route resolves to the real thing, and that the
+  // placeholder is gone rather than merely out of view.
+  it("serves the real watchlist at /watchlist, not a placeholder", async () => {
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/market/mood": noMood,
+      "GET /api/v1/portfolios": onePortfolio,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+    });
+    renderApp("/watchlist");
+    expect(await screen.findByText(/nothing on your watchlist/i)).toBeInTheDocument();
+    expect(screen.queryByText(/coming soon|milestone M2/i)).not.toBeInTheDocument();
+  });
+
   it("warns when the Upstox token is about to expire", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,

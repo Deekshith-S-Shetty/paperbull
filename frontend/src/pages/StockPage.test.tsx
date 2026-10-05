@@ -65,6 +65,7 @@ describe("StockPage", () => {
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
       "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
@@ -77,6 +78,8 @@ describe("StockPage", () => {
     expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
     expect(screen.queryByText("T2T")).not.toBeInTheDocument();
+    // Wiring only -- WatchToggle's own behaviour is covered by WatchToggle.test.tsx.
+    expect(await screen.findByRole("button", { name: "Watch" })).toBeInTheDocument();
 
     await userEvent.setup().click(screen.getByRole("button", { name: "5Y" }));
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
@@ -127,6 +130,7 @@ describe("StockPage", () => {
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
       "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", null),
       "GET /api/v1/quotes?instrument_ids=9": quotesFor(9, "1512.00", null),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
@@ -179,6 +183,7 @@ describe("StockPage", () => {
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
       "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => ({
