@@ -92,8 +92,10 @@ The badge next to every price says which one you are looking at — 🟢 Live,
 🟡 Delayed, 🔴 Stale, ⚪ Market closed. **Nothing here needs a broker token**:
 without one, PaperBull runs on NSE end-of-day archives plus delayed Yahoo quotes,
 and `make seed-demo` also seeds a few synthetic replay ticks so a fresh
-database shows a price and a "Delayed · replay" badge with no streamer running
-at all.
+database shows a price and a "Replay" badge with no streamer running at all.
+The badge never prints a producer's own name at you: `eod_close` reads "At last
+close", `replay` reads "Replay", and a genuinely delayed feed reads "Delayed"
+(the full detail is in the badge's tooltip).
 
 ### Getting an Upstox Analytics Token (optional, free)
 
@@ -212,7 +214,7 @@ further DP charge: the same breakdown without it totals ₹134.86.
 ## Screens (M2c)
 
 **Dashboard** -- the landing page. A five-tile summary (portfolio value, cash,
-invested, unrealised, realised), open positions and recent orders, each
+holdings value, unrealised, realised), open positions and recent orders, each
 capped to five rows with a link to the full screen. Cash renders the moment
 the portfolio loads, independently of holdings, because it never depends on
 them; the other four tiles wait on holdings and say "Loading..." or
@@ -261,4 +263,7 @@ untouched.
 
 Across every screen, a holding or quote with no known price renders as a
 dash, never `₹0.00`, and a price sourced from the last close rather than a
-live tick is labelled delayed.
+live tick says so -- "At last close" wherever the API tells the browser which
+producer the price came from, "Delayed" where it only publishes the mode. A
+position whose instrument is suspended carries a "Suspended" chip, on the
+holdings row and on the stock page, because the engine will refuse to sell it.
