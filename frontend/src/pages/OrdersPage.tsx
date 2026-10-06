@@ -3,7 +3,7 @@ import { useState } from "react";
 import { tradingApi } from "../api/trading";
 import type { OrderStatus } from "../api/types";
 import { OrdersTable } from "../components/OrdersTable";
-import { usePortfolio } from "../portfolio/PortfolioContext";
+import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 
 // Labels match the backend's own status values, which are also the words a
 // trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
@@ -20,7 +20,7 @@ const TABS: { label: string; value: OrderStatus | undefined }[] = [
 ];
 
 export function OrdersPage() {
-  const { selectedId } = usePortfolio();
+  const { selectedId, isPending: portfoliosPending, isError: portfoliosError } = usePortfolio();
   const [status, setStatus] = useState<OrderStatus | undefined>(undefined);
   const queryClient = useQueryClient();
 
@@ -46,8 +46,25 @@ export function OrdersPage() {
     },
   });
 
+  // `isPending` covers the portfolio list not having settled yet -- the very
+  // first load, or paused offline -- for every user, not just one with no
+  // portfolio. Reading selectedId === null on its own would flash "create a
+  // portfolio" at everyone for a moment, portfolio or not. Same gate as
+  // DashboardPage, PortfolioPage and OrderTicket.
+  if (portfoliosPending) {
+    return <p className="text-slate-500">Loading…</p>;
+  }
+  // A failed list is not an empty one either -- offering to create a
+  // portfolio here would be wrong for a user who already has one.
+  if (portfoliosError) {
+    return (
+      <p role="alert" className="text-rose-600">
+        Could not load your portfolios.
+      </p>
+    );
+  }
   if (selectedId === null) {
-    return <p className="text-slate-500">Create a portfolio to start placing orders.</p>;
+    return <p className="text-slate-500">{NO_PORTFOLIO}</p>;
   }
 
   return (
@@ -72,14 +89,26 @@ export function OrdersPage() {
           </button>
         ))}
       </div>
-      {cancel.isError && <p role="alert" className="text-rose-600">{cancel.error.message}</p>}
-      {orders.isError && <p role="alert" className="text-rose-600">{orders.error.message}</p>}
-      {orders.data && (
+      {cancel.isError && (
+        <p role="alert" className="text-rose-600">
+          {cancel.error.message}
+        </p>
+      )}
+      {orders.isError ? (
+        <p role="alert" className="text-rose-600">
+          {orders.error.message}
+        </p>
+      ) : orders.data ? (
         <OrdersTable
           orders={orders.data}
           onCancel={(id) => cancel.mutate(id)}
           cancellingId={cancel.isPending ? cancel.variables ?? null : null}
         />
+      ) : (
+        // Said, not left blank: the other screens all say "Loading…" here, and
+        // an empty space under the tabs reads as "no orders" rather than as a
+        // request that has not answered yet.
+        <p className="text-slate-500">Loading…</p>
       )}
     </section>
   );

@@ -6,7 +6,7 @@ import { MarketMood } from "../components/MarketMood";
 import { OrdersTable } from "../components/OrdersTable";
 import { formatMoney, formatSignedMoney } from "../lib/money";
 import { valuation } from "../lib/valuation";
-import { usePortfolio } from "../portfolio/PortfolioContext";
+import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 
 export function DashboardPage() {
   const { selectedId, isPending, isError } = usePortfolio();
@@ -75,7 +75,7 @@ export function DashboardPage() {
       <section className="space-y-4">
         <MarketMood />
         <h1 className="text-2xl font-semibold">Dashboard</h1>
-        <p className="text-slate-500">Create a portfolio to start paper trading.</p>
+        <p className="text-slate-500">{NO_PORTFOLIO}</p>
       </section>
     );
   }
@@ -121,9 +121,9 @@ export function DashboardPage() {
               <dd className="text-xl">{formatMoney(portfolio.data.cash)}</dd>
             </div>
             <div>
-              <dt className="text-sm text-slate-500">Invested</dt>
+              <dt className="text-sm text-slate-500">Holdings value</dt>
               <dd className={`text-xl ${money ? "" : "text-slate-400"}`}>
-                {money ? formatMoney(money.invested) : derivedPlaceholder}
+                {money ? formatMoney(money.holdingsValue) : derivedPlaceholder}
               </dd>
             </div>
             <div>

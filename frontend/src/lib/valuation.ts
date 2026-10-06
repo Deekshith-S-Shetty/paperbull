@@ -1,7 +1,13 @@
 import type { Holding } from "../api/types";
 
-export type Valuation = {
-  invested: string;
+type Valuation = {
+  // The market value of the positions held, *not* what they cost: nothing on
+  // the client sums buy prices, and the spec asks for no invested-cost
+  // figure. Named for what it is so the code and the "Holdings value" label
+  // on screen say the same thing -- calling it `invested` let both screens
+  // print a cost figure that was really a market value, so "Invested +
+  // Unrealised" visibly contradicted "Total value" two cells away.
+  holdingsValue: string;
   total: string;
   unrealised: string;
   realised: string;
@@ -13,7 +19,7 @@ export type Valuation = {
   unpriced: number;
 };
 
-// Cash plus what the positions are worth. A holding with no known price
+// Cash plus what the positions are worth right now. A holding with no known price
 // contributes nothing to the total and is counted separately instead of
 // being treated as a zero -- the same rule HoldingsTable follows for its own
 // cells (last_price, market_value and unrealised_pnl arrive null together).
@@ -25,7 +31,7 @@ export type Valuation = {
 // definition of what a portfolio is worth -- exactly the duplicate-money-logic
 // problem the backend's preview endpoint exists to prevent on its side.
 export function valuation(cash: string, holdings: Holding[]): Valuation {
-  let invested = 0;
+  let holdingsValue = 0;
   let unrealised = 0;
   let realised = 0;
   let unpriced = 0;
@@ -35,12 +41,12 @@ export function valuation(cash: string, holdings: Holding[]): Valuation {
       unpriced += 1;
       continue;
     }
-    invested += Number(h.market_value);
+    holdingsValue += Number(h.market_value);
     unrealised += Number(h.unrealised_pnl ?? "0");
   }
   return {
-    invested: invested.toFixed(2),
-    total: (Number(cash) + invested).toFixed(2),
+    holdingsValue: holdingsValue.toFixed(2),
+    total: (Number(cash) + holdingsValue).toFixed(2),
     unrealised: unrealised.toFixed(2),
     realised: realised.toFixed(2),
     unpriced,

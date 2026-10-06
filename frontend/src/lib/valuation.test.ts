@@ -20,10 +20,10 @@ describe("valuation", () => {
     expect(valuation("987340.86", [held]).total).toBe("1000340.86");
   });
 
-  it("sums invested value and unrealised P&L across holdings", () => {
+  it("sums the market value of the holdings and their unrealised P&L", () => {
     const second = { ...held, instrument_id: 8, symbol: "TCS", market_value: "2000.00", unrealised_pnl: "50.00" };
     const money = valuation("0.00", [held, second]);
-    expect(money.invested).toBe("15000.00");
+    expect(money.holdingsValue).toBe("15000.00");
     expect(money.unrealised).toBe("543.50");
   });
 
@@ -44,7 +44,7 @@ describe("valuation", () => {
     const money = valuation("987340.86", [held, unpriced]);
     // Same total as with `held` alone: the unpriced holding adds nothing.
     expect(money.total).toBe("1000340.86");
-    expect(money.invested).toBe("13000.00");
+    expect(money.holdingsValue).toBe("13000.00");
     expect(money.unpriced).toBe(1);
   });
 
@@ -74,14 +74,14 @@ describe("valuation", () => {
     const losing = { ...held, market_value: "-500.00", unrealised_pnl: "-800.00" };
     const money = valuation("100.00", [losing]);
     expect(money.unrealised).toBe("-800.00");
-    expect(money.invested).toBe("-500.00");
-    // 100.00 cash + (-500.00) invested
+    expect(money.holdingsValue).toBe("-500.00");
+    // 100.00 cash + (-500.00) of holdings value
     expect(money.total).toBe("-400.00");
   });
 
   it("handles no holdings at all", () => {
     expect(valuation("1000000.00", [])).toEqual({
-      invested: "0.00",
+      holdingsValue: "0.00",
       total: "1000000.00",
       unrealised: "0.00",
       realised: "0.00",

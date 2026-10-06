@@ -14,6 +14,13 @@ import type { Portfolio } from "../api/types";
 
 const REMEMBERED = "pb_portfolio";
 
+// One sentence for "you have no portfolio", said identically by every screen
+// that gates on an empty list. It was four different sentences -- "to start
+// paper trading", "to start trading", "to start placing orders" -- which read
+// as four unrelated states rather than one. Lives here because every screen
+// that says it already reads this module for the list itself.
+export const NO_PORTFOLIO = "Create a portfolio to start paper trading.";
+
 function remembered(): number | null {
   try {
     const raw = localStorage.getItem(REMEMBERED);

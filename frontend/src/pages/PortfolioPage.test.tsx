@@ -1,7 +1,7 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mockFetch } from "../test/fetchMock";
+import { mockDelayedFetch, mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
 import { PortfolioPage } from "./PortfolioPage";
@@ -65,6 +65,26 @@ function routes(overrides: Record<string, () => { status: number; body?: unknown
   });
 }
 
+// Walks from a summary tile's own <dt> to the <dd> beside it. "Unrealised" and
+// "Realised" also head HoldingsTable's own columns, and "Holdings value"
+// repeats a figure that table already prints, so an assertion that merely
+// looks for the text anywhere on the page is satisfied by the child component
+// and says nothing about the tile. Same approach as DashboardPage.test.tsx.
+function tile(label: string): Element {
+  const dt = screen.getAllByText(label).find((el) => el.tagName === "DT");
+  const dd = dt?.nextElementSibling;
+  if (!dd) throw new Error(`no <dd> beside the "${label}" <dt>`);
+  return dd;
+}
+
+// The section a given heading owns, so an alert can be pinned to the part of
+// the screen it is about rather than to the page as a whole.
+function section(heading: HTMLElement): HTMLElement {
+  const found = heading.closest(".space-y-2");
+  if (!(found instanceof HTMLElement)) throw new Error("section not found");
+  return found;
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("PortfolioPage", () => {
@@ -81,6 +101,19 @@ describe("PortfolioPage", () => {
     renderWithPortfolio(<PortfolioPage />);
     // 987,340.86 + 13,000.00
     await waitFor(() => expect(screen.getByText("₹10,00,340.86")).toBeInTheDocument());
+  });
+
+  it("pins every summary tile to its own figure, not to the holdings table's columns", async () => {
+    mockWebSocket();
+    routes();
+    renderWithPortfolio(<PortfolioPage />);
+    await waitFor(() => expect(tile("Total value")).toHaveTextContent("₹10,00,340.86"));
+    // "Holdings value", not "Invested": the figure is the market value of the
+    // positions, which is what makes it add to cash to give Total value.
+    expect(tile("Holdings value")).toHaveTextContent("₹13,000.00");
+    expect(tile("Cash")).toHaveTextContent("₹9,87,340.86");
+    expect(tile("Unrealised")).toHaveTextContent("+₹493.50");
+    expect(tile("Realised")).toHaveTextContent("₹0.00");
   });
 
   it("lists the holdings", async () => {
@@ -121,9 +154,12 @@ describe("PortfolioPage", () => {
     // Same total as with the priced holding alone: the unpriced one adds nothing.
     await waitFor(() => expect(screen.getByText("₹10,00,340.86")).toBeInTheDocument());
     expect(screen.getByText(/1 position has no known price/i)).toBeInTheDocument();
-    // Its booked realised P&L is still counted even though it has no price --
-    // shown both in the summary total and in its own row of the holdings table.
-    expect(screen.getAllByText("+₹15.00").length).toBeGreaterThan(0);
+    // Its booked realised P&L is still counted even though it has no price.
+    // Asserted on the summary tile specifically: HoldingsTable's own Realised
+    // column prints the same +₹15.00 straight from the holding, so looking for
+    // the text anywhere on the page would pass even with the tile's own <dd>
+    // replaced by a literal.
+    expect(tile("Realised")).toHaveTextContent("+₹15.00");
   });
 
   it("asks before resetting and says what reset does", async () => {
@@ -175,8 +211,9 @@ describe("PortfolioPage", () => {
       expect(fetchMock).toHaveBeenCalledWith("/api/v1/portfolios/8", expect.anything()),
     );
     // Fresh portfolio has no holdings, so Total value and Cash both read
-    // ₹10,00,000.00 -- hence AllBy, not a single unique match.
-    await waitFor(() => expect(screen.getAllByText("₹10,00,000.00").length).toBeGreaterThan(0));
+    // ₹10,00,000.00. Pinned to the Total value tile rather than counting
+    // matches anywhere on the page, which the Cash tile alone would satisfy.
+    await waitFor(() => expect(tile("Total value")).toHaveTextContent("₹10,00,000.00"));
   });
 
   it("surfaces a refused reset rather than failing silently", async () => {
@@ -193,5 +230,130 @@ describe("PortfolioPage", () => {
     await userEvent.click(await screen.findByRole("button", { name: /reset/i }));
     await userEvent.click(screen.getByRole("button", { name: /^reset portfolio$/i }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/already archived/i));
+  });
+
+  it("says the portfolio list failed instead of inviting the user to create another one", async () => {
+    // The list failing is a different branch from one portfolio's fetch
+    // failing, and it is the dangerous one: without its own guard this falls
+    // through to "Create a portfolio…", handing a user who already has
+    // portfolios a button that makes a real duplicate. Same failure the
+    // Dashboard, the order ticket and the PortfolioSwitcher each guard against.
+    mockWebSocket();
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Portfolios are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/could not load your portfolios/i),
+    );
+    expect(screen.queryByText(/create a portfolio/i)).not.toBeInTheDocument();
+  });
+
+  it("surfaces a failed portfolio fetch rather than claiming to be loading forever", async () => {
+    mockWebSocket();
+    routes({
+      "GET /api/v1/portfolios/7": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "The trading service is unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unavailable/i));
+    // Not an alert sitting beside the figures: there is no portfolio to value
+    // them against, so they never appear -- and neither does "Loading…", which
+    // would be a lie about a request that has already settled.
+    expect(screen.queryByText("Total value")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
+  it("never shows the cash-only figure in the Total value tile while holdings are still loading", async () => {
+    mockWebSocket();
+    mockDelayedFetch(
+      {
+        "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+        "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
+        "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
+        "GET /api/v1/portfolios/7/fills": () => ({ status: 200, body: [fill] }),
+      },
+      "GET /api/v1/portfolios/7/holdings",
+      50,
+    );
+    renderWithPortfolio(<PortfolioPage />);
+
+    // The portfolio (and its cash figure) resolves well before holdings do.
+    // Cash's own tile legitimately reads ₹9,87,340.86, so this has to be
+    // checked against the Total value tile specifically.
+    await screen.findByText("Total value");
+    expect(tile("Total value")).not.toHaveTextContent("₹9,87,340.86");
+
+    // Once holdings land, the real total takes over.
+    await waitFor(() => expect(tile("Total value")).toHaveTextContent("₹10,00,340.86"));
+  });
+
+  it("carries an alert beside the figures when holdings fail, with no derived tile reading as zero", async () => {
+    mockWebSocket();
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+
+    const dt = await screen.findByText("Total value");
+    const dl = dt.closest("dl");
+    if (dl === null) throw new Error("figures dl not found");
+    await waitFor(() => expect(dl.nextElementSibling).toHaveAttribute("role", "alert"));
+    expect(dl.nextElementSibling).toHaveTextContent(/unavailable/i);
+    // A failed fetch is not a zero-holdings portfolio -- none of the four
+    // tiles that need holdings may settle on a confident ₹0.00.
+    expect(screen.queryByText("₹0.00")).not.toBeInTheDocument();
+    expect(screen.queryByText(/no holdings yet/i)).not.toBeInTheDocument();
+  });
+
+  it("still shows cash when holdings have failed, since cash doesn't depend on them", async () => {
+    mockWebSocket();
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+    await waitFor(() => expect(tile("Cash")).toHaveTextContent("₹9,87,340.86"));
+  });
+
+  it("surfaces a failed holdings fetch under Holdings", async () => {
+    mockWebSocket();
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Holdings are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+    const holdingsSection = section(await screen.findByRole("heading", { name: "Holdings" }));
+    await waitFor(() =>
+      expect(within(holdingsSection).getByRole("alert")).toHaveTextContent(/unavailable/i),
+    );
+  });
+
+  it("surfaces a failed fills fetch under Fills instead of saying there are none", async () => {
+    mockWebSocket();
+    routes({
+      "GET /api/v1/portfolios/7/fills": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Fills are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<PortfolioPage />);
+    const fillsSection = section(await screen.findByRole("heading", { name: "Fills" }));
+    await waitFor(() =>
+      expect(within(fillsSection).getByRole("alert")).toHaveTextContent(/unavailable/i),
+    );
+    expect(screen.queryByText(/no fills yet/i)).not.toBeInTheDocument();
   });
 });

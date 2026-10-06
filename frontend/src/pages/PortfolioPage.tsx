@@ -4,10 +4,15 @@ import { tradingApi } from "../api/trading";
 import { HoldingsTable } from "../components/HoldingsTable";
 import { formatMoney, formatPrice, formatQty, formatSignedMoney } from "../lib/money";
 import { valuation } from "../lib/valuation";
-import { usePortfolio } from "../portfolio/PortfolioContext";
+import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 
 export function PortfolioPage() {
-  const { selectedId, select } = usePortfolio();
+  const {
+    selectedId,
+    select,
+    isPending: portfoliosPending,
+    isError: portfoliosError,
+  } = usePortfolio();
   const [confirming, setConfirming] = useState(false);
   const queryClient = useQueryClient();
 
@@ -56,14 +61,52 @@ export function PortfolioPage() {
     },
   });
 
+  // `isPending` covers the portfolio list not having settled yet -- the very
+  // first load, or paused offline -- for every user, not just one with no
+  // portfolio. Reading selectedId === null on its own would flash "create a
+  // portfolio" at everyone for a moment, portfolio or not. Same gate as
+  // DashboardPage, OrdersPage and OrderTicket.
+  if (portfoliosPending) {
+    return <p className="text-slate-500">Loading…</p>;
+  }
+  // A failed list is not an empty one either -- offering to create a
+  // portfolio here would be wrong for a user who already has one.
+  if (portfoliosError) {
+    return (
+      <p role="alert" className="text-rose-600">
+        Could not load your portfolios.
+      </p>
+    );
+  }
   if (selectedId === null) {
-    return <p className="text-slate-500">Create a portfolio to start trading.</p>;
+    return <p className="text-slate-500">{NO_PORTFOLIO}</p>;
+  }
+  // A failed fetch of the portfolio itself must say so, not sit on "Loading…"
+  // for as long as the user is prepared to wait.
+  if (portfolio.isError) {
+    return (
+      <p role="alert" className="text-rose-600">
+        {portfolio.error.message}
+      </p>
+    );
   }
   if (!portfolio.data) return <p className="text-slate-500">Loading…</p>;
 
-  const money = valuation(portfolio.data.cash, holdings.data ?? []);
-  const unrealised = formatSignedMoney(money.unrealised);
-  const realised = formatSignedMoney(money.realised);
+  // Holdings must actually be in hand before valuation runs on them -- a
+  // defaulted empty array here would let a holdings request that is still in
+  // flight, or one that failed outright, pass for a portfolio with no
+  // positions, understating the total with nothing on screen to say so. Same
+  // distinction as DashboardPage: cash is known the moment the portfolio
+  // resolves and keeps rendering; only the derived figures wait on holdings.
+  const money = holdings.data ? valuation(portfolio.data.cash, holdings.data) : null;
+  const unrealised = money ? formatSignedMoney(money.unrealised) : null;
+  const realised = money ? formatSignedMoney(money.realised) : null;
+  // Shown in place of a figure that needs holdings but hasn't gotten them yet.
+  // Never a number, and never DASH -- DASH is this codebase's "no known
+  // value" (an unpriced holding, a null limit price), which would read here
+  // as a confident zero rather than "still arriving" or "something went
+  // wrong", exactly the conflation this fix exists to remove.
+  const derivedPlaceholder = holdings.isError ? "Unavailable" : "Loading…";
 
   return (
     <section className="space-y-6">
@@ -71,46 +114,66 @@ export function PortfolioPage() {
       <dl className="grid grid-cols-2 gap-4 md:grid-cols-5">
         <div>
           <dt className="text-sm text-slate-500">Total value</dt>
-          <dd className="text-lg font-semibold">{formatMoney(money.total)}</dd>
+          <dd className={`text-lg font-semibold ${money ? "" : "text-slate-400"}`}>
+            {money ? formatMoney(money.total) : derivedPlaceholder}
+          </dd>
         </div>
         <div>
-          <dt className="text-sm text-slate-500">Invested</dt>
-          <dd className="text-lg">{formatMoney(money.invested)}</dd>
+          <dt className="text-sm text-slate-500">Holdings value</dt>
+          <dd className={`text-lg ${money ? "" : "text-slate-400"}`}>
+            {money ? formatMoney(money.holdingsValue) : derivedPlaceholder}
+          </dd>
         </div>
         <div>
           <dt className="text-sm text-slate-500">Cash</dt>
+          {/* Cash comes straight off the portfolio and never depends on
+              holdings, so it renders the moment the portfolio does -- even
+              while the figures beside it are still waiting on holdings, or
+              holdings have failed outright. */}
           <dd className="text-lg">{formatMoney(portfolio.data.cash)}</dd>
         </div>
         <div>
           <dt className="text-sm text-slate-500">Unrealised</dt>
           <dd
             className={`text-lg ${
-              unrealised.direction === "down"
-                ? "text-rose-600"
-                : unrealised.direction === "up"
-                  ? "text-emerald-700"
-                  : ""
+              unrealised === null
+                ? "text-slate-400"
+                : unrealised.direction === "down"
+                  ? "text-rose-600"
+                  : unrealised.direction === "up"
+                    ? "text-emerald-700"
+                    : ""
             }`}
           >
-            {unrealised.text}
+            {unrealised ? unrealised.text : derivedPlaceholder}
           </dd>
         </div>
         <div>
           <dt className="text-sm text-slate-500">Realised</dt>
           <dd
             className={`text-lg ${
-              realised.direction === "down"
-                ? "text-rose-600"
-                : realised.direction === "up"
-                  ? "text-emerald-700"
-                  : ""
+              realised === null
+                ? "text-slate-400"
+                : realised.direction === "down"
+                  ? "text-rose-600"
+                  : realised.direction === "up"
+                    ? "text-emerald-700"
+                    : ""
             }`}
           >
-            {realised.text}
+            {realised ? realised.text : derivedPlaceholder}
           </dd>
         </div>
       </dl>
-      {money.unpriced > 0 && (
+      {holdings.isError && (
+        // Said here too, not only down under "Holdings" -- a user reading
+        // these figures should not have to scroll past them to learn that
+        // four of the five are not actually known.
+        <p role="alert" className="text-rose-600">
+          {holdings.error.message}
+        </p>
+      )}
+      {money && money.unpriced > 0 && (
         // A missing price is not a zero price: this says plainly that some
         // positions were left out, rather than letting the total above look
         // complete when it is actually understated.
@@ -122,7 +185,15 @@ export function PortfolioPage() {
 
       <div className="space-y-2">
         <h2 className="text-lg font-semibold">Holdings</h2>
-        <HoldingsTable holdings={holdings.data ?? []} />
+        {holdings.isError ? (
+          <p role="alert" className="text-rose-600">
+            {holdings.error.message}
+          </p>
+        ) : holdings.data ? (
+          <HoldingsTable holdings={holdings.data} />
+        ) : (
+          <p className="text-slate-500">Loading…</p>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -130,7 +201,13 @@ export function PortfolioPage() {
         {/* "Fills", not "closed trades": M2a exposes no trade-level
             aggregation of buys against sells, so this lists fills with their
             own charge breakdown -- what the data actually supports. */}
-        {(fills.data ?? []).length === 0 ? (
+        {fills.isError ? (
+          <p role="alert" className="text-rose-600">
+            {fills.error.message}
+          </p>
+        ) : !fills.data ? (
+          <p className="text-slate-500">Loading…</p>
+        ) : fills.data.length === 0 ? (
           <p className="text-slate-500">No fills yet.</p>
         ) : (
           <div className="overflow-x-auto">
@@ -155,7 +232,7 @@ export function PortfolioPage() {
                 </tr>
               </thead>
               <tbody>
-                {(fills.data ?? []).map((f) => (
+                {fills.data.map((f) => (
                   <tr key={f.order_id} className="border-t border-slate-100">
                     <td className="py-2">{new Date(f.filled_at).toLocaleString("en-IN")}</td>
                     <td className="py-2 text-right">{formatQty(f.qty)}</td>

@@ -5,7 +5,7 @@ import { tradingApi } from "../api/trading";
 import type { OrderIn, OrderSide, OrderType, Validity } from "../api/types";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { formatMoney, formatQty } from "../lib/money";
-import { usePortfolio } from "../portfolio/PortfolioContext";
+import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 
 // Friendly labels for the charge components the preview endpoint returns.
 // Falling back to the raw key (rather than hiding it) means a rate the
@@ -156,7 +156,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   // not, so gating on `selectedId === null` alone would show "create a
   // portfolio" to everyone for an instant, portfolio included.
   if (!portfolioPending && selectedId === null) {
-    return <p className="text-slate-500">Create a portfolio to start trading.</p>;
+    return <p className="text-slate-500">{NO_PORTFOLIO}</p>;
   }
 
   // True while the quote on screen no longer corresponds to the order as

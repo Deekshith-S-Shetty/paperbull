@@ -115,4 +115,48 @@ describe("OrdersPage", () => {
     renderWithPortfolio(<OrdersPage />);
     await waitFor(() => expect(screen.getByText(/create a portfolio/i)).toBeInTheDocument());
   });
+
+  it("says the portfolio list failed instead of inviting the user to create another one", async () => {
+    // A failed list is not an empty one: without this guard the screen falls
+    // through to "Create a portfolio…" and offers a user who already has
+    // portfolios a button that makes a real duplicate.
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({
+        status: 503,
+        body: { error: { code: "service_unavailable", message: "Portfolios are unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/could not load your portfolios/i),
+    );
+    expect(screen.queryByText(/create a portfolio/i)).not.toBeInTheDocument();
+  });
+
+  it("says it is loading rather than rendering nothing while the orders are in flight", async () => {
+    // The portfolio list resolves; only the orders request hangs. mockFetch's
+    // handlers are synchronous, so "never settles" has to be stubbed directly.
+    // Blank space under the tabs reads as "no orders", which is a different
+    // claim from "has not answered yet".
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/api/v1/portfolios") {
+          return Promise.resolve(
+            new Response(JSON.stringify([portfolio]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return new Promise<Response>(() => {});
+      }),
+    );
+    renderWithPortfolio(<OrdersPage />);
+    // The heading only renders past the portfolio-list gates, so reaching it
+    // proves the "Loading…" below belongs to the orders query, not to the list.
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Orders" })).toBeInTheDocument());
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+  });
 });

@@ -1,7 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Handler } from "../test/fetchMock";
-import { mockFetch } from "../test/fetchMock";
+import { mockDelayedFetch, mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
 import { DashboardPage } from "./DashboardPage";
@@ -37,25 +36,6 @@ function routes(overrides: Record<string, () => { status: number; body?: unknown
     "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
     "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
     ...overrides,
-  });
-}
-
-// mockFetch's handlers resolve synchronously, which can't reproduce "the
-// portfolio has landed but holdings haven't" -- that gap is exactly what C1
-// lives in. This stubs fetch directly so one named route can be held up by a
-// real delay while every other route resolves as usual.
-function delayedFetch(routes: Record<string, Handler>, delayedRoute: string, delayMs: number) {
-  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input.toString();
-    const key = `${init?.method ?? "GET"} ${url}`;
-    if (key === delayedRoute) await new Promise((resolve) => setTimeout(resolve, delayMs));
-    const handler = routes[key];
-    if (!handler) throw new Error(`Unmocked fetch: ${key}`);
-    const { status, body } = handler(init);
-    return new Response(status === 204 ? null : JSON.stringify(body ?? {}), {
-      status,
-      headers: { "Content-Type": "application/json" },
-    });
   });
 }
 
@@ -200,19 +180,16 @@ describe("DashboardPage", () => {
   });
 
   it("never shows the cash-only figure in the Portfolio value tile while holdings are still loading", async () => {
-    vi.stubGlobal(
-      "fetch",
-      delayedFetch(
-        {
-          "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
-          "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
-          "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
-          "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
-          "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
-        },
-        "GET /api/v1/portfolios/7/holdings",
-        50,
-      ),
+    mockDelayedFetch(
+      {
+        "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+        "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
+        "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
+        "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
+        "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
+      },
+      "GET /api/v1/portfolios/7/holdings",
+      50,
     );
     renderWithPortfolio(<DashboardPage />);
 
