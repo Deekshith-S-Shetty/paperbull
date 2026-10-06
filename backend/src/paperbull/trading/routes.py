@@ -134,6 +134,12 @@ class HoldingOut(BaseModel):
     # delayed price backing a money figure must never be indistinguishable
     # from a live one -- that is a headline requirement of this project.
     data_quality: str | None
+    # Spec Section 4.5: a suspended or delisted position is frozen -- validation
+    # refuses to sell it (`validation.py`) and it stays valued at its last known
+    # price. Without this field the browser cannot say *why*, so a user finds
+    # out by trying to sell. `InstrumentOut` already publishes it; the holdings
+    # screen needs it on the row itself, since it renders no instrument.
+    is_suspended: bool
     opened_at: datetime
 
 
@@ -296,7 +302,9 @@ async def _holdings_out(
         return []
     instrument_ids = [h.instrument_id for h in rows]
     instruments = await db.scalars(select(Instrument).where(Instrument.id.in_(instrument_ids)))
-    symbols = {inst.id: inst.symbol for inst in instruments}
+    # Both fields off the same already-loaded rows, so the suspended flag costs
+    # no extra query.
+    by_id = {inst.id: inst for inst in instruments}
     # A live tick where one exists, the last stored close otherwise, in one
     # round trip for every held instrument -- not one per row, and not just
     # the tick store, so a holding still has a value when the market is
@@ -320,7 +328,7 @@ async def _holdings_out(
             HoldingOut(
                 instrument_id=holding.instrument_id,
                 # RESTRICT FK: a holding's instrument can never be missing.
-                symbol=symbols[holding.instrument_id],
+                symbol=by_id[holding.instrument_id].symbol,
                 qty=_qty(holding.qty),
                 avg_cost=_price(holding.avg_cost),
                 realised_pnl=_money(holding.realised_pnl),
@@ -328,6 +336,7 @@ async def _holdings_out(
                 market_value=market_value,
                 unrealised_pnl=unrealised_pnl,
                 data_quality=_holding_data_quality(quote.mode) if quote is not None else None,
+                is_suspended=by_id[holding.instrument_id].is_suspended,
                 opened_at=holding.opened_at,
             )
         )

@@ -82,6 +82,16 @@ export function HoldingsTable({ holdings, limit }: { holdings: Holding[]; limit?
                   <Link to={`/stocks/${holding.instrument_id}`} className="font-medium text-emerald-700">
                     {holding.symbol}
                   </Link>
+                  {/* Spec Section 4.5: the engine freezes a suspended position
+                      -- a sell is refused and the valuation sticks at the last
+                      known price -- so the row has to say why, or the user
+                      finds out by trying to sell. Same amber chip as the data
+                      quality marker beside it. */}
+                  {holding.is_suspended && (
+                    <span role="status" className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
+                      Suspended
+                    </span>
+                  )}
                   {quality !== null && quality !== "live" && (
                     <span role="status" className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
                       {priceQualityLabel(quality, source)}

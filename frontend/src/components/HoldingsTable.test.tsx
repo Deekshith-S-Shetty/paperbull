@@ -14,6 +14,7 @@ const held = {
   market_value: "13000.00",
   unrealised_pnl: "493.50",
   data_quality: "live",
+  is_suspended: false,
   opened_at: "2026-09-30T04:05:00Z",
 };
 
@@ -100,6 +101,22 @@ describe("HoldingsTable", () => {
     const row = screen.getByRole("row", { name: /RELIANCE/ });
     expect(within(row).getByRole("status")).toHaveTextContent("Replay");
     expect(row).not.toHaveTextContent("replay");
+  });
+
+  it("says a position is suspended, rather than leaving the user to discover it by selling", () => {
+    // Spec Section 4.5: validation refuses a sell on a suspended instrument and
+    // the position stays valued at its last known price. Before this the browser
+    // never said so, so the only way to find out was to try to sell.
+    mockWebSocket();
+    renderWithProviders(<HoldingsTable holdings={[{ ...held, is_suspended: true }]} />);
+    const row = screen.getByRole("row", { name: /RELIANCE/ });
+    expect(within(row).getByRole("status")).toHaveTextContent("Suspended");
+  });
+
+  it("says nothing about suspension for an ordinary tradeable holding", () => {
+    mockWebSocket();
+    renderWithProviders(<HoldingsTable holdings={[held]} />); // held.is_suspended === false
+    expect(screen.queryByText(/suspended/i)).not.toBeInTheDocument();
   });
 
   it("links a symbol to its stock page", () => {

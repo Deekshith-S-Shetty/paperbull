@@ -26,6 +26,7 @@ const holding = {
   market_value: "13000.00",
   unrealised_pnl: "493.50",
   data_quality: "live",
+  is_suspended: false,
   opened_at: "2026-09-30T04:05:00Z",
 };
 

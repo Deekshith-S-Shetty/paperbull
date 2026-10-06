@@ -569,6 +569,8 @@ export interface components {
             data_quality: string | null;
             /** Instrument Id */
             instrument_id: number;
+            /** Is Suspended */
+            is_suspended: boolean;
             /** Last Price */
             last_price: string | null;
             /** Market Value */

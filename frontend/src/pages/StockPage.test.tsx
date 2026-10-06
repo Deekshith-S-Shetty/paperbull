@@ -167,6 +167,42 @@ describe("StockPage", () => {
     expect(screen.queryByText("₹1,257.50")).not.toBeInTheDocument();
   });
 
+  it("says a suspended stock is suspended, beside the badges it already shows", async () => {
+    // The ticket below the header will refuse any order for this instrument
+    // (`validation.py`), so the reason has to be visible before the user tries.
+    // `:51-53` already rendered SME and T2T and skipped this one.
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/instruments/7": () => ({
+        status: 200,
+        body: { ...reliance, is_suspended: true },
+      }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+    });
+    renderApp("/stocks/7");
+    await screen.findByRole("heading", { name: "RELIANCE" });
+    expect(await screen.findByText("Suspended")).toBeInTheDocument();
+  });
+
+  it("says nothing about suspension for an ordinary tradeable stock", async () => {
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+    });
+    renderApp("/stocks/7");
+    await screen.findByRole("heading", { name: "RELIANCE" });
+    expect(screen.queryByText(/suspended/i)).not.toBeInTheDocument();
+  });
+
   it("shows the API error for an unknown instrument", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,

@@ -95,11 +95,17 @@ reader of this note is not left believing M2a covered §4 completely.
   derivable -- sum the ledger's `charges` entries -- but no API field carries
   it, so the Portfolio screen cannot show "you have paid ₹X in charges" without
   a new query. Cheap to add whenever that screen wants it.
-- **A suspended or delisted holding has no explanatory badge (§4.5).** The
+- ~~**A suspended or delisted holding has no explanatory badge (§4.5).** The
   engine half holds: such an instrument is not sellable (validation rejects it)
   and the holding is valued at its last known price. The missing half is the UI
   that tells the user *why* the position is frozen, which belongs with the M2c
-  holdings screen.
+  holdings screen.~~ **Closed in M2c's final fix wave** (finding I3): the
+  holdings route publishes `HoldingOut.is_suspended` off the instrument it
+  already loads for the symbol, and both surfaces that can show a frozen
+  position render a "Suspended" chip — `HoldingsTable` on the row and
+  `StockPage` beside the SME and T2T badges it was already rendering. It did
+  not ship with the milestone and was in no deferred note, which is why the
+  whole-branch review found it rather than a per-task one.
 - **Model portfolios (§4.6) are infrastructure only.** `portfolios.kind` and
   `PortfolioKind.MODEL` exist and the engine is indifferent to which kind it is
   trading, but nothing creates a model portfolio: that needs the Strategy Arena

@@ -369,6 +369,10 @@
             "title": "Instrument Id",
             "type": "integer"
           },
+          "is_suspended": {
+            "title": "Is Suspended",
+            "type": "boolean"
+          },
           "last_price": {
             "anyOf": [
               {
@@ -435,6 +439,7 @@
           "market_value",
           "unrealised_pnl",
           "data_quality",
+          "is_suspended",
           "opened_at"
         ],
         "title": "HoldingOut",

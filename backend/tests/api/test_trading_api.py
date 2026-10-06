@@ -1455,3 +1455,47 @@ async def test_a_holding_is_valued_against_the_last_close_when_the_market_is_shu
     assert holdings[0]["market_value"] is not None
     assert holdings[0]["unrealised_pnl"] is not None
     assert holdings[0]["data_quality"] == "delayed"
+
+
+async def test_a_holding_reports_whether_its_instrument_is_suspended(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Spec Section 4.5: a suspended position is frozen -- `validation` refuses to
+
+    sell it and it stays valued at its last known price. The engine half held
+    from M2a, but nothing told the browser, so a user discovered a frozen
+    position only by trying to sell it. `InstrumentOut` publishes this flag; a
+    holdings row renders no instrument, so it needs the flag itself.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    placed = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio["id"],
+            "instrument_id": inst.id,
+            "side": "buy",
+            "type": "market",
+            "qty": "10",
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert placed.status_code == 201, placed.text
+
+    # A tradeable instrument reports false, so the test cannot pass by the field
+    # being hardcoded true, or absent and read as a truthy default.
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert holdings[0]["is_suspended"] is False
+
+    # Suspended after the position was opened -- the only order these two
+    # states can occur in, since `validation` would have refused the buy.
+    inst.is_suspended = True
+    await db_session.commit()
+
+    holdings = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/holdings")).json()
+    assert holdings[0]["is_suspended"] is True
+    # Still valued, not blanked: the position is frozen, not unknown.
+    assert holdings[0]["market_value"] is not None

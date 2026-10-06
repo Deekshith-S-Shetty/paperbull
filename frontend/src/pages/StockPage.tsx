@@ -51,6 +51,16 @@ export function StockPage() {
         <span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{inst.series}</span>
         {inst.is_sme && <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">SME</span>}
         {inst.is_t2t && <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">T2T</span>}
+        {/* The ticket below will refuse an order for this instrument
+            (`validation.py`), so the reason belongs here rather than only in
+            the rejection message. `role="status"` because, unlike the two
+            static classification chips above, this one changes what the user
+            can do on this page. */}
+        {inst.is_suspended && (
+          <span role="status" className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800">
+            Suspended
+          </span>
+        )}
       </div>
       <LivePrice
         instrumentId={id}
