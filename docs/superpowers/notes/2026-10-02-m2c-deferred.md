@@ -39,6 +39,37 @@
   it. The Portfolio screen now exists and would show it, but no field
   surfaces the sum.
 
+## Deferred in the final fix wave
+
+- **A price's real age, on the holdings table and the order ticket.** The wave
+  closed the honest-*labelling* half: `lib/dataQuality.ts` maps the API's
+  vocabulary to words, and `eod_close` now reads "At last close" rather than
+  "Delayed", which `MAX_CANDLE_AGE = 365 days` makes actively misleading. Two
+  of the four surfaces cannot reach even that, because
+  `HoldingOut.data_quality` and `OrderPreviewOut.data_quality` are
+  `{live, delayed, reconciled}` and neither carries the producer — the
+  `eod_close` source is dropped by `routes._holding_data_quality` and never
+  reaches `OrderQuote` at all. So a holding or a previewed order priced off a
+  daily close is worded "Delayed" there, where the watchlist and the live price
+  (which read `QuoteOut.source`) say "At last close".
+
+  Closing it needs a source field on both schemas, plus threading
+  `ReferenceQuote.source` through `quote_order` → `OrderQuote` →
+  `OrderPreviewOut`. That is the same two-schema, four-surface change the
+  review deferred for the timestamp, and a timestamp would subsume it — so one
+  change should do both rather than this one landing first. (Note for whoever
+  picks it up: the review's brief asserted `data_quality` already distinguishes
+  `eod_close`. It does, on `QuoteOut`. It does not on those two.)
+
+- **`format.ts` has no production consumer at all.** `formatChange` was already
+  unused; routing `LivePrice` through `money.ts` (finding N1) made `formatInr`
+  unused too, so the whole module is now orphaned with only its own test file
+  importing it. Left in place deliberately: it is pre-existing, the brief
+  excluded `formatChange` from the orphan removal, and deleting a module is a
+  decision for whoever next needs a second formatter — but the next reader
+  should know the module is dead rather than assume `LivePrice` still uses it.
+  `routes.py:194`'s `slippage_pct` is the same kind of thing on the backend.
+
 ## Found during execution, not in the original plan
 - **Live tick push is never exercised end to end.** Vite's dev proxy is
   configured with a string target, which performs no WebSocket upgrade, so
