@@ -51,6 +51,12 @@ class StreamerConfig:
     pre_open_grace: timedelta = timedelta(minutes=10)
     post_close_grace: timedelta = timedelta(minutes=10)
     backoff_seconds: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
+    # How long `feed_loop` waits before re-checking whether the market has
+    # opened, while it is standing down. Costs nothing -- `market_open()` reads
+    # the session calendar from Postgres, never the broker -- so this only
+    # bounds how late the first connection of the day can be. A minute means the
+    # socket is up within a minute of the pre-open grace window starting.
+    closed_recheck_interval: float = 60.0
     # A websocket connection only counts as recovered once it has been
     # delivering this long. A server that accepts the handshake and closes it
     # again (rejected subscribe, flapping proxy, graceful server-side close)
@@ -276,6 +282,29 @@ class Streamer:
         done = 0
         while iterations is None or done < iterations:
             done += 1
+            # Don't hold a broker socket open outside market hours. The feed was
+            # previously connected around the clock, which meant ~17 3/4 hours a
+            # day of a re-subscribing connection for a six-hour market -- the
+            # kind of thing a broker may eventually curtail -- and it made the
+            # status flap between live and closed all night as the stream
+            # delivered nothing and then reconnected.
+            #
+            # Nothing is written to the status here on purpose: standing down
+            # leaves `_feed_healthy` False, which is precisely the condition
+            # `poll_once` requires before it writes the honest "market closed"
+            # status itself. Two writers for one fact is how they come to
+            # disagree.
+            #
+            # The backoff state is deliberately untouched: a closed market is
+            # not a failed connection, so it must neither advance `attempt` nor
+            # count toward `max_feed_failures`, and the recheck interval is
+            # fixed rather than exponential -- waiting for the opening bell is
+            # not a thing to back off from.
+            if not await self.market_open():
+                self._feed_healthy = False
+                await self.sleep(self.config.closed_recheck_interval)
+                continue
+
             started = self.clock.now()
             try:
                 await self._consume_feed()

@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -1011,3 +1012,118 @@ async def test_without_a_throttle_the_interval_is_the_configured_one(
         sessionmaker=db_sessionmaker,
     )
     assert streamer.poll_interval_for(5000) == pytest.approx(streamer.config.poll_interval)
+
+
+async def test_feed_loop_does_not_open_a_socket_outside_market_hours(
+    redis_client, db_sessionmaker
+) -> None:
+    """The socket used to be held open around the clock: ~17 3/4 hours a day of a
+    re-subscribing broker connection for a six-hour market, and a status that
+    flapped between live and closed all night. `feed_loop` now stands down, so
+    `stream()` is never entered at all.
+    """
+    clock = FakeClock(CLOSED)
+    fake_feed = FakeFeed(
+        [
+            FeedMessage(
+                kind="live",
+                ticks=[tick("NSE_EQ|INE002A01018", "1257.5", ts=CLOSED)],
+                market_open=True,
+            )
+        ]
+    )
+    poller = FakePoller("upstox_rest", "delayed", [])
+    streamer = make_streamer(
+        redis_client,
+        clock,
+        [poller],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+        feed=fake_feed,
+    )
+    await TickStore(redis_client, clock).register_interest([1])
+
+    slept: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    streamer.sleep = record_sleep
+
+    await streamer.feed_loop(iterations=3)
+
+    # `stream()` was never called, so the keys it would have subscribed with
+    # were never even requested -- this is the assertion that no connection was
+    # attempted, not merely that no tick was recorded.
+    assert fake_feed.initial_keys == set()
+    assert streamer._feed_healthy is False
+    # Every iteration waited the fixed recheck interval. A closed market is not a
+    # failed connection, so none of these may be a backoff value.
+    assert slept == [streamer.config.closed_recheck_interval] * 3
+    assert all(s not in streamer.config.backoff_seconds for s in slept)
+
+
+async def test_feed_loop_connects_once_the_market_opens(redis_client, db_sessionmaker) -> None:
+    """The cost of gating: one connection per trading day rather than one per
+    process. The clock crosses into the pre-open grace window between
+    iterations, and the socket comes up on the next recheck.
+    """
+    clock = FakeClock(CLOSED)
+
+    # Counts `stream()` entries. `FakeFeed.initial_keys` cannot answer this --
+    # it starts as an empty set, so "is not None" is true before any connection
+    # and asserting on it would pin nothing.
+    class CountingFeed(FakeFeed):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.streams = 0
+
+        async def stream(self, keys: Callable[[], set[str]]) -> AsyncIterator[FeedMessage]:
+            self.streams += 1
+            async for message in super().stream(keys):
+                yield message
+
+    fake_feed = CountingFeed()
+    streamer = make_streamer(
+        redis_client,
+        clock,
+        [FakePoller("upstox_rest", "delayed", [])],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+        feed=fake_feed,
+    )
+
+    async def open_the_market(_seconds: float) -> None:
+        clock.set(OPEN)
+
+    streamer.sleep = open_the_market
+
+    await streamer.feed_loop(iterations=1)
+    # The gate held on the closed clock, and the sleep that followed moved time
+    # into the session.
+    assert fake_feed.streams == 0
+
+    await streamer.feed_loop(iterations=1)
+    assert fake_feed.streams == 1
+
+
+async def test_closed_market_does_not_consume_the_feed_s_failure_budget(
+    redis_client, db_sessionmaker
+) -> None:
+    """Standing down must not count as a failed connection, or an overnight run
+    would exhaust `max_feed_failures` and exit the process before the market
+    ever opened.
+    """
+    clock = FakeClock(CLOSED)
+    streamer = make_streamer(
+        redis_client,
+        clock,
+        [FakePoller("upstox_rest", "delayed", [])],
+        always_on=False,
+        sessionmaker=db_sessionmaker,
+        feed=FakeFeed([]),
+    )
+    streamer.config = replace(streamer.config, max_feed_failures=2)
+
+    # Three times the ceiling, and it neither raises nor exits.
+    await streamer.feed_loop(iterations=6)
