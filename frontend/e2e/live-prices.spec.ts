@@ -14,8 +14,14 @@ test("a seeded stock shows a price and a data-source badge", async ({ page }) =>
   // (the default "off"/"feed not running" status, which also happens to
   // read "Not streaming"), so asserting on those alone would pass whether or
   // not seeding ever worked. Pin the exact seeded text instead.
+  //
+  // "Replay", not "Delayed · replay": the badge no longer prints the producer's
+  // own token at the user (`lib/dataQuality.ts`). It still discriminates the
+  // seeded state from the unseeded one, which is this assertion's whole job --
+  // an unseeded page reads "Not streaming". The full detail stays in the title
+  // asserted below.
   const badge = page.getByRole("status");
-  await expect(badge).toContainText("Delayed · replay");
+  await expect(badge).toContainText("Replay");
   await expect(badge).toHaveAttribute("title", /.+/);
   await expect(page.getByText(/^As of .+ IST$/)).toBeVisible();
 });
