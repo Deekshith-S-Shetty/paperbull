@@ -357,4 +357,35 @@ describe("PortfolioPage", () => {
     );
     expect(screen.queryByText(/no fills yet/i)).not.toBeInTheDocument();
   });
+
+  it("says the holdings section is loading, never that there are none, while it is pending", async () => {
+    // The error branch has its own test above, and that one passes whether or
+    // not the *pending* branch is right -- so reverting this section to
+    // `holdings.data ?? []` while keeping the isError arm went uncaught. In
+    // that state HoldingsTable prints its own empty state, "No holdings yet --
+    // place an order to get started", from a request still in flight: one of
+    // the five confident falsehoods this screen's Critical was about.
+    // Only the holdings request hangs. Hanging everything would leave
+    // `portfolio.data` undefined too, and the screen's own early return means
+    // there would be no Holdings heading to look inside -- the test would pass
+    // for the wrong reason. mockFetch's Handler type resolves synchronously, so
+    // a selective stub has to go through fetch directly.
+    mockWebSocket();
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/holdings")) return new Promise<Response>(() => {});
+        if (url === "/api/v1/portfolios") return Promise.resolve(json([portfolio]));
+        if (url === "/api/v1/portfolios/7") return Promise.resolve(json(portfolio));
+        return Promise.resolve(json([fill]));
+      }),
+    );
+    renderWithPortfolio(<PortfolioPage />);
+    const holdingsSection = section(await screen.findByRole("heading", { name: "Holdings" }));
+    expect(within(holdingsSection).getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByText(/no holdings yet/i)).not.toBeInTheDocument();
+  });
 });

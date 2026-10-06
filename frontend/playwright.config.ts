@@ -58,7 +58,7 @@ export default defineConfig({
       // startup, and never refreshes it (there is no streamer running in
       // e2e). A slow suite run could otherwise cross the default
       // stream_stale_after_seconds (90s) and flip the badge from
-      // "Delayed · replay" to "Stale -- reconnecting", which live-prices.spec.ts
+      // "Replay" to "Stale -- reconnecting", which live-prices.spec.ts
       // correctly does not accept. The seeded status is a deliberate static
       // snapshot, not a live feed, so give it a generous threshold here
       // rather than widen the spec's assertion to tolerate staleness.

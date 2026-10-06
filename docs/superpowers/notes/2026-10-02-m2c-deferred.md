@@ -55,11 +55,25 @@
 
   Closing it needs a source field on both schemas, plus threading
   `ReferenceQuote.source` through `quote_order` → `OrderQuote` →
-  `OrderPreviewOut`. That is the same two-schema, four-surface change the
-  review deferred for the timestamp, and a timestamp would subsume it — so one
-  change should do both rather than this one landing first. (Note for whoever
-  picks it up: the review's brief asserted `data_quality` already distinguishes
-  `eod_close`. It does, on `QuoteOut`. It does not on those two.)
+  `OrderPreviewOut`.
+
+  **This is a named follow-up in its own right, not something to bundle behind
+  the timestamp.** The first draft of this entry called it "the same
+  two-schema, four-surface change" as the deferred timestamp; the re-review
+  corrected that and it was right to. It is two schemas and **two** surfaces —
+  the other two already read a source — and its frontend half has already
+  shipped here, since `priceQualityLabel(mode, source)` and
+  `HoldingsTable`'s `Row.source` take the argument today and simply never
+  receive one. So it is strictly smaller than the timestamp, and "a timestamp
+  subsumes a source" is true only for the purpose of wording this one chip.
+  Meanwhile the criterion this finding was raised against — a chip must not
+  imply a freshness it does not have — remains unmet exactly where it costs
+  most: a money figure on the holdings table, and the price a trade is about to
+  be placed against on the order ticket.
+
+  (Note for whoever picks it up: the fix brief asserted `data_quality` already
+  distinguishes `eod_close`. It does, on `QuoteOut`. It does not on those two,
+  and the implementer was right to verify rather than accept it.)
 
 - **`format.ts` has no production consumer at all.** `formatChange` was already
   unused; routing `LivePrice` through `money.ts` (finding N1) made `formatInr`
@@ -68,7 +82,8 @@
   excluded `formatChange` from the orphan removal, and deleting a module is a
   decision for whoever next needs a second formatter — but the next reader
   should know the module is dead rather than assume `LivePrice` still uses it.
-  `routes.py:194`'s `slippage_pct` is the same kind of thing on the backend.
+  `routes.py:201,532`'s `slippage_pct` is the same kind of thing on the backend:
+  served on every order preview, rendered by nothing.
 
 ## Found during execution, not in the original plan
 - **Live tick push is never exercised end to end.** Vite's dev proxy is

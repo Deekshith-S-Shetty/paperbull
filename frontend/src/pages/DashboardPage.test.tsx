@@ -261,4 +261,35 @@ describe("DashboardPage", () => {
     if (!(section instanceof HTMLElement)) throw new Error("Recent orders section not found");
     await waitFor(() => expect(within(section).getByRole("alert")).toHaveTextContent(/unavailable/i));
   });
+
+  it("says the open positions section is loading, never that there are none, while it is pending", async () => {
+    // The error branch's test above passes whether or not the *pending* branch
+    // is right, so reverting this section to `holdings.data ?? []` while
+    // keeping the isError arm went uncaught on both this screen and the
+    // Portfolio one. In that state HoldingsTable prints "No holdings yet --
+    // place an order to get started" from a request still in flight.
+    // Only the holdings request hangs: hanging everything would leave
+    // `selectedId` null and render the create-a-portfolio branch instead, so
+    // there would be no Open positions heading and the test would pass for the
+    // wrong reason.
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/holdings")) return new Promise<Response>(() => {});
+        if (url === "/api/v1/portfolios") return Promise.resolve(json([portfolio]));
+        if (url === "/api/v1/portfolios/7") return Promise.resolve(json(portfolio));
+        if (url.endsWith("/orders")) return Promise.resolve(json([]));
+        return Promise.resolve(json({ as_of: null, points: [] }));
+      }),
+    );
+    renderWithPortfolio(<DashboardPage />);
+    const heading = await screen.findByRole("heading", { name: "Open positions" });
+    const section = heading.closest(".space-y-2");
+    if (!(section instanceof HTMLElement)) throw new Error("Open positions section not found");
+    expect(within(section).getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByText(/no holdings yet/i)).not.toBeInTheDocument();
+  });
 });
