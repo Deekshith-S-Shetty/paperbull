@@ -1,4 +1,5 @@
-import { screen, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { cleanup, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithProviders } from "../test/renderApp";
@@ -37,5 +38,25 @@ describe("SystemStatusPage", () => {
     renderWithProviders(<SystemStatusPage />);
     expect(await screen.findByText("No data yet")).toBeInTheDocument();
     expect(screen.getByText("No jobs have run yet.")).toBeInTheDocument();
+  });
+
+  it("says it is loading when a first load is paused offline, not just when it is in flight", () => {
+    // `isLoading` is pending *and* fetching, so offline -- where nothing is in
+    // flight and `data` is still undefined -- it is false, and the page renders
+    // its heading over an empty section. Nothing here states a wrong fact (the
+    // body is gated on `status.data`), but "not known yet" has one flag in this
+    // codebase and this page was using the other one.
+    mockFetch({ "GET /api/v1/system/status": () => ({ status: 200, body: status }) });
+    onlineManager.setOnline(false);
+    try {
+      renderWithProviders(<SystemStatusPage />);
+      expect(screen.getByText("Loading…")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "System status" })).not.toBeInTheDocument();
+    } finally {
+      // Unmount before reconnecting so the resumed fetch cannot land on a
+      // mounted tree, and restore the flag either way.
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 });

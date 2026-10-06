@@ -25,20 +25,34 @@ export function WatchToggle({ instrumentId, symbol }: { instrumentId: number; sy
   // for the full reasoning. An error leaves the same gap: either way we do
   // not actually know whether this instrument is watched, so the button
   // stays disabled rather than guessing "Watch" and flipping once the real
-  // answer lands -- the same lie one state over.
-  // The two states are distinguished only by the tooltip, not by the label or
-  // the disabled state, because the user's options are identical either way.
-  // A failed load says so rather than staying silently inert: a button that
-  // never enables and never explains itself reads as a broken feature.
+  // answer lands -- the same lie one state over. This `isError` half is
+  // load-bearing beyond politeness: without it `watchlist.data.some(...)`
+  // below throws during render and, with no error boundary anywhere in this
+  // app, blanks the whole StockPage -- chart, quote and order ticket.
+  //
+  // The failure is said in a visible `<p role="alert">`, the same shape the
+  // mutation failure below uses. It was a `title` on the disabled button,
+  // which is the weakest affordance available: a disabled button is not
+  // focusable, so there was no keyboard or screen-reader path to the text and
+  // no hover on touch; `title` is already doing a different job on the enabled
+  // button (the symbol), so a user who had learned that hovering shows the
+  // symbol would not read this as an error at all; and one class of problem
+  // was being announced loudly in one branch and whispered in the other.
   if (watchlist.isPending || watchlist.isError) {
     return (
-      <button
-        disabled
-        title={watchlist.isError ? "Watchlist unavailable — try again shortly" : undefined}
-        className="rounded-md border border-slate-300 px-3 py-1 text-sm text-slate-400"
-      >
-        Watch
-      </button>
+      <div className="flex items-center gap-2">
+        <button
+          disabled
+          className="rounded-md border border-slate-300 px-3 py-1 text-sm text-slate-400"
+        >
+          Watch
+        </button>
+        {watchlist.isError && (
+          <p role="alert" className="text-rose-600">
+            Watchlist unavailable — try again shortly.
+          </p>
+        )}
+      </div>
     );
   }
 

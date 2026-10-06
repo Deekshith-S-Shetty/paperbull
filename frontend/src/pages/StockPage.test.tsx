@@ -1,13 +1,15 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { AuthProvider } from "../auth/AuthContext";
+import { PortfolioProvider } from "../portfolio/PortfolioContext";
 import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
+import { StockPage } from "./StockPage";
 
 vi.mock("lightweight-charts", () => {
   const series = { setData: vi.fn() };
@@ -212,6 +214,51 @@ describe("StockPage", () => {
     });
     renderApp("/stocks/99");
     expect(await screen.findByRole("alert")).toHaveTextContent("No instrument with id 99");
+  });
+
+  it("does not claim there is no price history when a first load is paused offline", () => {
+    // A paused load is the only state that separates `isPending` from
+    // `isLoading`: offline, nothing is in flight, so `isFetching` and therefore
+    // `isLoading` are both false while `data` is still undefined -- and a guard
+    // on `isLoading` falls straight through to "No price history for this range
+    // yet", which is a claim about the instrument made from a request that never
+    // ran. Same pattern and same reason as WatchlistPage.test.tsx's
+    // paused-first-load case.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // The instrument is primed, so the page gets past its own `!instrument.data`
+    // gate and the chart branch is actually reached. Offline, every query pauses
+    // -- including that one -- so without this the page never renders the chart
+    // area at all and the test could not fail for the right reason.
+    queryClient.setQueryData(["instrument", 7], reliance);
+    mockFetch({
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+    });
+    onlineManager.setOnline(false);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/stocks/7"]}>
+            <PortfolioProvider>
+              <Routes>
+                <Route path="/stocks/:instrumentId" element={<StockPage />} />
+              </Routes>
+            </PortfolioProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
+      expect(screen.queryByText(/no price history/i)).not.toBeInTheDocument();
+      expect(screen.getByText("Loading chart…")).toBeInTheDocument();
+    } finally {
+      // Unmount before reconnecting so the resumed fetch cannot land on a
+      // mounted tree, and restore the flag either way so later tests are not
+      // left offline.
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("surfaces a candles fetch failure", async () => {

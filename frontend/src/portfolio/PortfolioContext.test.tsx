@@ -7,8 +7,11 @@ import { mockFetch } from "../test/fetchMock";
 import { PortfolioProvider, usePortfolio } from "./PortfolioContext";
 
 function Probe() {
-  const { selected, portfolios, isLoading, isError } = usePortfolio();
-  if (isLoading) return <p>loading</p>;
+  // `isPending`, not `isLoading`: the context no longer publishes the latter,
+  // because nothing in production read it and it is the exact flag four
+  // separate fixes on this branch warn against handing a caller.
+  const { selected, portfolios, isPending, isError } = usePortfolio();
+  if (isPending) return <p>loading</p>;
   return (
     <div>
       <span data-testid="selected">{selected?.name ?? "none"}</span>

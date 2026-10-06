@@ -44,11 +44,13 @@ type PortfolioState = {
   selected: Portfolio | null;
   selectedId: number | null;
   select: (id: number) => void;
-  isLoading: boolean;
   // True whenever no list has arrived yet, whichever reason the fetch is not
-  // running for: paused offline, or a query not enabled yet. `isLoading` is
-  // narrower -- pending *and* fetching -- so a consumer that reads it to decide
-  // whether a list is known mistakes a paused first load for an empty account.
+  // running for: paused offline, or a query not enabled yet. React Query's
+  // `isLoading` is narrower -- pending *and* fetching -- so a consumer that
+  // read it to decide whether a list is known mistook a paused first load for
+  // an empty account. It was exposed here alongside this flag with no
+  // production consumer at all, which is the one shape four separate fixes on
+  // this branch warn against handing a caller; it is not published any more.
   isPending: boolean;
   isError: boolean;
 };
@@ -133,14 +135,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       selected,
       selectedId: selected?.id ?? null,
       select,
-      isLoading: query.isLoading,
       isPending: query.isPending,
       // A failed list is not an empty one. Consumers have to be able to tell
       // them apart, or they offer "create your first portfolio" to a user who
       // already has several.
       isError: query.isError,
     }),
-    [portfolios, selected, select, query.isLoading, query.isPending, query.isError],
+    [portfolios, selected, select, query.isPending, query.isError],
   );
 
   return <Context.Provider value={value}>{children}</Context.Provider>;

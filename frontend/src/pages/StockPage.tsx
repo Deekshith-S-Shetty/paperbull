@@ -85,7 +85,14 @@ export function StockPage() {
         <div>
           {candles.isError ? (
             <p role="alert">{(candles.error as Error).message}</p>
-          ) : candles.isLoading ? (
+          ) : /* `isPending`, not `isLoading`: offline, a first load is paused,
+                 so nothing is fetching and `isLoading` is false while `data` is
+                 still undefined -- which falls straight through to "No price
+                 history for this range yet", a claim about the instrument made
+                 from a request that never ran. Same fix as the four other sites
+                 on this branch. A range change on the same instrument keeps its
+                 placeholder rows, so neither flag is pending there. */
+            candles.isPending ? (
             <p className="text-slate-500">Loading chart…</p>
           ) : rows.length > 0 ? (
             <PriceChart candles={chartData} />

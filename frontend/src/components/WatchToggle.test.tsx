@@ -73,6 +73,11 @@ describe("WatchToggle", () => {
     vi.stubGlobal("fetch", vi.fn((): Promise<Response> => new Promise(() => {})));
     renderWithProviders(<WatchToggle instrumentId={7} symbol="RELIANCE" />);
     expect(await screen.findByRole("button", { name: "Watch" })).toBeDisabled();
+    // Pending is not failed: nothing has gone wrong yet, so this branch says
+    // nothing. It is the only thing distinguishing the two states, since the
+    // label and the disabled state are identical -- the user's options are the
+    // same either way.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("survives a failed watchlist load instead of taking the stock page down with it", async () => {
@@ -90,12 +95,14 @@ describe("WatchToggle", () => {
       }),
     });
     renderWithProviders(<WatchToggle instrumentId={7} symbol="RELIANCE" />);
-    // Waits on the tooltip the error branch alone renders. Asserting only
-    // "disabled and no aria-pressed" would be satisfied by the *pending*
-    // state, which appears first -- so the assertions would pass before the
-    // failure ever landed, and the test would survive the isError guard being
-    // removed. Verified: it does fail without that guard.
-    const button = await screen.findByTitle(/watchlist unavailable/i);
+    // Waits on the visible message the error branch alone renders -- the
+    // pending branch has no alert. Asserting only "disabled and no
+    // aria-pressed" would be satisfied by the pending state, which appears
+    // first, so the assertions would pass before the failure ever landed and
+    // the test would survive the isError guard being removed. Verified: without
+    // that guard this fails with the TypeError from `undefined.some`.
+    expect(await screen.findByRole("alert")).toHaveTextContent(/watchlist unavailable/i);
+    const button = screen.getByRole("button", { name: "Watch" });
     expect(button).toBeDisabled();
     // Still refusing to claim it knows whether this stock is watched.
     expect(button).not.toHaveAttribute("aria-pressed");
