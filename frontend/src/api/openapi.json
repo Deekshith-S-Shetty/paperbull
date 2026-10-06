@@ -369,6 +369,10 @@
             "title": "Instrument Id",
             "type": "integer"
           },
+          "is_suspended": {
+            "title": "Is Suspended",
+            "type": "boolean"
+          },
           "last_price": {
             "anyOf": [
               {
@@ -435,6 +439,7 @@
           "market_value",
           "unrealised_pnl",
           "data_quality",
+          "is_suspended",
           "opened_at"
         ],
         "title": "HoldingOut",
@@ -884,6 +889,92 @@
         "title": "OrderOut",
         "type": "object"
       },
+      "OrderPreviewOut": {
+        "properties": {
+          "available_cash": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Available Cash",
+            "type": "string"
+          },
+          "cash_required": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Cash Required",
+            "type": "string"
+          },
+          "charges": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Charges",
+            "type": "object"
+          },
+          "charges_total": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Charges Total",
+            "type": "string"
+          },
+          "data_quality": {
+            "title": "Data Quality",
+            "type": "string"
+          },
+          "estimated_price": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Estimated Price",
+            "type": "string"
+          },
+          "fills_now": {
+            "title": "Fills Now",
+            "type": "boolean"
+          },
+          "holding_qty": {
+            "title": "Holding Qty",
+            "type": "string"
+          },
+          "market_open": {
+            "title": "Market Open",
+            "type": "boolean"
+          },
+          "net_cash_effect": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Net Cash Effect",
+            "type": "string"
+          },
+          "reference_price": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Reference Price",
+            "type": "string"
+          },
+          "slippage_pct": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Slippage Pct",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "reference_price",
+          "estimated_price",
+          "slippage_pct",
+          "charges",
+          "charges_total",
+          "cash_required",
+          "net_cash_effect",
+          "available_cash",
+          "holding_qty",
+          "data_quality",
+          "market_open",
+          "fills_now",
+          "warnings"
+        ],
+        "title": "OrderPreviewOut",
+        "type": "object"
+      },
       "PlaceOrderOut": {
         "properties": {
           "fill": {
@@ -1152,6 +1243,42 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "WatchlistIn": {
+        "properties": {
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instrument_id"
+        ],
+        "title": "WatchlistIn",
+        "type": "object"
+      },
+      "WatchlistItemOut": {
+        "properties": {
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "name"
+        ],
+        "title": "WatchlistItemOut",
         "type": "object"
       }
     }
@@ -1629,6 +1756,48 @@
         ]
       }
     },
+    "/api/v1/orders/preview": {
+      "post": {
+        "description": "What this order would cost, without placing it.\n\nRuns the same `quote_order` the placement runs, so the breakdown shown in\nthe ticket is the breakdown the fill books. Writes nothing and registers no\ntick-store interest: nothing has been traded yet, so there is no lock to\ntake and no reason to grow the streamer's interest set over an order that\nmay never be placed.",
+        "operationId": "preview_order_api_v1_orders_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderPreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Order",
+        "tags": [
+          "trading"
+        ]
+      }
+    },
     "/api/v1/orders/{order_id}/cancel": {
       "post": {
         "operationId": "cancel_order_api_v1_orders__order_id__cancel_post",
@@ -2044,6 +2213,105 @@
         "summary": "System Status",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v1/watchlist": {
+      "get": {
+        "operationId": "get_watchlist_api_v1_watchlist_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WatchlistItemOut"
+                  },
+                  "title": "Response Get Watchlist Api V1 Watchlist Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Watchlist",
+        "tags": [
+          "trading"
+        ]
+      },
+      "post": {
+        "operationId": "add_to_watchlist_api_v1_watchlist_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchlistIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchlistItemOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add To Watchlist",
+        "tags": [
+          "trading"
+        ]
+      }
+    },
+    "/api/v1/watchlist/{instrument_id}": {
+      "delete": {
+        "operationId": "remove_from_watchlist_api_v1_watchlist__instrument_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instrument_id",
+            "required": true,
+            "schema": {
+              "title": "Instrument Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove From Watchlist",
+        "tags": [
+          "trading"
         ]
       }
     }

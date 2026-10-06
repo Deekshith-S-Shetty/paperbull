@@ -47,10 +47,17 @@ export function SystemStatusPage() {
   // heading is otherwise present from the very first synchronous render,
   // which lets `findByRole("heading", ...)` resolve immediately — before the
   // async system-status fetch completes — and races any assertion that
-  // follows it. Gating the whole page on isLoading makes the heading's
+  // follows it. Gating the whole page on the first fetch makes the heading's
   // appearance a real DOM mutation tied to data being ready, so `findBy*`
   // queries correctly wait for it via the mutation observer.
-  if (status.isLoading) {
+  //
+  // `isPending`, not `isLoading`: offline, a first load is paused, so nothing
+  // is fetching and `isLoading` is false while `data` is still undefined --
+  // which would render the heading over an empty section rather than saying it
+  // is still waiting. Nothing here claims a wrong fact either way (the body is
+  // gated on `status.data`), but this is the flag the rest of the app settled
+  // on for "not known yet", and one meaning per flag is the point.
+  if (status.isPending) {
     return <p className="text-slate-500">Loading…</p>;
   }
 

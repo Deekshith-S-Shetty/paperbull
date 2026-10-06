@@ -1,0 +1,658 @@
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { tradingApi } from "../api/trading";
+import { PortfolioProvider } from "../portfolio/PortfolioContext";
+import { mockFetch } from "../test/fetchMock";
+import { renderWithPortfolio } from "../test/renderApp";
+import { OrderTicket } from "./OrderTicket";
+
+const portfolio = {
+  id: 7,
+  name: "Practice",
+  kind: "user",
+  status: "active",
+  starting_capital: "1000000.00",
+  cash: "1000000.00",
+  created_at: "2026-09-30T10:00:00Z",
+};
+
+// Mirrors the real payload exactly, `total` included: `ChargeBreakdown.to_json()`
+// carries that key deliberately (routes.py) so the ticket and the blotter stay
+// comparable key for key. A fixture that omitted it would let the breakdown
+// renderer's own filtering regress unnoticed.
+const preview = {
+  reference_price: "1250.0000",
+  estimated_price: "1250.6500",
+  slippage_pct: "0.0510",
+  charges: {
+    stt: "125.07",
+    exchange_txn: "3.71",
+    ipft: "0.13",
+    sebi: "0.13",
+    stamp_duty: "18.76",
+    gst: "0.71",
+    dp: "0.00",
+    brokerage: "0.00",
+    total: "148.51",
+  },
+  charges_total: "148.51",
+  cash_required: "125838.84",
+  net_cash_effect: "-125213.51",
+  available_cash: "1000000.00",
+  holding_qty: "0.00000000",
+  data_quality: "live",
+  market_open: true,
+  fills_now: true,
+  warnings: [],
+};
+
+function routes(overrides: Record<string, () => { status: number; body?: unknown }> = {}) {
+  return mockFetch({
+    "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+    "POST /api/v1/orders/preview": () => ({ status: 200, body: preview }),
+    ...overrides,
+  });
+}
+
+// Active observers for ["holdings", ...] / ["orders", ...], mounted alongside
+// the ticket so `invalidateQueries` has something live to refetch -- in
+// isolation nothing else in the tree holds those queries open, and
+// `invalidateQueries` only refetches queries with a mounted observer.
+function Probes() {
+  useQuery({ queryKey: ["holdings", 7], queryFn: () => tradingApi.holdings(7) });
+  useQuery({ queryKey: ["orders", 7], queryFn: () => tradingApi.orders(7) });
+  return null;
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("OrderTicket", () => {
+  it("previews the cost once a quantity is entered", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+    expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument();
+  });
+
+  it("shows the charge breakdown from the server, component by component, but never the server's own total as a ninth line", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹148.51")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /charges/i }));
+    expect(screen.getByText("₹125.07")).toBeInTheDocument(); // STT
+    expect(screen.getByText("₹18.76")).toBeInTheDocument(); // stamp duty
+    // `total` is a real key in the payload (it duplicates `charges_total`,
+    // shown just above), so the expanded breakdown must not list it as a
+    // ninth component the eight real ones would then fail to sum to.
+    expect(screen.queryByText("Total")).not.toBeInTheDocument();
+  });
+
+  it("says the order will fill now while the market is open", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText(/fill now/i)).toBeInTheDocument());
+  });
+
+  it("tells the user, in its own words and before they place, that a closed market means the order is left pending with no later fill", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: {
+          ...preview,
+          market_open: false,
+          fills_now: false,
+          // Realistic, not just convenient: the streamer stops polling the
+          // moment the session ends, so a closed-market quote never comes
+          // from a live tick. `market_open: false` paired with `"live"`
+          // (the base fixture's value) is a combination the backend cannot
+          // emit. Using the honest value below is what adds a second
+          // role="status" node (the data-quality chip) alongside the one
+          // this test means to find -- see the query scoping below.
+          data_quality: "delayed",
+          warnings: ["The market is closed -- this order will stay pending until the next session opens."],
+        },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    // Scoped by the ticket's own unique wording, not by role: with
+    // `data_quality: "delayed"` there are now two role="status" nodes (the
+    // data-quality chip and this promoted sentence), so a bare
+    // `findByRole("status")` would find both. The warnings list also
+    // mentions the market being closed, but only this sentence is this
+    // specific phrase -- nothing in this milestone fills a pending order,
+    // so it must say that plainly rather than promising a fill that never
+    // comes.
+    const status = await screen.findByText(/nothing.*fills a pending order/i);
+    expect(status).toHaveAttribute("role", "status");
+    expect(status).toHaveTextContent(/market is closed/i);
+  });
+
+  it("shows the rejection message in place of a total", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 422,
+        body: {
+          error: {
+            code: "order_rejected",
+            message: "Not enough cash for this order: ₹1,25,838.84 needed, ₹100.00 available (short by ₹1,25,738.84).",
+          },
+        },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/not enough cash/i));
+    // The rejection is shown instead of a total, not alongside one.
+    expect(screen.queryByText(/total required/i)).not.toBeInTheDocument();
+    // "Not enough cash..." alone does not distinguish the rejection (rose)
+    // branch from the system-error (amber) branch, since the amber branch's
+    // "Could not price this order right now: <message>" wording still
+    // substring-matches /not enough cash/i. The rose styling is the hook
+    // only the rejection branch applies -- asserting it is what makes this
+    // test actually exercise `rejected`, not just `preview.isError`.
+    expect(screen.getByRole("alert")).toHaveClass("text-rose-600");
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/could not price this order/i);
+  });
+
+  it("places exactly what was previewed", async () => {
+    const fetchMock = routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 11, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
+        portfolio_id: 7,
+        instrument_id: 7,
+        side: "buy",
+        type: "market",
+        qty: "100",
+        limit_price: null,
+        validity: "DAY",
+      });
+    });
+  });
+
+  it("confirms a fill with the exact price it got", async () => {
+    routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 11, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+    expect(screen.getByRole("status")).toHaveTextContent("₹1,250.65");
+  });
+
+  it("requires a limit price for a limit order", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.selectOptions(screen.getByLabelText(/order type/i), "limit");
+    expect(screen.getByLabelText(/limit price/i)).toBeRequired();
+  });
+
+  it("places a limit order with the exact limit price it was given", async () => {
+    const fetchMock = routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 13, status: "pending" }, fill: null, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.selectOptions(screen.getByLabelText(/order type/i), "limit");
+    await userEvent.type(screen.getByLabelText(/quantity/i), "10");
+    await userEvent.type(screen.getByLabelText(/limit price/i), "1200.00");
+    await waitFor(() => expect(screen.getByRole("button", { name: /place order/i })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      const body = JSON.parse(String((call[1] as RequestInit).body)) as { type: string; limit_price: string };
+      expect(body.type).toBe("limit");
+      expect(body.limit_price).toBe("1200.00");
+    });
+  });
+
+  it("sets a tenth of available cash with the helper", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "1");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /10\s*%/i }));
+    // floor(0.10 × 1,000,000 / 1250.65) = 79
+    expect(screen.getByLabelText(/quantity/i)).toHaveValue("79");
+  });
+
+  it("tells the user to create a portfolio when they have none", async () => {
+    mockFetch({ "GET /api/v1/portfolios": () => ({ status: 200, body: [] }) });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await waitFor(() => expect(screen.getByText(/create a portfolio/i)).toBeInTheDocument());
+  });
+
+  it("reports an error, not an invitation to create a portfolio, when the portfolio list fails to load", async () => {
+    mockFetch({
+      "GET /api/v1/portfolios": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Portfolios are temporarily unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(screen.queryByText(/create a portfolio/i)).not.toBeInTheDocument();
+  });
+
+  it("blanks the quote and disables placing while a newer edit is still debouncing, not the previous quote", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+
+    await userEvent.clear(qtyInput);
+    await userEvent.type(qtyInput, "50");
+    // Checked immediately, before the 300ms debounce has had a chance to
+    // fire a new request: the old quote must already be gone, not just
+    // eventually replaced.
+    expect(screen.getByText(/calculating/i)).toBeInTheDocument();
+    expect(screen.queryByText("₹1,250.65")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+  });
+
+  it("disables the 10%-of-cash helper while the quote it reads is being recalculated", async () => {
+    // The helper sizes a quantity from `available_cash` and `estimated_price` --
+    // the very figures the panel is refusing to show, because they no longer
+    // describe the order as entered. Leaving it live would let a click put the
+    // stale quote's arithmetic straight into the quantity field.
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /10\s*%/i })).not.toBeDisabled();
+
+    await userEvent.clear(qtyInput);
+    await userEvent.type(qtyInput, "50");
+    // Checked immediately, inside the debounce window, where `preview.data` is
+    // still the previous quote -- so a guard on `!preview.data` alone misses it.
+    expect(screen.getByText(/calculating/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /10\s*%/i })).toBeDisabled();
+  });
+
+  it("disables placing while a slow preview request is still in flight", async () => {
+    // A plain mutable object, not a reassigned `let`: TypeScript's control-flow
+    // narrowing does not see across the Promise executor's closure, and would
+    // otherwise narrow a reassigned `let` to `null` (then `never`) at the call
+    // site below even though the executor runs synchronously.
+    const resolver: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const pending = new Promise<Response>((resolve) => {
+      resolver.resolve = resolve;
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "POST /api/v1/orders/preview") return pending;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() =>
+      expect(fetchFn.mock.calls.some(([u]) => u === "/api/v1/orders/preview")).toBe(true),
+    );
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    resolver.resolve?.(new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+  });
+
+  it("blanks a cached quote while a refetch of the same key is in flight, not just while debouncing", async () => {
+    // A dedicated, directly-held QueryClient, used only so the test can
+    // force the refetch deterministically -- the guarded state itself is
+    // easily reachable without any test trick. Typing 100 -> 50 -> 100
+    // returns to a quantity whose key is already cached, and this app's
+    // default `staleTime` of 0 refetches it in the background the moment
+    // that key is observed again; `refetchOnWindowFocus` reaches the same
+    // state on an ordinary tab switch, since this app's QueryClient
+    // (main.tsx) takes no overrides. Either way `data` stays the stale
+    // cached value for the duration of that fetch, which is what makes
+    // `|| preview.isFetching` load-bearing rather than defensive.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    let previewCalls = 0;
+    const resolvers: ((response: Response) => void)[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        previewCalls += 1;
+        if (previewCalls === 1) {
+          return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        // The forced refetch below -- held pending so the stale-vs-calculating
+        // window can be observed before it resolves.
+        return new Promise<Response>((resolve) => resolvers.push(resolve));
+      }
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PortfolioProvider>
+          <OrderTicket instrumentId={7} symbol="RELIANCE" />
+        </PortfolioProvider>
+      </QueryClientProvider>,
+    );
+
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+
+    // Force a refetch of the exact key the component is currently observing.
+    // `body`/`debounced` have not changed, so this reaches "body ===
+    // debounced while a request for that same key is in flight" directly
+    // and deterministically -- the same state a user reaches by retyping an
+    // already-quoted quantity, or by switching windows and back, just
+    // without waiting on either.
+    void queryClient.refetchQueries({ queryKey: ["order-preview"] });
+
+    await waitFor(() => {
+      expect(screen.getByText(/calculating/i)).toBeInTheDocument();
+      expect(screen.queryByText("₹1,250.65")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    const resolve = resolvers[0];
+    if (resolve === undefined) throw new Error("expected the forced refetch to have started");
+    resolve(new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+  });
+
+  it("refetches portfolios, holdings and orders after a successful placement", async () => {
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 14, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(
+      <>
+        <Probes />
+        <OrderTicket instrumentId={7} symbol="RELIANCE" />
+      </>,
+    );
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+
+    const countOf = (url: string) => fetchMock.mock.calls.filter(([u]) => u === url).length;
+    const before = {
+      portfolios: countOf("/api/v1/portfolios"),
+      holdings: countOf("/api/v1/portfolios/7/holdings"),
+      orders: countOf("/api/v1/portfolios/7/orders"),
+    };
+
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    await waitFor(() => {
+      expect(countOf("/api/v1/portfolios")).toBeGreaterThan(before.portfolios);
+      expect(countOf("/api/v1/portfolios/7/holdings")).toBeGreaterThan(before.holdings);
+      expect(countOf("/api/v1/portfolios/7/orders")).toBeGreaterThan(before.orders);
+    });
+  });
+
+  it("clears the placement confirmation once the form no longer describes what was placed", async () => {
+    routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 20, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    await userEvent.type(screen.getByLabelText(/quantity/i), "5");
+    await waitFor(() => expect(screen.queryByText(/order filled/i)).not.toBeInTheDocument());
+  });
+
+  it("clears a failed placement's error once the form no longer describes the order that failed", async () => {
+    routes({
+      "POST /api/v1/orders": () => ({
+        status: 409,
+        body: { error: { code: "order_not_cancellable", message: "This order can no longer be placed" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/no longer be placed/i));
+
+    // A failed placement, unlike a successful one, leaves qty exactly as
+    // submitted -- so typing more digits is itself the edit that should
+    // clear the error, not a value the snapshot would already match.
+    await userEvent.type(qtyInput, "5");
+    await waitFor(() => expect(screen.queryByText(/no longer be placed/i)).not.toBeInTheDocument());
+  });
+
+  it("disables the quantity input while a placement is in flight, so no edit can land between submit and settle", async () => {
+    // A plain mutable object, not a reassigned `let` -- see the earlier
+    // in-flight-preview test for why.
+    const resolver: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const pending = new Promise<Response>((resolve) => {
+      resolver.resolve = resolve;
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders") return pending;
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    await waitFor(() => expect(qtyInput).toBeDisabled());
+
+    resolver.resolve?.(
+      new Response(
+        JSON.stringify({ order: { id: 21, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+    // Re-enabled once the request settles -- the race this closes is about
+    // the window while a response is outstanding, not a permanent lock.
+    expect(qtyInput).not.toBeDisabled();
+  });
+
+  it("toggles aria-pressed on the side buttons between Buy and Sell", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(screen.getByRole("button", { name: "Buy" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Sell" })).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    expect(screen.getByRole("button", { name: "Sell" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Buy" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("sells and shows the sell-side money rows instead of a cash requirement it does not need", async () => {
+    const sellPreview = { ...preview, net_cash_effect: "124161.49" };
+    const fetchMock = routes({
+      "POST /api/v1/orders/preview": () => ({ status: 200, body: sellPreview }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 15, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    // The cash-sizing helper is meaningless on a sell -- it would size a
+    // quantity the backend then rejects for exceeding the holding.
+    expect(screen.queryByRole("button", { name: /10\s*%/i })).not.toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText(/estimated credit/i)).toBeInTheDocument());
+    // The label already says "credit", so the figure must carry no sign at
+    // all -- not even the "+" `formatSignedMoney` would add to a positive
+    // value, which a bare `/[-−]/` check would miss entirely while still
+    // letting the raw signed string leak back in.
+    const creditRow = screen.getByText(/estimated credit/i).closest("div");
+    if (creditRow === null) throw new Error("expected the sell-side money row");
+    expect(creditRow).toHaveTextContent("₹1,24,161.49");
+    expect(creditRow.textContent).not.toMatch(/[+\-−]/);
+    expect(screen.queryByText(/total required/i)).not.toBeInTheDocument();
+    // The submit button follows the side, the same way the side toggle does,
+    // once the order will fill now.
+    expect(screen.getByRole("button", { name: /place order/i })).toHaveClass("bg-rose-600");
+
+    await userEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/orders");
+      if (call === undefined) throw new Error("expected a POST /api/v1/orders call");
+      const body = JSON.parse(String((call[1] as RequestInit).body)) as { side: string };
+      expect(body.side).toBe("sell");
+    });
+  });
+
+  it("labels a sale's net cash effect a debit, not a negative credit, when charges exceed proceeds", async () => {
+    const lossyPreview = { ...preview, net_cash_effect: "-14.39" };
+    routes({ "POST /api/v1/orders/preview": () => ({ status: 200, body: lossyPreview }) });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "1");
+    await waitFor(() => expect(screen.getByText(/estimated debit/i)).toBeInTheDocument());
+    // The case the debit branch exists for: a debit of minus ₹14.39 would be
+    // a credit, so the row must show the plain magnitude, never a sign.
+    const debitRow = screen.getByText(/estimated debit/i).closest("div");
+    if (debitRow === null) throw new Error("expected the sell-side money row");
+    expect(debitRow).toHaveTextContent("₹14.39");
+    expect(debitRow.textContent).not.toMatch(/[+\-−]/);
+    expect(screen.queryByText(/estimated credit/i)).not.toBeInTheDocument();
+  });
+
+  it("shows the reference price separately from the estimated price for a non-crossing limit", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, estimated_price: "1200.0000", market_open: true, fills_now: false, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.selectOptions(screen.getByLabelText(/order type/i), "limit");
+    await userEvent.type(screen.getByLabelText(/limit price/i), "1200.00");
+    await userEvent.type(screen.getByLabelText(/quantity/i), "10");
+    await waitFor(() => expect(screen.getByText("₹1,200.00")).toBeInTheDocument());
+    // `reference_price` is unchanged from the market in this fixture ("1250.0000"):
+    // a limit order that is not crossing must show both, not just the one.
+    expect(screen.getByText("₹1,250.00")).toBeInTheDocument();
+  });
+
+  it("labels the submit button as placing a pending order, in a non-confirmation colour, when the preview will not fill now", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: true, fills_now: false, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    const button = await screen.findByRole("button", { name: /place pending order/i });
+    expect(button).not.toHaveClass("bg-emerald-600");
+  });
+
+  it("does not let the previous order's pending state survive into the calculating window for a newer edit", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: true, fills_now: false, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await screen.findByRole("button", { name: /place pending order/i });
+
+    await userEvent.clear(qtyInput);
+    await userEvent.type(qtyInput, "50");
+    // Checked immediately, before the 300ms debounce fires a new request:
+    // `preview.data` still holds the *previous* order's pending verdict, but
+    // it is no longer the order on screen, so neither the button nor the
+    // promoted block may go on describing it -- even though the button
+    // stays disabled throughout regardless.
+    expect(screen.queryByRole("button", { name: /place pending order/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Place order" })).toBeDisabled();
+    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the plain 'Place order' label when the preview will fill now", async () => {
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Place order" })).toBeInTheDocument());
+  });
+
+  it("distinguishes a system error from an order rejection instead of rendering both the same way", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Price feed unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/price feed unavailable/i);
+    expect(alert).not.toHaveClass("text-rose-600");
+  });
+
+  it("flags a non-live quoted price the same way the holdings table flags one", async () => {
+    routes({
+      "POST /api/v1/orders/preview": () => ({ status: 200, body: { ...preview, data_quality: "delayed" } }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("Delayed")).toBeInTheDocument());
+  });
+});

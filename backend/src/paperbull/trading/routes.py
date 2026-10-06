@@ -13,7 +13,7 @@ carries its own `status_code` and `code`, and one handler in `api/errors.py`
 turns any of them into the right response.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
 
@@ -24,17 +24,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.service import SessionContext
 from paperbull.api.deps import Authed, ClockDep, DbSession, TickStoreDep, require_csrf
+from paperbull.market_data.errors import InstrumentNotFound
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import AssetClass, sessions_for
+from paperbull.platform.clock import IST, Clock
 from paperbull.trading import holdings as holdings_module
-from paperbull.trading import ledger
+from paperbull.trading import ledger, watchlist
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
-from paperbull.trading.enums import DataQuality
-from paperbull.trading.errors import OrderNotFound
+from paperbull.trading.enums import DataQuality, PortfolioStatus
+from paperbull.trading.errors import OrderNotFound, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
+from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
 router = APIRouter(tags=["trading"])
@@ -62,6 +66,44 @@ def _price(value: Decimal) -> Decimal:
 
 def _qty(value: Decimal) -> Decimal:
     return value.quantize(_QTY, rounding=ROUND_HALF_UP)
+
+
+# Percentages are displayed, not stored, so they get their own scale rather
+# than borrowing a column's.
+_PCT = Decimal("0.0001")
+
+
+def _order_request(body: "OrderIn") -> OrderRequest:
+    """The engine's request object from the HTTP body.
+
+    Shared by placement and preview so the two can never drift in what they hand
+    the quote -- which would defeat the point of their computing it once.
+    """
+    return OrderRequest(
+        instrument_id=body.instrument_id,
+        side=body.side,
+        type=body.type,
+        qty=body.qty,
+        limit_price=body.limit_price,
+        validity=body.validity,
+    )
+
+
+def _plain(value: Decimal) -> str:
+    """Format a Decimal without scientific notation.
+
+    `Decimal.__str__` switches to exponent form once the adjusted exponent
+    drops below -6, so a *zero* at the quantity column's eight decimals
+    stringifies as "0E-8" -- which fails the numeric pattern these fields
+    publish and reads as nonsense in an order ticket. Quantizing cannot help:
+    `Decimal("0.00000000")` and `Decimal("0E-8")` are the same value, and the
+    exponent *is* the representation. Only the formatting can.
+
+    Only needed where a zero can reach a scale finer than six decimals, which
+    today is the previewed holding quantity: every other quantity on the wire
+    comes from a Postgres NUMERIC or is constrained positive.
+    """
+    return format(value, "f")
 
 
 class PortfolioIn(BaseModel):
@@ -92,6 +134,12 @@ class HoldingOut(BaseModel):
     # delayed price backing a money figure must never be indistinguishable
     # from a live one -- that is a headline requirement of this project.
     data_quality: str | None
+    # Spec Section 4.5: a suspended or delisted position is frozen -- validation
+    # refuses to sell it (`validation.py`) and it stays valued at its last known
+    # price. Without this field the browser cannot say *why*, so a user finds
+    # out by trying to sell. `InstrumentOut` already publishes it; the holdings
+    # screen needs it on the row itself, since it renders no instrument.
+    is_suspended: bool
     opened_at: datetime
 
 
@@ -121,6 +169,16 @@ class FillOut(BaseModel):
     filled_at: datetime
 
 
+class WatchlistItemOut(BaseModel):
+    instrument_id: int
+    symbol: str
+    name: str
+
+
+class WatchlistIn(BaseModel):
+    instrument_id: int
+
+
 class OrderIn(BaseModel):
     portfolio_id: int
     instrument_id: int
@@ -134,6 +192,35 @@ class OrderIn(BaseModel):
 class PlaceOrderOut(BaseModel):
     order: OrderOut
     fill: FillOut | None
+    warnings: list[str]
+
+
+class OrderPreviewOut(BaseModel):
+    reference_price: Decimal
+    estimated_price: Decimal
+    slippage_pct: Decimal  # the fraction as a percentage, for display
+    # Mirrors the shape stored on a fill, so the ticket and the blotter show the
+    # same map. That shape carries its own `total` key, which duplicates
+    # `charges_total` below -- kept deliberately rather than stripped, so the two
+    # surfaces stay comparable key for key.
+    charges: dict[str, str]
+    charges_total: Decimal
+    cash_required: Decimal
+    # Signed effect on cash if this order fills at the quoted price: negative
+    # when cash leaves the account (a buy), positive when it arrives (a sell).
+    # `cash_required` is a buy-only quantity -- the figure a reservation and
+    # its validation agree on -- so a sell screen needs this one instead, or
+    # it tells a seller they need six figures of cash in order to *receive*
+    # six figures of cash.
+    net_cash_effect: Decimal
+    available_cash: Decimal
+    # A string, not a Decimal: this is the one field where a zero can arrive at
+    # eight decimals, and `Decimal.__str__` would render that as "0E-8". See
+    # `_plain`.
+    holding_qty: str
+    data_quality: str
+    market_open: bool
+    fills_now: bool
     warnings: list[str]
 
 
@@ -207,15 +294,22 @@ def _holding_data_quality(mode: str) -> str:
     return DataQuality.LIVE if mode == "live" else DataQuality.DELAYED
 
 
-async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -> list[HoldingOut]:
+async def _holdings_out(
+    db: AsyncSession, store: TickStore, portfolio_id: int, *, as_of: date, clock: Clock
+) -> list[HoldingOut]:
     rows = await holdings_module.list_holdings(db, portfolio_id)
     if not rows:
         return []
     instrument_ids = [h.instrument_id for h in rows]
     instruments = await db.scalars(select(Instrument).where(Instrument.id.in_(instrument_ids)))
-    symbols = {inst.id: inst.symbol for inst in instruments}
-    # One round trip to the tick store for every held instrument, not one per row.
-    quotes = await store.get_many(instrument_ids)
+    # Both fields off the same already-loaded rows, so the suspended flag costs
+    # no extra query.
+    by_id = {inst.id: inst for inst in instruments}
+    # A live tick where one exists, the last stored close otherwise, in one
+    # round trip for every held instrument -- not one per row, and not just
+    # the tick store, so a holding still has a value when the market is
+    # shut (the M2a deferred item this closes).
+    quotes = await last_known_quotes(db, store, instrument_ids, as_of=as_of, clock=clock)
 
     out = []
     for holding in rows:
@@ -234,7 +328,7 @@ async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -
             HoldingOut(
                 instrument_id=holding.instrument_id,
                 # RESTRICT FK: a holding's instrument can never be missing.
-                symbol=symbols[holding.instrument_id],
+                symbol=by_id[holding.instrument_id].symbol,
                 qty=_qty(holding.qty),
                 avg_cost=_price(holding.avg_cost),
                 realised_pnl=_money(holding.realised_pnl),
@@ -242,6 +336,7 @@ async def _holdings_out(db: AsyncSession, store: TickStore, portfolio_id: int) -
                 market_value=market_value,
                 unrealised_pnl=unrealised_pnl,
                 data_quality=_holding_data_quality(quote.mode) if quote is not None else None,
+                is_suspended=by_id[holding.instrument_id].is_suspended,
                 opened_at=holding.opened_at,
             )
         )
@@ -293,10 +388,11 @@ async def reset_portfolio(
 
 @router.get("/portfolios/{portfolio_id}/holdings")
 async def get_holdings(
-    portfolio_id: int, db: DbSession, store: TickStoreDep, ctx: Authed
+    portfolio_id: int, db: DbSession, store: TickStoreDep, clock: ClockDep, ctx: Authed
 ) -> list[HoldingOut]:
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
-    return await _holdings_out(db, store, portfolio.id)
+    as_of = clock.now().astimezone(IST).date()
+    return await _holdings_out(db, store, portfolio.id, as_of=as_of, clock=clock)
 
 
 @router.get("/portfolios/{portfolio_id}/orders")
@@ -374,20 +470,76 @@ async def create_order(
         clock,
         store,
         portfolio=portfolio,
-        request=OrderRequest(
-            instrument_id=body.instrument_id,
-            side=body.side,
-            type=body.type,
-            qty=body.qty,
-            limit_price=body.limit_price,
-            validity=body.validity,
-        ),
+        request=_order_request(body),
         sessions=sessions,
     )
     return PlaceOrderOut(
         order=await _order_out(db, placed.order),
         fill=_fill_out(placed.fill) if placed.fill else None,
         warnings=placed.warnings,
+    )
+
+
+@router.post("/orders/preview")
+async def preview_order(
+    body: OrderIn,
+    db: DbSession,
+    clock: ClockDep,
+    store: TickStoreDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> OrderPreviewOut:
+    """What this order would cost, without placing it.
+
+    Runs the same `quote_order` the placement runs, so the breakdown shown in
+    the ticket is the breakdown the fill books. Writes nothing and registers no
+    tick-store interest: nothing has been traded yet, so there is no lock to
+    take and no reason to grow the streamer's interest set over an order that
+    may never be placed.
+    """
+    portfolio = await portfolios_module.get_portfolio(db, body.portfolio_id, user_id=ctx.user.id)
+    # A preview must refuse what a placement would refuse. An archived portfolio
+    # keeps its ledger, so without this it would quote a comfortably affordable
+    # order that `place_order` then rejects outright. A plain read is enough --
+    # a quote is advisory, so there is nothing a lock would protect.
+    if portfolio.status != PortfolioStatus.ACTIVE:
+        raise OrderRejected(f"This portfolio is {portfolio.status} and cannot trade.")
+    instrument = await InstrumentsService(db, clock).get(body.instrument_id)
+    if instrument is None:
+        raise OrderRejected(f"No instrument with id {body.instrument_id}")
+    sessions = await sessions_for(instrument.asset_class, db)
+
+    # No `now=` passed: unlike `place_order`, a preview has no placement
+    # instant of its own to keep in step with, so `quote_order` just reads
+    # the clock itself.
+    quote = await quote_order(
+        db,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=instrument,
+        request=_order_request(body),
+        sessions=sessions,
+    )
+    return OrderPreviewOut(
+        reference_price=_price(quote.reference_price),
+        # `worst_case_price`, not `estimated_price`: for a limit order that is
+        # not crossing, the slipped reference is a price the order can never
+        # execute at, and every other figure here (charges, cash_required) is
+        # already derived from the clamped one. Showing the reference instead
+        # would leave the ticket's own numbers failing to reconcile. The two are
+        # identical for every market order and every crossing limit.
+        estimated_price=_price(quote.worst_case_price),
+        slippage_pct=(quote.slippage_fraction * 100).quantize(_PCT, rounding=ROUND_HALF_UP),
+        charges={k: str(_money(Decimal(v))) for k, v in quote.charges.to_json().items()},
+        charges_total=_money(quote.charges.total),
+        cash_required=_money(quote.cash_required),
+        net_cash_effect=_money(quote.net_cash_effect),
+        available_cash=_money(quote.available_cash),
+        holding_qty=_plain(_qty(quote.holding_qty)),
+        data_quality=quote.data_quality,
+        market_open=quote.market_open,
+        fills_now=quote.fills_now,
+        warnings=quote.warnings,
     )
 
 
@@ -406,3 +558,42 @@ async def cancel_order(
     await portfolios_module.get_portfolio(db, order.portfolio_id, user_id=ctx.user.id)
     cancelled = await orders_module.cancel_order(db, clock, order=order)
     return await _order_out(db, cancelled)
+
+
+@router.get("/watchlist")
+async def get_watchlist(db: DbSession, ctx: Authed) -> list[WatchlistItemOut]:
+    rows = await watchlist.list_for(db, ctx.user.id)
+    return [WatchlistItemOut(instrument_id=i, symbol=s, name=n) for i, s, n in rows]
+
+
+@router.post("/watchlist", status_code=201)
+async def add_to_watchlist(
+    body: WatchlistIn,
+    db: DbSession,
+    clock: ClockDep,
+    store: TickStoreDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> WatchlistItemOut:
+    instrument = await InstrumentsService(db, clock).get(body.instrument_id)
+    if instrument is None:
+        raise InstrumentNotFound(f"No instrument with id {body.instrument_id}")
+    await watchlist.add(db, clock, user_id=ctx.user.id, instrument_id=instrument.id)
+    # Register interest so the streamer subscribes to something the user is now
+    # watching -- the same reason POST /orders does it, and only for an
+    # instrument that exists (see market_data/live_routes.py).
+    await store.register_interest([instrument.id])
+    await db.commit()
+    return WatchlistItemOut(
+        instrument_id=instrument.id, symbol=instrument.symbol, name=instrument.name
+    )
+
+
+@router.delete("/watchlist/{instrument_id}", status_code=204)
+async def remove_from_watchlist(
+    instrument_id: int,
+    db: DbSession,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> None:
+    if not await watchlist.remove(db, user_id=ctx.user.id, instrument_id=instrument_id):
+        raise InstrumentNotFound(f"Instrument {instrument_id} is not on your watchlist")
+    await db.commit()

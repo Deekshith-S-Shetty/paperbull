@@ -23,7 +23,7 @@ describe("LivePrice", () => {
     renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1274.00" fallbackDate="2026-09-10" />);
 
     expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,257.50");
-    expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
+    expect(screen.getByTestId("live-change")).toHaveTextContent("−1.30%");
 
     const socket = FakeSocket.instances[0];
     act(() => socket.open());
@@ -51,7 +51,11 @@ describe("LivePrice", () => {
     act(() => socket.emit({ type: "tick", instrument_id: 7, price: "1300.00", change_pct: "2.04", ts: "2026-09-11T09:46:00Z", mode: "delayed", source: "yfinance" }));
 
     await waitFor(() => expect(screen.getByTestId("live-price")).toHaveTextContent("₹1,300.00"));
-    expect(screen.getByRole("status")).toHaveTextContent("Delayed · yfinance");
+    // Not "Delayed · yfinance": the producer's name is not something a
+    // trader reads. The badge says which kind of stale it is; the full detail
+    // stays in its title attribute.
+    expect(screen.getByRole("status")).toHaveTextContent("Delayed");
+    expect(screen.getByRole("status")).not.toHaveTextContent("yfinance");
     expect(screen.getByRole("status")).not.toHaveTextContent("Live");
   });
 
@@ -177,5 +181,81 @@ describe("LivePrice", () => {
     // No badge at all — and specifically never a "Live" pill — over a price
     // that didn't actually come from the feed.
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("never shows a live badge over a seeded eod_close fallback, even while the feed itself is live", async () => {
+    // /quotes now synthesises a quote from the last daily close when the
+    // market is shut (mode="delayed", source="eod_close") instead of
+    // omitting the instrument. The *feed* frame can still say the socket
+    // connection itself is live -- that must never leak through as a green
+    // Live badge over a stale close that arrived with no tick at all.
+    mockFetch({
+      "GET /api/v1/quotes?instrument_ids=7": () => ({
+        status: 200,
+        body: {
+          quotes: [
+            {
+              instrument_id: 7,
+              price: "1250.0000",
+              close: "1200.0000",
+              change_pct: "4.17",
+              volume: 1000,
+              ts: "2026-10-01T10:00:00Z",
+              source: "eod_close",
+              mode: "delayed",
+            },
+          ],
+          feed,
+        },
+      }),
+    });
+    mockWebSocket();
+    renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1200.00" fallbackDate="2026-09-30" />);
+
+    expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,250.00");
+    // "At last close", not "Delayed · eod_close": a token no user knows,
+    // hiding the one fact worth saying. `MAX_CANDLE_AGE` is a year, so
+    // "Delayed" over this price can be out by months.
+    expect(screen.getByRole("status")).toHaveTextContent("At last close");
+    expect(screen.getByRole("status")).not.toHaveTextContent("eod_close");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Live");
+  });
+
+  it("names the date in the as-of label when a seeded quote is not from today", async () => {
+    mockFetch({
+      "GET /api/v1/quotes?instrument_ids=7": () => ({
+        status: 200,
+        body: {
+          quotes: [
+            {
+              instrument_id: 7,
+              price: "1250.0000",
+              close: "1200.0000",
+              change_pct: "4.17",
+              volume: 1000,
+              ts: "2026-10-01T10:00:00Z",
+              source: "eod_close",
+              mode: "delayed",
+            },
+          ],
+          feed: { ...feed, state: "off", mode: null, delayed: true, market_open: false },
+        },
+      }),
+    });
+    mockWebSocket();
+    // The component reads the wall clock directly, so pin "now" well clear of
+    // the quote's own date rather than letting this test rot the day it's run
+    // on 1 Oct.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-05T06:00:00Z"));
+    try {
+      renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1200.00" fallbackDate="2026-09-30" />);
+      expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,250.00");
+      // The synthesised ts carries the candle's own close instant precisely so
+      // this can say "as of the 1 Oct close" -- a bare time would read as today.
+      expect(screen.getByText(/2026-10-01/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

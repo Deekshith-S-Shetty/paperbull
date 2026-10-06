@@ -1,8 +1,10 @@
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Handler } from "../test/fetchMock";
 import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
+import { mockWebSocket } from "../test/socketMock";
 
 const me = () => ({
   status: 200,
@@ -18,9 +20,54 @@ const noFeed = () => ({
 });
 const noMood = () => ({ status: 200, body: { as_of: null, points: [] } });
 
+const portfolio = {
+  id: 1,
+  name: "Practice",
+  kind: "user",
+  status: "active",
+  starting_capital: "1000000.00",
+  cash: "1000000.00",
+  created_at: "2026-09-30T10:00:00Z",
+};
+
+// AppShell now also mounts PortfolioProvider, which fetches the portfolio
+// list for the switcher in the header; every full-app render needs this
+// mocked too, same reason as noFeed/noMood above.
+const onePortfolio = () => ({ status: 200, body: [portfolio] });
+
+// And having a portfolio *selected* is what activates the three
+// portfolio-scoped queries the Dashboard runs. Leaving those unmocked made
+// every one of them throw "Unmocked fetch" and render its own role="alert", so
+// a singular `findByRole("alert")` anywhere in this file passed only by
+// resolving one scheduler turn before the three extra alerts landed. Mocking
+// them means the settled DOM contains exactly the alert a test is about.
+const dashboard: Record<string, Handler> = {
+  "GET /api/v1/portfolios/1": () => ({ status: 200, body: portfolio }),
+  "GET /api/v1/portfolios/1/holdings": () => ({ status: 200, body: [] }),
+  "GET /api/v1/portfolios/1/orders": () => ({ status: 200, body: [] }),
+};
+
+function shellRoutes(overrides: Record<string, Handler> = {}) {
+  return mockFetch({
+    "GET /api/v1/auth/me": me,
+    "GET /api/v1/market/feed": noFeed,
+    "GET /api/v1/market/mood": noMood,
+    "GET /api/v1/portfolios": onePortfolio,
+    ...dashboard,
+    ...overrides,
+  });
+}
+
+// An empty holdings list means HoldingsTable never subscribes to ticks
+// (useLiveTicks returns before constructing a socket for an empty id list), but
+// the Portfolio and Stock routes below do render tables that can, and
+// src/test/setup.ts installs a throwing WebSocket between tests so a forgotten
+// mock fails loudly rather than opening a real connection.
+afterEach(() => vi.unstubAllGlobals());
+
 describe("app shell", () => {
   it("shows sidebar navigation and the signed-in email", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
+    shellRoutes();
     renderApp("/");
     const nav = await screen.findByRole("navigation", { name: "Main" });
     for (const label of [
@@ -38,7 +85,7 @@ describe("app shell", () => {
   });
 
   it("navigates to a later-milestone page", async () => {
-    mockFetch({ "GET /api/v1/auth/me": me, "GET /api/v1/market/feed": noFeed, "GET /api/v1/market/mood": noMood });
+    shellRoutes();
     renderApp("/");
     await userEvent.setup().click(await screen.findByRole("link", { name: "Track record" }));
     expect(await screen.findByRole("heading", { name: "Track record" })).toBeInTheDocument();
@@ -46,12 +93,7 @@ describe("app shell", () => {
   });
 
   it("logs out with the CSRF token and returns to login", async () => {
-    const fetchFn = mockFetch({
-      "GET /api/v1/auth/me": me,
-      "GET /api/v1/market/feed": noFeed,
-      "GET /api/v1/market/mood": noMood,
-      "POST /api/v1/auth/logout": () => ({ status: 204 }),
-    });
+    const fetchFn = shellRoutes({ "POST /api/v1/auth/logout": () => ({ status: 204 }) });
     renderApp("/");
     await userEvent.setup().click(await screen.findByRole("button", { name: "Log out" }));
     expect(await screen.findByRole("heading", { name: "Log in to PaperBull" })).toBeInTheDocument();
@@ -59,16 +101,59 @@ describe("app shell", () => {
     expect((logoutCall?.[1]?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-123");
   });
 
+  // The screen existing is not the same as the screen being reachable: the
+  // watchlist route sat on ComingSoonPage after the page itself was built, so
+  // every WatchlistPage test passed while /watchlist still said "coming soon".
+  // These assert each route resolves to the real thing, and that the
+  // placeholder is gone rather than merely out of view. All three routes, not
+  // just the watchlist: reverting App.tsx's `portfolio` and `orders` elements to
+  // ComingSoonPage left the whole vitest suite green, and the fast gate is the
+  // one the lesson was written for.
+  it("serves the real watchlist at /watchlist, not a placeholder", async () => {
+    shellRoutes({ "GET /api/v1/watchlist": () => ({ status: 200, body: [] }) });
+    renderApp("/watchlist");
+    expect(await screen.findByText(/nothing on your watchlist/i)).toBeInTheDocument();
+    expect(screen.queryByText(/coming soon|this page is built in milestone/i)).not.toBeInTheDocument();
+  });
+
+  it("serves the real portfolio screen at /portfolio, not a placeholder", async () => {
+    mockWebSocket();
+    shellRoutes({ "GET /api/v1/portfolios/1/fills": () => ({ status: 200, body: [] }) });
+    renderApp("/portfolio");
+    // The portfolio's own name as the heading, plus the two sections only
+    // PortfolioPage renders -- ComingSoonPage would show "Portfolio" from the
+    // route's own title prop, so the heading alone is not discriminating.
+    expect(await screen.findByRole("heading", { name: "Practice" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Holdings" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Fills" })).toBeInTheDocument();
+    expect(screen.queryByText(/this page is built in milestone/i)).not.toBeInTheDocument();
+  });
+
+  it("serves the real orders screen at /orders, not a placeholder", async () => {
+    shellRoutes();
+    renderApp("/orders");
+    // The status tabs: ComingSoonPage would render the "Orders" heading too,
+    // from the route's own title prop, so this waits on something only the real
+    // screen has.
+    expect(await screen.findByRole("button", { name: "Pending" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Orders" })).toBeInTheDocument();
+    expect(screen.queryByText(/this page is built in milestone/i)).not.toBeInTheDocument();
+  });
+
   it("warns when the Upstox token is about to expire", async () => {
-    mockFetch({
-      "GET /api/v1/auth/me": me,
+    shellRoutes({
       "GET /api/v1/market/feed": () => ({
         status: 200,
         body: { state: "live", source: "upstox_ws", mode: "live", since: null, detail: "", market_open: true, delayed: false, upstox_token_expires_on: "2026-10-01", upstox_token_days_left: 12 },
       }),
-      "GET /api/v1/market/mood": noMood,
     });
     renderApp("/");
-    expect(await screen.findByRole("alert")).toHaveTextContent("expires in 12 days");
+    // Waits for the Dashboard's own queries to have settled before counting:
+    // "exactly one alert" asserted any earlier is true only because nothing
+    // else has arrived yet, which is precisely the race this fixture change
+    // exists to close.
+    expect(await screen.findByText(/no holdings yet/i)).toBeInTheDocument();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("expires in 12 days");
   });
 });

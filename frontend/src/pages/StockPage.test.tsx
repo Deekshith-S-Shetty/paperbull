@@ -1,13 +1,15 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { AuthProvider } from "../auth/AuthContext";
+import { PortfolioProvider } from "../portfolio/PortfolioContext";
 import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
+import { StockPage } from "./StockPage";
 
 vi.mock("lightweight-charts", () => {
   const series = { setData: vi.fn() };
@@ -33,6 +35,11 @@ const quotesFor = (instrumentId: number, price: string, changePct: string | null
   },
 });
 const reliance = { id: 7, isin: "INE002A01018", symbol: "RELIANCE", name: "Reliance Industries Limited", series: "EQ", is_sme: false, is_t2t: false, in_equity_master: true, last_traded_on: "2026-09-11" };
+// The stock page now mounts the order ticket beside the chart, which reads
+// the portfolio list through the same AppShell-level PortfolioProvider as
+// the rest of the app.
+const portfolio = { id: 1, name: "Practice", kind: "user", status: "active", starting_capital: "1000000.00", cash: "1000000.00", created_at: "2026-09-01T00:00:00Z" };
+const portfolios = () => ({ status: 200, body: [portfolio] });
 const candles = (start: string) => ({
   status: 200,
   body: {
@@ -59,6 +66,8 @@ describe("StockPage", () => {
     const fetchFn = mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
@@ -68,9 +77,11 @@ describe("StockPage", () => {
     expect(await screen.findByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
     expect(screen.getByText("Reliance Industries Limited")).toBeInTheDocument();
     expect(await screen.findByText("₹1,257.50")).toBeInTheDocument();
-    expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
+    expect(screen.getByTestId("live-change")).toHaveTextContent("−1.30%");
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
     expect(screen.queryByText("T2T")).not.toBeInTheDocument();
+    // Wiring only -- WatchToggle's own behaviour is covered by WatchToggle.test.tsx.
+    expect(await screen.findByRole("button", { name: "Watch" })).toBeInTheDocument();
 
     await userEvent.setup().click(screen.getByRole("button", { name: "5Y" }));
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
@@ -120,6 +131,8 @@ describe("StockPage", () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", null),
       "GET /api/v1/quotes?instrument_ids=9": quotesFor(9, "1512.00", null),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
@@ -156,6 +169,42 @@ describe("StockPage", () => {
     expect(screen.queryByText("₹1,257.50")).not.toBeInTheDocument();
   });
 
+  it("says a suspended stock is suspended, beside the badges it already shows", async () => {
+    // The ticket below the header will refuse any order for this instrument
+    // (`validation.py`), so the reason has to be visible before the user tries.
+    // `:51-53` already rendered SME and T2T and skipped this one.
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/instruments/7": () => ({
+        status: 200,
+        body: { ...reliance, is_suspended: true },
+      }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+    });
+    renderApp("/stocks/7");
+    await screen.findByRole("heading", { name: "RELIANCE" });
+    expect(await screen.findByText("Suspended")).toBeInTheDocument();
+  });
+
+  it("says nothing about suspension for an ordinary tradeable stock", async () => {
+    mockFetch({
+      "GET /api/v1/auth/me": me,
+      "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+    });
+    renderApp("/stocks/7");
+    await screen.findByRole("heading", { name: "RELIANCE" });
+    expect(screen.queryByText(/suspended/i)).not.toBeInTheDocument();
+  });
+
   it("shows the API error for an unknown instrument", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
@@ -167,10 +216,57 @@ describe("StockPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("No instrument with id 99");
   });
 
+  it("does not claim there is no price history when a first load is paused offline", () => {
+    // A paused load is the only state that separates `isPending` from
+    // `isLoading`: offline, nothing is in flight, so `isFetching` and therefore
+    // `isLoading` are both false while `data` is still undefined -- and a guard
+    // on `isLoading` falls straight through to "No price history for this range
+    // yet", which is a claim about the instrument made from a request that never
+    // ran. Same pattern and same reason as WatchlistPage.test.tsx's
+    // paused-first-load case.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // The instrument is primed, so the page gets past its own `!instrument.data`
+    // gate and the chart branch is actually reached. Offline, every query pauses
+    // -- including that one -- so without this the page never renders the chart
+    // area at all and the test could not fail for the right reason.
+    queryClient.setQueryData(["instrument", 7], reliance);
+    mockFetch({
+      "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => candles("2025-09-15"),
+      "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
+    });
+    onlineManager.setOnline(false);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/stocks/7"]}>
+            <PortfolioProvider>
+              <Routes>
+                <Route path="/stocks/:instrumentId" element={<StockPage />} />
+              </Routes>
+            </PortfolioProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
+      expect(screen.queryByText(/no price history/i)).not.toBeInTheDocument();
+      expect(screen.getByText("Loading chart…")).toBeInTheDocument();
+    } finally {
+      // Unmount before reconnecting so the resumed fetch cannot land on a
+      // mounted tree, and restore the flag either way so later tests are not
+      // left offline.
+      cleanup();
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("surfaces a candles fetch failure", async () => {
     mockFetch({
       "GET /api/v1/auth/me": me,
       "GET /api/v1/market/feed": noFeed,
+      "GET /api/v1/portfolios": portfolios,
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [] }),
       "GET /api/v1/quotes?instrument_ids=7": quotesFor(7, "1257.50", "-1.30"),
       "GET /api/v1/instruments/7": () => ({ status: 200, body: reliance }),
       "GET /api/v1/instruments/7/candles?from=2025-09-15&to=2026-09-15": () => ({

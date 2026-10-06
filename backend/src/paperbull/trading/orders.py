@@ -14,29 +14,23 @@ portfolio-then-order, so none of them can deadlock against each other.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import MarketSessions
-from paperbull.platform.clock import IST, Clock
+from paperbull.platform.clock import Clock
 from paperbull.trading import fills as fills_module
-from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
-from paperbull.trading.charge_repository import rates_for
-from paperbull.trading.charges import charge_breakdown
-from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, PortfolioStatus, Validity
+from paperbull.trading.enums import OrderSide, OrderStatus, PortfolioStatus, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
-from paperbull.trading.pricing import apply_slippage, reference_quote, slippage_fraction
-from paperbull.trading.validation import OrderContext, OrderRequest, cash_required, validate
+from paperbull.trading.quoting import quote_order
+from paperbull.trading.validation import OrderRequest
 
 GTC_DAYS = 30
-_PAISE = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -44,10 +38,6 @@ class PlacedOrder:
     order: Order
     warnings: list[str]
     fill: Fill | None
-
-
-def _crossed(side: str, reference: Decimal, limit: Decimal) -> bool:
-    return reference <= limit if side == OrderSide.BUY else reference >= limit
 
 
 def _expires_at(now: datetime, sessions: MarketSessions, validity: str) -> datetime:
@@ -81,49 +71,10 @@ async def place_order(
     sessions: MarketSessions,
 ) -> PlacedOrder:
     now = clock.now()
-    as_of = now.astimezone(IST).date()
 
     instrument = await InstrumentsService(session, clock).get(request.instrument_id)
     if instrument is None:
         raise OrderRejected(f"No instrument with id {request.instrument_id}")
-
-    quote = await reference_quote(session, store, instrument.id, as_of=as_of)
-    if quote is None:
-        raise OrderRejected(f"No price available for {instrument.symbol} yet.")
-
-    traded = await average_daily_traded(session, instrument.id, as_of)
-    adtv = traded.turnover if traded else None
-    adv = traded.volume if traded else None
-
-    is_market = request.type == OrderType.MARKET
-    order_value = request.qty * quote.price
-    fraction = slippage_fraction(order_value, adtv) if is_market else Decimal(0)
-    estimated_price = apply_slippage(
-        side=request.side,
-        reference=quote.price,
-        fraction=fraction,
-        tick=instrument.tick_size_rupees,
-    )
-
-    # A pending limit order can only ever execute at its own limit or better
-    # for the trader -- never at today's market, which is precisely why it is
-    # still pending. Reserving (and checking affordability) against the
-    # market instead would lock up cash a limit buy can never spend, or
-    # understate what a limit sell can raise, for no reason connected to what
-    # the order can actually do. `min`/`max` need no branch on whether the
-    # order happens to cross today: when it does, crossing already required
-    # `quote.price <= limit` for a buy (`>=` for a sell), and `estimated_price`
-    # moves the same direction as `quote.price` relative to the limit, so the
-    # worst case collapses to the price actually paid; a market order has no
-    # limit at all, so its worst case stays the slipped price unchanged.
-    worst_case_price = estimated_price
-    if request.limit_price is not None:
-        if request.side == OrderSide.BUY:
-            worst_case_price = min(estimated_price, request.limit_price)
-        else:
-            worst_case_price = max(estimated_price, request.limit_price)
-
-    rates = await rates_for(session, as_of)
 
     # Lock portfolio-then-order (matching cancel_order and expire_due_orders)
     # before anything the validation context depends on is read, so two
@@ -142,51 +93,21 @@ async def place_order(
         status = locked_portfolio.status if locked_portfolio is not None else "missing"
         raise OrderRejected(f"This portfolio is {status} and cannot trade.")
 
-    held = await holdings_module.holding_qty(
-        session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    # One calculation, shared with POST /orders/preview, so the figure the
+    # ticket showed is the figure this order books. `now` is passed through
+    # rather than left for `quote_order` to read again, so `placed_at` below
+    # and everything this quote computes from the clock (the trading date,
+    # whether the market is open) come from the same instant.
+    quote = await quote_order(
+        session,
+        clock,
+        store,
+        portfolio=portfolio,
+        instrument=instrument,
+        request=request,
+        sessions=sessions,
+        now=now,
     )
-    available = await ledger.balance(session, portfolio.id)
-    market_open = sessions.is_open(now)
-
-    # Ask the same authority the fill will: the depository charge is once per
-    # scrip per day, so assuming it always applies would overstate a second
-    # same-day sale's charges by ₹15.34 -- and since those charges now gate a
-    # rejection, that overstatement would refuse a sale the fill would have
-    # been happy to make, with a message naming a charge it would never levy.
-    estimated_turnover = (request.qty * worst_case_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
-    estimated_charges = charge_breakdown(
-        side=request.side,
-        turnover=estimated_turnover,
-        rates=rates,
-        dp_applies=request.side == OrderSide.SELL
-        and await fills_module.dp_charge_applies(
-            session, portfolio_id=portfolio.id, instrument_id=instrument.id, on=as_of
-        ),
-    ).total
-
-    warnings = validate(
-        request,
-        OrderContext(
-            instrument=instrument,
-            market_open=market_open,
-            holding_qty=held,
-            available_cash=available,
-            estimated_price=worst_case_price,
-            estimated_charges=estimated_charges,
-            adv_20d=adv,
-        ),
-    )
-
-    # Crossing is a question about the market -- did the raw reference clear
-    # the limit -- not about the price the order ends up paying, so it stays
-    # on `quote.price` even though the fill itself books at `worst_case_price`.
-    fills_now = False
-    if market_open:
-        if is_market:
-            fills_now = True
-        else:
-            assert request.limit_price is not None  # validate() already required this
-            fills_now = _crossed(request.side, quote.price, request.limit_price)
 
     order = Order(
         portfolio_id=portfolio.id,
@@ -203,33 +124,32 @@ async def place_order(
     session.add(order)
     await session.flush()
 
-    if fills_now:
-        # `worst_case_price` is the tick-aligned reference clamped into the
-        # limit, so this can never book a fill off-tick or outside the limit.
+    if quote.fills_now:
+        # `quote.worst_case_price` is the tick-aligned reference clamped into
+        # the limit, so this can never book a fill off-tick or outside the limit.
         fill = await fills_module.execute_fill(
             session,
             clock,
             order=order,
-            price=worst_case_price,
+            price=quote.worst_case_price,
             data_quality=quote.data_quality,
-            rates=rates,
+            rates=quote.rates,
         )
         await session.commit()
-        return PlacedOrder(order=order, warnings=warnings, fill=fill)
+        return PlacedOrder(order=order, warnings=quote.warnings, fill=fill)
 
     if request.side == OrderSide.BUY:
-        reserved = cash_required(request.qty, worst_case_price, estimated_charges)
-        order.reserved_amount = reserved
+        order.reserved_amount = quote.cash_required
         await ledger.reserve(
             session,
             portfolio_id=portfolio.id,
-            amount=reserved,
+            amount=quote.cash_required,
             clock=clock,
             ref_type="order",
             ref_id=order.id,
         )
     await session.commit()
-    return PlacedOrder(order=order, warnings=warnings, fill=None)
+    return PlacedOrder(order=order, warnings=quote.warnings, fill=None)
 
 
 async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order) -> Order:

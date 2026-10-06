@@ -4,22 +4,33 @@ from decimal import Decimal
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
 from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import SeriesPoint, upsert_points
+from paperbull.platform.clock import IST
 from tests.api.conftest import ApiHarness, signup
 
 NOW = datetime(2026, 9, 11, 9, 45, tzinfo=UTC)
 
 
-def quote(instrument_id: int) -> Quote:
+def quote(instrument_id: int, ts: datetime) -> Quote:
+    """A live tick, stamped at an instant the caller supplies.
+
+    `ts` is required rather than defaulting to this module's `NOW`, because a
+    tick's age is now load-bearing: the read path demotes anything older than
+    `stream_stale_after_seconds` to `delayed`, so a frozen constant here would
+    quietly go stale as real time moved past it and fail tests that have
+    nothing to do with staleness. Callers pass `api.clock.now()`; the tests
+    that *are* about staleness set the clock and pass what they mean.
+    """
     return Quote(
         instrument_id=instrument_id,
         last_price=Decimal("1257.5"),
         close_price=Decimal("1274.0"),
         volume=8777736,
-        ts=NOW,
+        ts=ts,
         source="upstox_ws",
         mode="live",
     )
@@ -44,6 +55,36 @@ async def make_instrument(session: AsyncSession, *, symbol: str, isin: str) -> I
     return instrument
 
 
+async def seed_instrument_with_candle(api: ApiHarness, session: AsyncSession) -> Instrument:
+    """An instrument priced only by a stored daily close -- no live tick is
+
+    ever published for it, so a route test can exercise the market-closed
+    fallback (`last_known_quotes`) on its own, without a tick to shadow it.
+    """
+    inst = await make_instrument(session, symbol="TATASTEEL", isin="INE081A01020")
+    session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=api.clock.now().astimezone(IST).date(),
+            open=Decimal("150.00"),
+            high=Decimal("150.00"),
+            low=Decimal("150.00"),
+            close=Decimal("150.00"),
+            prev_close=Decimal("148.00"),
+            volume=10_000,
+            turnover=Decimal("1500000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await session.commit()
+    return inst
+
+
+async def seed_instrument_without_any_price(api: ApiHarness, session: AsyncSession) -> Instrument:
+    """An instrument with neither a tick nor a candle: the genuinely-no-price case."""
+    return await make_instrument(session, symbol="NOPRICE", isin="INE000000001")
+
+
 async def test_quotes_require_auth(api: ApiHarness) -> None:
     assert (await api.client.get("/api/v1/quotes?instrument_ids=1")).status_code == 401
 
@@ -61,7 +102,7 @@ async def test_quotes_return_cached_prices_and_register_interest(
     real = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
     other = await make_instrument(db_session, symbol="INFY", isin="INE009A01021")
     store = TickStore(redis_client, api.clock)
-    await store.publish([quote(real.id)])
+    await store.publish([quote(real.id, api.clock.now())])
 
     bogus = other.id + 10_000
     body = (
@@ -110,7 +151,7 @@ async def test_quotes_serve_a_repeated_id_once(
 ) -> None:
     await signup(api.client, "a@example.com")
     inst = await make_instrument(db_session, symbol="RELIANCE", isin="INE002A01018")
-    await TickStore(redis_client, api.clock).publish([quote(inst.id)])
+    await TickStore(redis_client, api.clock).publish([quote(inst.id, api.clock.now())])
     ids = f"{inst.id},{inst.id},{inst.id}"
     body = (await api.client.get(f"/api/v1/quotes?instrument_ids={ids}")).json()
     assert [q["instrument_id"] for q in body["quotes"]] == [inst.id]
@@ -129,7 +170,7 @@ async def test_single_quote_registers_interest_and_serves_the_cached_price(
     assert not_yet.status_code == 404
     assert await store.interested() == {inst.id}
 
-    await store.publish([quote(inst.id)])
+    await store.publish([quote(inst.id, api.clock.now())])
     body = (await api.client.get(f"/api/v1/instruments/{inst.id}/quote")).json()
     assert body["instrument_id"] == inst.id
     assert body["price"] == "1257.5000" and body["change_pct"] == "-1.30"
@@ -209,3 +250,43 @@ async def test_minute_candles_are_served_and_capped(
         f"/api/v1/instruments/{inst.id}/candles?interval=1m&from=2026-09-01&to=2026-09-30"
     )
     assert too_wide.status_code == 422
+
+
+async def test_quotes_fall_back_to_the_last_close_when_the_market_is_shut(
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
+) -> None:
+    """The common case: no tick cached, but a stored close exists. A screen must
+
+    show that price rather than nothing.
+    """
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    body = (await api.client.get(f"/api/v1/quotes?instrument_ids={inst.id}")).json()
+    assert len(body["quotes"]) == 1
+    quote_out = body["quotes"][0]
+    assert quote_out["price"] is not None
+    assert quote_out["mode"] == "delayed"
+    assert quote_out["source"] == "eod_close"
+
+
+async def test_a_single_quote_no_longer_404s_on_a_closed_market(
+    api: ApiHarness, db_session: AsyncSession, redis_client: Redis
+) -> None:
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_with_candle(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 200, response.text
+    assert response.json()["mode"] == "delayed"
+
+
+async def test_an_instrument_with_no_price_at_all_still_404s(
+    api: ApiHarness, db_session: AsyncSession
+) -> None:
+    """The honest case is preserved: no tick and no candle is genuinely no price."""
+    await signup(api.client, "a@example.com")
+    inst = await seed_instrument_without_any_price(api, db_session)
+
+    response = await api.client.get(f"/api/v1/instruments/{inst.id}/quote")
+    assert response.status_code == 404

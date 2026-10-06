@@ -9,6 +9,7 @@ from paperbull.api.deps import AppSettings, Authed, ClockDep, DbSession, TickSto
 from paperbull.config import Settings
 from paperbull.market_data.errors import InstrumentNotFound, InvalidRequest
 from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import FeedStatus, Quote
 from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import load_series
@@ -156,7 +157,12 @@ async def get_quotes(
     ids = [i for i in requested if i in known]
     if ids:
         await store.register_interest(ids)
-    found = await store.get_many(ids)
+    # A live tick where one exists, the last stored close otherwise -- a
+    # user is looking at a closed market most of the time, and the tick
+    # store alone would show nothing then.
+    found = await last_known_quotes(
+        db, store, ids, as_of=clock.now().astimezone(IST).date(), clock=clock
+    )
     return QuotesOut(
         quotes=[_quote_out(found[i]) for i in ids if i in found],
         feed=feed_out(await store.status(), settings, clock),
@@ -170,9 +176,12 @@ async def get_quote(
     if await InstrumentsService(db, clock).get(instrument_id) is None:
         raise InstrumentNotFound(f"No instrument with id {instrument_id}")
     await store.register_interest([instrument_id])
-    quote = await store.get(instrument_id)
+    found = await last_known_quotes(
+        db, store, [instrument_id], as_of=clock.now().astimezone(IST).date(), clock=clock
+    )
+    quote = found.get(instrument_id)
     if quote is None:
-        raise InstrumentNotFound(f"No live price for instrument {instrument_id} yet")
+        raise InstrumentNotFound(f"No price for instrument {instrument_id} yet")
     return _quote_out(quote)
 
 

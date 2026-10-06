@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -42,7 +42,8 @@ async def test_websocket_streams_subscribed_ticks(
         socket.send_text(json.dumps({"action": "subscribe", "instrument_ids": [1]}))
         await _await_interest(store, 1)
 
-        await store.publish([quote(1), quote(2)])
+        now = api.clock.now()
+        await store.publish([quote(1, now), quote(2, now)])
 
         message = json.loads(socket.receive_text())
         assert message["type"] == "tick" and message["instrument_id"] == 1
@@ -81,12 +82,15 @@ def test_relay_forwards_only_subscribed_instruments(
     redis_client: Redis, settings: Settings
 ) -> None:
     relay = _relay(redis_client, settings)
+    # This test filters by subscription and never looks at a tick's age, but
+    # a real instant cannot go stale if the relay ever does.
+    now = datetime.now(UTC)
     relay.apply({"action": "subscribe", "instrument_ids": [1, 2]})
-    assert relay.tick_frame(TickStore.encode(quote(2))) is not None
-    assert relay.tick_frame(TickStore.encode(quote(3))) is None
+    assert relay.tick_frame(TickStore.encode(quote(2, now))) is not None
+    assert relay.tick_frame(TickStore.encode(quote(3, now))) is None
 
     relay.apply({"action": "unsubscribe", "instrument_ids": [2]})
-    assert relay.tick_frame(TickStore.encode(quote(2))) is None
+    assert relay.tick_frame(TickStore.encode(quote(2, now))) is None
 
 
 def test_relay_bounds_the_instruments_one_client_can_subscribe_to(

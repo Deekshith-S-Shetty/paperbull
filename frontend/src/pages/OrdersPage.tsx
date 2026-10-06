@@ -1,0 +1,115 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { tradingApi } from "../api/trading";
+import type { OrderStatus } from "../api/types";
+import { OrdersTable } from "../components/OrdersTable";
+import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
+
+// Labels match the backend's own status values, which are also the words a
+// trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
+// so a test querying loosely for /cancel/i matches both -- that is the test's
+// problem to state precisely, not a reason to call the status something a
+// brokerage never would.
+const TABS: { label: string; value: OrderStatus | undefined }[] = [
+  { label: "All", value: undefined },
+  { label: "Pending", value: "pending" },
+  { label: "Filled", value: "filled" },
+  { label: "Cancelled", value: "cancelled" },
+  { label: "Rejected", value: "rejected" },
+  { label: "Expired", value: "expired" },
+];
+
+export function OrdersPage() {
+  const { selectedId, isPending: portfoliosPending, isError: portfoliosError } = usePortfolio();
+  const [status, setStatus] = useState<OrderStatus | undefined>(undefined);
+  const queryClient = useQueryClient();
+
+  const orders = useQuery({
+    queryKey: ["orders", selectedId, status ?? "all"],
+    // `enabled` keeps this from running while selectedId is null, but that
+    // gate is invisible to the type checker -- narrow for real rather than
+    // asserting it away, so a future bug here fails loudly instead of
+    // silently calling the API with a bad id.
+    queryFn: () => {
+      if (selectedId === null) throw new Error("orders query ran without a selected portfolio");
+      return tradingApi.orders(selectedId, status);
+    },
+    enabled: selectedId !== null,
+  });
+
+  const cancel = useMutation({
+    mutationFn: (orderId: number) => tradingApi.cancelOrder(orderId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      // A cancel releases reserved cash, so the portfolio's balance changed too.
+      void queryClient.invalidateQueries({ queryKey: ["portfolios"] });
+    },
+  });
+
+  // `isPending` covers the portfolio list not having settled yet -- the very
+  // first load, or paused offline -- for every user, not just one with no
+  // portfolio. Reading selectedId === null on its own would flash "create a
+  // portfolio" at everyone for a moment, portfolio or not. Same gate as
+  // DashboardPage, PortfolioPage and OrderTicket.
+  if (portfoliosPending) {
+    return <p className="text-slate-500">Loading…</p>;
+  }
+  // A failed list is not an empty one either -- offering to create a
+  // portfolio here would be wrong for a user who already has one.
+  if (portfoliosError) {
+    return (
+      <p role="alert" className="text-rose-600">
+        Could not load your portfolios.
+      </p>
+    );
+  }
+  if (selectedId === null) {
+    return <p className="text-slate-500">{NO_PORTFOLIO}</p>;
+  }
+
+  return (
+    <section className="space-y-4">
+      <h1 className="text-2xl font-semibold">Orders</h1>
+      <p className="text-sm text-slate-600">
+        An order that cannot fill immediately is accepted and left pending. In this milestone
+        nothing fills a pending order — session-open fills and stop-loss and target triggers
+        arrive in the next one.
+      </p>
+      <div className="flex flex-wrap gap-1">
+        {TABS.map((tab) => (
+          <button
+            key={tab.label}
+            onClick={() => setStatus(tab.value)}
+            aria-pressed={status === tab.value}
+            className={`rounded-md px-3 py-1 text-sm ${
+              status === tab.value ? "bg-emerald-50 font-semibold text-emerald-700" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      {cancel.isError && (
+        <p role="alert" className="text-rose-600">
+          {cancel.error.message}
+        </p>
+      )}
+      {orders.isError ? (
+        <p role="alert" className="text-rose-600">
+          {orders.error.message}
+        </p>
+      ) : orders.data ? (
+        <OrdersTable
+          orders={orders.data}
+          onCancel={(id) => cancel.mutate(id)}
+          cancellingId={cancel.isPending ? cancel.variables ?? null : null}
+        />
+      ) : (
+        // Said, not left blank: the other screens all say "Loading…" here, and
+        // an empty space under the tabs reads as "no orders" rather than as a
+        // request that has not answered yet.
+        <p className="text-slate-500">Loading…</p>
+      )}
+    </section>
+  );
+}

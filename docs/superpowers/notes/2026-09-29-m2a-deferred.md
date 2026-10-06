@@ -69,13 +69,20 @@
   until something expires them there. Nothing in M2a can fill those orders, so
   it is inert today, and the ledger still reconciles (the reconstruction counts
   reservations against pending orders regardless of portfolio status).
-- **`HoldingOut.last_price` reads only the tick store**, so a token-less
+- ~~**`HoldingOut.last_price` reads only the tick store**, so a token-less
   deployment can book a fill at an end-of-day close and then show
   `market_value: null` for the resulting holding. The fix is a *batched*
   end-of-day fallback — `pricing.reference_quote` is per-instrument, so using it
   here would trade one tick-store batch for an N+1 on Postgres. It belongs with
   the M2c holdings screen that renders it, and it must arrive with the
-  `data_quality` label so a fallback price is never mistaken for a live one.
+  `data_quality` label so a fallback price is never mistaken for a live one.~~
+  **Closed in M2c** (Task 15): `market_data.last_known.last_known_quotes`
+  synthesises a `Quote` from the last daily candle, batched with one
+  `DISTINCT ON` query regardless of holding count, labelled `delayed` /
+  `eod_close` so the fallback is never mistaken for a live price. The
+  `data_quality` field itself had already landed in one of M2a's own fix
+  rounds; what this milestone closed was the batched fallback and the
+  holdings screen that renders it.
 - `portfolio_snapshots` and the Nifty 50 benchmark comparison.
 - `order_update` / `fill` / `trigger_fired` WebSocket events.
 
@@ -88,11 +95,17 @@ reader of this note is not left believing M2a covered §4 completely.
   derivable -- sum the ledger's `charges` entries -- but no API field carries
   it, so the Portfolio screen cannot show "you have paid ₹X in charges" without
   a new query. Cheap to add whenever that screen wants it.
-- **A suspended or delisted holding has no explanatory badge (§4.5).** The
+- ~~**A suspended or delisted holding has no explanatory badge (§4.5).** The
   engine half holds: such an instrument is not sellable (validation rejects it)
   and the holding is valued at its last known price. The missing half is the UI
   that tells the user *why* the position is frozen, which belongs with the M2c
-  holdings screen.
+  holdings screen.~~ **Closed in M2c's final fix wave** (finding I3): the
+  holdings route publishes `HoldingOut.is_suspended` off the instrument it
+  already loads for the symbol, and both surfaces that can show a frozen
+  position render a "Suspended" chip — `HoldingsTable` on the row and
+  `StockPage` beside the SME and T2T badges it was already rendering. It did
+  not ship with the milestone and was in no deferred note, which is why the
+  whole-branch review found it rather than a per-task one.
 - **Model portfolios (§4.6) are infrastructure only.** `portfolios.kind` and
   `PortfolioKind.MODEL` exist and the engine is indifferent to which kind it is
   trading, but nothing creates a model portfolio: that needs the Strategy Arena

@@ -1,3 +1,11 @@
+/**
+ * @deprecated Dead module — nothing but its own test imports it. Use
+ * `lib/money.ts` for anything user-facing. These formatters are *not*
+ * equivalent: `formatInr` renders a negative as `-₹120.25` where `formatMoney`
+ * renders `₹-120.25`, and that divergence was a live inconsistency in
+ * `LivePrice` until M2c's final fix wave routed it through the money layer.
+ * Reintroducing a call here reintroduces the divergence.
+ */
 const inr = new Intl.NumberFormat("en-IN", {
   style: "currency",
   currency: "INR",

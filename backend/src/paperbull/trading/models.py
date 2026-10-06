@@ -113,3 +113,19 @@ class Holding(Base):
     realised_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"))
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class WatchlistEntry(Base):
+    __tablename__ = "watchlist"
+
+    # Keyed on the user, not a portfolio: switching practice portfolios must
+    # not change which stocks you are following. `Uuid` (not `PgUUID`) matches
+    # Portfolio.user_id and User.id -- there is no PgUUID anywhere in this
+    # codebase.
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    instrument_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("instruments.id", ondelete="RESTRICT"), primary_key=True
+    )
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
