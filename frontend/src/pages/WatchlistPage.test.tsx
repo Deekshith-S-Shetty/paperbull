@@ -119,7 +119,29 @@ describe("WatchlistPage", () => {
       }),
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent("delayed");
+    expect(screen.getByRole("status")).toHaveTextContent("Delayed");
+    expect(screen.getByRole("status")).not.toHaveTextContent("yfinance");
+  });
+
+  it("says a closed-market price is at the last close, not merely delayed", async () => {
+    // /quotes synthesises a quote from the last daily close when the market is
+    // shut (`mode="delayed"`, `source="eod_close"`), and `MAX_CANDLE_AGE` is a
+    // year -- so a chip reading "Delayed" over this can be months out while
+    // implying a quarter of an hour.
+    mockFetch({
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [item] }),
+      "GET /api/v1/quotes?instrument_ids=7": () => ({
+        status: 200,
+        body: {
+          quotes: [{ ...quotes.quotes[0], mode: "delayed", source: "eod_close" }],
+          feed: { ...quotes.feed, state: "off", mode: null, delayed: true, market_open: false },
+        },
+      }),
+    });
+    renderWithProviders(<WatchlistPage />);
+    await screen.findByRole("link", { name: "RELIANCE" });
+    expect(await screen.findByRole("status")).toHaveTextContent("At last close");
+    expect(screen.getByRole("status")).not.toHaveTextContent("eod_close");
   });
 
   it("removes a stock and stops listing it", async () => {
@@ -169,6 +191,31 @@ describe("WatchlistPage", () => {
       expect(screen.getByRole("button", { name: /remove RELIANCE/i })).toBeDisabled(),
     );
     expect(screen.getByRole("button", { name: /remove TCS/i })).not.toBeDisabled();
+  });
+
+  it("surfaces a failed quotes fetch instead of leaving a column of dashes unexplained", async () => {
+    // The list itself loaded, so the rows render -- but every Last and Day
+    // change cell in them is a DASH, and an unexplained column of dashes reads
+    // as "these stocks have no price" rather than as one failed request.
+    mockFetch({
+      "GET /api/v1/watchlist": () => ({ status: 200, body: [item] }),
+      "GET /api/v1/quotes?instrument_ids=7": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Quotes are unavailable" } },
+      }),
+    });
+    renderWithProviders(<WatchlistPage />);
+    await screen.findByRole("link", { name: "RELIANCE" });
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/quotes are unavailable/i));
+  });
+
+  it("says it is loading rather than rendering nothing while the list is in flight", async () => {
+    // A request that never resolves. The empty state is correctly withheld (see
+    // the two tests below), but withholding everything leaves a bare heading,
+    // which reads as an empty list just as plainly.
+    vi.stubGlobal("fetch", vi.fn((): Promise<Response> => new Promise(() => {})));
+    renderWithProviders(<WatchlistPage />);
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
   });
 
   it("does not show the empty state while the first load is still pending", async () => {

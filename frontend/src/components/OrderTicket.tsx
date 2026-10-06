@@ -3,6 +3,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { tradingApi } from "../api/trading";
 import type { OrderIn, OrderSide, OrderType, Validity } from "../api/types";
+import { priceQualityLabel } from "../lib/dataQuality";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { formatMoney, formatQty } from "../lib/money";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
@@ -138,8 +139,9 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       placedSnapshot.current = null;
     }
     // `place` itself is intentionally not a dependency: only the inputs the
-    // user edits should retrigger this comparison.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // user edits should retrigger this comparison. (No ESLint runs in this
+    // project, so there is no disable comment here to earn its keep -- the
+    // reason is the comment above.)
   }, [side, type, qty, limitPrice, validity]);
 
   if (portfolioError) {
@@ -300,7 +302,12 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             <button
               type="button"
               onClick={applyTenPercentOfCash}
-              disabled={!preview.data || place.isPending}
+              // Disabled while `calculating` too: it sizes a quantity from
+              // `available_cash` and `estimated_price`, the very figures the
+              // panel above is refusing to show because they no longer
+              // describe the order as entered. Offering a button that reads
+              // them anyway would quietly reintroduce the stale quote.
+              disabled={!preview.data || calculating || place.isPending}
               className="whitespace-nowrap rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
             >
               Use 10% of cash
@@ -368,7 +375,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
                     role="status"
                     className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-normal text-amber-800"
                   >
-                    {preview.data.data_quality}
+                    {priceQualityLabel(preview.data.data_quality)}
                   </span>
                 )}
               </span>

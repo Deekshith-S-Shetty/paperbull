@@ -23,7 +23,7 @@ describe("LivePrice", () => {
     renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1274.00" fallbackDate="2026-09-10" />);
 
     expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,257.50");
-    expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
+    expect(screen.getByTestId("live-change")).toHaveTextContent("−1.30%");
 
     const socket = FakeSocket.instances[0];
     act(() => socket.open());
@@ -51,7 +51,11 @@ describe("LivePrice", () => {
     act(() => socket.emit({ type: "tick", instrument_id: 7, price: "1300.00", change_pct: "2.04", ts: "2026-09-11T09:46:00Z", mode: "delayed", source: "yfinance" }));
 
     await waitFor(() => expect(screen.getByTestId("live-price")).toHaveTextContent("₹1,300.00"));
-    expect(screen.getByRole("status")).toHaveTextContent("Delayed · yfinance");
+    // Not "Delayed · yfinance": the producer's name is not something a
+    // trader reads. The badge says which kind of stale it is; the full detail
+    // stays in its title attribute.
+    expect(screen.getByRole("status")).toHaveTextContent("Delayed");
+    expect(screen.getByRole("status")).not.toHaveTextContent("yfinance");
     expect(screen.getByRole("status")).not.toHaveTextContent("Live");
   });
 
@@ -209,8 +213,11 @@ describe("LivePrice", () => {
     renderWithProviders(<LivePrice instrumentId={7} fallbackClose="1200.00" fallbackDate="2026-09-30" />);
 
     expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,250.00");
-    expect(screen.getByRole("status")).toHaveTextContent("Delayed");
-    expect(screen.getByRole("status")).toHaveTextContent("eod_close");
+    // "At last close", not "Delayed · eod_close": a token no user knows,
+    // hiding the one fact worth saying. `MAX_CANDLE_AGE` is a year, so
+    // "Delayed" over this price can be out by months.
+    expect(screen.getByRole("status")).toHaveTextContent("At last close");
+    expect(screen.getByRole("status")).not.toHaveTextContent("eod_close");
     expect(screen.getByRole("status")).not.toHaveTextContent("Live");
   });
 

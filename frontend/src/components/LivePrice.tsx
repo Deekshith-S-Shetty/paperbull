@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { marketDataApi } from "../api/marketData";
 import type { FeedStatus } from "../api/types";
-import { formatInr } from "../lib/format";
+import { formatPct, formatPrice } from "../lib/money";
 import { useLiveTicks } from "../lib/useLiveTicks";
 import { DataStatusBadge } from "./DataStatusBadge";
 
@@ -118,23 +118,27 @@ export function LivePrice({
         }
       : feedStatus;
   const status = !displayingFallback || rawStatus?.state === "off" ? rawStatus : null;
-  const changeNumber = changePct === null ? null : Number(changePct);
+  // Through `money.ts` like every other price and percentage on every other
+  // screen. `formatInr` and `formatMoney` disagree on negatives (`-₹120.25`
+  // against `₹-120.25`), the literal "—" duplicated `DASH`, and a raw
+  // `{changePct}%` printed a hyphen where the rest of the app prints U+2212 and
+  // coloured it `red-700` where the rest of the app uses `rose-600`.
+  const change = formatPct(changePct);
   const changeColor =
-    changeNumber === null || changeNumber === 0
-      ? "text-slate-600"
-      : changeNumber > 0
-        ? "text-emerald-700"
-        : "text-red-700";
+    change.direction === "up"
+      ? "text-emerald-700"
+      : change.direction === "down"
+        ? "text-rose-600"
+        : "text-slate-600";
 
   return (
     <div className="flex flex-wrap items-baseline gap-3">
       <span data-testid="live-price" className="text-3xl font-semibold">
-        {price === null ? "—" : formatInr(Number(price))}
+        {formatPrice(price)}
       </span>
       {changePct !== null && (
         <span data-testid="live-change" className={changeColor}>
-          {changeNumber !== null && changeNumber > 0 ? "+" : ""}
-          {changePct}%
+          {change.text}
         </span>
       )}
       <DataStatusBadge feed={status} />

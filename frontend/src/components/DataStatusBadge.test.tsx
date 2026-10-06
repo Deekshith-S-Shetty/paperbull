@@ -10,9 +10,23 @@ describe("DataStatusBadge", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Live");
   });
 
-  it("names the source when delayed", () => {
+  it("says a feed is delayed without naming the library behind it", () => {
     render(<DataStatusBadge feed={{ ...base, state: "delayed", source: "yfinance", mode: "delayed" }} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Delayed · yfinance");
+    expect(screen.getByRole("status")).toHaveTextContent("Delayed");
+    expect(screen.getByRole("status")).not.toHaveTextContent("yfinance");
+  });
+
+  it("says which kind of stale an end-of-day close is, rather than printing its token", () => {
+    // `MAX_CANDLE_AGE` is a year, so "Delayed" over this price can be months
+    // out while reading as a quarter of an hour.
+    render(<DataStatusBadge feed={{ ...base, state: "delayed", source: "eod_close", mode: "delayed" }} />);
+    expect(screen.getByRole("status")).toHaveTextContent("At last close");
+    expect(screen.getByRole("status")).not.toHaveTextContent("eod_close");
+  });
+
+  it("names a replayed feed as a replay", () => {
+    render(<DataStatusBadge feed={{ ...base, state: "delayed", source: "replay", mode: "delayed" }} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Replay");
   });
 
   it("distinguishes a closed market from a dead feed", () => {

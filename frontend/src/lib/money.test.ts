@@ -90,4 +90,12 @@ describe("formatPct", () => {
   it("renders a missing percentage as a flat dash", () => {
     expect(formatPct(null)).toEqual({ text: DASH, direction: "flat" });
   });
+
+  it("keeps the server's own digits rather than re-rounding them", () => {
+    // `OrderPreviewOut.slippage_pct` is published at four decimals and
+    // `MoodPointOut.change_pct` at two; re-rounding either here can only move a
+    // figure away from what the server said it was.
+    expect(formatPct("0.0510")).toEqual({ text: "+0.0510%", direction: "up" });
+    expect(formatPct("-0.0049")).toEqual({ text: "−0.0049%", direction: "down" });
+  });
 });

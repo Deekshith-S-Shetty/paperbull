@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { tradingApi } from "../api/trading";
 import { HoldingsTable } from "../components/HoldingsTable";
+import { priceQualityLabel } from "../lib/dataQuality";
 import { formatMoney, formatPrice, formatQty, formatSignedMoney } from "../lib/money";
 import { valuation } from "../lib/valuation";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
@@ -226,8 +227,11 @@ export function PortfolioPage() {
                   <th scope="col" className="py-2 text-right">
                     Charges
                   </th>
+                  {/* Not "Price source": the field is `data_quality`, which
+                      says how trustworthy the fill price was, not which
+                      producer it came from. */}
                   <th scope="col" className="py-2">
-                    Price source
+                    Price quality
                   </th>
                 </tr>
               </thead>
@@ -238,7 +242,7 @@ export function PortfolioPage() {
                     <td className="py-2 text-right">{formatQty(f.qty)}</td>
                     <td className="py-2 text-right">{formatPrice(f.price)}</td>
                     <td className="py-2 text-right">{formatMoney(f.charges_total)}</td>
-                    <td className="py-2">{f.data_quality}</td>
+                    <td className="py-2">{priceQualityLabel(f.data_quality)}</td>
                   </tr>
                 ))}
               </tbody>

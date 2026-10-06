@@ -75,7 +75,7 @@ describe("StockPage", () => {
     expect(await screen.findByRole("heading", { name: "RELIANCE" })).toBeInTheDocument();
     expect(screen.getByText("Reliance Industries Limited")).toBeInTheDocument();
     expect(await screen.findByText("₹1,257.50")).toBeInTheDocument();
-    expect(screen.getByTestId("live-change")).toHaveTextContent("-1.30%");
+    expect(screen.getByTestId("live-change")).toHaveTextContent("−1.30%");
     expect(screen.getByTestId("price-chart")).toBeInTheDocument();
     expect(screen.queryByText("T2T")).not.toBeInTheDocument();
     // Wiring only -- WatchToggle's own behaviour is covered by WatchToggle.test.tsx.

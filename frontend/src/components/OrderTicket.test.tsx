@@ -277,6 +277,26 @@ describe("OrderTicket", () => {
     expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
   });
 
+  it("disables the 10%-of-cash helper while the quote it reads is being recalculated", async () => {
+    // The helper sizes a quantity from `available_cash` and `estimated_price` --
+    // the very figures the panel is refusing to show, because they no longer
+    // describe the order as entered. Leaving it live would let a click put the
+    // stale quote's arithmetic straight into the quantity field.
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    const qtyInput = screen.getByLabelText(/quantity/i);
+    await userEvent.type(qtyInput, "100");
+    await waitFor(() => expect(screen.getByText("₹1,250.65")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /10\s*%/i })).not.toBeDisabled();
+
+    await userEvent.clear(qtyInput);
+    await userEvent.type(qtyInput, "50");
+    // Checked immediately, inside the debounce window, where `preview.data` is
+    // still the previous quote -- so a guard on `!preview.data` alone misses it.
+    expect(screen.getByText(/calculating/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /10\s*%/i })).toBeDisabled();
+  });
+
   it("disables placing while a slow preview request is still in flight", async () => {
     // A plain mutable object, not a reassigned `let`: TypeScript's control-flow
     // narrowing does not see across the Promise executor's closure, and would
@@ -633,6 +653,6 @@ describe("OrderTicket", () => {
     });
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
-    await waitFor(() => expect(screen.getByText("delayed")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Delayed")).toBeInTheDocument());
   });
 });

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
 import type { Holding } from "../api/types";
+import { priceQualityLabel } from "../lib/dataQuality";
 import { useLiveTicks } from "../lib/useLiveTicks";
 import { formatMoney, formatPrice, formatQty, formatSignedMoney } from "../lib/money";
 
@@ -10,6 +11,10 @@ type Row = {
   value: string | null;
   unrealised: string | null;
   quality: string | null;
+  // Only a tick carries one. `HoldingOut` publishes the mode but not the
+  // producer, so an EOD-close valuation can only be worded "Delayed" here --
+  // see the M2c deferred note.
+  source: string | null;
 };
 
 // The holdings response is already internally consistent: last_price,
@@ -20,7 +25,10 @@ type Row = {
 // redundant at best, and risks disagreeing with a server-side rounding rule
 // at worst. Either way, nothing computed here is ever sent back or stored --
 // the server remains the only thing that owns money it persists.
-function rowFor(holding: Holding, tick: { price: string; mode: string } | undefined): Row {
+function rowFor(
+  holding: Holding,
+  tick: { price: string; mode: string; source: string } | undefined,
+): Row {
   if (tick === undefined) {
     return {
       holding,
@@ -28,12 +36,13 @@ function rowFor(holding: Holding, tick: { price: string; mode: string } | undefi
       value: holding.market_value,
       unrealised: holding.unrealised_pnl,
       quality: holding.data_quality,
+      source: null,
     };
   }
   const qty = Number(holding.qty);
   const value = (Number(tick.price) * qty).toFixed(2);
   const unrealised = ((Number(tick.price) - Number(holding.avg_cost)) * qty).toFixed(2);
-  return { holding, price: tick.price, value, unrealised, quality: tick.mode };
+  return { holding, price: tick.price, value, unrealised, quality: tick.mode, source: tick.source };
 }
 
 export function HoldingsTable({ holdings, limit }: { holdings: Holding[]; limit?: number }) {
@@ -64,7 +73,7 @@ export function HoldingsTable({ holdings, limit }: { holdings: Holding[]; limit?
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ holding, price, value, unrealised, quality }) => {
+          {rows.map(({ holding, price, value, unrealised, quality, source }) => {
             const pnl = formatSignedMoney(unrealised);
             const realised = formatSignedMoney(holding.realised_pnl);
             return (
@@ -75,7 +84,7 @@ export function HoldingsTable({ holdings, limit }: { holdings: Holding[]; limit?
                   </Link>
                   {quality !== null && quality !== "live" && (
                     <span role="status" className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
-                      {quality}
+                      {priceQualityLabel(quality, source)}
                     </span>
                   )}
                 </th>

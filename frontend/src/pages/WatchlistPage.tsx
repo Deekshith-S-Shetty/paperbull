@@ -3,10 +3,19 @@ import { useMemo } from "react";
 import { Link } from "react-router";
 import { marketDataApi } from "../api/marketData";
 import { tradingApi } from "../api/trading";
+import { priceQualityLabel } from "../lib/dataQuality";
 import { formatPct, formatPrice } from "../lib/money";
 import { useLiveTicks } from "../lib/useLiveTicks";
 
-type Live = { price: string | null; changePct: string | null; mode: string | null };
+type Live = {
+  price: string | null;
+  changePct: string | null;
+  mode: string | null;
+  // Carried alongside the mode so the chip can say "At last close" rather than
+  // a bare "Delayed" over a price that may be a year old -- see
+  // `lib/dataQuality.ts`.
+  source: string | null;
+};
 
 export function WatchlistPage() {
   const queryClient = useQueryClient();
@@ -33,11 +42,21 @@ export function WatchlistPage() {
   const byId = useMemo(() => {
     const map = new Map<number, Live>();
     for (const q of quotes.data?.quotes ?? []) {
-      map.set(q.instrument_id, { price: q.price, changePct: q.change_pct, mode: q.mode });
+      map.set(q.instrument_id, {
+        price: q.price,
+        changePct: q.change_pct,
+        mode: q.mode,
+        source: q.source,
+      });
     }
     // A tick is newer than the quote that seeded the row, so it wins.
     for (const [id, tick] of Object.entries(ticks)) {
-      map.set(Number(id), { price: tick.price, changePct: tick.changePct, mode: tick.mode });
+      map.set(Number(id), {
+        price: tick.price,
+        changePct: tick.changePct,
+        mode: tick.mode,
+        source: tick.source,
+      });
     }
     return map;
   }, [quotes.data, ticks]);
@@ -65,7 +84,20 @@ export function WatchlistPage() {
           {remove.error.message}
         </p>
       )}
-      {watchlist.isPending ? null : rows.length === 0 ? (
+      {quotes.isError && (
+        // The rows still render -- the list itself loaded -- but every Last and
+        // Day change cell in them is a dash, and a column of dashes with no
+        // explanation reads as "these stocks have no price" rather than as one
+        // failed request. Said once above the table, not per row.
+        <p role="alert" className="text-rose-600">
+          {quotes.error.message}
+        </p>
+      )}
+      {watchlist.isPending ? (
+        // Said, not left blank: the Dashboard, Portfolio and Stock screens all
+        // say "Loading…" here, and an empty section reads as an empty list.
+        <p className="text-slate-500">Loading…</p>
+      ) : rows.length === 0 ? (
         <p className="text-slate-500">
           Nothing on your watchlist yet — open a stock and choose Watch to add it.
         </p>
@@ -94,7 +126,7 @@ export function WatchlistPage() {
                       <span className="ml-2 text-slate-500">{row.name}</span>
                       {mode !== null && mode !== "live" && (
                         <span role="status" className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800">
-                          {mode}
+                          {priceQualityLabel(mode, live?.source)}
                         </span>
                       )}
                     </th>

@@ -74,7 +74,32 @@ describe("HoldingsTable", () => {
     renderWithProviders(
       <HoldingsTable holdings={[{ ...held, data_quality: "delayed" }]} />,
     );
-    expect(screen.getByText(/delayed/i)).toBeInTheDocument();
+    expect(screen.getByText("Delayed")).toBeInTheDocument();
+  });
+
+  it("says which kind of stale a tick's price is, rather than printing its source token", () => {
+    mockWebSocket();
+    renderWithProviders(<HoldingsTable holdings={[held]} />);
+
+    const socket = FakeSocket.instances[0];
+    act(() => socket.open());
+    // A replayed tick: honest about being a replay, and the word must say so
+    // rather than reading as a feed running a few minutes behind.
+    act(() =>
+      socket.emit({
+        type: "tick",
+        instrument_id: 7,
+        price: "1400.00",
+        change_pct: "1.20",
+        ts: "2026-09-30T10:00:00Z",
+        mode: "delayed",
+        source: "replay",
+      }),
+    );
+
+    const row = screen.getByRole("row", { name: /RELIANCE/ });
+    expect(within(row).getByRole("status")).toHaveTextContent("Replay");
+    expect(row).not.toHaveTextContent("replay");
   });
 
   it("links a symbol to its stock page", () => {
@@ -131,7 +156,7 @@ describe("HoldingsTable", () => {
     expect(row).toHaveTextContent("₹14,000.00"); // 1400.00 * 10
     expect(screen.getByText("+₹1,493.50")).toBeInTheDocument(); // (1400.00 - 1250.65) * 10
     // The marker follows the tick's mode, not the row's own data_quality.
-    expect(within(row).getByRole("status")).toHaveTextContent("delayed");
+    expect(within(row).getByRole("status")).toHaveTextContent("Delayed");
     expect(row).not.toHaveTextContent(/\blive\b/i);
   });
 

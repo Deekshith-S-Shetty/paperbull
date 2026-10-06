@@ -46,7 +46,12 @@ export function formatSignedMoney(value: string | null): Signed {
 export function formatPct(value: string | null): Signed {
   if (value === null) return { text: DASH, direction: "flat" };
   const direction = sign(value);
-  const magnitude = `${Math.abs(Number(value)).toFixed(2)}%`;
+  // The server already quantized this to its published scale, so the digits
+  // are taken as sent rather than pushed back through `toFixed(2)` -- a second
+  // rounding of an already-rounded figure can only move it away from what the
+  // server said. Only the sign is replaced: stripping a leading "-" or "+" off
+  // a string is not arithmetic.
+  const magnitude = `${value.replace(/^[-+]/, "")}%`;
   if (direction === "flat") return { text: magnitude, direction };
   return { text: `${direction === "down" ? MINUS : "+"}${magnitude}`, direction };
 }
