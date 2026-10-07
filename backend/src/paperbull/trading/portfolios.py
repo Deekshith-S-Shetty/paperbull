@@ -76,9 +76,18 @@ async def reset_portfolio(session: AsyncSession, clock: Clock, portfolio: Portfo
     # trigger engine would otherwise fill these orders against a portfolio the
     # user can no longer act on.
     #
-    # `.order_by(Order.id)` is not cosmetic: a consistent lock acquisition
-    # order is what keeps this from deadlocking against a concurrent
-    # `cancel_order` on the same rows.
+    # Portfolio locked before the pending-order select, not after: that is
+    # the one global acquisition order place_order, cancel_order and
+    # expire_due_orders all already use, and it is what actually prevents a
+    # deadlock against a concurrent `cancel_order` racing this reset for the
+    # same rows -- a reset that locked the order first and only then reached
+    # for the portfolio would be racing cancel_order's portfolio-then-order
+    # in the opposite direction, which is a real `DeadlockDetectedError`, not
+    # a theoretical one. `.order_by(Order.id)` below just makes the order
+    # *within this one statement* deterministic; it has no bearing on that.
+    await session.execute(
+        select(Portfolio.id).where(Portfolio.id == portfolio.id).with_for_update()
+    )
     pending = (
         await session.scalars(
             select(Order)
