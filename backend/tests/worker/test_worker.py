@@ -48,6 +48,19 @@ def test_expire_orders_task_is_registered_and_scheduled() -> None:
     assert "expire-orders-after-close" not in BEAT_SCHEDULE
 
 
+def test_session_open_fills_is_registered_and_scheduled_for_09_17_ist() -> None:
+    # 09:17, not 09:15: the opening price is the first minute bar's `open`, so
+    # that minute has to close and the streamer's aggregator has to flush it
+    # (flush_interval is 60s) before the price is real. `celery_app.conf.timezone`
+    # is what makes `hour=9` mean 09:00 IST rather than UTC -- a schedule wrong
+    # by hours would be invisible in a test and wrong every single day.
+    assert "session_open_fills" in JOBS
+    assert celery_app.conf.timezone == "Asia/Kolkata"
+    schedule = BEAT_SCHEDULE["session-open-fills"]["schedule"]
+    assert schedule.hour == {9}
+    assert schedule.minute == {17}
+
+
 async def test_run_scheduled_records_job_for_ist_date(
     settings: Settings, db_session: AsyncSession
 ) -> None:

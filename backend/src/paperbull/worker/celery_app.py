@@ -72,6 +72,14 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.expire_orders",
         "schedule": crontab(minute="*/10", hour="9-15"),
     },
+    # 09:17, not 09:15: the opening price is the first minute bar's `open`, so
+    # that minute has to close and the streamer's aggregator has to flush it
+    # (flush_interval is 60s). Two minutes late at the real opening price beats
+    # instant at a price that is not the open.
+    "session-open-fills": {
+        "task": "paperbull.session_open_fills",
+        "schedule": crontab(minute=17, hour=9),
+    },
 }
 
 

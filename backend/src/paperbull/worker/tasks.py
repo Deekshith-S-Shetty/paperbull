@@ -17,7 +17,9 @@ from paperbull.market_data.jobs import (
     sync_market_flows,
     sync_market_series,
 )
+from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.trading.orders import expire_due_orders
+from paperbull.trading.sweeps import fill_at_session_open
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
 
@@ -29,6 +31,17 @@ async def _purge_sessions(session: AsyncSession, deps: JobDeps, day: date) -> st
 async def _expire_orders(session: AsyncSession, deps: JobDeps, day: date) -> str:
     expired = await expire_due_orders(session, deps.clock)
     return f"expired {expired} orders"
+
+
+async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    # Only `nse_equity` exists today, so this is the one `MarketSessions` the
+    # sweep needs; an added asset class picks up its own call here rather
+    # than `fill_at_session_open` reaching for the calendar itself (matching
+    # `place_order`, which also takes `sessions` as a parameter its caller
+    # resolves).
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+    filled = await fill_at_session_open(session, deps.clock, sessions=sessions)
+    return f"filled {filled} orders"
 
 
 JOBS: dict[str, MarketJob] = {
@@ -43,6 +56,7 @@ JOBS: dict[str, MarketJob] = {
     "market_flows_sync": sync_market_flows,
     "global_cues_sync": sync_global_cues,
     "expire_orders": _expire_orders,
+    "session_open_fills": _session_open_fills,
 }
 
 
@@ -104,3 +118,8 @@ def global_cues_sync_task() -> str:
 @celery_app.task(name="paperbull.expire_orders")
 def expire_orders_task() -> str:
     return _run("expire_orders")
+
+
+@celery_app.task(name="paperbull.session_open_fills")
+def session_open_fills_task() -> str:
+    return _run("session_open_fills")
