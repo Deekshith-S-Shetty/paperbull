@@ -34,6 +34,19 @@ def test_delivery_backfill_is_registered_and_scheduled() -> None:
     assert BEAT_SCHEDULE["delivery-backfill-2245"]["schedule"].hour == {22}
 
 
+def test_expire_orders_task_is_registered_and_scheduled() -> None:
+    # The expiry logic itself is covered in tests/trading/test_orders.py; what
+    # this pins is the wiring, which is the part that was missing -- without
+    # it a DAY order placed today is still pending next week.
+    assert "expire_orders" in JOBS
+    assert BEAT_SCHEDULE["expire-orders"]["schedule"].hour == set(range(9, 16))
+    # The dedicated after-close run: a DAY order expires at 15:30 IST, and
+    # this is the one run guaranteed to catch it even if the in-session sweep
+    # above were ever narrowed to stop earlier.
+    assert BEAT_SCHEDULE["expire-orders-after-close"]["schedule"].hour == {15}
+    assert BEAT_SCHEDULE["expire-orders-after-close"]["schedule"].minute == {40}
+
+
 async def test_run_scheduled_records_job_for_ist_date(
     settings: Settings, db_session: AsyncSession
 ) -> None:

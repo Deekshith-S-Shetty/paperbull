@@ -17,12 +17,18 @@ from paperbull.market_data.jobs import (
     sync_market_flows,
     sync_market_series,
 )
+from paperbull.trading.orders import expire_due_orders
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
 
 
 async def _purge_sessions(session: AsyncSession, deps: JobDeps, day: date) -> str:
     return await purge_expired_sessions(session, deps.clock)
+
+
+async def _expire_orders(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    expired = await expire_due_orders(session, deps.clock)
+    return f"expired {expired} orders"
 
 
 JOBS: dict[str, MarketJob] = {
@@ -36,6 +42,7 @@ JOBS: dict[str, MarketJob] = {
     "market_series_sync": sync_market_series,
     "market_flows_sync": sync_market_flows,
     "global_cues_sync": sync_global_cues,
+    "expire_orders": _expire_orders,
 }
 
 
@@ -92,3 +99,8 @@ def market_flows_sync_task() -> str:
 @celery_app.task(name="paperbull.global_cues_sync")
 def global_cues_sync_task() -> str:
     return _run("global_cues_sync")
+
+
+@celery_app.task(name="paperbull.expire_orders")
+def expire_orders_task() -> str:
+    return _run("expire_orders")
