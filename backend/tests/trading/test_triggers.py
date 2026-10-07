@@ -36,6 +36,25 @@ def test_a_tick_at_or_above_the_target_fires_it_without_slippage() -> None:
     assert fired.applies_slippage is False
 
 
+def test_a_tick_that_overshoots_the_stop_fills_at_the_tick_not_the_stop_level() -> None:
+    # The test above fires exactly at the stop, where price=ltp and
+    # price=plan.stop_loss are the same number and cannot tell the two
+    # apart. A tick that has moved past the stop separates them: a tick
+    # fills at the tick, never at the stop level itself.
+    fired = evaluate_tick(plan(stop="1200.00"), ltp=Decimal("1190.00"))
+    assert fired is not None
+    assert fired.price == Decimal("1190.00")
+
+
+def test_a_tick_that_overshoots_the_target_fills_at_the_tick_not_the_target_level() -> None:
+    # Same ambiguity as the stop case, mirrored: price=ltp and
+    # price=plan.target coincide exactly at the target, so this needs a tick
+    # that has moved past it.
+    fired = evaluate_tick(plan(target="1400.00"), ltp=Decimal("1412.50"))
+    assert fired is not None
+    assert fired.price == Decimal("1412.50")
+
+
 def test_a_gap_down_fills_at_the_open_not_at_the_stop() -> None:
     # The stop price never traded. Filling at 1200 would invent 100 rupees a
     # share that the market never offered.
@@ -81,6 +100,58 @@ def test_a_candle_that_gapped_through_the_stop_still_fills_at_the_open() -> None
         low=Decimal("1050.00"),
     )
     assert fired is not None and fired.price == Decimal("1100.00")
+
+
+def test_a_candle_that_gapped_through_the_target_still_fills_at_the_open() -> None:
+    # Mirror of the gap-down-through-stop case above: a session that opened
+    # above the target never traded at the target either.
+    fired = evaluate_candle(
+        plan(target="1400.00"),
+        open_price=Decimal("1500.00"),
+        high=Decimal("1550.00"),
+        low=Decimal("1480.00"),
+    )
+    assert fired is not None and fired.price == Decimal("1500.00")
+
+
+def test_a_candle_reaching_the_target_without_a_gap_or_the_stop_fires_the_target() -> None:
+    # The only path that distinguishes candle-level target reconciliation:
+    # the open is between the levels (no gap), the low never reaches the
+    # stop, and the high alone crosses the target -- so this exercises
+    # evaluate_candle's target branch, which nothing else here calls.
+    fired = evaluate_candle(
+        plan(stop="1200.00", target="1400.00"),
+        open_price=Decimal("1300.00"),
+        high=Decimal("1450.00"),
+        low=Decimal("1250.00"),
+    )
+    assert fired is not None
+    assert fired.reason == TriggerReason.TARGET
+    assert fired.price == Decimal("1400.00")
+
+
+def test_a_candle_whose_low_exactly_touches_the_stop_fires_it() -> None:
+    fired = evaluate_candle(
+        plan(stop="1200.00"),
+        open_price=Decimal("1300.00"),
+        high=Decimal("1350.00"),
+        low=Decimal("1200.00"),
+    )
+    assert fired is not None
+    assert fired.reason == TriggerReason.STOP_LOSS
+    assert fired.price == Decimal("1200.00")
+
+
+def test_a_candle_whose_high_exactly_touches_the_target_fires_it() -> None:
+    fired = evaluate_candle(
+        plan(target="1400.00"),
+        open_price=Decimal("1300.00"),
+        high=Decimal("1400.00"),
+        low=Decimal("1250.00"),
+    )
+    assert fired is not None
+    assert fired.reason == TriggerReason.TARGET
+    assert fired.price == Decimal("1400.00")
 
 
 def test_a_plan_with_only_an_exit_date_fires_on_no_price() -> None:
