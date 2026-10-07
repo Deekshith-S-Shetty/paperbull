@@ -57,6 +57,21 @@ def test_a_buy_pays_up_and_a_sell_receives_down() -> None:
     assert buy > Decimal("1250.00") > sell
 
 
+def test_align_to_tick_refuses_an_unknown_direction() -> None:
+    # Not "defaults to down": a direction this function does not understand is a
+    # programming error, and rounding a price the wrong way is invisible in the
+    # output. M2b's trigger paths are new callers passing a direction through.
+    with pytest.raises(ValueError, match="direction"):
+        align_to_tick(Decimal("100.07"), Decimal("0.05"), direction="downwards")
+
+
+def test_apply_slippage_refuses_an_unknown_side() -> None:
+    with pytest.raises(ValueError, match="side"):
+        apply_slippage(
+            side="short", reference=Decimal("100.00"), fraction=Decimal("0.001"), tick=TICK
+        )
+
+
 def test_a_limit_order_has_no_slippage() -> None:
     assert apply_slippage(
         side=OrderSide.BUY, reference=Decimal("1250.00"), fraction=Decimal(0), tick=TICK

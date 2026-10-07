@@ -45,6 +45,8 @@ def align_to_tick(price: Decimal, tick: Decimal | None, *, direction: str) -> De
     down (what a seller receives). With no known tick size, quantize to
     paise instead.
     """
+    if direction not in ("up", "down"):
+        raise ValueError(f"align_to_tick: unknown direction {direction!r}")
     rounding = ROUND_CEILING if direction == "up" else ROUND_FLOOR
     if tick is None or tick <= 0:
         return price.quantize(_PAISE, rounding=rounding)
@@ -66,6 +68,8 @@ def apply_slippage(
     `fraction=Decimal(0)` to get no slippage -- there is no special case for
     it here.
     """
+    if side not in (OrderSide.BUY, OrderSide.SELL):
+        raise ValueError(f"apply_slippage: unknown side {side!r}")
     if side == OrderSide.BUY:
         return align_to_tick(reference * (Decimal(1) + fraction), tick, direction="up")
     return align_to_tick(reference * (Decimal(1) - fraction), tick, direction="down")
