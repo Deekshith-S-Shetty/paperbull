@@ -62,17 +62,15 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.global_cues_sync",
         "schedule": crontab(minute=0, hour=6),
     },
-    # Every ten minutes through the session and once after close. A DAY order
-    # expires at 15:30, so the 15:40 run is the one that matters; the rest keep
-    # a GTC order's 30-day expiry from lingering a whole day, and keep reserved
+    # Every ten minutes from 9 AM through the end of hour 15 -- that single
+    # range already reaches 15:40, so there is no separate "after close"
+    # entry: a DAY order expires at 15:30, and this is the run that catches
+    # it ten minutes later. The rest of the ticks through the session keep a
+    # GTC order's 30-day expiry from lingering a whole day, and keep reserved
     # cash from sitting against an order that can no longer fill.
     "expire-orders": {
         "task": "paperbull.expire_orders",
         "schedule": crontab(minute="*/10", hour="9-15"),
-    },
-    "expire-orders-after-close": {
-        "task": "paperbull.expire_orders",
-        "schedule": crontab(minute=40, hour=15),
     },
 }
 

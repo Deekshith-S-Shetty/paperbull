@@ -39,12 +39,13 @@ def test_expire_orders_task_is_registered_and_scheduled() -> None:
     # this pins is the wiring, which is the part that was missing -- without
     # it a DAY order placed today is still pending next week.
     assert "expire_orders" in JOBS
-    assert BEAT_SCHEDULE["expire-orders"]["schedule"].hour == set(range(9, 16))
-    # The dedicated after-close run: a DAY order expires at 15:30 IST, and
-    # this is the one run guaranteed to catch it even if the in-session sweep
-    # above were ever narrowed to stop earlier.
-    assert BEAT_SCHEDULE["expire-orders-after-close"]["schedule"].hour == {15}
-    assert BEAT_SCHEDULE["expire-orders-after-close"]["schedule"].minute == {40}
+    schedule = BEAT_SCHEDULE["expire-orders"]["schedule"]
+    # Every ten minutes from hour 9 through the end of hour 15 -- that already
+    # reaches 15:40, ten minutes after a DAY order's 15:30 expiry, so there is
+    # no separate "after close" entry here to duplicate it.
+    assert schedule.hour == set(range(9, 16))
+    assert schedule.minute == set(range(0, 60, 10))
+    assert "expire-orders-after-close" not in BEAT_SCHEDULE
 
 
 async def test_run_scheduled_records_job_for_ist_date(
