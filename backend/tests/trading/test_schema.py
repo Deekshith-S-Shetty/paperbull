@@ -292,3 +292,24 @@ async def test_deleting_an_exit_plan_nulls_the_order_but_keeps_it(db_session) ->
     kept = await db_session.get(Order, order_id)
     assert kept is not None
     assert kept.exit_plan_id is None
+
+
+async def test_deleting_a_holding_takes_its_exit_plan_with_it(db_session) -> None:
+    # §4.3 ties a plan to its holding -- a plan has no meaning once the
+    # holding is gone. CASCADE (not SET NULL, not a plain FK) is what keeps
+    # a dangling plan from ever existing for the trigger engine to walk.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    plan = ExitPlan(
+        holding_id=holding.id, stop_loss=Decimal("1200.0000"), created_at=NOW, updated_at=NOW
+    )
+    db_session.add(plan)
+    await db_session.commit()
+    plan_id = plan.id
+
+    await db_session.delete(holding)
+    await db_session.commit()
+
+    db_session.expire_all()
+    assert await db_session.get(ExitPlan, plan_id) is None
