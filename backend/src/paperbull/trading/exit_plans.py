@@ -33,6 +33,7 @@ from decimal import Decimal
 
 from redis.asyncio import Redis
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument
@@ -42,6 +43,12 @@ from paperbull.trading.models import ExitPlan, Holding
 from paperbull.trading.pricing import align_to_tick
 
 WATCH_KEY = "pb:exit_watch"  # a Redis set of instrument ids with a live plan
+
+# alembic/versions/0016_exit_plans.py: sa.UniqueConstraint("holding_id", name=...).
+# Named explicitly (not auto-generated) so set_plan can recognise exactly this
+# violation below and retry as a replace, rather than swallowing every
+# IntegrityError and risking a silent success over an unrelated schema fault.
+_UNIQUE_HOLDING_CONSTRAINT = "uq_exit_plans_holding"
 
 
 def _validate(stop_loss: Decimal | None, target: Decimal | None, exit_date: date | None) -> None:
@@ -86,6 +93,15 @@ async def set_plan(
     obvious to the next reader. The UNIQUE constraint on `holding_id` is what
     makes "at most one plan" true rather than merely likely; this upsert
     works with that constraint, not around it.
+
+    Two concurrent first-time calls on the same holding (a double-submitted
+    form, two tabs) can both read no existing row and both attempt an
+    insert; Postgres serializes the two at the unique index, so the loser's
+    `flush` raises `IntegrityError` rather than racing to a second row. A
+    double submit is routine, not exceptional, so the loser retries as a
+    replace instead of surfacing an opaque 500 -- the winner's row becomes
+    the one this call updates, and the loser's (this call's) values are what
+    end up stored, exactly as if the two calls had arrived a second apart.
     """
     _validate(stop_loss, target, exit_date)
 
@@ -109,21 +125,35 @@ async def set_plan(
         select(ExitPlan).where(ExitPlan.holding_id == holding.id).with_for_update()
     )
     if existing is not None:
-        existing.stop_loss = stop_loss
-        existing.target = target
-        existing.exit_date = exit_date
-        existing.updated_at = now
         plan = existing
     else:
-        plan = ExitPlan(
-            holding_id=holding.id,
-            stop_loss=stop_loss,
-            target=target,
-            exit_date=exit_date,
-            created_at=now,
-            updated_at=now,
-        )
-        session.add(plan)
+        plan = ExitPlan(holding_id=holding.id, created_at=now, updated_at=now)
+        try:
+            # A SAVEPOINT, not the outer transaction: losing the create race
+            # below is routine, and must not unwind whatever the caller
+            # already did earlier in this same session -- only the failed
+            # insert itself needs to be undone.
+            async with session.begin_nested():
+                session.add(plan)
+                await session.flush()
+        except IntegrityError as exc:
+            if _UNIQUE_HOLDING_CONSTRAINT not in str(exc.orig):
+                raise
+            # The SAVEPOINT rollback above already expunges `plan` -- it was
+            # never more than pending -- so there is nothing to undo here
+            # but find the row that won the race.
+            existing = await session.scalar(
+                select(ExitPlan).where(ExitPlan.holding_id == holding.id).with_for_update()
+            )
+            # The constraint we just lost to guarantees the winner's row
+            # exists now.
+            assert existing is not None
+            plan = existing
+
+    plan.stop_loss = stop_loss
+    plan.target = target
+    plan.exit_date = exit_date
+    plan.updated_at = now
     await session.flush()
     await session.commit()
 
@@ -160,23 +190,26 @@ async def clear_plan(session: AsyncSession, redis: Redis, *, holding_id: int) ->
     instrument_id = holding.instrument_id
 
     await session.delete(plan)
-    await session.flush()
+    await session.commit()
 
-    # Still inside this transaction, so this sees the delete above but
-    # nothing committed by anyone else concurrently -- exactly the state
-    # that will be true once this transaction commits.
+    # Recounted strictly AFTER the delete above has committed -- not before,
+    # which is what this used to do and is exactly backwards: deciding
+    # before commit and then committing anyway leaves a full commit
+    # round-trip, with no re-check, between the decision and the `srem`
+    # below. A plan created on a sibling holding of the same instrument in
+    # that gap would have been missed, and evicting the instrument while
+    # that plan is still live means its triggers silently stop firing --
+    # the dangerous direction (see the module docstring: a stale entry only
+    # costs one wasted tick query; a missing one loses a trigger outright).
+    # Reading after commit, with nothing but this one statement between the
+    # read and the `srem`, is as late as this check can be made.
     other_plan_on_instrument = await session.scalar(
         select(ExitPlan.id)
         .join(Holding, Holding.id == ExitPlan.holding_id)
         .where(Holding.instrument_id == instrument_id)
         .limit(1)
     )
-    await session.commit()
-
     if other_plan_on_instrument is None:
-        # See the module docstring: committed first, so a crash here only
-        # ever leaves a stale (safe) watch-set entry, never a live plan that
-        # has silently stopped being watched.
         await redis.srem(WATCH_KEY, instrument_id)
 
 

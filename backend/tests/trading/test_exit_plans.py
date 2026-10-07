@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from decimal import Decimal
 
@@ -12,7 +13,7 @@ from paperbull.trading.exit_plans import (
     set_plan,
     watched_instruments,
 )
-from paperbull.trading.models import Holding
+from paperbull.trading.models import ExitPlan, Holding
 
 from .test_ledger import make_portfolio
 from .test_schema import make_holding, make_instrument
@@ -191,3 +192,115 @@ async def test_refresh_rebuilds_the_watch_set_from_postgres(
     count = await refresh_watch_set(db_session, redis_client)
     assert count == 1
     assert holding.instrument_id in await watched_instruments(redis_client)
+
+
+async def test_a_concurrent_create_race_on_the_same_holding_becomes_a_replace(
+    db_session, db_sessionmaker, redis_client, holding
+) -> None:
+    # Fix round 1, finding I1: a double-submitted form or two tabs can send
+    # two first-time set_plan calls for the same holding at once. Both can
+    # read no existing row and both attempt an insert; the loser must become
+    # a replace (retrying against the winner's now-committed row) rather
+    # than letting a raw IntegrityError escape as an opaque 500 -- a double
+    # submit is routine, not exceptional.
+    await db_session.commit()  # make the fixture visible to the other connections
+
+    async def attempt(stop_loss: str) -> ExitPlan:
+        async with db_sessionmaker() as session:
+            return await set_plan(
+                session,
+                redis_client,
+                holding=holding,
+                stop_loss=Decimal(stop_loss),
+                target=None,
+                exit_date=None,
+            )
+
+    first, second = await asyncio.gather(attempt("1200.00"), attempt("1100.00"))
+
+    # Whichever insert actually landed, the UNIQUE constraint guarantees at
+    # most one row -- both calls must report the same one.
+    assert first.id == second.id
+    plan = await get_plan(db_session, holding_id=holding.id)
+    assert plan is not None
+    # Whichever call lost the race applied its own values as the replace,
+    # so the stored plan is one of the two inputs, never a third value and
+    # never absent.
+    assert plan.stop_loss in (Decimal("1200.0000"), Decimal("1100.0000"))
+
+
+async def test_a_misaligned_stop_loss_rounds_down_to_the_tick(
+    db_session, redis_client, holding
+) -> None:
+    # Fix round 1, finding I3: every other test here passes an
+    # already-tick-aligned price, so align_to_tick's rounding never actually
+    # moves anything -- swapping direction="down" for direction="up" in
+    # set_plan would pass all of them. 1200.07 is not a multiple of the
+    # instrument's 5-paise tick (make_instrument's default), so this is the
+    # case that actually exercises the direction.
+    plan = await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.07"),
+        target=None,
+        exit_date=None,
+    )
+    assert plan.stop_loss == Decimal("1200.0500")
+
+
+async def test_a_misaligned_target_rounds_up_to_the_tick(db_session, redis_client, holding) -> None:
+    # Fix round 1, finding I3's other half: 1399.97 is not a multiple of the
+    # 5-paise tick, so a target here must round up, never down.
+    plan = await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=Decimal("1399.97"),
+        exit_date=None,
+    )
+    assert plan.target == Decimal("1400.0000")
+
+
+async def test_an_exit_date_is_stored_and_read_back(db_session, redis_client, holding) -> None:
+    # Fix round 1, finding I4: forcing exit_date to None on the insert
+    # branch of set_plan passes every other test here, since none of them
+    # assert on it after a fresh create.
+    chosen = date(2026, 12, 25)
+    plan = await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=chosen,
+    )
+    assert plan.exit_date == chosen
+    fetched = await get_plan(db_session, holding_id=holding.id)
+    assert fetched is not None
+    assert fetched.exit_date == chosen
+
+
+async def test_replacing_a_plan_updates_the_exit_date(db_session, redis_client, holding) -> None:
+    # Fix round 1, finding I4's other half: forcing exit_date to None on the
+    # update branch passes every other test here too, since
+    # test_replacing_a_plan_keeps_one_row never sets an exit_date at all.
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=date(2026, 11, 1),
+    )
+    replaced = date(2026, 12, 25)
+    second = await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=replaced,
+    )
+    assert second.exit_date == replaced
