@@ -91,9 +91,25 @@ def fills_at_open(order: Order, open_price: Decimal) -> bool:
     `open_price` is expected already quantized (as `opening_price` returns
     it) -- this function trusts its caller rather than re-quantizing, so it
     never compares a quantized limit against an unquantized reference.
+
+    An unrecognised `type` or `side` raises rather than guessing: both are
+    validated at order placement, so a bad value here is a corrupted row,
+    and there is no safe default to fall back on -- only a guess that risks
+    a silently mispriced fill, the exact failure mode `pricing.apply_slippage`
+    was closed against one commit earlier in this file's neighbour. A
+    missing `limit_price` on a limit order is deliberately *not* one of
+    these: it has an unambiguous safe answer ("stay pending"), where an
+    unrecognised type/side has none. The blast radius differs too -- this
+    function runs in a loop over every pending order in a portfolio, so
+    raising on one corrupt row here would stop every *other* order in that
+    sweep from filling this session, which is worse than the silent default
+    this leaves in place. The caller guards per order instead of this
+    function doing it (specified for the next task).
     """
     if order.type == OrderType.MARKET:
         return True
+    if order.type != OrderType.LIMIT:
+        raise ValueError(f"fills_at_open: unknown order type {order.type!r}")
     limit = order.limit_price
     if limit is None:
         # A limit order with no limit is not something validation permits, so
@@ -103,4 +119,6 @@ def fills_at_open(order: Order, open_price: Decimal) -> bool:
         return False
     if order.side == OrderSide.BUY:
         return open_price <= limit
-    return open_price >= limit
+    if order.side == OrderSide.SELL:
+        return open_price >= limit
+    raise ValueError(f"fills_at_open: unknown order side {order.side!r}")

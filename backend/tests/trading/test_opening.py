@@ -1,6 +1,8 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.sessions import NseSessions
@@ -55,8 +57,26 @@ def test_a_limit_order_with_no_limit_price_stays_pending_rather_than_fill_blind(
     # Validation never actually produces this row (a limit order without a
     # limit is rejected before it reaches here), but a corrupt one must not
     # fill at a price nobody specified -- it should stay visibly pending.
+    # Deliberately *not* a raise (contrast the two tests below): a missing
+    # limit has an unambiguous safe answer, so this pins `False` against a
+    # later reader "tidying up" the asymmetry into a third raise.
     order = _order(side=OrderSide.BUY, type_=OrderType.LIMIT, limit=None)
     assert fills_at_open(order, Decimal("1.00")) is False
+
+
+def test_fills_at_open_raises_on_an_unrecognised_order_type() -> None:
+    # "stop" is not a type validation ever lets through order placement, so
+    # reaching this is a corrupted row -- there is no safe default to guess
+    # at a price with, unlike the null-limit case above.
+    order = _order(side=OrderSide.BUY, type_="stop", limit=None)
+    with pytest.raises(ValueError, match="type"):
+        fills_at_open(order, Decimal("1250.00"))
+
+
+def test_fills_at_open_raises_on_an_unrecognised_order_side() -> None:
+    order = _order(side="short", type_=OrderType.LIMIT, limit="1200.00")
+    with pytest.raises(ValueError, match="side"):
+        fills_at_open(order, Decimal("1199.00"))
 
 
 async def test_opening_price_is_the_first_minute_bar_not_the_latest(db_session) -> None:
@@ -112,6 +132,37 @@ async def test_opening_price_falls_back_to_the_daily_open(db_session) -> None:
     # Still never live -- a backfilled daily bar is exactly as past-tense as a
     # minute bar would have been.
     assert found.data_quality == DataQuality.DELAYED
+
+
+async def test_opening_price_does_not_fall_back_to_an_earlier_days_daily_candle(
+    db_session,
+) -> None:
+    """The daily fallback must key on `trade_date == day` exactly, not
+
+    "the most recent day at or before `day`". The two readings only differ
+    on a day with no candle of its own -- and reaching backward there would
+    be a fill at a stale price from a session that already happened, which
+    is exactly the defect this function exists to prevent.
+    """
+    inst = await make_instrument(db_session)
+    earlier = DAY - timedelta(days=3)
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=earlier,
+            open=Decimal("999.00"),
+            high=Decimal("999.00"),
+            low=Decimal("999.00"),
+            close=Decimal("999.00"),
+            prev_close=Decimal("999.00"),
+            volume=10_000,
+            turnover=Decimal("9990000.00"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.flush()
+
+    assert await opening_price(db_session, inst.id, day=DAY, sessions=sessions()) is None
 
 
 async def test_opening_price_is_none_on_a_day_with_no_data_at_all(db_session) -> None:
