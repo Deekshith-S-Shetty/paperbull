@@ -76,7 +76,11 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(10))
     reserved_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
     trigger_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    exit_plan_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # ON DELETE SET NULL: clearing a plan must not orphan the history of the
+    # orders it fired, and must not delete them either.
+    exit_plan_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exit_plans.id", ondelete="SET NULL"), nullable=True
+    )
     recommendation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -112,6 +116,23 @@ class Holding(Base):
     avg_cost: Mapped[Decimal] = mapped_column(Numeric(14, 4))
     realised_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"))
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ExitPlan(Base):
+    __tablename__ = "exit_plans"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    # UNIQUE: §4.3's "one exit plan per holding" -- two concurrent creates
+    # cannot both succeed. ON DELETE CASCADE: a plan has no meaning once its
+    # holding is gone.
+    holding_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("holdings.id", ondelete="CASCADE"), unique=True
+    )
+    stop_loss: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    target: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    exit_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

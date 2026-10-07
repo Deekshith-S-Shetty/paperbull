@@ -62,3 +62,11 @@ class PortfolioStatus:
 
     ACTIVE = "active"
     ARCHIVED = "archived"
+
+
+class TriggerReason:
+    """Why an order was placed by the engine rather than by a person."""
+
+    STOP_LOSS = "stop_loss"
+    TARGET = "target"
+    EXIT_DATE = "exit_date"

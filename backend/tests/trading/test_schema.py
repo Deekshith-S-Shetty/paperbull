@@ -3,8 +3,15 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
-from paperbull.trading.models import Fill, Holding, Order
+from paperbull.trading.enums import (
+    DataQuality,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TriggerReason,
+    Validity,
+)
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order
 
 from .test_ledger import NOW, make_portfolio
 
@@ -26,6 +33,21 @@ async def make_instrument(db_session, symbol: str = "RELIANCE", isin: str = "INE
     db_session.add(inst)
     await db_session.flush()
     return inst
+
+
+async def make_holding(db_session, portfolio_id: int, instrument_id: int) -> Holding:
+    holding = Holding(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        qty=Decimal("100"),
+        avg_cost=Decimal("1250.0000"),
+        realised_pnl=Decimal("0.00"),
+        opened_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(holding)
+    await db_session.flush()
+    return holding
 
 
 async def place_raw(db_session, portfolio_id: int, instrument_id: int) -> Order:
@@ -126,3 +148,147 @@ async def test_a_holding_cannot_go_negative(db_session) -> None:
     )
     with pytest.raises(IntegrityError):
         await db_session.flush()
+
+
+async def test_one_exit_plan_per_holding(db_session) -> None:
+    # §4.3: one exit plan per holding. Two concurrent creates cannot both
+    # succeed -- the UNIQUE constraint on holding_id is what makes that true
+    # rather than merely likely.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+
+    db_session.add(
+        ExitPlan(
+            holding_id=holding.id,
+            stop_loss=Decimal("1200.0000"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    await db_session.commit()
+
+    db_session.add(
+        ExitPlan(
+            holding_id=holding.id,
+            target=Decimal("1400.0000"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+
+
+async def test_only_one_pending_trigger_order_per_exit_plan(db_session) -> None:
+    # Two ticks a millisecond apart must not both place a sell: the holding
+    # would go short, which §4.1 forbids. This is the constraint that makes
+    # that impossible rather than unlikely.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    plan = ExitPlan(
+        holding_id=holding.id, stop_loss=Decimal("1200.0000"), created_at=NOW, updated_at=NOW
+    )
+    db_session.add(plan)
+    await db_session.flush()
+
+    def trigger_order() -> Order:
+        return Order(
+            portfolio_id=portfolio.id,
+            instrument_id=inst.id,
+            side=OrderSide.SELL,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.DAY,
+            status=OrderStatus.PENDING,
+            trigger_reason=TriggerReason.STOP_LOSS,
+            exit_plan_id=plan.id,
+            placed_at=NOW,
+        )
+
+    db_session.add(trigger_order())
+    await db_session.commit()
+    db_session.add(trigger_order())
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+
+
+async def test_a_filled_trigger_order_does_not_block_the_next_one(db_session) -> None:
+    # The index is partial on status = 'pending' for a reason: after a
+    # trigger order fills or is cancelled, the plan must be able to fire
+    # again (a partial manual sell keeps the plan for the remaining
+    # quantity, per §4.3).
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    plan = ExitPlan(
+        holding_id=holding.id, stop_loss=Decimal("1200.0000"), created_at=NOW, updated_at=NOW
+    )
+    db_session.add(plan)
+    await db_session.flush()
+
+    def trigger_order(status: str) -> Order:
+        return Order(
+            portfolio_id=portfolio.id,
+            instrument_id=inst.id,
+            side=OrderSide.SELL,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.DAY,
+            status=status,
+            trigger_reason=TriggerReason.STOP_LOSS,
+            exit_plan_id=plan.id,
+            placed_at=NOW,
+        )
+
+    first = trigger_order(OrderStatus.PENDING)
+    db_session.add(first)
+    await db_session.commit()
+
+    first.status = OrderStatus.FILLED
+    await db_session.commit()
+
+    db_session.add(trigger_order(OrderStatus.PENDING))
+    await db_session.commit()  # must not raise: the filled order no longer holds the slot
+
+
+async def test_deleting_an_exit_plan_nulls_the_order_but_keeps_it(db_session) -> None:
+    # Clearing a plan must not orphan the orders it fired (SET NULL, not a
+    # plain nullable FK with no action) and must not delete their history
+    # either (SET NULL, not CASCADE).
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    plan = ExitPlan(
+        holding_id=holding.id, stop_loss=Decimal("1200.0000"), created_at=NOW, updated_at=NOW
+    )
+    db_session.add(plan)
+    await db_session.flush()
+
+    order = Order(
+        portfolio_id=portfolio.id,
+        instrument_id=inst.id,
+        side=OrderSide.SELL,
+        type=OrderType.MARKET,
+        qty=Decimal("10"),
+        limit_price=None,
+        validity=Validity.DAY,
+        status=OrderStatus.FILLED,
+        trigger_reason=TriggerReason.STOP_LOSS,
+        exit_plan_id=plan.id,
+        placed_at=NOW,
+    )
+    db_session.add(order)
+    await db_session.commit()
+    order_id = order.id
+
+    await db_session.delete(plan)
+    await db_session.commit()
+
+    db_session.expire_all()
+    kept = await db_session.get(Order, order_id)
+    assert kept is not None
+    assert kept.exit_plan_id is None
