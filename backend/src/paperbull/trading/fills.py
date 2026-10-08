@@ -23,9 +23,9 @@ from paperbull.platform.clock import IST, Clock
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
 from paperbull.trading.charges import ChargeRates, charge_breakdown
-from paperbull.trading.enums import LedgerType, OrderSide, OrderStatus
+from paperbull.trading.enums import LedgerType, OrderSide, OrderStatus, PortfolioStatus
 from paperbull.trading.errors import OrderNotFillable
-from paperbull.trading.models import Fill, Holding, Order
+from paperbull.trading.models import Fill, Holding, Order, Portfolio
 
 _PAISE = Decimal("0.01")
 _PRICE = Decimal("0.0001")
@@ -87,6 +87,21 @@ async def execute_fill(
 ) -> Fill:
     if order.status != OrderStatus.PENDING:
         raise OrderNotFillable(f"Order {order.id} is {order.status} and cannot fill.")
+
+    # "An archived portfolio cannot be filled into" (spec 4.5: reset leaves
+    # the old portfolio read-only) is an invariant about fills, not a rule
+    # each of this function's callers should be trusted to remember --
+    # `reset_portfolio` never touches holdings or exit plans, so a reset
+    # leaves both live on a portfolio a later fill must refuse. This is the
+    # backstop; `fire_trigger` also checks this itself, under the portfolio
+    # lock it already holds, so that a tick-path caller gets a quiet `None`
+    # rather than this raise.
+    portfolio = await session.get(Portfolio, order.portfolio_id)
+    if portfolio is None or portfolio.status != PortfolioStatus.ACTIVE:
+        status = portfolio.status if portfolio is not None else "missing"
+        raise OrderNotFillable(
+            f"Portfolio {order.portfolio_id} is {status} and cannot be filled into."
+        )
 
     now = clock.now()
     today = now.astimezone(IST).date()

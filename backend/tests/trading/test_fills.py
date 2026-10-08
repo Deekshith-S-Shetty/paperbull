@@ -18,7 +18,7 @@ from paperbull.trading.enums import (
 from paperbull.trading.errors import OrderNotFillable
 from paperbull.trading.fills import dp_charge_applies, execute_fill
 from paperbull.trading.models import Fill, Order
-from paperbull.trading.portfolios import STARTING_CAPITAL
+from paperbull.trading.portfolios import STARTING_CAPITAL, reset_portfolio
 
 from .test_charges import RATES
 from .test_ledger import make_portfolio
@@ -451,6 +451,38 @@ async def test_a_buy_that_would_overdraw_cash_is_not_fillable(db_session) -> Non
         db_session, portfolio_id=portfolio.id, instrument_id=inst.id
     )
     assert holding is None
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill_row is None
+
+
+async def test_filling_into_an_archived_portfolio_is_refused(db_session) -> None:
+    # Spec 4.5: a reset leaves the old portfolio read-only. `reset_portfolio`
+    # never touches holdings or exit plans (nothing in portfolios.py
+    # mentions either), so both can survive on an archived portfolio --
+    # this is the backstop against filling into one anyway, for whichever
+    # caller forgets to check first (place_order already does; the tick-path
+    # trigger engine is the caller this guards against).
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    await reset_portfolio(db_session, clock, portfolio)  # archives `portfolio` in place
+
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250"
+    )
+    with pytest.raises(OrderNotFillable, match="archived"):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    # Rejected before anything was staged -- same contract as every other
+    # not-fillable guard in this file: order still pending, no fill row.
+    assert order.status == OrderStatus.PENDING
     fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
     assert fill_row is None
 

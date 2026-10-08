@@ -14,7 +14,8 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.models import ExitPlan, Fill, Holding, Order
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
+from paperbull.trading.portfolios import reset_portfolio
 from paperbull.trading.triggers import evaluate_candle, evaluate_open, evaluate_tick, fire_trigger
 
 from .test_ledger import NOW, make_portfolio
@@ -355,6 +356,39 @@ async def test_a_trigger_on_a_closed_holding_is_a_no_op(
         )
         is None
     )
+
+
+async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
+    db_session, clock, holding, plan_with_stop
+) -> None:
+    # Section 4.5: a reset leaves the old portfolio read-only, but
+    # `reset_portfolio` never touches holdings or exit plans -- both
+    # survive, live, on the archived portfolio, so a tick can still fire
+    # this plan. Checking only `result is None` would not distinguish this
+    # guard from a bug that creates the order and then bails for some
+    # other reason, so this asserts the stronger claim: no order row and no
+    # fill row exist for this plan at all, proving fire_trigger never
+    # reached the insert.
+    portfolio = await db_session.get(Portfolio, holding.portfolio_id)
+    assert portfolio is not None
+    await reset_portfolio(db_session, clock, portfolio)  # archives it in place
+
+    decision = evaluate_tick(plan_with_stop, ltp=Decimal("1200.00"))
+    assert decision is not None
+
+    result = await fire_trigger(
+        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+    )
+
+    assert result is None
+    orders = await db_session.scalars(select(Order).where(Order.exit_plan_id == plan_with_stop.id))
+    assert orders.all() == []
+    fills = await db_session.scalars(
+        select(Fill)
+        .join(Order, Order.id == Fill.order_id)
+        .where(Order.exit_plan_id == plan_with_stop.id)
+    )
+    assert fills.all() == []
 
 
 async def test_a_pending_trigger_order_already_queued_is_not_duplicated(

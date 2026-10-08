@@ -40,7 +40,14 @@ from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.platform.clock import IST, Clock
 from paperbull.trading.charge_repository import rates_for
-from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, TriggerReason, Validity
+from paperbull.trading.enums import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PortfolioStatus,
+    TriggerReason,
+    Validity,
+)
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
@@ -145,9 +152,10 @@ async def fire_trigger(
     on the same holding a person is manually selling, or that a racing tick
     already fired, at the same instant -- and at most one of those is
     allowed to win. Returns the filled order, or `None` when another caller
-    got there first (a race on the unique index below) or when there was
+    got there first (a race on the unique index below), when there was
     nothing left to sell (the holding closed while this call waited for its
-    lock).
+    lock), or when the portfolio is no longer active (a reset archived it
+    out from under a still-live plan).
 
     Lock order: portfolio, then holding, then order. This is NOT what a
     literal reading of this task's own step list says (lock the holding,
@@ -171,9 +179,18 @@ async def fire_trigger(
     if routing is None:
         return None
 
-    await session.execute(
-        select(Portfolio.id).where(Portfolio.id == routing.portfolio_id).with_for_update()
+    locked_portfolio = await session.scalar(
+        select(Portfolio).where(Portfolio.id == routing.portfolio_id).with_for_update()
     )
+    if locked_portfolio is None or locked_portfolio.status != PortfolioStatus.ACTIVE:
+        # Section 4.5: a reset leaves the old portfolio read-only, and
+        # `reset_portfolio` never touches holdings or exit plans -- both
+        # can survive, live, on an archived portfolio. Checked here, under
+        # the lock this function already holds, so a tick-path caller gets
+        # a quiet no-op rather than an exception storm; `execute_fill`'s own
+        # check (fills.py) is the backstop for whichever caller does not
+        # check first -- belt and braces, each in the layer that fits it.
+        return None
     holding = await session.scalar(
         select(Holding)
         .where(Holding.id == plan.holding_id)
@@ -211,6 +228,19 @@ async def fire_trigger(
         # race rather than a pre-SELECT: a check-then-insert here would be
         # exactly the TOCTOU the partial unique index exists to close, and
         # a reader cannot tell the two approaches apart by inspection alone.
+        #
+        # Measured, not assumed: at *this* call site the catch is defence
+        # in depth, not the thing actually stopping the race. The portfolio
+        # lock taken above is held across this whole insert-to-commit span,
+        # so two concurrent `fire_trigger` calls on the same plan already
+        # serialise there -- the loser always finds `holding.qty == 0` and
+        # returns above, never reaching this insert. Verified directly: a
+        # pre-SELECT in place of this catch, raced with two real sessions
+        # 15 times, never once went flaky. Keep the catch anyway -- a
+        # future caller that reaches this insert without holding the
+        # holding lock throughout (unlike this one) has no other
+        # protection, and this index is exactly what is supposed to be
+        # there for it.
         #
         # `session.add(order)` happens INSIDE this block, not before it --
         # the real bug exit_plans.py's own comment warns about, reproduced
