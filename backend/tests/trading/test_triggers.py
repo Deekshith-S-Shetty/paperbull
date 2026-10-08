@@ -1,10 +1,12 @@
 import asyncio
+import logging
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.live.store import Quote
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import (
     DataQuality,
@@ -14,9 +16,16 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
+from paperbull.trading.exit_plans import WATCH_KEY
 from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
 from paperbull.trading.portfolios import reset_portfolio
-from paperbull.trading.triggers import evaluate_candle, evaluate_open, evaluate_tick, fire_trigger
+from paperbull.trading.triggers import (
+    evaluate_candle,
+    evaluate_open,
+    evaluate_tick,
+    evaluate_triggers_for,
+    fire_trigger,
+)
 
 from .test_ledger import NOW, make_portfolio
 from .test_schema import make_holding, make_instrument
@@ -502,3 +511,116 @@ async def test_two_concurrent_fires_on_the_same_plan_fill_exactly_once(
 
     await db_session.refresh(holding)
     assert holding.qty == Decimal("0")  # sold once, not twice
+
+
+# --- evaluate_triggers_for: the tick path's hook ---------------------------
+#
+# Built inline per this test file, same as the `holding`/`plan_with_stop`
+# fixtures above: no other test module needs these.
+
+
+def _tick(instrument_id: int, price: str) -> Quote:
+    return Quote(
+        instrument_id=instrument_id,
+        last_price=Decimal(price),
+        close_price=None,
+        volume=None,
+        ts=NOW,
+        source="upstox_ws",
+        mode="live",
+    )
+
+
+async def test_an_empty_intersection_never_opens_a_session(redis_client, clock) -> None:
+    # The hot path: almost every tick batch has nothing watched in it. A
+    # sessionmaker that counts its own calls (rather than one that merely
+    # raises) is what keeps this test honest even though production code
+    # wraps the call in a swallow-and-log try/except elsewhere -- a raise
+    # here would get caught and logged just the same as a real bug would,
+    # so only a side effect recorded *before* any exception can tell the
+    # two apart.
+    calls = 0
+
+    def counting_sessionmaker():
+        nonlocal calls
+        calls += 1
+        raise AssertionError("evaluate_triggers_for opened a session for an empty intersection")
+
+    fired = await evaluate_triggers_for(
+        counting_sessionmaker, clock, redis_client, quotes=[_tick(999_999, "1250.00")]
+    )
+
+    assert fired == 0
+    assert calls == 0
+
+
+async def test_a_watched_instruments_tick_fires_its_stop(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    await db_session.commit()  # make the fixtures visible to db_sessionmaker's connection
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker, clock, redis_client, quotes=[_tick(holding.instrument_id, "1199.00")]
+    )
+
+    assert fired == 1
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_a_tick_that_crosses_neither_level_fires_nothing(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    await db_session.commit()
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker, clock, redis_client, quotes=[_tick(holding.instrument_id, "1300.00")]
+    )
+
+    assert fired == 0
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+
+
+async def test_an_id_with_no_matching_plan_in_the_batch_is_ignored(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    # The batch carries a second instrument that is watched by nobody and
+    # has no plan at all -- it must not make the whole batch's evaluation
+    # fail, and must not be mistaken for the one that is actually watched.
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    await db_session.commit()
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker,
+        clock,
+        redis_client,
+        quotes=[_tick(999_999, "1.00"), _tick(holding.instrument_id, "1199.00")],
+    )
+
+    assert fired == 1
+
+
+async def test_a_failure_opening_the_session_is_swallowed_and_logged(
+    redis_client, clock, holding, caplog
+) -> None:
+    # Mutation this pins: removing the try/except around the body (or
+    # narrowing it to skip the `sessionmaker()` call) would let this
+    # RuntimeError escape -- which, called from `Streamer._record`, would
+    # kill a tick-publish cycle over a database blip.
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+
+    def broken_sessionmaker():
+        raise RuntimeError("database is down")
+
+    with caplog.at_level(logging.ERROR):
+        fired = await evaluate_triggers_for(
+            broken_sessionmaker,
+            clock,
+            redis_client,
+            quotes=[_tick(holding.instrument_id, "1.00")],
+        )
+
+    assert fired == 0
+    assert any("evaluate_triggers_for failed" in r.message for r in caplog.records)

@@ -19,7 +19,7 @@ from paperbull.market_data.jobs import (
 )
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.trading.orders import expire_due_orders
-from paperbull.trading.sweeps import fill_at_session_open
+from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
 
@@ -44,6 +44,16 @@ async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -
     return f"filled {filled} orders"
 
 
+async def _exit_date_triggers(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    # Same `sessions` resolution as `_session_open_fills` above, for the
+    # same reason: only `nse_equity` exists today, and an added asset class
+    # picks up its own call here rather than `fire_due_exit_dates` reaching
+    # for the calendar itself.
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+    fired = await fire_due_exit_dates(session, deps.clock, sessions=sessions)
+    return f"fired {fired} exit-date triggers"
+
+
 JOBS: dict[str, MarketJob] = {
     "calendar_sync": sync_calendar,
     "corporate_actions_sync": sync_corporate_actions,
@@ -57,6 +67,7 @@ JOBS: dict[str, MarketJob] = {
     "global_cues_sync": sync_global_cues,
     "expire_orders": _expire_orders,
     "session_open_fills": _session_open_fills,
+    "exit_date_triggers": _exit_date_triggers,
 }
 
 
@@ -123,3 +134,8 @@ def expire_orders_task() -> str:
 @celery_app.task(name="paperbull.session_open_fills")
 def session_open_fills_task() -> str:
     return _run("session_open_fills")
+
+
+@celery_app.task(name="paperbull.exit_date_triggers")
+def exit_date_triggers_task() -> str:
+    return _run("exit_date_triggers")

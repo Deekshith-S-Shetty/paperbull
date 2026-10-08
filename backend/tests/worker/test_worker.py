@@ -61,6 +61,21 @@ def test_session_open_fills_is_registered_and_scheduled_for_09_17_ist() -> None:
     assert schedule.minute == {17}
 
 
+def test_exit_date_triggers_is_registered_and_scheduled_for_15_20_ist() -> None:
+    # This task's own brief specified crontab(minute=50, hour=9), labelled
+    # "09:50 UTC == 15:20 IST" -- wrong under this file's actual
+    # interpretation. `celery_app.conf.timezone` (not `enable_utc`) governs
+    # how every crontab here is read, confirmed directly by
+    # `eod-ingest-1830`'s hour=18 meaning 18:30 IST, not a UTC hour; reading
+    # `hour=9, minute=50` the same way means 09:50 IST -- twenty minutes
+    # after the market opens, not ten minutes before it closes.
+    assert "exit_date_triggers" in JOBS
+    assert celery_app.conf.timezone == "Asia/Kolkata"
+    schedule = BEAT_SCHEDULE["exit-date-triggers"]["schedule"]
+    assert schedule.hour == {15}
+    assert schedule.minute == {20}
+
+
 async def test_run_scheduled_records_job_for_ist_date(
     settings: Settings, db_session: AsyncSession
 ) -> None:

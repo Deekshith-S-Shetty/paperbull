@@ -29,18 +29,23 @@ it is implemented literally here and left visible rather than silently
 "corrected".
 """
 
+import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.live.store import Quote
 from paperbull.platform.clock import IST, Clock
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.enums import (
+    DataQuality,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -48,9 +53,12 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
+from paperbull.trading.exit_plans import watched_instruments
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
+
+log = logging.getLogger("paperbull.trading.triggers")
 
 
 @dataclass(frozen=True)
@@ -292,3 +300,91 @@ async def fire_trigger(
     )
     await session.commit()
     return order
+
+
+# --- the tick path's hook -----------------------------------------------
+#
+# Everything above is reachable from a tick, an opening price, or the daily
+# clock sweep -- but none of it decides *whether* a given tick is worth a
+# database trip at all. That decision is this function's whole job.
+
+
+async def evaluate_triggers_for(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    clock: Clock,
+    redis: Redis,
+    *,
+    quotes: Sequence[Quote],
+) -> int:
+    """The tick path's hook into the trigger engine (spec §4.3).
+
+    Owns the decide-whether-to-touch-Postgres-at-all decision, not merely the
+    query inside it: a tick batch arrives every few seconds for up to 500
+    instruments and almost none of them have a live plan, so the caller
+    (`Streamer._record`) must not pay for an open session before knowing
+    whether there is anything to check. `watched_instruments` is one Redis
+    `SMEMBERS`; intersecting it with this batch's instrument ids and
+    returning before `sessionmaker()` is ever called is the entire cost on
+    the common (empty-intersection) case. This is why the parameter is a
+    sessionmaker and not an already-open session -- an open session would
+    mean the caller paid for one before this function got a say.
+
+    Swallows and logs its own exceptions rather than raising: this runs
+    inline inside `_record`'s tick-publish path, and prices are the primary
+    product -- a Redis blip, a Postgres blip, or a bad row in one plan must
+    not stop the next tick from being published. Mirrors the "degrade,
+    don't die" choice already made for `poll_loop`/`flush_loop`
+    (`streamer.py:220`). Returns 0 on failure, exactly as it would for a
+    tick batch with nothing to check -- the caller has no way, and no need,
+    to tell the two apart.
+    """
+    try:
+        watched = await watched_instruments(redis)
+        relevant = {
+            quote.instrument_id: quote for quote in quotes if quote.instrument_id in watched
+        }
+        if not relevant:
+            return 0
+
+        fired = 0
+        async with sessionmaker() as session:
+            # Multiple holdings (different portfolios, or the same portfolio
+            # before M2's one-holding-per-instrument rule) can each carry
+            # their own live plan on the same instrument -- this is why the
+            # join is on Holding, not a direct instrument_id column on
+            # ExitPlan, and why every matching plan is evaluated, not just
+            # the first.
+            rows = list(
+                await session.execute(
+                    select(ExitPlan, Holding.instrument_id)
+                    .join(Holding, Holding.id == ExitPlan.holding_id)
+                    .join(Portfolio, Portfolio.id == Holding.portfolio_id)
+                    .where(
+                        Holding.instrument_id.in_(relevant),
+                        Holding.qty > 0,
+                        Portfolio.status == PortfolioStatus.ACTIVE,
+                    )
+                )
+            )
+            for plan, instrument_id in rows:
+                quote = relevant[instrument_id]
+                decision = evaluate_tick(plan, ltp=quote.last_price)
+                if decision is None:
+                    continue
+                # A stale reconnect replay is published as "delayed", never
+                # "live" (streamer.py's own age guard) -- this just carries
+                # that label through onto the fill it causes, rather than
+                # relabelling it.
+                quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED
+                order = await fire_trigger(
+                    session, clock, plan=plan, decision=decision, data_quality=quality
+                )
+                if order is not None:
+                    fired += 1
+        return fired
+    except Exception:
+        log.exception(
+            "evaluate_triggers_for failed; this tick batch's triggers were skipped so the "
+            "price stream could keep flowing"
+        )
+        return 0

@@ -80,6 +80,21 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.session_open_fills",
         "schedule": crontab(minute=17, hour=9),
     },
+    # 15:20 IST, per §4.3 -- ten minutes before the 15:30 close, so a market
+    # sell triggered here still has a session left to fill in.
+    #
+    # `timezone="Asia/Kolkata"` below (not `enable_utc`) is what governs how
+    # every crontab in this file is read: Celery's `timezone` setting
+    # controls crontab interpretation, while `enable_utc` only affects
+    # message timestamps. That this file's hours are already IST, not UTC,
+    # is confirmed by "eod-ingest-1830" above using hour=18 for a job this
+    # same file's own comment documents as running at 18:30 IST -- an entry
+    # that would be wrong by five and a half hours if `hour` here meant UTC.
+    # So `hour=15, minute=20` is 15:20 IST directly, with no conversion.
+    "exit-date-triggers": {
+        "task": "paperbull.exit_date_triggers",
+        "schedule": crontab(minute=20, hour=15),
+    },
 }
 
 

@@ -25,6 +25,12 @@ from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
+from paperbull.trading.enums import OrderStatus
+from paperbull.trading.exit_plans import set_plan, watched_instruments
+from paperbull.trading.models import ExitPlan, Order
+from tests.trading.test_ledger import make_portfolio
+from tests.trading.test_schema import make_holding
+from tests.trading.test_schema import make_instrument as make_trading_instrument
 
 OPEN = datetime(2026, 9, 11, 5, 0, tzinfo=UTC)  # 10:30 IST, inside the session
 CLOSED = datetime(2026, 9, 11, 13, 0, tzinfo=UTC)  # 18:30 IST
@@ -1127,3 +1133,175 @@ async def test_closed_market_does_not_consume_the_feed_s_failure_budget(
 
     # Three times the ceiling, and it neither raises nor exits.
     await streamer.feed_loop(iterations=6)
+
+
+# --- _record's trigger hook (Task 12) ---------------------------------------
+
+
+async def test_a_tick_for_an_unwatched_instrument_costs_no_database_work(redis_client) -> None:
+    # The hot path: almost every tick is for an instrument nobody has a plan
+    # on. A sessionmaker that counts its own calls -- rather than one that
+    # merely raises -- is what keeps this test honest: production code
+    # swallows-and-logs a failure in `evaluate_triggers_for` (prices must
+    # keep flowing regardless), so a bare raise here would get caught the
+    # same way a real bug's raise would, and the test would pass either way.
+    # Only a side effect recorded *before* any exception can tell a
+    # regression (every tick opens a session) apart from correct behaviour.
+    calls = 0
+
+    def counting_sessionmaker():
+        nonlocal calls
+        calls += 1
+        raise AssertionError("the tick path opened a database session for an unwatched tick")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=counting_sessionmaker)
+
+    await streamer._record([quote(1, "1250", ts=OPEN, source="upstox_ws")])
+
+    assert calls == 0
+
+
+async def test_a_tick_for_a_watched_instrument_evaluates_its_plan(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    await db_session.commit()  # make it visible to db_sessionmaker's connection
+    assert inst.id in await watched_instruments(redis_client)
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])
+
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_a_failing_trigger_evaluation_does_not_stop_the_publish(
+    redis_client, db_session
+) -> None:
+    # `store.publish` must have already happened, and `_record` must not
+    # raise, even though the sessionmaker it hands to evaluate_triggers_for
+    # is broken -- a Postgres blip on the trigger side must never take the
+    # price stream down with it.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    await db_session.commit()
+
+    def broken_sessionmaker():
+        raise RuntimeError("database is down")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=broken_sessionmaker)
+
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])  # must not raise
+
+    stored = await TickStore(redis_client, clock).get(inst.id)
+    assert stored is not None and stored.last_price == Decimal("1199")
+
+
+async def test_a_tick_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    # `Streamer.sessionmaker` is required in production, but a test
+    # configuration can construct one with none -- `_record` must no-op
+    # cleanly rather than call `None()`.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer._record([quote(1, "1250", ts=OPEN, source="upstox_ws")])  # must not raise
+
+
+# --- watch_refresh_loop (Task 12) -------------------------------------------
+
+
+async def test_watch_refresh_loop_rebuilds_the_watch_set_from_postgres(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # Models every drift mode exit_plans.py's own docstring names (a Redis
+    # flush, a crash between the Postgres commit and the `sadd`, the
+    # clear_plan TOCTOU): a plan exists in Postgres, committed, with
+    # nothing in Redis to say so -- exactly what a startup-only rebuild
+    # leaves broken for the rest of the trading day.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    db_session.add(
+        ExitPlan(
+            holding_id=holding.id,
+            stop_loss=Decimal("1200.00"),
+            target=None,
+            exit_date=None,
+            created_at=OPEN,
+            updated_at=OPEN,
+        )
+    )
+    await db_session.commit()
+    assert await watched_instruments(redis_client) == set()
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer.watch_refresh_loop(iterations=1)
+
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_watch_refresh_loop_runs_once_per_iteration(redis_client, db_sessionmaker) -> None:
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    calls = 0
+    real_once = streamer.watch_refresh_once
+
+    async def counting_once() -> int:
+        nonlocal calls
+        calls += 1
+        return await real_once()
+
+    streamer.watch_refresh_once = counting_once  # type: ignore[method-assign]
+
+    await streamer.watch_refresh_loop(iterations=3)
+
+    assert calls == 3
+
+
+async def test_watch_refresh_loop_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer.watch_refresh_loop(iterations=1)  # must not raise
+
+
+async def test_watch_refresh_loop_survives_a_postgres_blip(redis_client, db_sessionmaker) -> None:
+    # Degrade, don't die, same as flush_loop/poll_loop: a blip rebuilding the
+    # watch set must not take the streamer down, and the next cycle tries
+    # again.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    streamer.config = replace(streamer.config, max_consecutive_failures=3)
+
+    async def broken_once() -> int:
+        raise RuntimeError("database is down")
+
+    streamer.watch_refresh_once = broken_once  # type: ignore[method-assign]
+
+    with pytest.raises(StreamerUnhealthy):
+        await streamer.watch_refresh_loop(iterations=10)

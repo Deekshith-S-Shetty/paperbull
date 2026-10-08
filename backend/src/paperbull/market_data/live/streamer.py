@@ -24,6 +24,8 @@ from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import IST, Clock, SystemClock
+from paperbull.trading.exit_plans import refresh_watch_set
+from paperbull.trading.triggers import evaluate_triggers_for
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +90,17 @@ class StreamerConfig:
     # maintenance, short enough that a permanently wedged connection (a revoked
     # token, say) is not retried silently for days.
     max_feed_failures: int = 120
+    # How often the exit-plan watch set is rebuilt from Postgres, independent
+    # of the one-off call `run()` makes at startup. `exit_plans.py`'s own
+    # docstring names several ways the set can drift from Postgres without
+    # the process ever restarting: a Redis eviction or flush, a crash
+    # between the Postgres commit and the `sadd`, and a narrow TOCTOU in
+    # `clear_plan` where a sibling holding's new plan can be wrongly
+    # evicted. A wrongly-evicted instrument is silent -- that holding's
+    # triggers simply never fire -- and a startup-only rebuild leaves that
+    # true for a whole trading day. Five minutes bounds the harm window to
+    # minutes instead, at the cost of one extra Postgres query per cycle.
+    watch_refresh_interval: float = 300.0
 
 
 @dataclass
@@ -135,6 +148,27 @@ class Streamer:
         for quote in quotes:
             self._aggregator.add(quote)
         await self.store.publish(quotes)
+        # Triggers are evaluated on every tick (§4.3), but prices are the
+        # primary product and must keep flowing no matter what happens to
+        # this -- mirrors the "degrade, don't die" choice already made for
+        # poll_loop/flush_loop (streamer.py:220's comment). This is a
+        # second layer on top of evaluate_triggers_for's own try/except: it
+        # also catches a failure in opening the session itself (or in
+        # anything else hooked here later), so that failure cannot escape
+        # into `_consume_feed`'s per-tick loop and force a full websocket
+        # reconnect over what is really just a trigger-evaluation hiccup.
+        if self.sessionmaker is None:
+            # `Streamer.sessionmaker` is required in production
+            # (`build_streamer` always supplies one); this guard exists for
+            # test configurations that construct a `Streamer` with none,
+            # where there is nothing to evaluate triggers against at all.
+            return
+        try:
+            await evaluate_triggers_for(
+                self.sessionmaker, self.clock, self.store.redis, quotes=quotes
+            )
+        except Exception:
+            log.exception("tick-path trigger evaluation failed")
 
     async def poll_once(self) -> str:
         if self._feed_healthy:
@@ -273,6 +307,35 @@ class Streamer:
                 failures = 0
             done += 1
             await self.sleep(self.config.flush_interval)
+
+    async def watch_refresh_once(self) -> int:
+        """Rebuild the exit-plan watch set from Postgres. See `StreamerConfig.
+
+        watch_refresh_interval` for why this runs on a loop rather than once.
+        """
+        if self.sessionmaker is None:
+            return 0
+        async with self.sessionmaker() as session:
+            return await refresh_watch_set(session, self.store.redis)
+
+    async def watch_refresh_loop(self, *, iterations: int | None = None) -> None:
+        done = 0
+        failures = 0
+        while iterations is None or done < iterations:
+            try:
+                await self.watch_refresh_once()
+            except Exception:
+                # Degrade, don't die, same as flush_loop/poll_loop: a Postgres
+                # blip here must not take down the streamer, and the next
+                # cycle (at most watch_refresh_interval away) tries again.
+                log.exception("exit-plan watch-set refresh failed")
+                failures = self._note_failure(
+                    "watch_refresh_loop", failures, self.config.max_consecutive_failures
+                )
+            else:
+                failures = 0
+            done += 1
+            await self.sleep(self.config.watch_refresh_interval)
 
     async def feed_loop(self, *, iterations: int | None = None) -> None:
         if self.feed is None:
@@ -454,6 +517,14 @@ class Streamer:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.poll_loop())
                 group.create_task(self.flush_loop())
+                # watch_refresh_loop's body runs once before its first sleep,
+                # exactly like poll_loop/flush_loop -- so starting this task
+                # is both the "once at startup" rebuild (a flushed Redis must
+                # not leave every trigger silently dead from process start)
+                # and the periodic one (see StreamerConfig.watch_refresh_interval).
+                # One mechanism for both, rather than a standalone startup
+                # call plus a separate loop that duplicates it ten lines later.
+                group.create_task(self.watch_refresh_loop())
                 if self.feed is not None:
                     group.create_task(self.feed_loop())
         except* StreamerUnhealthy as group_error:

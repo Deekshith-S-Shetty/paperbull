@@ -28,6 +28,17 @@ def quote(instrument_id: int = 1, price: str = "1257.5") -> Quote:
     )
 
 
+async def test_redis_property_exposes_the_same_client_the_store_was_built_with(
+    redis_client: Redis, clock: FakeClock
+) -> None:
+    # Callers outside this module (the tick hook, the watch-set refresh
+    # loop) need the raw client rather than one of this store's own
+    # methods -- `store._redis` would be private-attribute access from
+    # another module, which is exactly what this narrow property replaces.
+    store = TickStore(redis_client, clock)
+    assert store.redis is redis_client
+
+
 async def test_publish_then_get_round_trips(redis_client: Redis, clock: FakeClock) -> None:
     store = TickStore(redis_client, clock)
     await store.publish([quote()])

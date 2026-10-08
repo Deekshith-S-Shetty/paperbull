@@ -16,13 +16,15 @@ from paperbull.trading.enums import (
     OrderStatus,
     OrderType,
     PortfolioStatus,
+    TriggerReason,
     Validity,
 )
+from paperbull.trading.exit_plans import set_plan
 from paperbull.trading.models import Fill, Order
 from paperbull.trading.opening import fills_at_open as real_fills_at_open
 from paperbull.trading.orders import place_order
 from paperbull.trading.pricing import apply_slippage as real_apply_slippage
-from paperbull.trading.sweeps import fill_at_session_open
+from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
 from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import make_portfolio
@@ -33,6 +35,19 @@ OPEN_TS = datetime(2026, 9, 11, 3, 45, tzinfo=UTC)  # 09:15 IST, the session's o
 # Thursday 18:30 IST: after the previous session's close, so `place_order`
 # leaves a market order PENDING with cash reserved rather than filling it.
 CLOSED_PREVIOUS_EVENING = datetime(2026, 9, 10, 13, 0, tzinfo=UTC)
+
+# Exit-date plans are validated against the *real* wall clock (`set_plan`
+# rejects a past `exit_date` using `SystemClock`, not the `FakeClock` these
+# tests otherwise run on), so every exit-date fixture below has to sit in the
+# real future -- unlike `DAY`/`OPEN_TS` above, which only ever face a
+# `FakeClock` and so are free to be any trading day at all. December 2026 is
+# safely ahead of this suite being written; Dec 25 is a Friday and Dec 26 a
+# Saturday under the *empty* `TradingCalendar` these tests use (no holiday
+# overrides), independent of whichever days NSE actually observes.
+EXIT_FRIDAY = date(2026, 12, 25)
+EXIT_SATURDAY = date(2026, 12, 26)
+EXIT_FRIDAY_OPEN_TS = datetime(2026, 12, 25, 3, 45, tzinfo=UTC)  # 09:15 IST
+EXIT_FRIDAY_1520_IST = datetime(2026, 12, 25, 9, 50, tzinfo=UTC)  # 15:20 IST
 
 
 def sessions() -> NseSessions:
@@ -515,3 +530,270 @@ async def test_a_market_sell_queued_overnight_fills_below_the_open(
     # Sell slippage moves the price *down* from the open, strictly, since a
     # market order's base 0.05% slippage always applies.
     assert fill.price < Decimal("1250.0000")
+
+
+# --- the trigger pass: exit plans evaluated against the opening price -----
+# (Task 5's deferred half, closed now that `fire_trigger` exists.)
+
+
+async def test_a_stock_that_gapped_below_its_stop_sells_at_the_open(
+    db_session, redis_client
+) -> None:
+    # The overnight gap: stop at 1200, previous close 1250 (seeded but
+    # irrelevant to the fill itself), session opens at 1100. The stop price
+    # never traded, so the fill is at 1100 -- filling at 1200 would invent
+    # 100 rupees a share the market never offered.
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    await _seed_prior_close(db_session, inst)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+
+    await _seed_open(db_session, inst, price="1100.00")
+
+    clock.set(OPEN_TS + timedelta(minutes=2))
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+
+    # No *queued* order existed to fill -- the trigger's own sell is not one
+    # of those, which is what pins that `filled` still counts only the
+    # queued-order loop's own work.
+    assert filled == 0
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None
+    assert order.trigger_reason == TriggerReason.STOP_LOSS
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill is not None
+    assert fill.price <= Decimal("1100.0000")  # at the open, after sell slippage
+
+
+async def test_a_gapped_stop_sells_before_a_queued_buy_adds_to_the_position(
+    db_session, redis_client
+) -> None:
+    # A protective instruction the trader set beats an order they placed
+    # before the gap existed. Pinned by insertion order of the two fills
+    # (`Fill.id`, an Identity column) rather than `filled_at`: both fills
+    # share one `FakeClock` instant here, so a `filled_at` comparison would
+    # be a tie, not a real ordering signal -- `id` reflects the actual
+    # INSERT order within this call, which is exactly what "triggers before
+    # orders" means.
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    await _seed_open(db_session, inst, price="1100.00")
+
+    clock.set(OPEN_TS + timedelta(minutes=2))
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+
+    assert filled == 1  # the queued buy
+    trigger_order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert trigger_order is not None
+    trigger_fill = await db_session.scalar(select(Fill).where(Fill.order_id == trigger_order.id))
+    queued_fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert trigger_fill is not None and queued_fill is not None
+    assert trigger_fill.id < queued_fill.id
+
+
+# --- fire_due_exit_dates: §4.3's clock-driven exit-date trigger ------------
+
+
+async def test_an_exit_date_fires_on_the_last_trading_day_before_it(
+    db_session, redis_client
+) -> None:
+    # Exit date is a Saturday; the last trading day at or before it is the
+    # Friday, so the sweep must fire on Friday rather than never. Mutation:
+    # comparing "exit_date == today" instead of "last trading day <=
+    # exit_date" makes this fail, since the Saturday exit date never equals
+    # the Friday clock.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_SATURDAY,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=EXIT_FRIDAY_OPEN_TS,
+            open=Decimal("1300.00"),
+            high=Decimal("1310.00"),
+            low=Decimal("1290.00"),
+            close=Decimal("1300.00"),
+            volume=500,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 1
+    order = await db_session.scalar(
+        select(Order).where(Order.trigger_reason == TriggerReason.EXIT_DATE)
+    )
+    assert order is not None and order.status == OrderStatus.FILLED
+    await db_session.refresh(holding)
+    assert holding.qty == Decimal("0")  # the whole position, sold
+
+
+async def test_an_exit_date_in_the_future_does_not_fire(db_session, redis_client) -> None:
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=date(2026, 12, 31),
+    )
+
+    assert await fire_due_exit_dates(db_session, clock, sessions=sessions()) == 0
+
+
+async def test_the_exit_date_trigger_prices_off_the_latest_minute_bar_not_a_stale_daily_close(
+    db_session, redis_client
+) -> None:
+    # A stale daily close from the day before, and a fresh minute bar from
+    # today -- the trigger must price off the minute bar, never the stale
+    # close. If it priced off the 1240.00 daily close instead, the fill
+    # (sell slippage moves it down) would land at or below 1240, not
+    # between 1240 and 1300.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=EXIT_FRIDAY - timedelta(days=1),
+            open=Decimal("1240.00"),
+            high=Decimal("1245.00"),
+            low=Decimal("1235.00"),
+            close=Decimal("1240.00"),
+            prev_close=Decimal("1240.00"),
+            volume=1_000_000,
+            turnover=Decimal("1240000000"),
+            source="nse_bhavcopy",
+        )
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=EXIT_FRIDAY_OPEN_TS + timedelta(minutes=5),
+            open=Decimal("1300.00"),
+            high=Decimal("1305.00"),
+            low=Decimal("1295.00"),
+            close=Decimal("1300.00"),
+            volume=500,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 1
+    order = await db_session.scalar(
+        select(Order).where(Order.trigger_reason == TriggerReason.EXIT_DATE)
+    )
+    assert order is not None
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill is not None
+    assert Decimal("1240.00") < fill.price < Decimal("1300.0000")
+
+
+async def test_an_exit_date_due_with_no_price_data_at_all_is_skipped_and_logged(
+    db_session, redis_client, caplog
+) -> None:
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    # Deliberately no CandleMinute and no CandleDaily for this instrument.
+
+    with caplog.at_level(logging.WARNING):
+        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 0
+    assert any("no price data" in r.message for r in caplog.records)
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+
+
+async def test_an_exit_date_trigger_skips_an_archived_portfolio(db_session, redis_client) -> None:
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    portfolio.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+
+    assert await fire_due_exit_dates(db_session, clock, sessions=sessions()) == 0

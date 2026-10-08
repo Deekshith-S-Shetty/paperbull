@@ -68,6 +68,19 @@ class TickStore:
         self._quote_ttl = quote_ttl_seconds
         self._interest_ttl = interest_ttl_seconds
 
+    @property
+    def redis(self) -> Redis:
+        """The underlying client, for callers that need Redis directly rather
+
+        than through this store's own methods -- the tick hook
+        (`watched_instruments`) and the watch-set refresh loop
+        (`refresh_watch_set`) both need the same connection this store
+        already holds. Exposed narrowly as a read-only property rather than
+        left to `store._redis`, which is private-attribute access a
+        reviewer should reject.
+        """
+        return self._redis
+
     def subscribe_channel(self) -> str:
         return TICK_CHANNEL
 
