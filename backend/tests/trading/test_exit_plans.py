@@ -62,6 +62,42 @@ async def test_clearing_a_plan_removes_it_from_the_watch_set(
     assert await get_plan(db_session, holding_id=holding.id) is None
 
 
+async def test_clearing_a_never_set_plan_is_an_idempotent_no_op(
+    db_session, redis_client, holding
+) -> None:
+    """DELETE /exit-plan is idempotent at the route layer (routes.py) precisely
+
+    because `clear_plan` no-ops on a holding that never had a plan -- but
+    nothing exercised that branch before this test, so a mutation of it could
+    reach production unnoticed. The status quo (no exception) is the less
+    interesting half of the assertion; the one that matters is the watch set:
+    a holding with no plan of its own, sharing an instrument with a sibling
+    holding whose plan is genuinely live, must not disturb that sibling's
+    watch-set entry by falling through into the recount-and-srem logic that
+    assumes a plan existed to clear.
+    """
+    other_portfolio = await make_portfolio(db_session, email="other@example.com")
+    other_holding = await make_holding(db_session, other_portfolio.id, holding.instrument_id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=other_holding,
+        stop_loss=Decimal("1100.00"),
+        target=None,
+        exit_date=None,
+    )
+
+    # `holding` itself never had a plan set -- this is the uncovered path.
+    await clear_plan(db_session, redis_client, holding_id=holding.id)
+
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    # The sibling's plan is untouched and its instrument is still watched --
+    # clearing a plan that never existed must not collaterally evict an
+    # instrument another holding's live plan still needs watched.
+    assert await get_plan(db_session, holding_id=other_holding.id) is not None
+    assert holding.instrument_id in await watched_instruments(redis_client)
+
+
 async def test_clearing_one_holdings_plan_keeps_the_instrument_watched_if_another_holds_it(
     db_session, redis_client, holding
 ) -> None:

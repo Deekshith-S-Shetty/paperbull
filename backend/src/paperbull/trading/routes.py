@@ -336,6 +336,12 @@ def _require_active(portfolio: Portfolio) -> None:
     -- `POST /orders/preview` carries the same check (`routes.py`, above).
     """
     if portfolio.status != PortfolioStatus.ACTIVE:
+        # Deliberately `ExitPlanInvalid`, not `OrderRejected` (what the
+        # `/orders/preview` guard above raises for the same archived-status
+        # check): that code is order-specific, and this endpoint's error
+        # surface should stay self-consistent with its own 422 rather than
+        # borrow one that answers a different question. Do not "fix" this
+        # into matching `/orders/preview` -- it was reviewed and kept.
         raise ExitPlanInvalid(
             f"This portfolio is {portfolio.status} and its exit plans cannot be changed."
         )
