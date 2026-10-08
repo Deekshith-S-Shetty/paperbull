@@ -3,6 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
 from paperbull.trading.errors import ExitPlanInvalid
 from paperbull.trading.exit_plans import (
@@ -227,6 +228,69 @@ async def test_a_concurrent_create_race_on_the_same_holding_becomes_a_replace(
     # so the stored plan is one of the two inputs, never a third value and
     # never absent.
     assert plan.stop_loss in (Decimal("1200.0000"), Decimal("1100.0000"))
+
+
+async def test_the_create_races_savepoint_does_not_discard_the_rest_of_the_transaction(
+    db_session, db_sessionmaker, redis_client, holding
+) -> None:
+    """set_plan recovers the race above with a SAVEPOINT (`session.begin_nested()`),
+
+    not a full `session.rollback()` -- and the difference is exactly the risk
+    carried forward from this task's review: a caller that already did other,
+    still-uncommitted work on the same session before reaching `set_plan` (a
+    route that opens a holding and sets its first plan in one request, say)
+    would have that earlier work silently discarded by a full rollback, with
+    no error to say so, because a full rollback unwinds the *whole*
+    transaction rather than just the failed insert.
+
+    Reusing the race from the test above to force the recovery path: of two
+    concurrent first-create `set_plan` calls on the same holding, exactly one
+    must hit the unique-constraint violation on `holding_id` and take the
+    except branch -- that is what the UNIQUE constraint guarantees, win or
+    lose. Each side does its own extra, unrelated, uncommitted write (a
+    second holding, on its own session) immediately before calling
+    `set_plan`; both writes must survive regardless of which side turned out
+    to be the one that lost.
+
+    Swapping the SAVEPOINT in `set_plan` for `await session.rollback()` in
+    the `except IntegrityError` branch makes this test fail: SQLAlchemy
+    expires every pending object in the session on a full rollback (moving a
+    never-flushed one back to transient), so the loser's extra holding
+    vanishes along with its failed insert, and `set_plan`'s own final commit
+    has nothing left of it to save.
+    """
+    await db_session.commit()  # make the fixture's holding visible to the other connections
+
+    async def attempt(stop_loss: str, symbol: str, isin: str) -> tuple[ExitPlan, int]:
+        async with db_sessionmaker() as session:
+            # Stands in for whatever a caller already did earlier in this same
+            # transaction, before ever reaching set_plan. Flushed, not
+            # committed -- exactly the state set_plan's own SAVEPOINT must
+            # leave alone when it unwinds just the failed insert below.
+            marker_inst = await make_instrument(session, symbol=symbol, isin=isin)
+            marker_holding = await make_holding(session, holding.portfolio_id, marker_inst.id)
+            plan = await set_plan(
+                session,
+                redis_client,
+                holding=holding,
+                stop_loss=Decimal(stop_loss),
+                target=None,
+                exit_date=None,
+            )
+            return plan, marker_holding.id
+
+    (first, marker_a_id), (second, marker_b_id) = await asyncio.gather(
+        attempt("1200.00", "MARKA", "INEMARKA0001"),
+        attempt("1100.00", "MARKB", "INEMARKB0001"),
+    )
+    assert first.id == second.id  # the race invariant from the test above still holds
+
+    surviving = set(
+        await db_session.scalars(
+            select(Holding.id).where(Holding.id.in_([marker_a_id, marker_b_id]))
+        )
+    )
+    assert surviving == {marker_a_id, marker_b_id}
 
 
 async def test_a_misaligned_stop_loss_rounds_down_to_the_tick(

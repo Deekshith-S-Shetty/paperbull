@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.service import SessionContext
-from paperbull.api.deps import Authed, ClockDep, DbSession, TickStoreDep, require_csrf
+from paperbull.api.deps import Authed, ClockDep, DbSession, RedisDep, TickStoreDep, require_csrf
 from paperbull.market_data.errors import InstrumentNotFound
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
@@ -31,13 +31,19 @@ from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST, Clock
+from paperbull.trading import exit_plans, ledger, watchlist
 from paperbull.trading import holdings as holdings_module
-from paperbull.trading import ledger, watchlist
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
 from paperbull.trading.enums import DataQuality, PortfolioStatus
-from paperbull.trading.errors import OrderNotFound, OrderRejected
-from paperbull.trading.models import Fill, Order, Portfolio
+from paperbull.trading.errors import (
+    ExitPlanInvalid,
+    ExitPlanNotFound,
+    HoldingNotFound,
+    OrderNotFound,
+    OrderRejected,
+)
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
@@ -179,6 +185,19 @@ class WatchlistIn(BaseModel):
     instrument_id: int
 
 
+class ExitPlanIn(BaseModel):
+    stop_loss: Decimal | None = None
+    target: Decimal | None = None
+    exit_date: date | None = None
+
+
+class ExitPlanOut(BaseModel):
+    stop_loss: Decimal | None
+    target: Decimal | None
+    exit_date: date | None
+    updated_at: datetime
+
+
 class OrderIn(BaseModel):
     portfolio_id: int
     instrument_id: int
@@ -285,6 +304,41 @@ def _fill_out(fill: Fill) -> FillOut:
         data_quality=fill.data_quality,
         filled_at=fill.filled_at,
     )
+
+
+def _exit_plan_out(plan: ExitPlan) -> ExitPlanOut:
+    return ExitPlanOut(
+        stop_loss=_price(plan.stop_loss) if plan.stop_loss is not None else None,
+        target=_price(plan.target) if plan.target is not None else None,
+        exit_date=plan.exit_date,
+        updated_at=plan.updated_at,
+    )
+
+
+async def _holding_or_404(db: AsyncSession, *, portfolio_id: int, instrument_id: int) -> Holding:
+    """Resolve `(portfolio_id, instrument_id)` to a holding, the way the exit-plan
+
+    routes are keyed: the client (an order ticket) knows which stock it is
+    looking at, not which holding row names it.
+    """
+    holding = await holdings_module.holding_for(
+        db, portfolio_id=portfolio_id, instrument_id=instrument_id
+    )
+    if holding is None:
+        raise HoldingNotFound(f"No holding on instrument {instrument_id} in this portfolio")
+    return holding
+
+
+def _require_active(portfolio: Portfolio) -> None:
+    """An archived portfolio is read-only: its exit plans cannot be changed.
+
+    This milestone has twice found this guard missing on a new mutating route
+    -- `POST /orders/preview` carries the same check (`routes.py`, above).
+    """
+    if portfolio.status != PortfolioStatus.ACTIVE:
+        raise ExitPlanInvalid(
+            f"This portfolio is {portfolio.status} and its exit plans cannot be changed."
+        )
 
 
 def _holding_data_quality(mode: str) -> str:
@@ -597,3 +651,69 @@ async def remove_from_watchlist(
     if not await watchlist.remove(db, user_id=ctx.user.id, instrument_id=instrument_id):
         raise InstrumentNotFound(f"Instrument {instrument_id} is not on your watchlist")
     await db.commit()
+
+
+@router.get("/portfolios/{portfolio_id}/holdings/{instrument_id}/exit-plan")
+async def get_exit_plan(
+    portfolio_id: int, instrument_id: int, db: DbSession, ctx: Authed
+) -> ExitPlanOut:
+    """A read is allowed even on an archived portfolio -- only changing a plan
+
+    is blocked there, not looking at the one it already has.
+    """
+    portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
+    holding = await _holding_or_404(db, portfolio_id=portfolio.id, instrument_id=instrument_id)
+    plan = await exit_plans.get_plan(db, holding_id=holding.id)
+    if plan is None:
+        # 404, not an empty ExitPlanOut: the frontend must be able to tell "no
+        # plan" apart from "a plan with every field null", and an empty
+        # object would make the two indistinguishable on the wire.
+        raise ExitPlanNotFound(f"No exit plan on instrument {instrument_id} in this portfolio")
+    return _exit_plan_out(plan)
+
+
+@router.put("/portfolios/{portfolio_id}/holdings/{instrument_id}/exit-plan")
+async def put_exit_plan(
+    portfolio_id: int,
+    instrument_id: int,
+    body: ExitPlanIn,
+    db: DbSession,
+    redis: RedisDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> ExitPlanOut:
+    portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
+    _require_active(portfolio)
+    holding = await _holding_or_404(db, portfolio_id=portfolio.id, instrument_id=instrument_id)
+    # `set_plan` is the only write this route makes, and it is left as the
+    # last thing that happens before returning -- it commits internally (see
+    # its docstring on the SAVEPOINT it uses to recover a create race), and a
+    # caller write made earlier in this same transaction would be at risk if
+    # that recovery ever fell back to a full `session.rollback()` instead.
+    # Nothing is written here before it, so that risk does not apply yet, but
+    # it is also why nothing should be added between `_holding_or_404` above
+    # and this call without re-checking that invariant.
+    plan = await exit_plans.set_plan(
+        db,
+        redis,
+        holding=holding,
+        stop_loss=body.stop_loss,
+        target=body.target,
+        exit_date=body.exit_date,
+    )
+    return _exit_plan_out(plan)
+
+
+@router.delete("/portfolios/{portfolio_id}/holdings/{instrument_id}/exit-plan", status_code=204)
+async def delete_exit_plan(
+    portfolio_id: int,
+    instrument_id: int,
+    db: DbSession,
+    redis: RedisDep,
+    ctx: Annotated[SessionContext, Depends(require_csrf)],
+) -> None:
+    portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
+    _require_active(portfolio)
+    holding = await _holding_or_404(db, portfolio_id=portfolio.id, instrument_id=instrument_id)
+    # Idempotent: a holding with no plan is not an error here (unlike GET),
+    # since "already gone" is a fine outcome for a delete.
+    await exit_plans.clear_plan(db, redis, holding_id=holding.id)

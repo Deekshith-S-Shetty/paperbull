@@ -330,6 +330,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portfolios/{portfolio_id}/holdings/{instrument_id}/exit-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Exit Plan
+         * @description A read is allowed even on an archived portfolio -- only changing a plan
+         *
+         *     is blocked there, not looking at the one it already has.
+         */
+        get: operations["get_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_get"];
+        /** Put Exit Plan */
+        put: operations["put_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_put"];
+        post?: never;
+        /** Delete Exit Plan */
+        delete: operations["delete_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portfolios/{portfolio_id}/orders": {
         parameters: {
             query?: never;
@@ -512,6 +536,29 @@ export interface components {
             latest_candle_date: string | null;
             /** Rejected Last 7D */
             rejected_last_7d: number;
+        };
+        /** ExitPlanIn */
+        ExitPlanIn: {
+            /** Exit Date */
+            exit_date?: string | null;
+            /** Stop Loss */
+            stop_loss?: number | string | null;
+            /** Target */
+            target?: number | string | null;
+        };
+        /** ExitPlanOut */
+        ExitPlanOut: {
+            /** Exit Date */
+            exit_date: string | null;
+            /** Stop Loss */
+            stop_loss: string | null;
+            /** Target */
+            target: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** FeedOut */
         FeedOut: {
@@ -1416,6 +1463,104 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HoldingOut"][];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                portfolio_id: number;
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExitPlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                portfolio_id: number;
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExitPlanIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExitPlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_exit_plan_api_v1_portfolios__portfolio_id__holdings__instrument_id__exit_plan_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                portfolio_id: number;
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
