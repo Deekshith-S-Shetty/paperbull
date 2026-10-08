@@ -1,12 +1,16 @@
-"""The trigger decision, as pure functions: given an exit plan and a price,
+"""The trigger decision, as pure functions, plus the locked execution path
+that turns a fired decision into a real order.
 
-which trigger fires and at what price. No database, no Redis, no I/O --
-turning a decision into an order is the next module's job (the locked
-execution path), not this one's.
+`evaluate_tick` / `evaluate_open` / `evaluate_candle` are pure: given an exit
+plan and a price, which trigger fires and at what price -- no database, no
+Redis, no I/O. `fire_trigger` below is the one function in this module that
+is not: it is Section 4.3's concurrency paragraph in code, and it is kept in
+its own section at the bottom rather than mixed into the pure evaluators
+above, since it is the only thing here a test needs a database for.
 
-Three functions rather than one because the three callers genuinely know
-different things: a live tick only has `ltp`, a session open only has
-`open_price`, and a daily candle has `open_price`, `high` and `low`.
+Three evaluator functions rather than one because the three callers
+genuinely know different things: a live tick only has `ltp`, a session open
+only has `open_price`, and a daily candle has `open_price`, `high` and `low`.
 Collapsing them into one signature would mean passing `None` (or a sentinel
 like a `high` of zero) for the parts a given caller cannot supply, which is
 exactly how a tick would end up evaluated against a candle's fields by
@@ -28,8 +32,18 @@ it is implemented literally here and left visible rather than silently
 from dataclasses import dataclass
 from decimal import Decimal
 
-from paperbull.trading.enums import TriggerReason
-from paperbull.trading.models import ExitPlan
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.candles.queries import average_daily_traded
+from paperbull.market_data.instruments.models import Instrument
+from paperbull.platform.clock import IST, Clock
+from paperbull.trading.charge_repository import rates_for
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, TriggerReason, Validity
+from paperbull.trading.fills import execute_fill
+from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
+from paperbull.trading.pricing import apply_slippage, slippage_fraction
 
 
 @dataclass(frozen=True)
@@ -105,3 +119,146 @@ def evaluate_candle(
             reason=TriggerReason.TARGET, price=plan.target, applies_slippage=False
         )
     return None
+
+
+# alembic/versions/0016_exit_plans.py: a partial UNIQUE index on
+# orders(exit_plan_id) WHERE status = 'pending' AND exit_plan_id IS NOT NULL.
+# Named explicitly (the same idiom exit_plans.py uses for its own unique
+# constraint) so fire_trigger can recognise exactly this violation below and
+# treat it as "another caller's trigger order already won," rather than
+# swallowing every IntegrityError and risking a silent no-op over an
+# unrelated schema fault.
+_ACTIVE_TRIGGER_INDEX = "ix_orders_one_active_trigger"
+
+
+async def fire_trigger(
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    plan: ExitPlan,
+    decision: TriggerDecision,
+    data_quality: str,
+) -> Order | None:
+    """Turn a fired trigger into a real sell order and a real fill -- exactly once.
+
+    This is Section 4.3's concurrency paragraph in code: a trigger can fire
+    on the same holding a person is manually selling, or that a racing tick
+    already fired, at the same instant -- and at most one of those is
+    allowed to win. Returns the filled order, or `None` when another caller
+    got there first (a race on the unique index below) or when there was
+    nothing left to sell (the holding closed while this call waited for its
+    lock).
+
+    Lock order: portfolio, then holding, then order. This is NOT what a
+    literal reading of this task's own step list says (lock the holding,
+    *then* the portfolio) -- that ordering is wrong and is not followed here.
+    `place_order`, `cancel_order` and `expire_due_orders` all lock
+    portfolio-then-order; a `reset_portfolio` bug found earlier in this
+    milestone locked order-then-portfolio instead, and a two-session probe
+    reproduced a real `asyncpg.exceptions.DeadlockDetectedError` from exactly
+    that inversion. Keeping one global acquisition order -- portfolio
+    first, always -- across every writer in the engine is what rules that
+    class of deadlock out by construction, so the portfolio lock is taken
+    here before the holding lock even though the holding is this
+    function's own primary subject.
+    """
+    # Unlocked: read only to learn which portfolio to lock next. A holding's
+    # portfolio_id is fixed at creation and never reassigned anywhere in this
+    # codebase, so reading it before any lock is safe -- unlike `qty`, which
+    # is re-read FOR UPDATE below and is the only field this function
+    # actually trusts.
+    routing = await session.get(Holding, plan.holding_id)
+    if routing is None:
+        return None
+
+    await session.execute(
+        select(Portfolio.id).where(Portfolio.id == routing.portfolio_id).with_for_update()
+    )
+    holding = await session.scalar(
+        select(Holding)
+        .where(Holding.id == plan.holding_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if holding is None or holding.qty == 0:
+        # A racing manual sell (or a racing trigger that won first) closed
+        # the position while this call waited for the lock. Section 4.3
+        # calls this "holding already closed"; from the trigger's side it
+        # is a no-op, not an error -- this runs on the tick path, and
+        # raising here would turn an ordinary race into a logged exception
+        # storm rather than the routine non-event it actually is.
+        return None
+
+    order = Order(
+        portfolio_id=holding.portfolio_id,
+        instrument_id=holding.instrument_id,
+        side=OrderSide.SELL,
+        type=OrderType.MARKET,
+        qty=holding.qty,  # the whole position -- partial fills are not supported
+        limit_price=None,
+        validity=Validity.DAY,
+        status=OrderStatus.PENDING,
+        trigger_reason=decision.reason,
+        exit_plan_id=plan.id,
+        placed_at=clock.now(),
+    )
+    try:
+        # A SAVEPOINT, not the outer transaction: losing this race is
+        # routine (another caller's trigger order already exists, pending,
+        # against this same plan) and must not unwind the portfolio and
+        # holding locks already taken above -- only the failed insert
+        # itself needs to be undone. The unique index is left to settle the
+        # race rather than a pre-SELECT: a check-then-insert here would be
+        # exactly the TOCTOU the partial unique index exists to close, and
+        # a reader cannot tell the two approaches apart by inspection alone.
+        #
+        # `session.add(order)` happens INSIDE this block, not before it --
+        # the real bug exit_plans.py's own comment warns about, reproduced
+        # and confirmed here: `begin_nested()` flushes any already-pending
+        # objects *before* it establishes the SAVEPOINT, to start the
+        # savepoint's own change-tracking clean (SQLAlchemy's
+        # `SessionTransaction._take_snapshot`). If `order` were added
+        # beforehand, that preparatory flush is what actually tries (and
+        # fails) to insert it -- outside any savepoint, since none exists
+        # yet -- which forces a full session rollback rather than a scoped
+        # one: every other object loaded in this session, `holding`
+        # included, comes back `transient` instead of merely losing
+        # `order`. Adding inside the block means nothing is pending when
+        # that preparatory flush runs, so the failing insert happens under
+        # the savepoint it is supposed to be under, and `ROLLBACK TO
+        # SAVEPOINT` undoes only it.
+        async with session.begin_nested():
+            session.add(order)
+            await session.flush()
+    except IntegrityError as exc:
+        if _ACTIVE_TRIGGER_INDEX not in str(exc.orig):
+            # A genuine schema fault, not the routine double-fire race --
+            # swallowing this too would turn a real bug into a silent None.
+            raise
+        return None
+
+    price = decision.price
+    today = clock.now().astimezone(IST).date()
+    if decision.applies_slippage:
+        # Honour the flag exactly: `applies_slippage` is False for a target
+        # by the spec's own table (see the module docstring's ruling above
+        # evaluate_tick) -- this is not the place to apply slippage
+        # unconditionally or "fix" that asymmetry.
+        instrument = await session.get(Instrument, holding.instrument_id)
+        traded = await average_daily_traded(session, holding.instrument_id, today)
+        fraction = slippage_fraction(
+            order.qty * decision.price, traded.turnover if traded is not None else None
+        )
+        price = apply_slippage(
+            side=OrderSide.SELL,
+            reference=decision.price,
+            fraction=fraction,
+            tick=instrument.tick_size_rupees if instrument is not None else None,
+        )
+
+    rates = await rates_for(session, today)
+    await execute_fill(
+        session, clock, order=order, price=price, data_quality=data_quality, rates=rates
+    )
+    await session.commit()
+    return order
