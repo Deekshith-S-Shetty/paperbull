@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -1305,3 +1306,71 @@ async def test_watch_refresh_loop_survives_a_postgres_blip(redis_client, db_sess
 
     with pytest.raises(StreamerUnhealthy):
         await streamer.watch_refresh_loop(iterations=10)
+
+
+# --- _reconcile_on_startup (Task 14) ----------------------------------------
+
+
+async def test_reconcile_on_startup_fires_a_trigger_missed_while_down(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # The scenario this method exists for: a stop-loss candle printed while
+    # the streamer was down, and restart must not leave it silently unfired.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=OPEN,
+            open=Decimal("1240.00"),
+            high=Decimal("1245.00"),
+            low=Decimal("1190.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_reconcile_on_startup_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    # `Streamer.sessionmaker` is required in production, but a test
+    # configuration can construct one with none -- this must no-op cleanly
+    # rather than call `None()`, exactly like `watch_refresh_once` above.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer._reconcile_on_startup()  # must not raise
+
+
+async def test_reconcile_on_startup_survives_a_failure_and_logs(redis_client, caplog) -> None:
+    # Degrade, don't die: a streamer that refuses to start because startup
+    # reconciliation failed delivers no prices at all, which is worse than a
+    # late trigger -- so a blip here must be swallowed and logged, not raised.
+    def broken_sessionmaker():
+        raise RuntimeError("database is down")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=broken_sessionmaker)
+
+    with caplog.at_level(logging.ERROR):
+        await streamer._reconcile_on_startup()  # must not raise
+
+    assert any("startup trigger reconciliation failed" in r.message for r in caplog.records)

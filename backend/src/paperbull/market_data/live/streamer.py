@@ -25,6 +25,7 @@ from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.trading.exit_plans import refresh_watch_set
+from paperbull.trading.reconcile import reconcile_missed_triggers
 from paperbull.trading.triggers import evaluate_triggers_for
 
 log = logging.getLogger(__name__)
@@ -512,7 +513,36 @@ class Streamer:
                 )
             )
 
+    async def _reconcile_on_startup(self) -> None:
+        """Replay any trigger that fired while this streamer was down, before
+
+        the tick/poll loops start producing new ones (spec section 4.3's
+        restart-replay requirement). Guarded on `sessionmaker` exactly like
+        `watch_refresh_once`, and wrapped the same way `_record` wraps
+        `evaluate_triggers_for`: a streamer that refuses to start because
+        this failed delivers no prices at all, which is worse than a late
+        trigger -- "degrade, don't die" (see this file's own comment at
+        `poll_loop`, line ~260).
+
+        Deliberately separate from `watch_refresh_loop`: that loop already
+        performs its own "once at startup" rebuild on its first iteration
+        (see the comment in `run()` below), so calling `refresh_watch_set`
+        again here would duplicate it rather than complement it -- this
+        method only owns the reconciliation half of startup.
+        """
+        if self.sessionmaker is None:
+            return
+        try:
+            async with self.sessionmaker() as session:
+                sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+                fired = await reconcile_missed_triggers(session, self.clock, sessions=sessions)
+            if fired:
+                log.info("startup reconciliation fired %d missed trigger(s)", fired)
+        except Exception:
+            log.exception("startup trigger reconciliation failed")
+
     async def run(self) -> None:
+        await self._reconcile_on_startup()
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.poll_loop())

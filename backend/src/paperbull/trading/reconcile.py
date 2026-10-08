@@ -1,0 +1,133 @@
+"""Reconciliation: the triggers that fired while nobody was watching.
+
+Every other path into `fire_trigger` evaluates a price the moment it arrived
+-- a tick (`evaluate_triggers_for`) or a session open. This module is the one
+exception: on streamer restart, the websocket (and the pollers behind it) may
+have been down for minutes, and a stop or target can have been breached by a
+candle nobody evaluated at the time. Section 4.3 requires that gap be closed
+on restart, by replaying the 1-minute candles the market-data pipeline kept
+writing regardless -- `candles_1m` does not stop filling just because the
+trigger engine was offline.
+
+Because this is the one path that fills at a price nobody watched arrive, it
+must be honest about exactly that: every fill `reconcile_missed_triggers`
+produces carries `data_quality = DataQuality.RECONCILED` (never LIVE or
+DELAYED), which the holdings table and the blotter already render
+distinctly. Labelling a reconciled fill as live would be indistinguishable
+from a genuine live fill downstream -- exactly the dishonesty this project's
+data-quality discipline exists to prevent.
+
+Two rules make the replay itself honest, not just the label:
+
+- **Earliest breach, not worst.** `evaluate_candle` is run over each
+  instrument's candles in ascending `ts` order, and the walk stops at the
+  first bar that fires. The trigger happened at one moment; picking the
+  lowest low in the window would report a loss the trader never took, and
+  picking the latest bar would report a price they could have escaped by
+  then. `fire_trigger` is still called at most once per plan either way --
+  this module's job is choosing *which* bar to call it with.
+
+- **A cold start reconciles only the current session.** `since` is meant to
+  be the last minute the tick path evaluated, so a normal restart only
+  replays the gap. When no such cursor is available -- `since=None`, a
+  fresh Redis, a first deployment -- the walk starts at today's session open
+  instead of the beginning of `candles_1m`, because replaying months of
+  history on a cold start would fire a long-closed stop against a holding
+  that may have been bought since.
+"""
+
+import logging
+from datetime import datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.candles.models import CandleMinute
+from paperbull.market_data.sessions import MarketSessions
+from paperbull.platform.clock import IST, Clock
+from paperbull.trading.enums import DataQuality, PortfolioStatus
+from paperbull.trading.models import ExitPlan, Holding, Portfolio
+from paperbull.trading.triggers import evaluate_candle, fire_trigger
+
+log = logging.getLogger("paperbull.trading.reconcile")
+
+
+async def reconcile_missed_triggers(
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    sessions: MarketSessions,
+    since: datetime | None = None,
+) -> int:
+    """Replay missed candles and fire any trigger they would have hit.
+
+    Returns the number of plans that fired. Idempotent across repeated
+    calls (a crash loop restarting the streamer several times in a row):
+    once a plan's holding is sold, it drops out of the `qty > 0` query
+    below on the very next call, and even if two calls raced on the same
+    still-open holding, `fire_trigger` itself is safe to call twice (Task
+    7's partial unique index on `orders(exit_plan_id) WHERE status =
+    'pending'`, backed by the zero-quantity guard once the first fill has
+    gone through) -- this function adds no locking of its own because it
+    does not need to.
+    """
+    floor = since
+    if floor is None:
+        now = clock.now()
+        bounds = sessions.session_bounds(now.astimezone(IST).date())
+        # No session today (a weekend or holiday restart) leaves nothing
+        # from "today" to replay. `now` itself is a safe empty floor here:
+        # every real candle is stamped in the past, so none can be >= a
+        # bound set to this instant.
+        floor = bounds[0] if bounds is not None else now
+
+    # Mirrors evaluate_triggers_for's own join: a plan only matters while its
+    # holding is still open and its portfolio is still tradeable -- an
+    # archived portfolio's plans are read-only history, not something a
+    # restart should be firing orders against (fire_trigger would refuse
+    # them anyway, but there is no reason to pay for the candle walk first).
+    rows = (
+        await session.execute(
+            select(ExitPlan, Holding.instrument_id)
+            .join(Holding, Holding.id == ExitPlan.holding_id)
+            .join(Portfolio, Portfolio.id == Holding.portfolio_id)
+            .where(Holding.qty > 0, Portfolio.status == PortfolioStatus.ACTIVE)
+        )
+    ).all()
+
+    fired = 0
+    for plan, instrument_id in rows:
+        # Fetched in full before any fire_trigger call below: fire_trigger
+        # commits the session, and holding an open result cursor for this
+        # instrument's candles across that commit is not something to rely
+        # on -- the walk itself is pure Python once the rows are in hand.
+        candles = (
+            await session.scalars(
+                select(CandleMinute)
+                .where(CandleMinute.instrument_id == instrument_id, CandleMinute.ts >= floor)
+                .order_by(CandleMinute.ts.asc())
+            )
+        ).all()
+
+        for candle in candles:
+            decision = evaluate_candle(
+                plan, open_price=candle.open, high=candle.high, low=candle.low
+            )
+            if decision is None:
+                continue
+            order = await fire_trigger(
+                session,
+                clock,
+                plan=plan,
+                decision=decision,
+                data_quality=DataQuality.RECONCILED,
+            )
+            if order is not None:
+                fired += 1
+            # The moment this trigger happened is fixed by the first
+            # breaching bar, whether or not fire_trigger actually won (a
+            # concurrent manual sell could have closed the holding first):
+            # trying a later bar after this one would report a trigger that
+            # never happened at that later price.
+            break
+    return fired
