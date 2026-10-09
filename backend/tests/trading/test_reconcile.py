@@ -8,6 +8,7 @@ from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
+from paperbull.trading import reconcile as reconcile_module
 from paperbull.trading.enums import DataQuality
 from paperbull.trading.exit_plans import set_plan
 from paperbull.trading.models import Fill, Holding, Order
@@ -226,3 +227,222 @@ async def test_reconciliation_is_idempotent(
     assert len(orders.all()) == 1
     await db_session.refresh(holding)
     assert holding.qty == Decimal("0")
+
+
+# --- fix round 1 ------------------------------------------------------------
+
+
+async def test_the_per_plan_break_prevents_selling_a_reopened_holding_at_a_stale_price(
+    db_session, clock, holding, nse_sessions, redis_client, monkeypatch
+) -> None:
+    """What the `break` at the end of reconcile.py's inner candle loop
+
+    actually guards against. It is *not* a second, harmless no-op fire on
+    the same still-closed holding -- fire_trigger's own zero-qty guard
+    already covers that, and masks a missing `break` in the simple case:
+    three escalating-breach candles against an ordinary holding still give
+    `fired == 1` at the correct earliest price even with the `break`
+    deleted, because every candle after the first finds `holding.qty == 0`
+    and fire_trigger returns `None`.
+
+    What actually breaks without it: a concurrent buy -- the API process
+    accepting a new order while this startup walk is still iterating --
+    landing right after the first fire closes the position and reopening
+    it before the walk reaches a later candle. Without `break`, the walk
+    keeps going, re-evaluates that later (worse) candle against the now-
+    reopened holding, and sells the newly bought shares at an invented,
+    historical price nobody actually got.
+    """
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    # Fires first: gaps to 1190. If the walk ever reached it, the second
+    # candle would also fire, far worse, at 1000.
+    db_session.add(
+        CandleMinute(
+            instrument_id=holding.instrument_id,
+            ts=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),
+            open=Decimal("1190.00"),
+            high=Decimal("1195.00"),
+            low=Decimal("1185.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=holding.instrument_id,
+            ts=datetime(2026, 9, 11, 4, 31, tzinfo=UTC),
+            open=Decimal("1000.00"),
+            high=Decimal("1050.00"),
+            low=Decimal("950.00"),
+            close=Decimal("1000.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))
+
+    real_fire_trigger = reconcile_module.fire_trigger
+
+    async def _reopening_fire_trigger(session, clock, *, plan, decision, data_quality):
+        order = await real_fire_trigger(
+            session, clock, plan=plan, decision=decision, data_quality=data_quality
+        )
+        if order is not None:
+            # The concurrent buy: lands in the exact window `break` closes
+            # -- after this fire commits, before the walk (if it kept
+            # going) would reach the next candle.
+            holding.qty = Decimal("50")
+            holding.avg_cost = Decimal("1190.0000")
+            await session.commit()
+        return order
+
+    monkeypatch.setattr(reconcile_module, "fire_trigger", _reopening_fire_trigger)
+
+    fired = await reconcile_missed_triggers(
+        db_session,
+        clock,
+        sessions=nse_sessions,
+        since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),
+    )
+
+    assert fired == 1
+    orders = (
+        await db_session.scalars(select(Order).where(Order.trigger_reason.is_not(None)))
+    ).all()
+    assert len(orders) == 1
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == orders[0].id))
+    assert fill is not None
+    # The earliest candle's ~1190, not the second candle's invented 999.50
+    # against shares that were not even held when the walk started.
+    assert fill.price <= Decimal("1190.0000")
+    assert fill.price > Decimal("1100.0000")
+
+
+async def test_a_cold_start_on_a_non_trading_day_still_bounds_the_floor(
+    db_session, clock, holding, nse_sessions, redis_client
+) -> None:
+    # No session exists "today" at all (a weekend restart) -- this exercises
+    # the `else now` branch of the floor computation, which the weekday
+    # cold-start test above never reaches (Monday always has a session, so
+    # `bounds` is never `None` there). The floor must still be a real
+    # instant, not an open door back to unbounded history: this milestone
+    # has just finished treating an unbounded price source as a Critical (a
+    # 900-day-old close filled a real sell at Rs 4850).
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1050.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=holding.instrument_id,
+            ts=datetime(2026, 6, 1, 5, 0, tzinfo=UTC),
+            open=Decimal("1100.00"),
+            high=Decimal("1100.00"),
+            low=Decimal("1000.00"),
+            close=Decimal("1050.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    clock.set(datetime(2026, 9, 12, 5, 0, tzinfo=UTC))  # Saturday: no session today
+
+    assert (
+        await reconcile_missed_triggers(db_session, clock, sessions=nse_sessions, since=None) == 0
+    )
+
+
+async def test_a_since_cursor_inside_todays_session_narrows_the_walk(
+    db_session, clock, holding, nse_sessions, redis_client
+) -> None:
+    # A real cursor (not None, not stale) should narrow the walk past
+    # today's session start, not just default back to it -- otherwise a
+    # restart would re-evaluate (and safely no-op on) every minute of the
+    # session every time, rather than only the genuine gap.
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    # Before the cursor: breaches, but must be skipped.
+    db_session.add(
+        CandleMinute(
+            instrument_id=holding.instrument_id,
+            ts=datetime(2026, 9, 11, 4, 0, tzinfo=UTC),
+            open=Decimal("1190.00"),
+            high=Decimal("1195.00"),
+            low=Decimal("1185.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))
+
+    fired = await reconcile_missed_triggers(
+        db_session,
+        clock,
+        sessions=nse_sessions,
+        since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),  # after the only candle
+    )
+
+    assert fired == 0
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+
+
+async def test_a_stale_since_cursor_from_an_earlier_session_is_clamped(
+    db_session, clock, holding, nse_sessions, redis_client
+) -> None:
+    # A cursor the tick path wrote yesterday (or earlier) and never got to
+    # overwrite -- a crashed streamer that stayed down across a session
+    # boundary -- must not widen today's walk back into history, exactly
+    # like a missing cursor must not. The stale candle breaches; only
+    # today's session start is allowed to act as the real floor.
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1050.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=holding.instrument_id,
+            ts=datetime(2026, 9, 10, 5, 0, tzinfo=UTC),  # yesterday (Thursday)
+            open=Decimal("1100.00"),
+            high=Decimal("1100.00"),
+            low=Decimal("1000.00"),
+            close=Decimal("1050.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))  # Friday, same session cursor is stale for
+
+    fired = await reconcile_missed_triggers(
+        db_session,
+        clock,
+        sessions=nse_sessions,
+        since=datetime(2026, 9, 10, 5, 0, tzinfo=UTC),  # yesterday's stale cursor
+    )
+
+    assert fired == 0

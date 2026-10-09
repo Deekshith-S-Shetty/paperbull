@@ -3,7 +3,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import ceil
 
 from redis.asyncio import Redis
@@ -26,7 +26,7 @@ from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.trading.exit_plans import refresh_watch_set
 from paperbull.trading.reconcile import reconcile_missed_triggers
-from paperbull.trading.triggers import evaluate_triggers_for
+from paperbull.trading.triggers import TRIGGER_CURSOR_KEY, evaluate_triggers_for
 
 log = logging.getLogger(__name__)
 
@@ -530,13 +530,28 @@ class Streamer:
         (see the comment in `run()` below), so calling `refresh_watch_set`
         again here would duplicate it rather than complement it -- this
         method only owns the reconciliation half of startup.
+
+        Reads `TRIGGER_CURSOR_KEY` for `since` rather than leaving it
+        `None` on every restart: the tick path (`evaluate_triggers_for`)
+        writes that key once per non-empty batch, so a normal restart can
+        floor at the real evaluation gap instead of always re-walking the
+        whole session from its open. The key is passed through raw,
+        untrimmed -- `reconcile_missed_triggers` itself is what floors a
+        stale cursor at today's session start, not this call site, since
+        that is also exactly where the no-cursor-at-all case is already
+        handled, and a stale cursor must get no more trust than a missing
+        one.
         """
         if self.sessionmaker is None:
             return
         try:
+            raw_cursor = await self.store.redis.get(TRIGGER_CURSOR_KEY)
+            since = datetime.fromisoformat(raw_cursor.decode()) if raw_cursor is not None else None
             async with self.sessionmaker() as session:
                 sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
-                fired = await reconcile_missed_triggers(session, self.clock, sessions=sessions)
+                fired = await reconcile_missed_triggers(
+                    session, self.clock, sessions=sessions, since=since
+                )
             if fired:
                 log.info("startup reconciliation fired %d missed trigger(s)", fired)
         except Exception:

@@ -27,13 +27,18 @@ Two rules make the replay itself honest, not just the label:
   then. `fire_trigger` is still called at most once per plan either way --
   this module's job is choosing *which* bar to call it with.
 
-- **A cold start reconciles only the current session.** `since` is meant to
-  be the last minute the tick path evaluated, so a normal restart only
-  replays the gap. When no such cursor is available -- `since=None`, a
+- **A cold start reconciles only the current session, and a stale cursor
+  can never widen that window.** `since` is meant to be the last minute the
+  tick path evaluated (`triggers.TRIGGER_CURSOR_KEY`), so a normal restart
+  only replays the gap. When no such cursor is available -- `since=None`, a
   fresh Redis, a first deployment -- the walk starts at today's session open
-  instead of the beginning of `candles_1m`, because replaying months of
-  history on a cold start would fire a long-closed stop against a holding
-  that may have been bought since.
+  instead of the beginning of `candles_1m`. And a cursor that *is* present
+  is not trusted blindly either: one left over from a previous session (the
+  streamer never got to overwrite it, a Redis restore from an old snapshot)
+  is floored up to today's session start the same way a missing cursor is,
+  because replaying months -- or even one stale day -- of history on a cold
+  start would fire a long-closed stop against a holding that may have been
+  bought since.
 """
 
 import logging
@@ -71,15 +76,22 @@ async def reconcile_missed_triggers(
     gone through) -- this function adds no locking of its own because it
     does not need to.
     """
-    floor = since
-    if floor is None:
-        now = clock.now()
-        bounds = sessions.session_bounds(now.astimezone(IST).date())
-        # No session today (a weekend or holiday restart) leaves nothing
-        # from "today" to replay. `now` itself is a safe empty floor here:
-        # every real candle is stamped in the past, so none can be >= a
-        # bound set to this instant.
-        floor = bounds[0] if bounds is not None else now
+    now = clock.now()
+    bounds = sessions.session_bounds(now.astimezone(IST).date())
+    # No session today (a weekend or holiday restart) leaves nothing from
+    # "today" to replay. `now` itself is a safe empty floor here: every
+    # real candle is stamped in the past, so none can be >= a bound set to
+    # this instant.
+    session_start = bounds[0] if bounds is not None else now
+    # `since` is untrusted the moment it leaves this function's control --
+    # it is normally a cursor read back from Redis by the caller, written
+    # by a *previous* session's tick path and never guaranteed fresh (a
+    # Redis restore, a streamer that never got to overwrite it). Flooring
+    # it up to (never down from) today's session start is the same
+    # guarantee the missing-cursor branch above already gives `None`; a
+    # stale cursor must not widen the window into yesterday's close any
+    # more than no cursor at all should widen it into last quarter's.
+    floor = session_start if since is None else max(since, session_start)
 
     # Mirrors evaluate_triggers_for's own join: a plan only matters while its
     # holding is still open and its portfolio is still tradeable -- an

@@ -29,6 +29,7 @@ from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import OrderStatus
 from paperbull.trading.exit_plans import set_plan, watched_instruments
 from paperbull.trading.models import ExitPlan, Order
+from paperbull.trading.triggers import TRIGGER_CURSOR_KEY
 from tests.trading.test_ledger import make_portfolio
 from tests.trading.test_schema import make_holding
 from tests.trading.test_schema import make_instrument as make_trading_instrument
@@ -1419,3 +1420,95 @@ async def test_reconcile_on_startup_survives_a_failure_and_logs(redis_client, ca
         await streamer._reconcile_on_startup()  # must not raise
 
     assert any("startup trigger reconciliation failed" in r.message for r in caplog.records)
+
+
+# --- fix round 1: reads TRIGGER_CURSOR_KEY instead of always since=None ----
+
+
+async def test_reconcile_on_startup_reads_the_cursor_and_narrows_the_walk(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # Pairs with test_reconcile_on_startup_fires_a_trigger_missed_while_down
+    # above, which uses this exact candle with *no* cursor in Redis and it
+    # fires. The only difference here is a cursor landing just after the
+    # candle, which must make the walk skip it -- if this method forgot to
+    # read TRIGGER_CURSOR_KEY (or read the wrong key), it would fire just
+    # like that other test does.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=OPEN,
+            open=Decimal("1240.00"),
+            high=Decimal("1245.00"),
+            low=Decimal("1190.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    await redis_client.set(TRIGGER_CURSOR_KEY, (OPEN + timedelta(minutes=1)).isoformat())
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+
+
+async def test_reconcile_on_startup_clamps_a_stale_cursor_from_an_earlier_session(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # A cursor is only ever as fresh as the last tick evaluated -- a
+    # streamer that crashed and stayed down across a session boundary
+    # restarts with yesterday's cursor still sitting in Redis. That must
+    # not widen today's walk back into a stale candle any more than a
+    # missing cursor would. Clamping itself is reconcile.py's own job and
+    # has its own direct unit tests; this pins that the streamer hands the
+    # raw, unclamped cursor straight through rather than attempting (and
+    # risking getting wrong) any pre-flooring of its own.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1050.00"),
+        target=None,
+        exit_date=None,
+    )
+    stale_day = OPEN - timedelta(days=1)  # yesterday, Thursday
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=stale_day,
+            open=Decimal("1100.00"),
+            high=Decimal("1100.00"),
+            low=Decimal("1000.00"),
+            close=Decimal("1050.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    await redis_client.set(TRIGGER_CURSOR_KEY, stale_day.isoformat())  # stale, from yesterday
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
