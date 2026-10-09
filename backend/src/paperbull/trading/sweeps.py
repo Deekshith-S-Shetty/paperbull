@@ -28,6 +28,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
@@ -36,6 +37,7 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.last_known import MAX_CANDLE_AGE
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
+from paperbull.platform.errors import DomainError
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.enums import (
     DataQuality,
@@ -109,9 +111,16 @@ async def fill_at_session_open(
     # a clock event fired by its own sweep (`fire_due_exit_dates`), not a
     # price event this one evaluates against the open, so a plan with
     # neither a stop nor a target is nothing for this query to find anyway.
-    plans = list(
+    # Scalar columns (`ExitPlan.id`, not the ORM entity itself): a plan
+    # loaded here and held across a *later* plan's rollback would be
+    # exactly as expired as that other plan's own object -- `rollback()`
+    # expires every object in the identity map, not just the one involved
+    # in the failed statement. Re-fetching by id, fresh, inside the loop
+    # (below) is what stays correct regardless of what happened on an
+    # earlier iteration.
+    plan_ids = list(
         await session.execute(
-            select(ExitPlan, Holding.instrument_id)
+            select(ExitPlan.id, Holding.instrument_id)
             .join(Holding, Holding.id == ExitPlan.holding_id)
             .join(Portfolio, Portfolio.id == Holding.portfolio_id)
             .where(
@@ -121,36 +130,66 @@ async def fill_at_session_open(
             )
         )
     )
-    for plan, instrument_id in plans:
+    for plan_id, instrument_id in plan_ids:
         try:
             open_ = await opening_price(session, instrument_id, day=today, sessions=sessions)
             if open_ is None:
                 continue
+            plan = await session.get(ExitPlan, plan_id)
+            if plan is None:
+                continue  # cleared between the survey above and now
             decision = evaluate_open(plan, open_price=open_.price)
             if decision is None:
                 continue
             await fire_trigger(
                 session, clock, plan=plan, decision=decision, data_quality=open_.data_quality
             )
-        except Exception:
+        except (ValueError, DomainError, SQLAlchemyError):
             # Same reasoning as the per-order `try` in the queued-order loop
             # directly below this one: both loops run over every live row
-            # in every active portfolio, so letting one plan's failure (a
-            # corrupt row, a database blip, an unrelated IntegrityError
-            # `fire_trigger` deliberately does not swallow itself) escape
-            # here would abort every *other* plan's trigger -- and the
-            # queued-order loop below, never reached at all -- over one bad
-            # row. Caught broadly, not just `ValueError`: this loop's
-            # failure modes are less uniform than `fills_at_open`'s (a
-            # single corrupt-type/side raise), since `fire_trigger` itself
-            # can legitimately raise for an unrelated schema fault.
+            # in every active portfolio, so letting one plan's failure
+            # escape here would abort every *other* plan's trigger -- and
+            # the queued-order loop below, never reached at all -- over one
+            # bad row. Narrowed from a bare `except Exception` (fix round
+            # 1's version): that also swallowed a genuine code defect,
+            # which would fail identically on *every* plan and produce a
+            # silent market-wide trigger outage -- the opposite of what
+            # this guard is for. The three types here are the enumerable
+            # set `fire_trigger`'s own call chain can actually raise:
+            # `ValueError` (a corrupt type/side, `fills_at_open`-style,
+            # though `fire_trigger` itself has no such check today);
+            # `DomainError` (`OrderNotFillable` from `execute_fill`'s
+            # guards, including the `is_suspended` backstop); `SQLAlchemyError`
+            # (an `IntegrityError` `fire_trigger` deliberately re-raises
+            # for an unrelated schema fault, or any other database-layer
+            # failure).
+            #
+            # The rollback is not optional: a real SQL-level failure (as
+            # opposed to a plain Python raise) leaves Postgres refusing
+            # every further statement on this transaction with
+            # `InFailedSQLTransactionError` until one happens -- logging a
+            # "handled" message and continuing without it would make the
+            # very next plan's otherwise-healthy processing fail too. A
+            # full `session.rollback()`, not a per-plan `SAVEPOINT`, is
+            # correct here specifically because every *successful*
+            # `fire_trigger` call already commits for real (triggers.py) --
+            # so nothing earlier in this loop is ever left uncommitted by
+            # the time a later plan fails, and rolling back only ever
+            # discards the failing plan's own, never-committed partial
+            # work. (A `begin_nested()` SAVEPOINT wrapped around this call
+            # would also have to coexist with `fire_trigger`'s own internal
+            # `session.commit()` -- SQLAlchemy resolves a commit issued
+            # while a SAVEPOINT is the active transaction by releasing that
+            # SAVEPOINT rather than performing a real commit, which is
+            # exactly the kind of mismatch this avoids by never nesting
+            # one.)
+            await session.rollback()
             log.warning(
                 "fill_at_session_open: exit plan %s's trigger evaluation failed; "
                 "skipping it rather than stopping the whole sweep",
-                plan.id,
+                plan_id,
                 exc_info=True,
             )
-            continue
 
     due = list(
         await session.execute(
@@ -249,10 +288,16 @@ async def _current_price(
     daily fallback to the exact day, and `last_known_quotes` bounds to
     `MAX_CANDLE_AGE` the same way this now does.
 
-    The source date comes back alongside the price -- even on a path that
-    refuses to fire, via the log below -- so a stale refusal (or a
-    successful fire against an old-but-within-bound close) is auditable by
-    date, rather than indistinguishable from "no price data at all".
+    The source date comes back alongside the price on every path, not just
+    the refusing one: `fire_due_exit_dates` logs it on a successful fire
+    too (see that function), so the audit trail is real rather than a
+    value computed, returned and then discarded -- a stale refusal and a
+    successful-but-old fire are both auditable by date, never
+    indistinguishable from "no price data at all". Both of this
+    function's own failure branches (no row at all; a row too stale) log
+    their own specific reason here, so `fire_due_exit_dates` does not need
+    -- and must not add -- a second, generic log line that could describe
+    either case inaccurately for the other.
 
     Unlike the tick path, `fire_due_exit_dates` is a clock event with no live
     tick to read -- §4.3's "15:20 IST" is a time, not a price crossing a
@@ -296,6 +341,16 @@ async def _current_price(
         )
     ).first()
     if row is None:
+        # No minute bar and no daily close at all, ever -- logged here,
+        # not by the caller: a caller-side generic message would have no
+        # way to tell this case apart from the "found but too stale" one
+        # just below, and would describe one of the two inaccurately.
+        log.warning(
+            "fire_due_exit_dates: instrument %s has no price data at all "
+            "(no minute bar for today, no daily close ever) -- exit-date "
+            "trigger skipped",
+            instrument_id,
+        )
         return None
     close, trade_date = row
     if today - trade_date > MAX_CANDLE_AGE:
@@ -339,9 +394,18 @@ async def fire_due_exit_dates(
     table and does not extend here).
     """
     today = clock.now().astimezone(IST).date()
+    # Scalar columns, not the ORM entity: a plan loaded here and held
+    # across a *later* plan's rollback (in the except branch below) would
+    # be exactly as expired as that other plan's own object --
+    # `rollback()` expires every object in the identity map, not just the
+    # one involved in the failed statement. `exit_date` is captured as a
+    # plain `date` here too, for the same reason -- re-fetching the
+    # `ExitPlan` by id, fresh, happens only once it is actually needed
+    # (right before `fire_trigger`), which is what stays correct
+    # regardless of what happened on an earlier iteration.
     rows = list(
         await session.execute(
-            select(ExitPlan, Holding.instrument_id)
+            select(ExitPlan.id, ExitPlan.exit_date, Holding.instrument_id)
             .join(Holding, Holding.id == ExitPlan.holding_id)
             .join(Portfolio, Portfolio.id == Holding.portfolio_id)
             .where(
@@ -352,8 +416,7 @@ async def fire_due_exit_dates(
         )
     )
     fired = 0
-    for plan, instrument_id in rows:
-        exit_date = plan.exit_date
+    for plan_id, exit_date, instrument_id in rows:
         assert exit_date is not None  # guaranteed by the WHERE clause above
         effective = (
             exit_date
@@ -367,30 +430,68 @@ async def fire_due_exit_dates(
             # scheduled 15:20 IST tick) must not mean the instruction never
             # executes at all -- §4.3 says "on the last trading day at or
             # before the exit date", which a catch-up run on a later day
-            # still satisfies. Safe to keep firing on every later day
-            # too: once sold, the holding drops out of the `qty > 0` filter
-            # in the query above, so this naturally stops re-firing without
-            # needing its own "already fired" bookkeeping.
+            # still satisfies. This alone does *not* make re-firing safe
+            # without further bookkeeping, though it looks like it would:
+            # a holding that is fully sold and then *re-bought* reuses the
+            # same row (`fills.py`), reappears in the `qty > 0` filter
+            # above, and this same past `exit_date` would still compare
+            # `<= today` on every later sweep -- liquidating the new
+            # position too. See the `plan.exit_date = None` below, which is
+            # what actually closes that gap.
             continue
-        priced = await _current_price(session, instrument_id, today=today, sessions=sessions)
-        if priced is None:
-            # No price data at all for this instrument -- logged, not
-            # raised: one instrument missing every scrap of price history
-            # must not stop every other plan due today from firing.
-            log.warning(
-                "fire_due_exit_dates: no price data for instrument %s; "
-                "exit-date trigger for plan %s skipped",
-                instrument_id,
-                plan.id,
+        try:
+            priced = await _current_price(session, instrument_id, today=today, sessions=sessions)
+            if priced is None:
+                # `_current_price` has already logged the specific reason
+                # (no data at all, or data too stale) -- nothing generic
+                # to add here that would not risk describing the wrong one.
+                continue
+            price, data_quality, source_date = priced
+            decision = TriggerDecision(
+                reason=TriggerReason.EXIT_DATE, price=price, applies_slippage=True
             )
-            continue
-        price, data_quality, _source_date = priced
-        decision = TriggerDecision(
-            reason=TriggerReason.EXIT_DATE, price=price, applies_slippage=True
-        )
-        order = await fire_trigger(
-            session, clock, plan=plan, decision=decision, data_quality=data_quality
-        )
-        if order is not None:
-            fired += 1
+            plan = await session.get(ExitPlan, plan_id)
+            if plan is None:
+                continue  # cleared between the survey above and now
+            order = await fire_trigger(
+                session, clock, plan=plan, decision=decision, data_quality=data_quality
+            )
+            if order is not None:
+                fired += 1
+                log.info(
+                    "fire_due_exit_dates: plan %s fired against instrument %s's %s close from %s",
+                    plan_id,
+                    instrument_id,
+                    data_quality,
+                    source_date,
+                )
+                # Null the exit date, not the whole plan: it is a one-time
+                # instruction ("sell by this date") this fire has now
+                # carried out, but a stop and/or target on the same plan
+                # are independent protective instructions the user never
+                # withdrew -- clearing them too would silently cancel
+                # protection they still want. Without this, a later re-buy
+                # reusing the same (now qty > 0 again) holding row would
+                # see this same past exit_date on every subsequent sweep
+                # and liquidate the new position too -- the bug the
+                # `effective > today` catch-up above reopened (the old
+                # `effective != today` comparison was accidentally safe
+                # here, since a fixed calendar date only equals "today"
+                # once, ever).
+                plan.exit_date = None
+                plan.updated_at = clock.now()
+                await session.commit()
+        except (ValueError, DomainError, SQLAlchemyError):
+            # Same guard, same reasoning, as the trigger pass in
+            # `fill_at_session_open` above -- see its comment for why the
+            # exception set is this specific enumerable one and why the
+            # rollback (not a per-plan `SAVEPOINT`) is mandatory rather
+            # than optional.
+            await session.rollback()
+            log.warning(
+                "fire_due_exit_dates: plan %s's exit-date trigger failed; "
+                "skipping it rather than stopping the sweep",
+                plan_id,
+                exc_info=True,
+            )
     return fired
