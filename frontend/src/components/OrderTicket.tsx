@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { tradingApi } from "../api/trading";
-import type { OrderIn, OrderSide, OrderType, Validity } from "../api/types";
+import type { ExitPlanIn, Holding, OrderIn, OrderSide, OrderType, Validity } from "../api/types";
 import { priceQualityLabel } from "../lib/dataQuality";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { formatMoney, formatQty } from "../lib/money";
@@ -45,6 +45,16 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   const [limitPrice, setLimitPrice] = useState("");
   const [validity, setValidity] = useState<Validity>("DAY");
   const [showCharges, setShowCharges] = useState(false);
+  // The exit-plan inputs themselves. Plain strings, typed by the user and
+  // validated/aligned by the server -- never parsed into a number here (no
+  // money arithmetic in this file).
+  const [stopLoss, setStopLoss] = useState("");
+  const [target, setTarget] = useState("");
+  const [exitDate, setExitDate] = useState("");
+  // null until the user answers the keep/replace prompt (section 4.3). "keep" means
+  // the PUT below must not fire at all; "replace" means the inputs are shown
+  // (pre-filled from the existing plan) for the user to edit over.
+  const [planDecision, setPlanDecision] = useState<"keep" | "replace" | null>(null);
   const queryClient = useQueryClient();
 
   // The body is built once and used for both the preview and the placement,
@@ -79,6 +89,72 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     retry: false,
   });
 
+  // Whether the user currently holds this instrument -- the one piece of
+  // state the exit-plan section needs that the preview endpoint cannot give
+  // it, since the preview only returns `holding_qty` once a quantity has
+  // been typed. Only fetched while selling: on a buy, the section is shown
+  // regardless of any existing holding (opening a new position still wants
+  // a stop), so this signal is never consulted there.
+  const holdings = useQuery({
+    queryKey: ["holdings", selectedId],
+    queryFn: () => {
+      if (selectedId === null) throw new Error("holdings query ran without a selected portfolio");
+      return tradingApi.holdings(selectedId);
+    },
+    enabled: selectedId !== null && side === "sell",
+    retry: false,
+  });
+  const holdsPosition = (holdings.data ?? []).some(
+    (h: Holding) => h.instrument_id === instrumentId && Number(h.qty) !== 0,
+  );
+
+  // An exit plan on a position the user neither has nor is opening is
+  // meaningless, and on a sell that merely closes the position it is noise
+  // -- so the whole section, including its own fetch, only exists in the
+  // other two cases.
+  const showExitPlan = side === "buy" || holdsPosition;
+
+  // 404 is the server's deliberate "no plan" signal (so a plan with every
+  // field null stays distinguishable from no plan at all) and must resolve
+  // exactly like one here, rather than surfacing as a fetch error -- an
+  // error here is reserved for the fetch genuinely failing (e.g. a 503,
+  // "we do not know"), which is a different fact from "no plan" and must
+  // not render the same way.
+  const exitPlan = useQuery({
+    queryKey: ["exit-plan", selectedId, instrumentId],
+    queryFn: async () => {
+      if (selectedId === null) throw new Error("exit plan query ran without a selected portfolio");
+      try {
+        return await tradingApi.exitPlan(selectedId, instrumentId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      }
+    },
+    enabled: selectedId !== null && showExitPlan,
+    retry: false,
+  });
+
+  // Settled successfully (not still loading, not failed) is the only state
+  // in which `exitPlan.data` can be trusted to mean what it says -- while
+  // pending it is merely not-yet-known, which must not be read as "no plan"
+  // either (that is exactly the 503-vs-404 conflation this screen exists to
+  // avoid).
+  const planKnown = !exitPlan.isPending && !exitPlan.isError;
+  const planData = exitPlan.data;
+  const hasExistingPlan = planKnown && planData !== null && planData !== undefined;
+  // The keep/replace prompt (section 4.3): shown once, the first time a known existing plan meets
+  // a buy, and stays shown until the user actually answers it.
+  const askKeepOrReplace = side === "buy" && hasExistingPlan && planDecision === null;
+
+  const setPlan = useMutation({
+    mutationFn: (args: { portfolioId: number; instrumentId: number; body: ExitPlanIn }) =>
+      tradingApi.setExitPlan(args.portfolioId, args.instrumentId, args.body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["exit-plan", selectedId, instrumentId] });
+    },
+  });
+
   // What the form held right after the last placement attempt settled --
   // success or failure. On success, qty/limitPrice included (they get
   // cleared); on failure, the inputs exactly as submitted (nothing is
@@ -104,8 +180,36 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       void queryClient.invalidateQueries({ queryKey: ["portfolios"] });
       void queryClient.invalidateQueries({ queryKey: ["holdings"] });
       void queryClient.invalidateQueries({ queryKey: ["orders"] });
+
+      // The exit plan is written only now, after the order it belongs to
+      // has actually gone through -- attaching it before placement would
+      // let it outlive an order that got rejected. "Keep" means the user
+      // was shown the existing plan and chose not to touch it, so no PUT
+      // fires at all in that case. Otherwise, three blank fields is just as
+      // much a no-op as "keep" -- sending them would be the empty-plan body
+      // the server itself rejects with 422, for no reason, since nothing
+      // was actually asked for.
+      if (selectedId !== null && showExitPlan && planDecision !== "keep") {
+        const typedSomething = stopLoss.trim() !== "" || target.trim() !== "" || exitDate.trim() !== "";
+        if (typedSomething) {
+          setPlan.mutate({
+            portfolioId: selectedId,
+            instrumentId,
+            body: {
+              stop_loss: stopLoss.trim() === "" ? null : stopLoss.trim(),
+              target: target.trim() === "" ? null : target.trim(),
+              exit_date: exitDate.trim() === "" ? null : exitDate.trim(),
+            },
+          });
+        }
+      }
+
       setQty("");
       setLimitPrice("");
+      setStopLoss("");
+      setTarget("");
+      setExitDate("");
+      setPlanDecision(null);
       placedSnapshot.current = { side, type, qty: "", limitPrice: "", validity };
     },
     // Any failed placement -- a rejection, a network error, the server
@@ -336,6 +440,122 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             disabled={place.isPending}
             className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
           />
+        </div>
+      )}
+
+      {/* An exit plan on a position the user neither has nor is opening is
+          meaningless, and on a sell that only closes it is noise -- so this
+          whole section, fetch included, is gated on `showExitPlan`. */}
+      {showExitPlan && (
+        <div className="space-y-3 rounded-md border border-slate-200 p-3">
+          <h3 className="text-sm font-semibold text-slate-700">Exit plan</h3>
+          {exitPlan.isError ? (
+            // A 503 here means "we do not know", which must not look like
+            // "no plan" -- that conflation is exactly what would invite a
+            // user to set a stop they already have. So this branch shows
+            // neither the prompt nor the inputs, only the fact that the
+            // plan could not be read.
+            <p role="alert" className="text-sm text-amber-700">
+              Could not load this holding&rsquo;s exit plan right now, so it is unavailable:{" "}
+              {exitPlan.error.message}
+            </p>
+          ) : !planKnown ? (
+            <p className="text-sm text-slate-500">Loading exit plan…</p>
+          ) : askKeepOrReplace ? (
+            <div className="space-y-2 rounded-md bg-amber-50 p-3 text-sm text-amber-900">
+              <p>
+                This holding already has an exit plan. Keep it, or replace it with what you set
+                below?
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPlanDecision("keep")}
+                  disabled={place.isPending}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Keep
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Pre-filled from the existing plan, not left blank --
+                    // the user is editing what is already there, not
+                    // starting over, so a field they leave untouched keeps
+                    // its current value rather than silently clearing it.
+                    setStopLoss(planData?.stop_loss ?? "");
+                    setTarget(planData?.target ?? "");
+                    setExitDate(planData?.exit_date ?? "");
+                    setPlanDecision("replace");
+                  }}
+                  disabled={place.isPending}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Replace
+                </button>
+              </div>
+            </div>
+          ) : planDecision === "keep" ? (
+            // Deliberately not the input branch: those fields would look
+            // editable while having no effect, since "keep" already means
+            // no PUT fires regardless of what ends up typed into them. That
+            // gap between what the form shows and what it will do is
+            // exactly the kind of silent-looking surprise this prompt
+            // exists to prevent.
+            <p className="text-sm text-slate-600">Keeping the existing exit plan.</p>
+          ) : (
+            <>
+              <div>
+                <label htmlFor="exit-stop-loss" className="block text-sm font-medium text-slate-700">
+                  Stop-loss
+                </label>
+                <input
+                  id="exit-stop-loss"
+                  type="text"
+                  inputMode="decimal"
+                  value={stopLoss}
+                  onChange={(e) => setStopLoss(e.target.value)}
+                  disabled={place.isPending}
+                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label htmlFor="exit-target" className="block text-sm font-medium text-slate-700">
+                  Target
+                </label>
+                <input
+                  id="exit-target"
+                  type="text"
+                  inputMode="decimal"
+                  value={target}
+                  onChange={(e) => setTarget(e.target.value)}
+                  disabled={place.isPending}
+                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label htmlFor="exit-date" className="block text-sm font-medium text-slate-700">
+                  Exit date
+                </label>
+                <input
+                  id="exit-date"
+                  type="date"
+                  value={exitDate}
+                  onChange={(e) => setExitDate(e.target.value)}
+                  disabled={place.isPending}
+                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm disabled:opacity-50"
+                />
+              </div>
+              {/* The server validates and aligns these (tick size, stop <
+                  target, no past exit date) -- its message is shown as-is,
+                  never a client-side re-derivation of the same rules. */}
+              {setPlan.isError && (
+                <p role="alert" className="text-sm text-rose-600">
+                  {setPlan.error.message}
+                </p>
+              )}
+            </>
+          )}
         </div>
       )}
 

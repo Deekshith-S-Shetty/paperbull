@@ -48,13 +48,31 @@ const preview = {
   warnings: [],
 };
 
+// No holding and no exit plan by default -- the common case for a symbol a
+// test hasn't deliberately set up a position or a plan for. Both are real
+// network calls the ticket now makes unconditionally (holdings while
+// selling, the exit plan whenever the section is shown at all), so every
+// test that doesn't override them needs a defined answer or `mockFetch`
+// throws "Unmocked fetch" the moment either fires.
 function routes(overrides: Record<string, () => { status: number; body?: unknown }> = {}) {
   return mockFetch({
     "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
     "POST /api/v1/orders/preview": () => ({ status: 200, body: preview }),
+    "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [] }),
+    "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+      status: 404,
+      body: { error: { code: "not_found", message: "No exit plan for this holding." } },
+    }),
     ...overrides,
   });
 }
+
+const existingPlan = {
+  stop_loss: "1100.00",
+  target: "1500.00",
+  exit_date: "2026-12-31",
+  updated_at: "2026-10-01T00:00:00Z",
+};
 
 // Active observers for ["holdings", ...] / ["orders", ...], mounted alongside
 // the ticket so `invalidateQueries` has something live to refetch -- in
@@ -313,6 +331,15 @@ describe("OrderTicket", () => {
       if (key === "GET /api/v1/portfolios") {
         return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
       }
+      // Side stays "buy" throughout this test, so the exit-plan section is
+      // always shown and always fetches -- a bare 404 (no plan) keeps this
+      // test about the preview race, not about the plan.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       throw new Error(`Unmocked fetch: ${key}`);
     });
     vi.stubGlobal("fetch", fetchFn);
@@ -357,6 +384,14 @@ describe("OrderTicket", () => {
         // The forced refetch below -- held pending so the stale-vs-calculating
         // window can be observed before it resolves.
         return new Promise<Response>((resolve) => resolvers.push(resolve));
+      }
+      // Side stays "buy" throughout, so the exit-plan section always
+      // fetches -- irrelevant to what this test is about, so a bare 404.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       throw new Error(`Unmocked fetch: ${key}`);
     });
@@ -483,6 +518,14 @@ describe("OrderTicket", () => {
         return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (key === "POST /api/v1/orders") return pending;
+      // Side stays "buy" throughout, so the exit-plan section always
+      // fetches -- irrelevant to what this test is about, so a bare 404.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       throw new Error(`Unmocked fetch: ${key}`);
     });
     vi.stubGlobal("fetch", fetchFn);
@@ -654,5 +697,148 @@ describe("OrderTicket", () => {
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
     await waitFor(() => expect(screen.getByText("Delayed")).toBeInTheDocument());
+  });
+
+  it("offers no exit plan fields for a stock the user neither holds nor is buying", async () => {
+    // Selling out of a position: an exit plan on what you are closing is
+    // noise. `routes()`'s defaults give this instrument no holding and no
+    // existing plan, so the buy side (the default) shows the fields --
+    // proving the subsequent disappearance is a real transition, not a
+    // section that was never there.
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(await screen.findByLabelText(/stop-loss/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("sends the stop and target with the placement", async () => {
+    const fetchMock = routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 30, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 200,
+        // The server aligns to tick size -- shown back as something other
+        // than the "1200"/"1400" typed, so a later test reading the screen
+        // rather than the request body would catch a component that
+        // rendered the typed value back instead of the server's.
+        body: { stop_loss: "1200.00", target: "1400.00", exit_date: null, updated_at: "2026-10-09T00:00:00Z" },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200");
+    await userEvent.type(screen.getByLabelText(/target/i), "1400");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+
+    await waitFor(() => {
+      const put = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/exit-plan") && init?.method === "PUT",
+      );
+      if (put === undefined) throw new Error("expected a PUT .../exit-plan call");
+      expect(JSON.parse(String(put[1]?.body))).toMatchObject({ stop_loss: "1200", target: "1400" });
+    });
+  });
+
+  it("asks before replacing an existing plan when buying more", async () => {
+    // Section 4.3: buying more of a held stock prompts keep/replace.
+    // Silently overwriting a stop the user set last week is the failure
+    // mode. The ask is keyed off the plan's own existence (this GET), not
+    // off a separate holdings check -- the component only consults
+    // holdings at all while selling, to decide whether this section shows.
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /keep/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /replace/i })).toBeInTheDocument();
+    // Asking, not editing: the stop-loss input is not offered until the
+    // user actually answers the prompt.
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the existing plan when the user chooses keep", async () => {
+    // And sends no PUT at all -- "keep" means do not touch it.
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 31, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(await screen.findByRole("button", { name: /keep/i }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toBeInTheDocument());
+
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, init]) => String(url).endsWith("/exit-plan") && init?.method === "PUT",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("distinguishes a failed exit-plan fetch from having no plan", async () => {
+    // 503, not 404. "No plan" and "we could not find out" are different
+    // facts, and must not render the same way -- a failed fetch rendered
+    // as "no plan" would invite the user to set a stop they already have.
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Exit plan service unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/unavailable/i);
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("disables the exit plan inputs while a placement is in flight", async () => {
+    const resolver: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const pending = new Promise<Response>((resolve) => {
+      resolver.resolve = resolve;
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (key === "POST /api/v1/orders") return pending;
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+
+    await waitFor(() => expect(screen.getByLabelText(/stop-loss/i)).toBeDisabled());
+
+    resolver.resolve?.(
+      new Response(
+        JSON.stringify({ order: { id: 32, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
   });
 });

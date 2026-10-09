@@ -1,5 +1,7 @@
 import { apiFetch } from "./client";
 import type {
+  ExitPlanIn,
+  ExitPlanOut,
   Fill,
   Holding,
   Order,
@@ -27,6 +29,19 @@ export const tradingApi = {
     apiFetch<OrderPreview>("/orders/preview", { method: "POST", body }),
   cancelOrder: (orderId: number) =>
     apiFetch<Order>(`/orders/${orderId}/cancel`, { method: "POST" }),
+  // Keyed by instrument id, not order id: an exit plan belongs to the
+  // holding, not to any one order that built or trimmed it.
+  exitPlan: (portfolioId: number, instrumentId: number) =>
+    apiFetch<ExitPlanOut>(`/portfolios/${portfolioId}/holdings/${instrumentId}/exit-plan`),
+  setExitPlan: (portfolioId: number, instrumentId: number, body: ExitPlanIn) =>
+    apiFetch<ExitPlanOut>(`/portfolios/${portfolioId}/holdings/${instrumentId}/exit-plan`, {
+      method: "PUT",
+      body,
+    }),
+  clearExitPlan: (portfolioId: number, instrumentId: number) =>
+    apiFetch<void>(`/portfolios/${portfolioId}/holdings/${instrumentId}/exit-plan`, {
+      method: "DELETE",
+    }),
   watchlist: () => apiFetch<WatchlistItem[]>("/watchlist"),
   watch: (instrumentId: number) =>
     apiFetch<WatchlistItem>("/watchlist", { method: "POST", body: { instrument_id: instrumentId } }),
