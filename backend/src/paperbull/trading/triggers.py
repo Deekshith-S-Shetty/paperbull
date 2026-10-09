@@ -214,6 +214,18 @@ async def fire_trigger(
         # storm rather than the routine non-event it actually is.
         return None
 
+    instrument = await session.get(Instrument, holding.instrument_id)
+    if instrument is not None and instrument.is_suspended:
+        # Section 4.5: a suspended or delisted instrument is frozen at its
+        # last traded price and explicitly "not sellable" -- checked here,
+        # under the holding lock this function already holds, so a
+        # tick-path caller gets a quiet no-op rather than an exception
+        # storm, exactly the same split as the archived-portfolio check
+        # above. `execute_fill`'s own check (fills.py) is the backstop for
+        # whichever caller does not check first -- belt and braces, each
+        # in the layer that fits it.
+        return None
+
     order = Order(
         portfolio_id=holding.portfolio_id,
         instrument_id=holding.instrument_id,
@@ -308,6 +320,14 @@ async def fire_trigger(
 # clock sweep -- but none of it decides *whether* a given tick is worth a
 # database trip at all. That decision is this function's whole job.
 
+# The latest tick timestamp this function has evaluated, written once per
+# batch so `reconcile.py`'s startup replay can floor at the real gap ("since
+# the last evaluation", per §4.3) instead of always flooring at the current
+# session's start. Named here, not in `reconcile.py` or `streamer.py`, so
+# both the writer (this module) and the reader (reconciliation) import one
+# constant rather than each hard-coding the same string.
+TRIGGER_CURSOR_KEY = "pb:trigger_cursor"
+
 
 async def evaluate_triggers_for(
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -329,6 +349,14 @@ async def evaluate_triggers_for(
     sessionmaker and not an already-open session -- an open session would
     mean the caller paid for one before this function got a say.
 
+    Also records the latest evaluated tick's timestamp under
+    `TRIGGER_CURSOR_KEY` -- one Redis `SET` per batch, not per tick, so the
+    hot path pays for exactly one extra round trip. Written for *every*
+    non-empty batch, including one where nothing turns out to be watched:
+    the cursor means "ticks up to here were evaluated", not "a trigger
+    fired here", and a reconciliation floor that only advanced on a match
+    would drift back to the start of the outage on a quiet market.
+
     Swallows and logs its own exceptions rather than raising: this runs
     inline inside `_record`'s tick-publish path, and prices are the primary
     product -- a Redis blip, a Postgres blip, or a bad row in one plan must
@@ -339,6 +367,10 @@ async def evaluate_triggers_for(
     to tell the two apart.
     """
     try:
+        if quotes:
+            latest_ts = max(quote.ts for quote in quotes)
+            await redis.set(TRIGGER_CURSOR_KEY, latest_ts.isoformat())
+
         watched = await watched_instruments(redis)
         relevant = {
             quote.instrument_id: quote for quote in quotes if quote.instrument_id in watched

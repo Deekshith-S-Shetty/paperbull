@@ -1292,20 +1292,65 @@ async def test_watch_refresh_loop_is_a_no_op_without_a_sessionmaker(redis_client
 
 
 async def test_watch_refresh_loop_survives_a_postgres_blip(redis_client, db_sessionmaker) -> None:
-    # Degrade, don't die, same as flush_loop/poll_loop: a blip rebuilding the
-    # watch set must not take the streamer down, and the next cycle tries
-    # again.
+    # Unlike poll_loop/flush_loop, this loop must never raise
+    # StreamerUnhealthy at all -- it is trigger-adjacent work (override #5),
+    # and prices are the primary product. A permanently broken watch-set
+    # refresh leaves the watch set stale, not wrong, and must not take down
+    # a process that may still be publishing prices perfectly well. Ten
+    # iterations, all failing, well past `max_consecutive_failures` (3) --
+    # if this loop still used `_note_failure`'s ceiling, it would have
+    # raised by the third.
     clock = FakeClock(OPEN)
     streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
     streamer.config = replace(streamer.config, max_consecutive_failures=3)
 
+    calls = 0
+
     async def broken_once() -> int:
+        nonlocal calls
+        calls += 1
         raise RuntimeError("database is down")
 
     streamer.watch_refresh_once = broken_once  # type: ignore[method-assign]
 
-    with pytest.raises(StreamerUnhealthy):
-        await streamer.watch_refresh_loop(iterations=10)
+    await streamer.watch_refresh_loop(iterations=10)  # must not raise
+
+    assert calls == 10  # every iteration ran; none were skipped by a raise
+
+
+async def test_run_wires_watch_refresh_loop_into_the_task_group(
+    redis_client, db_sessionmaker
+) -> None:
+    # Pins the wiring itself: deleting `group.create_task(self.watch_refresh_loop())`
+    # from `run()` passes every other test in this file, because nothing
+    # else calls `run()` at all -- `watch_refresh_loop` is otherwise only
+    # ever exercised directly, with its own `iterations` bound. The other
+    # three loops are stubbed to return immediately (rather than given an
+    # `iterations` bound, which `run()` does not accept) so the real
+    # `TaskGroup` completes normally instead of running forever -- `feed`
+    # is left `None` (`make_streamer`'s default), so `feed_loop` is never
+    # even scheduled and needs no stub.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    called = False
+
+    async def fake_poll_loop(*, iterations: int | None = None) -> None:
+        return None
+
+    async def fake_flush_loop(*, iterations: int | None = None) -> None:
+        return None
+
+    async def fake_watch_refresh_loop(*, iterations: int | None = None) -> None:
+        nonlocal called
+        called = True
+
+    streamer.poll_loop = fake_poll_loop  # type: ignore[method-assign]
+    streamer.flush_loop = fake_flush_loop  # type: ignore[method-assign]
+    streamer.watch_refresh_loop = fake_watch_refresh_loop  # type: ignore[method-assign]
+
+    await streamer.run()
+
+    assert called is True
 
 
 # --- _reconcile_on_startup (Task 14) ----------------------------------------

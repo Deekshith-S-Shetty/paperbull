@@ -321,20 +321,21 @@ class Streamer:
 
     async def watch_refresh_loop(self, *, iterations: int | None = None) -> None:
         done = 0
-        failures = 0
         while iterations is None or done < iterations:
             try:
                 await self.watch_refresh_once()
             except Exception:
-                # Degrade, don't die, same as flush_loop/poll_loop: a Postgres
-                # blip here must not take down the streamer, and the next
-                # cycle (at most watch_refresh_interval away) tries again.
+                # Degrade, don't die -- and unlike poll_loop/flush_loop,
+                # never die at all: this is trigger-adjacent work (override
+                # #5, "do not let trigger work kill the price stream"), and
+                # a watch set stuck at its last good state is stale, not
+                # wrong -- the tick path still evaluates every instrument it
+                # already knew about, it just will not learn of a *new*
+                # plan until this recovers. That is strictly better than
+                # raising `StreamerUnhealthy` and taking down a process
+                # that may still be publishing prices perfectly well, which
+                # is what reusing `_note_failure`'s ceiling here used to do.
                 log.exception("exit-plan watch-set refresh failed")
-                failures = self._note_failure(
-                    "watch_refresh_loop", failures, self.config.max_consecutive_failures
-                )
-            else:
-                failures = 0
             done += 1
             await self.sleep(self.config.watch_refresh_interval)
 

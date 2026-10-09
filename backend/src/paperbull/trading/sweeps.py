@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.last_known import MAX_CANDLE_AGE
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
 from paperbull.trading.charge_repository import rates_for
@@ -121,15 +122,35 @@ async def fill_at_session_open(
         )
     )
     for plan, instrument_id in plans:
-        open_ = await opening_price(session, instrument_id, day=today, sessions=sessions)
-        if open_ is None:
+        try:
+            open_ = await opening_price(session, instrument_id, day=today, sessions=sessions)
+            if open_ is None:
+                continue
+            decision = evaluate_open(plan, open_price=open_.price)
+            if decision is None:
+                continue
+            await fire_trigger(
+                session, clock, plan=plan, decision=decision, data_quality=open_.data_quality
+            )
+        except Exception:
+            # Same reasoning as the per-order `try` in the queued-order loop
+            # directly below this one: both loops run over every live row
+            # in every active portfolio, so letting one plan's failure (a
+            # corrupt row, a database blip, an unrelated IntegrityError
+            # `fire_trigger` deliberately does not swallow itself) escape
+            # here would abort every *other* plan's trigger -- and the
+            # queued-order loop below, never reached at all -- over one bad
+            # row. Caught broadly, not just `ValueError`: this loop's
+            # failure modes are less uniform than `fills_at_open`'s (a
+            # single corrupt-type/side raise), since `fire_trigger` itself
+            # can legitimately raise for an unrelated schema fault.
+            log.warning(
+                "fill_at_session_open: exit plan %s's trigger evaluation failed; "
+                "skipping it rather than stopping the whole sweep",
+                plan.id,
+                exc_info=True,
+            )
             continue
-        decision = evaluate_open(plan, open_price=open_.price)
-        if decision is None:
-            continue
-        await fire_trigger(
-            session, clock, plan=plan, decision=decision, data_quality=open_.data_quality
-        )
 
     due = list(
         await session.execute(
@@ -163,7 +184,19 @@ async def fill_at_session_open(
                 open_ = await opening_price(
                     session, order.instrument_id, day=today, sessions=sessions
                 )
-                if open_ is None or not fills_at_open(order, open_.price):
+                if open_ is None:
+                    continue
+                instrument = await session.get(Instrument, order.instrument_id)
+                if instrument is not None and instrument.is_suspended:
+                    # Section 4.5: suspended/delisted is "not sellable" --
+                    # this order stays pending, exactly like a limit order
+                    # the open hasn't reached yet, not an error state. Checked
+                    # here (the queued-order loop never goes through
+                    # `fire_trigger`'s own proactive check), with
+                    # `execute_fill`'s check (fills.py) as the backstop for
+                    # whichever caller skips this.
+                    continue
+                if not fills_at_open(order, open_.price):
                     continue
                 price = await _priced(session, order, open_.price, today=today)
             except ValueError:
@@ -202,8 +235,24 @@ async def fill_at_session_open(
 
 async def _current_price(
     session: AsyncSession, instrument_id: int, *, today: date, sessions: MarketSessions
-) -> tuple[Decimal, str] | None:
-    """The best price Postgres alone can offer for "right now".
+) -> tuple[Decimal, str, date] | None:
+    """The best price Postgres alone can offer for "right now", bounded by
+
+    `MAX_CANDLE_AGE` -- the same staleness rule `last_known_quotes`
+    (`market_data/last_known.py`) already enforces, reused rather than
+    reinvented. A close older than that is not "the best price we have":
+    §4.5 calls a holding this stale suspended or delisted, frozen at its
+    last traded price and explicitly *not sellable* -- so this refuses
+    (returns `None`) rather than widening the bound and filling anyway.
+    Unbounded, this function was the only price source anywhere in the
+    codebase with no staleness check at all: `opening_price` bounds its own
+    daily fallback to the exact day, and `last_known_quotes` bounds to
+    `MAX_CANDLE_AGE` the same way this now does.
+
+    The source date comes back alongside the price -- even on a path that
+    refuses to fire, via the log below -- so a stale refusal (or a
+    successful fire against an old-but-within-bound close) is auditable by
+    date, rather than indistinguishable from "no price data at all".
 
     Unlike the tick path, `fire_due_exit_dates` is a clock event with no live
     tick to read -- §4.3's "15:20 IST" is a time, not a price crossing a
@@ -211,15 +260,15 @@ async def _current_price(
     `TickStore` parameter to ask either (`fire_due_exit_dates`'s own
     signature takes only a session, a clock and `sessions`). The latest
     minute bar still written for today is the freshest thing Postgres has
-    recorded; the most recent daily close is the fallback for a day with no
-    minute bars at all (a token-less deployment, or an instrument the
-    streamer never covered) -- the same two-tier fallback `opening_price`
-    uses, read from the other end of the session instead of the start of it.
-    Never `DataQuality.LIVE`, for the same reason `opening_price` never is:
-    by the time anything reads this, it describes a moment that has passed.
+    recorded; the most recent daily close (subject to the same bound) is the
+    fallback for a day with no minute bars at all (a token-less deployment,
+    or an instrument the streamer never covered) -- the same two-tier
+    fallback `opening_price` uses, read from the other end of the session
+    instead of the start of it. Never `DataQuality.LIVE`, for the same
+    reason `opening_price` never is: by the time anything reads this, it
+    describes a moment that has passed.
     """
     bounds = sessions.session_bounds(today)
-    latest = None
     if bounds is not None:
         opens_at, closes_at = bounds
         latest = await session.scalar(
@@ -232,17 +281,39 @@ async def _current_price(
             .order_by(CandleMinute.ts.desc())
             .limit(1)
         )
-    if latest is not None:
-        return Decimal(latest).quantize(_PRICE, rounding=ROUND_HALF_UP), DataQuality.DELAYED
-    daily = await session.scalar(
-        select(CandleDaily.close)
-        .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date <= today)
-        .order_by(CandleDaily.trade_date.desc())
-        .limit(1)
-    )
-    if daily is None:
+        if latest is not None:
+            return (
+                Decimal(latest).quantize(_PRICE, rounding=ROUND_HALF_UP),
+                DataQuality.DELAYED,
+                today,
+            )
+    row = (
+        await session.execute(
+            select(CandleDaily.close, CandleDaily.trade_date)
+            .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date <= today)
+            .order_by(CandleDaily.trade_date.desc())
+            .limit(1)
+        )
+    ).first()
+    if row is None:
         return None
-    return Decimal(daily).quantize(_PRICE, rounding=ROUND_HALF_UP), DataQuality.DELAYED
+    close, trade_date = row
+    if today - trade_date > MAX_CANDLE_AGE:
+        log.warning(
+            "fire_due_exit_dates: instrument %s's latest close is from %s "
+            "(%d days old) -- older than the %d-day staleness bound, "
+            "refusing to fire rather than sell at a price this stale",
+            instrument_id,
+            trade_date,
+            (today - trade_date).days,
+            MAX_CANDLE_AGE.days,
+        )
+        return None
+    return (
+        Decimal(close).quantize(_PRICE, rounding=ROUND_HALF_UP),
+        DataQuality.DELAYED,
+        trade_date,
+    )
 
 
 async def fire_due_exit_dates(
@@ -289,7 +360,17 @@ async def fire_due_exit_dates(
             if sessions.is_trading_day(exit_date)
             else sessions.previous_trading_day(exit_date)
         )
-        if effective != today:
+        if effective > today:
+            # Not due yet. Deliberately *not* `effective != today`: this
+            # sweep is the only consumer of `exit_date` anywhere in the
+            # codebase, so a missed Celery Beat run (an outage spanning the
+            # scheduled 15:20 IST tick) must not mean the instruction never
+            # executes at all -- §4.3 says "on the last trading day at or
+            # before the exit date", which a catch-up run on a later day
+            # still satisfies. Safe to keep firing on every later day
+            # too: once sold, the holding drops out of the `qty > 0` filter
+            # in the query above, so this naturally stops re-firing without
+            # needing its own "already fired" bookkeeping.
             continue
         priced = await _current_price(session, instrument_id, today=today, sessions=sessions)
         if priced is None:
@@ -303,7 +384,7 @@ async def fire_due_exit_dates(
                 plan.id,
             )
             continue
-        price, data_quality = priced
+        price, data_quality, _source_date = priced
         decision = TriggerDecision(
             reason=TriggerReason.EXIT_DATE, price=price, applies_slippage=True
         )

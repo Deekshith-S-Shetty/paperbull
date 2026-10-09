@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
+from paperbull.market_data.last_known import MAX_CANDLE_AGE
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
@@ -797,3 +798,273 @@ async def test_an_exit_date_trigger_skips_an_archived_portfolio(db_session, redi
     await db_session.commit()
 
     assert await fire_due_exit_dates(db_session, clock, sessions=sessions()) == 0
+
+
+# --- fix round 1: a bounded daily-close fallback (Critical 1) -------------
+
+
+async def test_an_exit_date_trigger_refuses_to_fire_against_a_stale_daily_close(
+    db_session, redis_client, caplog
+) -> None:
+    # The only unbounded price source anywhere in the codebase, before this
+    # fix: a close from 400 days ago (beyond MAX_CANDLE_AGE's 365) must be
+    # refused, not filled against. Section 4.5 calls a holding this stale
+    # suspended or delisted and explicitly "not sellable" -- the right
+    # response is to leave the plan unfired, exactly like "no price data at
+    # all", not to widen the bound and invent a sell nobody could have
+    # placed.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    stale_date = EXIT_FRIDAY - timedelta(days=400)
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=stale_date,
+            open=Decimal("4850.00"),
+            high=Decimal("4850.00"),
+            low=Decimal("4850.00"),
+            close=Decimal("4850.00"),
+            prev_close=Decimal("4850.00"),
+            volume=1,
+            turnover=Decimal("4850.00"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.commit()
+
+    with caplog.at_level(logging.WARNING):
+        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 0
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+    assert any("older than the" in r.message and str(inst.id) in r.message for r in caplog.records)
+
+
+async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_staleness_bound(
+    db_session, redis_client
+) -> None:
+    # The companion to the refusal test above: a close that is old but
+    # still within MAX_CANDLE_AGE must not be refused -- the bound is a
+    # staleness rule, not a "no daily-close fallback at all" rule.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    assert MAX_CANDLE_AGE.days > 30  # the fixture below must stay inside the real bound
+    recent_date = EXIT_FRIDAY - timedelta(days=30)
+    db_session.add(
+        CandleDaily(
+            instrument_id=inst.id,
+            trade_date=recent_date,
+            open=Decimal("1300.00"),
+            high=Decimal("1300.00"),
+            low=Decimal("1300.00"),
+            close=Decimal("1300.00"),
+            prev_close=Decimal("1300.00"),
+            volume=1,
+            turnover=Decimal("1300.00"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.commit()
+
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 1
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+# --- fix round 1: is_suspended on the queued-order path (Critical 2) ------
+
+
+async def test_a_suspended_instruments_queued_order_stays_pending(db_session, redis_client) -> None:
+    # `fire_trigger` checks `is_suspended` itself (triggers.py), which
+    # covers the tick path and the trigger pass above -- but the
+    # queued-order loop never goes through `fire_trigger` at all, so it
+    # needs its own check. Section 4.5: suspended is "not sellable"; the
+    # order stays pending, same as a limit order the open hasn't reached.
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    inst.is_suspended = True
+    await db_session.commit()
+    await _seed_open(db_session, inst)
+
+    clock.set(OPEN_TS + timedelta(minutes=2))
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+
+    assert filled == 0
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.PENDING
+    assert placed.order.reserved_amount is not None
+
+
+# --- fix round 1: a per-plan guard on the trigger pass (Important 4) ------
+
+
+async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep(
+    db_session, redis_client, monkeypatch, caplog
+) -> None:
+    # One plan's evaluation raising must not abort every *other* plan's
+    # trigger, and must not abort the queued-order loop directly below it
+    # either -- the same harm the per-order `try` in that loop already
+    # guards against (and the mutation is the same shape: delete this
+    # loop's own `try`, and this test fails because the good plan's order
+    # never fires and the queued buy below never runs either).
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    good_inst = await make_instrument(db_session, symbol="GOOD", isin="INE0000GOOD1")
+    bad_inst = await make_instrument(db_session, symbol="BAD0", isin="INE0000BAD01")
+    await _seed_prior_close(db_session, good_inst)
+    await _seed_prior_close(db_session, bad_inst)
+    good_holding = await make_holding(db_session, portfolio.id, good_inst.id)
+    bad_holding = await make_holding(db_session, portfolio.id, bad_inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=good_holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    bad_plan = await set_plan(
+        db_session,
+        redis_client,
+        holding=bad_holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+
+    store = TickStore(redis_client, clock)
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=good_inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("1"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    real_fire_trigger = sweeps_module.fire_trigger
+
+    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality):
+        if plan.id == bad_plan.id:
+            raise RuntimeError("boom")
+        return await real_fire_trigger(
+            session, clock, plan=plan, decision=decision, data_quality=data_quality
+        )
+
+    monkeypatch.setattr(sweeps_module, "fire_trigger", _flaky_fire_trigger)
+
+    await _seed_open(db_session, good_inst, price="1100.00")
+    await _seed_open(db_session, bad_inst, price="1100.00")
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    with caplog.at_level(logging.WARNING):
+        filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+
+    # The queued buy on the *good* instrument still fills -- the bad plan's
+    # raise did not abort the loop below.
+    assert filled == 1
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+    # The good plan's own trigger still fired despite the bad one raising
+    # first (query order is by nothing in particular, so this also covers
+    # "bad plan happened to be evaluated before good").
+    good_trigger_order = await db_session.scalar(
+        select(Order).where(Order.trigger_reason.is_not(None), Order.instrument_id == good_inst.id)
+    )
+    assert good_trigger_order is not None and good_trigger_order.status == OrderStatus.FILLED
+    assert any("trigger evaluation failed" in r.message for r in caplog.records)
+
+
+# --- fix round 1: a missed Beat run still catches up (Important 5) --------
+
+
+async def test_a_missed_beat_run_still_fires_on_a_later_day(db_session, redis_client) -> None:
+    # fire_due_exit_dates is the only consumer of exit_date anywhere in the
+    # codebase, so if the 15:20 IST run that should have fired on
+    # EXIT_FRIDAY was itself missed (an outage), the instruction must still
+    # execute on a later day -- §4.3 says "on or before the exit date", not
+    # "exactly on it, or never". Three days later (the following Monday).
+    clock = FakeClock(EXIT_FRIDAY_1520_IST + timedelta(days=3))
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=EXIT_FRIDAY,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=EXIT_FRIDAY_OPEN_TS + timedelta(days=3),
+            open=Decimal("1300.00"),
+            high=Decimal("1310.00"),
+            low=Decimal("1290.00"),
+            close=Decimal("1300.00"),
+            volume=500,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+
+    assert fired == 1
+    order = await db_session.scalar(
+        select(Order).where(Order.trigger_reason == TriggerReason.EXIT_DATE)
+    )
+    assert order is not None and order.status == OrderStatus.FILLED

@@ -19,6 +19,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.platform.clock import IST, Clock
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
@@ -101,6 +102,23 @@ async def execute_fill(
         status = portfolio.status if portfolio is not None else "missing"
         raise OrderNotFillable(
             f"Portfolio {order.portfolio_id} is {status} and cannot be filled into."
+        )
+
+    # Section 4.5: a suspended or delisted instrument is frozen at its last
+    # traded price and explicitly "not sellable" -- this is the same
+    # backstop-for-whichever-caller-forgets pattern as the archived-portfolio
+    # check just above. `place_order`'s own `validate()` (validation.py)
+    # already refuses a suspended instrument before ever reaching here, but
+    # `fire_trigger` builds its order directly and calls this function
+    # without going through that validation at all, and the session-open
+    # sweep's queued-order loop does the same -- both are the callers this
+    # guards, each of which also checks proactively where it fits (see
+    # `fire_trigger` and `fill_at_session_open`), with this as the backstop
+    # for whichever one does not.
+    instrument = await session.get(Instrument, order.instrument_id)
+    if instrument is not None and instrument.is_suspended:
+        raise OrderNotFillable(
+            f"{instrument.symbol} is suspended from trading and cannot be filled."
         )
 
     now = clock.now()

@@ -487,6 +487,40 @@ async def test_filling_into_an_archived_portfolio_is_refused(db_session) -> None
     assert fill_row is None
 
 
+async def test_filling_a_suspended_instrument_is_refused(db_session) -> None:
+    # Spec 4.5: a suspended or delisted instrument is frozen at its last
+    # traded price and explicitly "not sellable". `place_order`'s own
+    # `validate()` (validation.py) already refuses one before ever reaching
+    # here; this is the backstop for the callers that build an order
+    # directly and never go through that validation at all -- `fire_trigger`
+    # and the session-open sweep's queued-order loop, both of which also
+    # check proactively where they fit, with this as the backstop for
+    # whichever one does not (the same split as the archived-portfolio
+    # guard just above).
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    inst.is_suspended = True
+    await db_session.flush()
+
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250"
+    )
+    with pytest.raises(OrderNotFillable, match="suspended"):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    assert order.status == OrderStatus.PENDING
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill_row is None
+
+
 async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session)

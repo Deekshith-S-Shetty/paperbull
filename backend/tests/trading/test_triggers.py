@@ -1,11 +1,13 @@
 import asyncio
 import logging
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import Quote
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import (
@@ -20,6 +22,7 @@ from paperbull.trading.exit_plans import WATCH_KEY
 from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
 from paperbull.trading.portfolios import reset_portfolio
 from paperbull.trading.triggers import (
+    TRIGGER_CURSOR_KEY,
     evaluate_candle,
     evaluate_open,
     evaluate_tick,
@@ -400,6 +403,37 @@ async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
     assert fills.all() == []
 
 
+async def test_a_trigger_on_a_suspended_instrument_is_a_no_op(
+    db_session, clock, holding, plan_with_stop
+) -> None:
+    # Section 4.5: a suspended/delisted instrument is frozen at its last
+    # traded price and explicitly "not sellable" -- a stop-loss on one must
+    # not fire and fill today. Same strong assertion as the archived-
+    # portfolio test above: no order row and no fill row at all, proving
+    # this never reached the insert.
+    instrument = await db_session.get(Instrument, holding.instrument_id)
+    assert instrument is not None
+    instrument.is_suspended = True
+    await db_session.flush()
+
+    decision = evaluate_tick(plan_with_stop, ltp=Decimal("1200.00"))
+    assert decision is not None
+
+    result = await fire_trigger(
+        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+    )
+
+    assert result is None
+    orders = await db_session.scalars(select(Order).where(Order.exit_plan_id == plan_with_stop.id))
+    assert orders.all() == []
+    fills = await db_session.scalars(
+        select(Fill)
+        .join(Order, Order.id == Fill.order_id)
+        .where(Order.exit_plan_id == plan_with_stop.id)
+    )
+    assert fills.all() == []
+
+
 async def test_a_pending_trigger_order_already_queued_is_not_duplicated(
     db_session, clock, holding, plan_with_stop
 ) -> None:
@@ -519,15 +553,15 @@ async def test_two_concurrent_fires_on_the_same_plan_fill_exactly_once(
 # fixtures above: no other test module needs these.
 
 
-def _tick(instrument_id: int, price: str) -> Quote:
+def _tick(instrument_id: int, price: str, *, ts=NOW, mode: str = "live") -> Quote:
     return Quote(
         instrument_id=instrument_id,
         last_price=Decimal(price),
         close_price=None,
         volume=None,
-        ts=NOW,
+        ts=ts,
         source="upstox_ws",
-        mode="live",
+        mode=mode,  # type: ignore[arg-type]
     )
 
 
@@ -567,6 +601,53 @@ async def test_a_watched_instruments_tick_fires_its_stop(
     assert fired == 1
     order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
     assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_a_delayed_ticks_fill_is_recorded_as_delayed_not_live(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    # `quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED`
+    # has two arms; every other test in this file only ever exercises the
+    # `live` one. A reconnect-replayed tick (streamer.py's own age guard) or
+    # a REST-polled one both arrive here labelled "delayed", and that label
+    # must survive onto the fill it causes -- it is the honesty label a
+    # trader's P&L and the blotter both rely on.
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    await db_session.commit()
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker,
+        clock,
+        redis_client,
+        quotes=[_tick(holding.instrument_id, "1199.00", mode="delayed")],
+    )
+
+    assert fired == 1
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill is not None and fill.data_quality == DataQuality.DELAYED
+
+
+async def test_the_cursor_records_the_latest_evaluated_ticks_timestamp(
+    db_sessionmaker, redis_client, clock
+) -> None:
+    # Task 14's restart reconciliation reads this cursor to replay only the
+    # gap since the tick path's last evaluation, instead of always flooring
+    # at the current session's start. Written even though neither id here
+    # is watched by anyone -- the cursor means "ticks up to here were
+    # evaluated", not "a trigger fired here" -- and pinned on the *later*
+    # of two distinct timestamps, not just "a" timestamp, so a mutation
+    # that wrote `min` instead of `max` (or the first/last quote rather
+    # than the latest) would fail this.
+    earlier = _tick(111, "1.00", ts=NOW - timedelta(minutes=1))
+    later = _tick(222, "2.00", ts=NOW)
+
+    await evaluate_triggers_for(db_sessionmaker, clock, redis_client, quotes=[earlier, later])
+
+    cursor = await redis_client.get(TRIGGER_CURSOR_KEY)
+    assert cursor is not None
+    assert datetime.fromisoformat(cursor.decode()) == NOW
 
 
 async def test_a_tick_that_crosses_neither_level_fires_nothing(
