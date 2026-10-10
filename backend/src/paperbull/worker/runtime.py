@@ -1,5 +1,6 @@
 from datetime import date
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings, get_settings
@@ -23,6 +24,11 @@ async def run_scheduled(
     clock = clock or SystemClock()
     trading_date = day or clock.now().astimezone(IST).date()
     engine = make_engine(settings.database_url)
+    # Every scheduled job gets a real Redis client, even the ones that never
+    # touch `deps.redis` (most of them) -- cheaper to always build one here
+    # than to special-case the two jobs (session_open_fills,
+    # exit_date_triggers) that need it for fire_trigger's plan-clearing.
+    redis = Redis.from_url(settings.redis_url)
     try:
         async with (
             NseHttp(settings.cache_dir, min_interval=settings.nse_min_interval_seconds) as http,
@@ -33,7 +39,11 @@ async def run_scheduled(
             ) as assets,
         ):
             deps = JobDeps(
-                http=http, clock=clock, assets=assets, yahoo=YFinanceAdapter(clock=clock)
+                http=http,
+                clock=clock,
+                assets=assets,
+                yahoo=YFinanceAdapter(clock=clock),
+                redis=redis,
             )
 
             async def call(session: AsyncSession) -> str:
@@ -41,4 +51,5 @@ async def run_scheduled(
 
             return await run_job(make_sessionmaker(engine), clock, job_name, trading_date, call)
     finally:
+        await redis.aclose()
         await engine.dispose()

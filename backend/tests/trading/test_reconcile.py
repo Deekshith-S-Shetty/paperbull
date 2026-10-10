@@ -76,6 +76,7 @@ async def test_a_stop_breached_during_a_streamer_outage_fires_on_restart(
         db_session,
         clock,
         sessions=nse_sessions,
+        redis=redis_client,
         since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),
     )
     assert fired == 1
@@ -137,6 +138,7 @@ async def test_reconciliation_fires_the_earliest_breach_not_the_worst(
         db_session,
         clock,
         sessions=nse_sessions,
+        redis=redis_client,
         since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),
     )
     assert fired == 1
@@ -184,7 +186,10 @@ async def test_a_cold_start_reconciles_only_this_session(
     # candle -- today's session starts 2026-09-28 03:45 UTC, which is the
     # floor a cold start must fall back to.
     assert (
-        await reconcile_missed_triggers(db_session, clock, sessions=nse_sessions, since=None) == 0
+        await reconcile_missed_triggers(
+            db_session, clock, sessions=nse_sessions, redis=redis_client, since=None
+        )
+        == 0
     )
 
 
@@ -217,8 +222,12 @@ async def test_reconciliation_is_idempotent(
     clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))
     since = datetime(2026, 9, 11, 4, 30, tzinfo=UTC)
 
-    first = await reconcile_missed_triggers(db_session, clock, sessions=nse_sessions, since=since)
-    second = await reconcile_missed_triggers(db_session, clock, sessions=nse_sessions, since=since)
+    first = await reconcile_missed_triggers(
+        db_session, clock, sessions=nse_sessions, redis=redis_client, since=since
+    )
+    second = await reconcile_missed_triggers(
+        db_session, clock, sessions=nse_sessions, redis=redis_client, since=since
+    )
     assert first == 1
     assert second == 0
 
@@ -292,9 +301,9 @@ async def test_the_per_plan_break_prevents_selling_a_reopened_holding_at_a_stale
 
     real_fire_trigger = reconcile_module.fire_trigger
 
-    async def _reopening_fire_trigger(session, clock, *, plan, decision, data_quality):
+    async def _reopening_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
         order = await real_fire_trigger(
-            session, clock, plan=plan, decision=decision, data_quality=data_quality
+            session, clock, plan=plan, decision=decision, data_quality=data_quality, redis=redis
         )
         if order is not None:
             # The concurrent buy: lands in the exact window `break` closes
@@ -311,6 +320,7 @@ async def test_the_per_plan_break_prevents_selling_a_reopened_holding_at_a_stale
         db_session,
         clock,
         sessions=nse_sessions,
+        redis=redis_client,
         since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),
     )
 
@@ -361,7 +371,10 @@ async def test_a_cold_start_on_a_non_trading_day_still_bounds_the_floor(
     clock.set(datetime(2026, 9, 12, 5, 0, tzinfo=UTC))  # Saturday: no session today
 
     assert (
-        await reconcile_missed_triggers(db_session, clock, sessions=nse_sessions, since=None) == 0
+        await reconcile_missed_triggers(
+            db_session, clock, sessions=nse_sessions, redis=redis_client, since=None
+        )
+        == 0
     )
 
 
@@ -400,6 +413,7 @@ async def test_a_since_cursor_inside_todays_session_narrows_the_walk(
         db_session,
         clock,
         sessions=nse_sessions,
+        redis=redis_client,
         since=datetime(2026, 9, 11, 4, 30, tzinfo=UTC),  # after the only candle
     )
 
@@ -442,6 +456,7 @@ async def test_a_stale_since_cursor_from_an_earlier_session_is_clamped(
         db_session,
         clock,
         sessions=nse_sessions,
+        redis=redis_client,
         since=datetime(2026, 9, 10, 5, 0, tzinfo=UTC),  # yesterday's stale cursor
     )
 

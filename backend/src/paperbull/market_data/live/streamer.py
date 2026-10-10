@@ -550,7 +550,7 @@ class Streamer:
             async with self.sessionmaker() as session:
                 sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
                 fired = await reconcile_missed_triggers(
-                    session, self.clock, sessions=sessions, since=since
+                    session, self.clock, sessions=sessions, redis=self.store.redis, since=since
                 )
             if fired:
                 log.info("startup reconciliation fired %d missed trigger(s)", fired)

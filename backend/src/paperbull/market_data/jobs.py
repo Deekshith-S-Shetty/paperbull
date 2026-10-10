@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
+from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +54,14 @@ class JobDeps:
     clock: Clock
     assets: NseHttp
     yahoo: YFinanceAdapter | None = None
+    # Only `_session_open_fills` and `_exit_date_triggers` (worker/tasks.py)
+    # need this -- `fire_trigger` clears the plan it fires and needs the
+    # watch set to do it. Optional, not required, because every other job
+    # here (calendar sync, corporate actions, ...) never touches it, and
+    # `run_backfill`'s own `JobDeps` construction (market_data/backfill.py)
+    # has no Redis client to offer. `run_scheduled` always supplies a real
+    # one; the two callers that need it assert so before use.
+    redis: Redis | None = None
 
 
 MarketJob = Callable[[AsyncSession, JobDeps, date], Awaitable[str]]

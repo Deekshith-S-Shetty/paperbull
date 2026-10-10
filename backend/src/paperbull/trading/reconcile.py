@@ -44,6 +44,7 @@ Two rules make the replay itself honest, not just the label:
 import logging
 from datetime import datetime
 
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,6 +63,7 @@ async def reconcile_missed_triggers(
     clock: Clock,
     *,
     sessions: MarketSessions,
+    redis: Redis,
     since: datetime | None = None,
 ) -> int:
     """Replay missed candles and fire any trigger they would have hit.
@@ -75,6 +77,13 @@ async def reconcile_missed_triggers(
     'pending'`, backed by the zero-quantity guard once the first fill has
     gone through) -- this function adds no locking of its own because it
     does not need to.
+
+    `redis` exists on this signature only because `fire_trigger` clears
+    the whole plan it fires (Task 12's fix round 3: every fire sells the
+    whole position, so there is never anything left for the plan to
+    protect) and needs the watch set to do it. A reconciled fire is a
+    closing fire exactly like any other -- there is nothing special about
+    this module that would exempt it.
     """
     now = clock.now()
     bounds = sessions.session_bounds(now.astimezone(IST).date())
@@ -133,6 +142,7 @@ async def reconcile_missed_triggers(
                 plan=plan,
                 decision=decision,
                 data_quality=DataQuality.RECONCILED,
+                redis=redis,
             )
             if order is not None:
                 fired += 1

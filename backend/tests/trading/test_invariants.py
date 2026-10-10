@@ -410,7 +410,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
             # this is testing; nothing here suppresses an exception the way
             # the `else` branch suppresses `OrderRejected`, because nothing
             # about calling this sweep is ever a legitimate rejection.
-            await fill_at_session_open(db_session, clock, sessions=sessions)
+            await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client)
         else:
             request = await _request_for(
                 db_session, kind, which, pct, instruments[which].id, user_portfolio.id
@@ -545,13 +545,13 @@ async def test_running_the_session_open_sweep_twice_fills_nothing_the_second_tim
     await db_session.commit()
     clock.set(_NEXT_OPEN + timedelta(minutes=2))
 
-    assert await fill_at_session_open(db_session, clock, sessions=sessions) == 1
+    assert await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client) == 1
     await db_session.refresh(order)
     assert order.status == OrderStatus.FILLED
 
     # The retry: the order is no longer PENDING, so the second run must find
     # nothing to do at all -- not re-fill it, not raise.
-    assert await fill_at_session_open(db_session, clock, sessions=sessions) == 0
+    assert await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client) == 0
 
     fills = (await db_session.scalars(select(Fill).where(Fill.order_id == order.id))).all()
     assert len(fills) == 1

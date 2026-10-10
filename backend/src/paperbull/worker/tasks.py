@@ -40,7 +40,8 @@ async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -
     # `place_order`, which also takes `sessions` as a parameter its caller
     # resolves).
     sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
-    filled = await fill_at_session_open(session, deps.clock, sessions=sessions)
+    assert deps.redis is not None  # run_scheduled always supplies one
+    filled = await fill_at_session_open(session, deps.clock, sessions=sessions, redis=deps.redis)
     return f"filled {filled} orders"
 
 
@@ -50,7 +51,8 @@ async def _exit_date_triggers(session: AsyncSession, deps: JobDeps, day: date) -
     # picks up its own call here rather than `fire_due_exit_dates` reaching
     # for the calendar itself.
     sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
-    fired = await fire_due_exit_dates(session, deps.clock, sessions=sessions)
+    assert deps.redis is not None  # run_scheduled always supplies one
+    fired = await fire_due_exit_dates(session, deps.clock, sessions=sessions, redis=deps.redis)
     return f"fired {fired} exit-date triggers"
 
 

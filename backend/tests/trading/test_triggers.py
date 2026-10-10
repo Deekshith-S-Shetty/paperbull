@@ -18,7 +18,7 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.exit_plans import WATCH_KEY
+from paperbull.trading.exit_plans import WATCH_KEY, get_plan, watched_instruments
 from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
 from paperbull.trading.portfolios import reset_portfolio
 from paperbull.trading.triggers import (
@@ -262,7 +262,7 @@ async def plan_with_target(db_session, holding: Holding) -> ExitPlan:
 
 
 async def test_firing_a_stop_sells_the_whole_holding_with_its_reason(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     # Captured before firing: execute_fill drives the same (identity-mapped)
     # `holding` object's qty to zero as a side effect of this call, so
@@ -274,7 +274,12 @@ async def test_firing_a_stop_sells_the_whole_holding_with_its_reason(
     assert decision is not None
 
     order = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
 
     assert order is not None
@@ -287,7 +292,7 @@ async def test_firing_a_stop_sells_the_whole_holding_with_its_reason(
 
 
 async def test_a_stop_fill_is_worse_than_the_trigger_price(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     # Sell-side slippage moves the price down, never up. A stop that filled
     # at or above its trigger price would be flattering the simulation --
@@ -297,7 +302,12 @@ async def test_a_stop_fill_is_worse_than_the_trigger_price(
     assert decision is not None
 
     order = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
     assert order is not None
     fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
@@ -305,7 +315,9 @@ async def test_a_stop_fill_is_worse_than_the_trigger_price(
     assert fill.price < Decimal("1200.0000")
 
 
-async def test_a_target_fill_has_no_slippage(db_session, clock, holding, plan_with_target) -> None:
+async def test_a_target_fill_has_no_slippage(
+    db_session, redis_client, clock, holding, plan_with_target
+) -> None:
     # The mirror case: applies_slippage is False for a target, so the fill
     # must land exactly on the trigger price, not merely close to it (a
     # mutation that always applies slippage would fill strictly below
@@ -314,7 +326,12 @@ async def test_a_target_fill_has_no_slippage(db_session, clock, holding, plan_wi
     assert decision is not None
 
     order = await fire_trigger(
-        db_session, clock, plan=plan_with_target, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_target,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
     assert order is not None
     fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
@@ -322,7 +339,69 @@ async def test_a_target_fill_has_no_slippage(db_session, clock, holding, plan_wi
     assert fill.price == Decimal("1400.0000")
 
 
-async def test_firing_twice_fills_once(db_session, clock, holding, plan_with_stop) -> None:
+async def test_firing_a_stop_clears_the_whole_plan_not_just_the_exit_date(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    """C3 (fix round 3): every fire sells the whole position (`qty=
+
+    holding.qty`, confirmed by the fixture's own qty=100 -> fully sold
+    below), so there is never anything left for a stop/target to protect
+    afterward. Round 2's attempt (null only `exit_date`, for the
+    exit-date trigger specifically) left a stop/target still live against
+    a qty-0 holding -- and because a stop that just fired is by
+    definition at or above the current price, it would fire again the
+    instant a re-buy made the holding positive, repeatedly.
+
+    Asserted in the strong form the dispatch specifically called for: not
+    just "a re-buy produces no second order" (which a fix that left the
+    plan behind but happened not to re-fire in this fixture would also
+    satisfy), but that the plan row is actually gone and the instrument
+    has left the watch set. The no-re-fire check then runs through the
+    real tick path (`evaluate_triggers_for`), not a second direct
+    `fire_trigger` call, so it is also proof that the watch-set eviction
+    itself is what keeps the tick path from ever reaching `fire_trigger`
+    again for this holding.
+    """
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    decision = evaluate_tick(plan_with_stop, ltp=Decimal("1200.00"))
+    assert decision is not None
+
+    order = await fire_trigger(
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
+    )
+
+    assert order is not None and order.status == OrderStatus.FILLED
+    assert await get_plan(db_session, holding_id=holding.id) is None  # gone, not blanked
+    assert holding.instrument_id not in await watched_instruments(redis_client)
+
+    # The re-buy: the same (now qty-0) holding row reused, exactly as
+    # fills.py's own BUY path does -- modelled directly rather than
+    # driving a full place_order round trip through live pricing.
+    await db_session.refresh(holding)
+    holding.qty = Decimal("50")
+    await db_session.commit()
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker, clock, redis_client, quotes=[_tick(holding.instrument_id, "1150.00")]
+    )
+
+    assert fired == 0
+    still_only_one = await db_session.scalars(
+        select(Order).where(
+            Order.instrument_id == holding.instrument_id, Order.status == OrderStatus.FILLED
+        )
+    )
+    assert len(still_only_one.all()) == 1  # the original fire, nothing new
+
+
+async def test_firing_twice_fills_once(
+    db_session, redis_client, clock, holding, plan_with_stop
+) -> None:
     # Two ticks a millisecond apart, same session: the second call must be a
     # no-op, not a short position. In this exact sequence (sequential, one
     # session) it is the zero-qty guard that stops the second call -- the
@@ -338,10 +417,20 @@ async def test_firing_twice_fills_once(db_session, clock, holding, plan_with_sto
     assert decision is not None
 
     first = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
     second = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
 
     assert first is not None
@@ -350,7 +439,7 @@ async def test_firing_twice_fills_once(db_session, clock, holding, plan_with_sto
 
 
 async def test_a_trigger_on_a_closed_holding_is_a_no_op(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     # A manual sell got there first. Section 4.3 calls this "holding already
     # closed"; from the trigger's side it is a no-op, not an exception on
@@ -364,14 +453,19 @@ async def test_a_trigger_on_a_closed_holding_is_a_no_op(
 
     assert (
         await fire_trigger(
-            db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+            db_session,
+            clock,
+            plan=plan_with_stop,
+            decision=decision,
+            data_quality=DataQuality.LIVE,
+            redis=redis_client,
         )
         is None
     )
 
 
 async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     # Section 4.5: a reset leaves the old portfolio read-only, but
     # `reset_portfolio` never touches holdings or exit plans -- both
@@ -389,7 +483,12 @@ async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
     assert decision is not None
 
     result = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
 
     assert result is None
@@ -404,7 +503,7 @@ async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
 
 
 async def test_a_trigger_on_a_suspended_instrument_is_a_no_op(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     # Section 4.5: a suspended/delisted instrument is frozen at its last
     # traded price and explicitly "not sellable" -- a stop-loss on one must
@@ -420,7 +519,12 @@ async def test_a_trigger_on_a_suspended_instrument_is_a_no_op(
     assert decision is not None
 
     result = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
 
     assert result is None
@@ -435,7 +539,7 @@ async def test_a_trigger_on_a_suspended_instrument_is_a_no_op(
 
 
 async def test_a_pending_trigger_order_already_queued_is_not_duplicated(
-    db_session, clock, holding, plan_with_stop
+    db_session, redis_client, clock, holding, plan_with_stop
 ) -> None:
     """Exercises the IntegrityError catch itself, deterministically.
 
@@ -471,7 +575,12 @@ async def test_a_pending_trigger_order_already_queued_is_not_duplicated(
     assert decision is not None
 
     result = await fire_trigger(
-        db_session, clock, plan=plan_with_stop, decision=decision, data_quality=DataQuality.LIVE
+        db_session,
+        clock,
+        plan=plan_with_stop,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
     )
 
     assert result is None
@@ -481,7 +590,7 @@ async def test_a_pending_trigger_order_already_queued_is_not_duplicated(
 
 
 async def test_an_unrelated_integrity_violation_is_not_swallowed(
-    db_session, clock, holding
+    db_session, redis_client, clock, holding
 ) -> None:
     """The catch in fire_trigger is keyed on the partial index's *name*, not
 
@@ -508,12 +617,17 @@ async def test_an_unrelated_integrity_violation_is_not_swallowed(
 
     with pytest.raises(IntegrityError, match="fk_orders_exit_plan"):
         await fire_trigger(
-            db_session, clock, plan=bogus_plan, decision=decision, data_quality=DataQuality.LIVE
+            db_session,
+            clock,
+            plan=bogus_plan,
+            decision=decision,
+            data_quality=DataQuality.LIVE,
+            redis=redis_client,
         )
 
 
 async def test_two_concurrent_fires_on_the_same_plan_fill_exactly_once(
-    db_session, db_sessionmaker, clock, holding, plan_with_stop
+    db_session, redis_client, db_sessionmaker, clock, holding, plan_with_stop
 ) -> None:
     """The end-to-end regression for "firing a trigger, exactly once": two
 
@@ -534,6 +648,7 @@ async def test_two_concurrent_fires_on_the_same_plan_fill_exactly_once(
                 plan=plan_with_stop,
                 decision=decision,
                 data_quality=DataQuality.LIVE,
+                redis=redis_client,
             )
 
     first, second = await asyncio.gather(attempt(), attempt())

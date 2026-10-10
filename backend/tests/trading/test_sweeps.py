@@ -20,7 +20,7 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.exit_plans import set_plan
+from paperbull.trading.exit_plans import get_plan, set_plan, watched_instruments
 from paperbull.trading.models import Fill, Order
 from paperbull.trading.opening import fills_at_open as real_fills_at_open
 from paperbull.trading.orders import place_order
@@ -128,7 +128,7 @@ async def test_a_market_order_queued_overnight_fills_at_the_session_open(
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1
     await db_session.refresh(placed.order)
@@ -175,7 +175,7 @@ async def test_a_limit_order_the_open_does_not_reach_stays_pending(
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 0
     await db_session.refresh(placed.order)
@@ -216,7 +216,7 @@ async def test_a_limit_order_already_crossed_by_the_open_fills_with_no_slippage(
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1
     await db_session.refresh(placed.order)
@@ -262,7 +262,7 @@ async def test_the_sweep_skips_an_archived_portfolio(db_session, redis_client) -
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 0
     await db_session.refresh(placed.order)
@@ -327,7 +327,9 @@ async def test_a_corrupt_order_is_skipped_so_the_rest_of_the_sweep_still_fills(
 
     clock.set(OPEN_TS + timedelta(minutes=2))
     with caplog.at_level(logging.WARNING):
-        filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+        filled = await fill_at_session_open(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert filled == 1
     await db_session.refresh(good)
@@ -395,7 +397,7 @@ async def test_a_corrupt_side_inside_pricing_is_also_caught_so_the_sweep_survive
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1
     await db_session.refresh(good)
@@ -473,7 +475,7 @@ async def test_the_sweep_slippage_uses_the_sweep_days_adtv_not_the_orders_placed
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1
     fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
@@ -521,7 +523,7 @@ async def test_a_market_sell_queued_overnight_fills_below_the_open(
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1
     await db_session.refresh(placed.order)
@@ -561,7 +563,7 @@ async def test_a_stock_that_gapped_below_its_stop_sells_at_the_open(
     await _seed_open(db_session, inst, price="1100.00")
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     # No *queued* order existed to fill -- the trigger's own sell is not one
     # of those, which is what pins that `filled` still counts only the
@@ -620,7 +622,7 @@ async def test_a_gapped_stop_sells_before_a_queued_buy_adds_to_the_position(
     await _seed_open(db_session, inst, price="1100.00")
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 1  # the queued buy
     trigger_order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
@@ -668,7 +670,7 @@ async def test_an_exit_date_fires_on_the_last_trading_day_before_it(
     )
     await db_session.commit()
 
-    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert fired == 1
     order = await db_session.scalar(
@@ -711,7 +713,9 @@ async def test_an_exit_date_in_the_future_does_not_fire(db_session, redis_client
     )
     await db_session.commit()
 
-    assert await fire_due_exit_dates(db_session, clock, sessions=sessions()) == 0
+    assert (
+        await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client) == 0
+    )
 
 
 async def test_the_exit_date_trigger_prices_off_the_latest_minute_bar_not_a_stale_daily_close(
@@ -762,7 +766,7 @@ async def test_the_exit_date_trigger_prices_off_the_latest_minute_bar_not_a_stal
     )
     await db_session.commit()
 
-    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert fired == 1
     order = await db_session.scalar(
@@ -792,7 +796,9 @@ async def test_an_exit_date_due_with_no_price_data_at_all_is_skipped_and_logged(
     # Deliberately no CandleMinute and no CandleDaily for this instrument.
 
     with caplog.at_level(logging.WARNING):
-        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert fired == 0
     assert any("no price data" in r.message for r in caplog.records)
@@ -815,7 +821,9 @@ async def test_an_exit_date_trigger_skips_an_archived_portfolio(db_session, redi
     portfolio.status = PortfolioStatus.ARCHIVED
     await db_session.commit()
 
-    assert await fire_due_exit_dates(db_session, clock, sessions=sessions()) == 0
+    assert (
+        await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client) == 0
+    )
 
 
 # --- fix round 1: a bounded daily-close fallback (Critical 1) -------------
@@ -861,7 +869,9 @@ async def test_an_exit_date_trigger_refuses_to_fire_against_a_stale_daily_close(
     await db_session.commit()
 
     with caplog.at_level(logging.WARNING):
-        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert fired == 0
     assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
@@ -904,7 +914,7 @@ async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_stale
     )
     await db_session.commit()
 
-    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert fired == 1
     order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
@@ -948,7 +958,7 @@ async def test_a_suspended_instruments_queued_order_stays_pending(db_session, re
     await _seed_open(db_session, inst)
 
     clock.set(OPEN_TS + timedelta(minutes=2))
-    filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert filled == 0
     await db_session.refresh(placed.order)
@@ -1029,7 +1039,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
 
     real_fire_trigger = sweeps_module.fire_trigger
 
-    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality):
+    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
         if plan.id == bad_plan_id:
             # A real SQL-level failure (a foreign-key violation), reached
             # by a real flush -- not a plain Python raise before any I/O.
@@ -1052,7 +1062,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
             await session.flush()  # raises IntegrityError: fk_orders_portfolio
             return None  # unreachable
         return await real_fire_trigger(
-            session, clock, plan=plan, decision=decision, data_quality=data_quality
+            session, clock, plan=plan, decision=decision, data_quality=data_quality, redis=redis
         )
 
     monkeypatch.setattr(sweeps_module, "fire_trigger", _flaky_fire_trigger)
@@ -1062,7 +1072,9 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
     clock.set(OPEN_TS + timedelta(minutes=2))
 
     with caplog.at_level(logging.WARNING):
-        filled = await fill_at_session_open(db_session, clock, sessions=sessions())
+        filled = await fill_at_session_open(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     # The queued buy on the *good* instrument still fills -- the bad plan's
     # raise did not abort the loop below.
@@ -1114,7 +1126,7 @@ async def test_a_missed_beat_run_still_fires_on_a_later_day(db_session, redis_cl
     )
     await db_session.commit()
 
-    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert fired == 1
     order = await db_session.scalar(
@@ -1127,18 +1139,24 @@ async def test_a_missed_beat_run_still_fires_on_a_later_day(db_session, redis_cl
 
 
 async def test_a_fired_exit_date_does_not_refire_after_a_rebuy(db_session, redis_client) -> None:
-    # D1: the `effective > today` catch-up (I5, round 1) reopened a bug the
-    # old `effective != today` comparison was accidentally safe against:
-    # nothing used to clear a fired exit date, and the zero-quantity
-    # holding row survives a full sell and is reused by a later buy
-    # (fills.py). Without this fix, the second `fire_due_exit_dates` call
-    # below would liquidate the re-bought position too -- reproduced
-    # before this fix as two filled EXIT_DATE orders.
+    # C3 (fix round 3), correcting round 2's D1 fix: fire_trigger always
+    # sells the whole position (qty=holding.qty), so *every* fire closes
+    # it -- nulling only exit_date (round 2's attempt) left a stop/target
+    # still live against the now qty-0 holding, and because a stop that
+    # just fired is by definition at or above the current price, it would
+    # fire again the instant a re-buy made the holding positive --
+    # repeatedly, with no UI path to remove the plan and stop it. The real
+    # fix is `clear_plan`, called from inside `fire_trigger` itself
+    # (triggers.py) on every successful fire. Asserted in the strong form:
+    # not just "no second order", but the plan row itself gone and the
+    # instrument out of the watch set -- a function that left the plan
+    # behind but happened not to re-fire in this fixture would satisfy a
+    # weaker assertion without actually being fixed.
     clock = FakeClock(EXIT_FRIDAY_1520_IST)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
     holding = await make_holding(db_session, portfolio.id, inst.id)
-    plan = await set_plan(
+    await set_plan(
         db_session,
         redis_client,
         holding=holding,
@@ -1160,10 +1178,12 @@ async def test_a_fired_exit_date_does_not_refire_after_a_rebuy(db_session, redis
     )
     await db_session.commit()
 
-    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
     assert fired == 1
     await db_session.refresh(holding)
     assert holding.qty == Decimal("0")
+    assert await get_plan(db_session, holding_id=holding.id) is None  # gone, not blanked
+    assert inst.id not in await watched_instruments(redis_client)
 
     # A later re-buy reuses the same (now qty-0) holding row -- modelled
     # directly, the same idiom test_triggers.py already uses for "the
@@ -1172,15 +1192,10 @@ async def test_a_fired_exit_date_does_not_refire_after_a_rebuy(db_session, redis
     holding.qty = Decimal("50")
     await db_session.commit()
 
-    again = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+    again = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert again == 0  # must not fire a second time against the new position
-    await db_session.refresh(plan)
-    assert plan.exit_date is None  # consumed by the first fire
-    # The stop and target are independent instructions the user never
-    # withdrew -- nulling exit_date must not have cleared them too.
-    assert plan.stop_loss == Decimal("1200.0000")
-    assert plan.target == Decimal("1400.0000")
+    assert await get_plan(db_session, holding_id=holding.id) is None
 
 
 # --- fix round 2: the audit trail must be real (Critical 1, partial) ------
@@ -1223,7 +1238,9 @@ async def test_a_successful_exit_date_fire_logs_its_source_date(
     await db_session.commit()
 
     with caplog.at_level(logging.INFO):
-        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert fired == 1
     assert any(str(inst.id) in r.message and str(source_date) in r.message for r in caplog.records)
@@ -1288,7 +1305,7 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
 
     real_fire_trigger = sweeps_module.fire_trigger
 
-    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality):
+    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
         if plan.id == bad_plan_id:
             bogus = Order(
                 portfolio_id=999_999_999,
@@ -1305,13 +1322,15 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
             await session.flush()  # raises IntegrityError: fk_orders_portfolio
             return None  # unreachable
         return await real_fire_trigger(
-            session, clock, plan=plan, decision=decision, data_quality=data_quality
+            session, clock, plan=plan, decision=decision, data_quality=data_quality, redis=redis
         )
 
     monkeypatch.setattr(sweeps_module, "fire_trigger", _flaky_fire_trigger)
 
     with caplog.at_level(logging.WARNING):
-        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert fired == 1
     good_order = await db_session.scalar(
@@ -1365,7 +1384,9 @@ async def test_a_long_missed_exit_date_on_an_unpriceable_instrument_is_refused(
     await db_session.commit()
 
     with caplog.at_level(logging.WARNING):
-        fired = await fire_due_exit_dates(db_session, clock, sessions=sessions())
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
 
     assert fired == 0
     assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None

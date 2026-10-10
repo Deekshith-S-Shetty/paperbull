@@ -27,6 +27,8 @@ import logging
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,7 +83,7 @@ async def _priced(
 
 
 async def fill_at_session_open(
-    session: AsyncSession, clock: Clock, *, sessions: MarketSessions
+    session: AsyncSession, clock: Clock, *, sessions: MarketSessions, redis: Redis
 ) -> int:
     """Fill every pending order the session's opening price now resolves.
 
@@ -91,6 +93,10 @@ async def fill_at_session_open(
     `cancel_order` use -- inverting it here buys a deadlock against them),
     committing after each portfolio so this sweep never holds every affected
     row across every portfolio locked at once.
+
+    `redis` exists on this signature only for the trigger pass below --
+    `fire_trigger` clears a plan it fires (see triggers.py), which needs
+    the watch set.
     """
     today = clock.now().astimezone(IST).date()
     if sessions.session_bounds(today) is None:
@@ -142,9 +148,14 @@ async def fill_at_session_open(
             if decision is None:
                 continue
             await fire_trigger(
-                session, clock, plan=plan, decision=decision, data_quality=open_.data_quality
+                session,
+                clock,
+                plan=plan,
+                decision=decision,
+                data_quality=open_.data_quality,
+                redis=redis,
             )
-        except (ValueError, DomainError, SQLAlchemyError):
+        except (ValueError, DomainError, SQLAlchemyError, RedisError):
             # Same reasoning as the per-order `try` in the queued-order loop
             # directly below this one: both loops run over every live row
             # in every active portfolio, so letting one plan's failure
@@ -154,7 +165,7 @@ async def fill_at_session_open(
             # 1's version): that also swallowed a genuine code defect,
             # which would fail identically on *every* plan and produce a
             # silent market-wide trigger outage -- the opposite of what
-            # this guard is for. The three types here are the enumerable
+            # this guard is for. The four types here are the enumerable
             # set `fire_trigger`'s own call chain can actually raise:
             # `ValueError` (a corrupt type/side, `fills_at_open`-style,
             # though `fire_trigger` itself has no such check today);
@@ -162,7 +173,15 @@ async def fill_at_session_open(
             # guards, including the `is_suspended` backstop); `SQLAlchemyError`
             # (an `IntegrityError` `fire_trigger` deliberately re-raises
             # for an unrelated schema fault, or any other database-layer
-            # failure).
+            # failure); `RedisError` (fix round 3 -- `fire_trigger` now
+            # calls `clear_plan` on every successful fire, and that call's
+            # own `srem` can fail independently of Postgres. Safe to treat
+            # the same as the other three: by the time `clear_plan` ever
+            # touches Redis, its own `session.commit()` has already made
+            # the plan's deletion durable, so a Redis failure here can only
+            # ever leave a *stale* watch-set entry -- the safe direction
+            # exit_plans.py's own docstring already prefers -- never an
+            # incorrectly-evicted one for a plan still live in Postgres).
             #
             # The rollback is not optional: a real SQL-level failure (as
             # opposed to a plain Python raise) leaves Postgres refusing
@@ -372,7 +391,7 @@ async def _current_price(
 
 
 async def fire_due_exit_dates(
-    session: AsyncSession, clock: Clock, *, sessions: MarketSessions
+    session: AsyncSession, clock: Clock, *, sessions: MarketSessions, redis: Redis
 ) -> int:
     """Section 4.3's other clock-driven trigger: a market sell at 15:20 IST
 
@@ -392,6 +411,9 @@ async def fire_due_exit_dates(
     the target's spec-mandated exemption (see triggers.py's module
     docstring for that asymmetry; it is specific to the target row of the
     table and does not extend here).
+
+    `redis` exists on this signature only for `fire_trigger`, which clears
+    the plan it fires (triggers.py) and needs the watch set to do it.
     """
     today = clock.now().astimezone(IST).date()
     # Scalar columns, not the ORM entity: a plan loaded here and held
@@ -436,8 +458,9 @@ async def fire_due_exit_dates(
             # same row (`fills.py`), reappears in the `qty > 0` filter
             # above, and this same past `exit_date` would still compare
             # `<= today` on every later sweep -- liquidating the new
-            # position too. See the `plan.exit_date = None` below, which is
-            # what actually closes that gap.
+            # position too. `fire_trigger` closes that gap itself now (it
+            # clears the whole plan on every fire, triggers.py), so there
+            # is nothing left to do about it here.
             continue
         try:
             priced = await _current_price(session, instrument_id, today=today, sessions=sessions)
@@ -454,10 +477,19 @@ async def fire_due_exit_dates(
             if plan is None:
                 continue  # cleared between the survey above and now
             order = await fire_trigger(
-                session, clock, plan=plan, decision=decision, data_quality=data_quality
+                session,
+                clock,
+                plan=plan,
+                decision=decision,
+                data_quality=data_quality,
+                redis=redis,
             )
             if order is not None:
                 fired += 1
+                # `fire_trigger` has already cleared the whole plan (it
+                # sold the whole position, triggers.py) and committed --
+                # nothing left to do here but record the audit line C1
+                # asked for.
                 log.info(
                     "fire_due_exit_dates: plan %s fired against instrument %s's %s close from %s",
                     plan_id,
@@ -465,28 +497,12 @@ async def fire_due_exit_dates(
                     data_quality,
                     source_date,
                 )
-                # Null the exit date, not the whole plan: it is a one-time
-                # instruction ("sell by this date") this fire has now
-                # carried out, but a stop and/or target on the same plan
-                # are independent protective instructions the user never
-                # withdrew -- clearing them too would silently cancel
-                # protection they still want. Without this, a later re-buy
-                # reusing the same (now qty > 0 again) holding row would
-                # see this same past exit_date on every subsequent sweep
-                # and liquidate the new position too -- the bug the
-                # `effective > today` catch-up above reopened (the old
-                # `effective != today` comparison was accidentally safe
-                # here, since a fixed calendar date only equals "today"
-                # once, ever).
-                plan.exit_date = None
-                plan.updated_at = clock.now()
-                await session.commit()
-        except (ValueError, DomainError, SQLAlchemyError):
+        except (ValueError, DomainError, SQLAlchemyError, RedisError):
             # Same guard, same reasoning, as the trigger pass in
             # `fill_at_session_open` above -- see its comment for why the
-            # exception set is this specific enumerable one and why the
-            # rollback (not a per-plan `SAVEPOINT`) is mandatory rather
-            # than optional.
+            # exception set is this specific enumerable one (including
+            # `RedisError`, fix round 3) and why the rollback (not a
+            # per-plan `SAVEPOINT`) is mandatory rather than optional.
             await session.rollback()
             log.warning(
                 "fire_due_exit_dates: plan %s's exit-date trigger failed; "

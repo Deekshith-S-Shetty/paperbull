@@ -53,7 +53,7 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.exit_plans import watched_instruments
+from paperbull.trading.exit_plans import clear_plan, watched_instruments
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
@@ -153,6 +153,7 @@ async def fire_trigger(
     plan: ExitPlan,
     decision: TriggerDecision,
     data_quality: str,
+    redis: Redis,
 ) -> Order | None:
     """Turn a fired trigger into a real sell order and a real fill -- exactly once.
 
@@ -164,6 +165,12 @@ async def fire_trigger(
     nothing left to sell (the holding closed while this call waited for its
     lock), or when the portfolio is no longer active (a reset archived it
     out from under a still-live plan).
+
+    Every successful fire sells `holding.qty` in full -- there is no
+    partial-fill path here -- so it always closes the position, and
+    `clear_plan` runs at the end for exactly that reason (see the comment
+    above that call). `redis` exists on this signature only because that
+    call needs it.
 
     Lock order: portfolio, then holding, then order. This is NOT what a
     literal reading of this task's own step list says (lock the holding,
@@ -310,7 +317,31 @@ async def fire_trigger(
     await execute_fill(
         session, clock, order=order, price=price, data_quality=data_quality, rates=rates
     )
-    await session.commit()
+    # Every fire sells the whole position (qty=holding.qty above), so the
+    # plan this decision came from is no longer meaningful to anything --
+    # unlike a manual *partial* sell (§4.3's "keeps the plan for the
+    # remaining quantity"), there is no remaining quantity here. Nulling
+    # only `exit_date` (an earlier, narrower attempt at this fix) left a
+    # stop/target still live against a qty-0 holding -- and because a
+    # stop that just fired is by definition at or above the current
+    # price, it would fire again the instant a later buy made the
+    # holding positive again, repeatedly, with (at the time of writing)
+    # no UI path to remove the plan and stop it. `clear_plan` is the real
+    # fix: it deletes the plan and recounts the watch set, not just blanks
+    # a field.
+    #
+    # Its own `session.commit()` below is deliberately the *only* commit
+    # in this function from here on -- the explicit one this replaced is
+    # gone. The fill (just flushed by `execute_fill`, not yet committed)
+    # and the plan's deletion land in one atomic commit, so a crash
+    # between them can never leave "filled" without "plan cleared" --
+    # narrowing that window to zero rather than to merely small. Only
+    # after that one commit does `clear_plan`'s own Redis `srem` run,
+    # matching its own documented discipline (exit_plans.py): a crash
+    # before the `srem` leaves a merely stale watch-set entry (safe,
+    # self-correcting on the next `refresh_watch_set`), never an evicted
+    # one for a plan still live in Postgres.
+    await clear_plan(session, redis, holding_id=plan.holding_id)
     return order
 
 
@@ -409,7 +440,7 @@ async def evaluate_triggers_for(
                 # relabelling it.
                 quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED
                 order = await fire_trigger(
-                    session, clock, plan=plan, decision=decision, data_quality=quality
+                    session, clock, plan=plan, decision=decision, data_quality=quality, redis=redis
                 )
                 if order is not None:
                     fired += 1
