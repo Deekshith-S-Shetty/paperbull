@@ -152,7 +152,26 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       tradingApi.setExitPlan(args.portfolioId, args.instrumentId, args.body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["exit-plan", selectedId, instrumentId] });
+      // Only now, since the write actually landed, is it safe to clear the
+      // inputs and the keep/replace decision -- clearing them any earlier
+      // (e.g. unconditionally in `place`'s onSuccess, right after firing
+      // this mutate and without waiting for it) would mean a 422 below
+      // finds them already blank, with nothing left on screen to show the
+      // user what they typed or that anything went wrong.
+      setStopLoss("");
+      setTarget("");
+      setExitDate("");
+      setPlanDecision(null);
     },
+    // Deliberately no onError here. A 422 means the previous plan is still
+    // the one in force: resetting `planDecision` to null would bring the
+    // keep/replace prompt back as though the Replace click had never
+    // landed -- reverting is what makes it look that way -- while the old
+    // plan stays silently live underneath. Leaving it exactly as answered
+    // keeps the component on the branch that renders the inputs (and, just
+    // below them, `setPlan.isError`'s alert with the server's own
+    // message), and leaving the typed values untouched means the user can
+    // still see, and fix, the exact figures the server objected to.
   });
 
   // What the form held right after the last placement attempt settled --
@@ -189,9 +208,11 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       // much a no-op as "keep" -- sending them would be the empty-plan body
       // the server itself rejects with 422, for no reason, since nothing
       // was actually asked for.
+      let wrotePlan = false;
       if (selectedId !== null && showExitPlan && planDecision !== "keep") {
         const typedSomething = stopLoss.trim() !== "" || target.trim() !== "" || exitDate.trim() !== "";
         if (typedSomething) {
+          wrotePlan = true;
           setPlan.mutate({
             portfolioId: selectedId,
             instrumentId,
@@ -203,13 +224,22 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
           });
         }
       }
+      // Only clear the exit-plan inputs and decision here when there is
+      // nothing pending for them to describe -- "keep", or three blank
+      // fields. When a PUT did fire, `setPlan`'s own onSuccess/onError
+      // decide that instead: cleared once the write actually lands, left
+      // exactly as submitted (with its error visible) if the server
+      // rejects it -- so a rejected Replace neither reverts silently nor
+      // strands the user retyping what they already typed.
+      if (!wrotePlan) {
+        setStopLoss("");
+        setTarget("");
+        setExitDate("");
+        setPlanDecision(null);
+      }
 
       setQty("");
       setLimitPrice("");
-      setStopLoss("");
-      setTarget("");
-      setExitDate("");
-      setPlanDecision(null);
       placedSnapshot.current = { side, type, qty: "", limitPrice: "", validity };
     },
     // Any failed placement -- a rejection, a network error, the server
