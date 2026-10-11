@@ -16,8 +16,8 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.service import InstrumentsService
@@ -152,29 +152,35 @@ async def place_order(
             await exit_plans.settle_watch_entry(
                 session, store.redis, instrument_id=order.instrument_id
             )
-        except RedisError:
-            # Absorbed, not propagated. This is a request path: the order is
-            # filled and committed by now, so raising would show the trader a
-            # failed order that actually succeeded. And a Redis failure here
-            # is only ever in the safe direction -- see `settle_watch_entry`'s
-            # docstring: the worst outcome is a watch-set entry left behind
-            # for a plan that is gone, costing one wasted tick query until
-            # the streamer's next `refresh_watch_set` recounts it.
+        except SQLAlchemyError:
+            # Absorbed, not propagated. By this point the order is committed,
+            # filled, and its holding's exit plan spent -- all durable. The
+            # only work left was bookkeeping the trader cannot see, so
+            # raising here would report a *successful* order as failed, and a
+            # trader who re-submits on that error doubles a buy or
+            # double-sells. That is strictly worse than a watch-set entry
+            # left behind for a plan that is gone, which costs one wasted
+            # tick query until the streamer's next `refresh_watch_set`
+            # recounts it.
             #
-            # Deliberately NOT rolled back, and deliberately `RedisError`
-            # alone rather than the `(SQLAlchemyError, RedisError)` pair the
-            # sweeps catch. Both follow from the same fact: `order` is about
-            # to be returned to the route, which reads it to render the
-            # response. `rollback()` expires every object in the identity
-            # map, so rolling back here would hand the route an expired
-            # `order` and turn a successful request into `MissingGreenlet`
-            # (this comment is not speculative -- the test below it caught
-            # exactly that). No rollback is needed either: the only statement
-            # `settle_watch_entry` issues before the `srem` is a SELECT, so a
-            # `RedisError` leaves this transaction perfectly healthy. A
-            # genuine `SQLAlchemyError` from that SELECT *would* poison it,
-            # and is left to propagate precisely because the response could
-            # not be rendered from a poisoned session anyway.
+            # `SQLAlchemyError`, not `RedisError`: the `srem` is swallowed
+            # inside `settle_watch_entry` itself (its post-commit
+            # precondition makes that correct at every call site), so the
+            # only fault that still reaches here is a database failure in its
+            # one SELECT.
+            #
+            # Deliberately NOT rolled back. `rollback()` expires every object
+            # in the identity map, `order` included, and `order` is about to
+            # be returned to the route that renders the response -- an
+            # earlier version of this guard did roll back and turned a
+            # successful request into `MissingGreenlet` from this very log
+            # line. Nor is a rollback needed for the route's sake: with
+            # `expire_on_commit=False` (platform/db.py) the reads that render
+            # the response (`routes.py`'s `_order_out`, and `db.get` for the
+            # instrument) are all identity-map hits that issue no SQL, so
+            # they succeed on a poisoned transaction. The session is closed,
+            # and the transaction with it, by `get_db`'s `async with` when
+            # the request ends.
             log.warning(
                 "place_order: order %s filled but its instrument's watch-set entry could "
                 "not be settled; the next watch-set refresh will correct it",

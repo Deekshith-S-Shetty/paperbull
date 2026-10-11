@@ -28,7 +28,6 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -156,7 +155,7 @@ async def fill_at_session_open(
                 data_quality=open_.data_quality,
                 redis=redis,
             )
-        except (ValueError, DomainError, SQLAlchemyError, RedisError):
+        except (ValueError, DomainError, SQLAlchemyError):
             # Same reasoning as the per-order `try` in the queued-order loop
             # directly below this one: both loops run over every live row
             # in every active portfolio, so letting one plan's failure
@@ -166,26 +165,26 @@ async def fill_at_session_open(
             # 1's version): that also swallowed a genuine code defect,
             # which would fail identically on *every* plan and produce a
             # silent market-wide trigger outage -- the opposite of what
-            # this guard is for. The four types here are the enumerable
+            # this guard is for. The three types here are the enumerable
             # set `fire_trigger`'s own call chain can actually raise:
             # `ValueError` (a corrupt type/side, `fills_at_open`-style,
             # though `fire_trigger` itself has no such check today);
             # `DomainError` (`OrderNotFillable` from `execute_fill`'s
-            # guards, including the `is_suspended` backstop); `SQLAlchemyError`
-            # (an `IntegrityError` `fire_trigger` deliberately re-raises
-            # for an unrelated schema fault, or any other database-layer
-            # failure); `RedisError` (every successful fire closes its
-            # position, so `fire_trigger` ends by narrowing the watch set,
-            # and that `srem` can fail independently of Postgres. Safe to
-            # treat the same as the other three: `fire_trigger` commits
-            # before it touches Redis, so the fill and the plan's deletion
-            # are already durable by then and a Redis failure can only ever
-            # leave a *stale* watch-set entry -- the safe direction
-            # exit_plans.py's own docstring already prefers -- never an
-            # incorrectly-evicted one for a plan still live in Postgres. The
-            # cost is that this plan's fire is not counted by the caller,
-            # since `fire_trigger` never got to return its order; the fill
-            # itself stands.)
+            # guards, including the `is_suspended` backstop); and
+            # `SQLAlchemyError` (an `IntegrityError` `fire_trigger`
+            # deliberately re-raises for an unrelated schema fault, or any
+            # other database-layer failure).
+            #
+            # `RedisError` was here (fix round 3) and is deliberately gone
+            # again (round 5). It is now unreachable rather than tolerated:
+            # the one Redis call under `fire_trigger` is the watch-set `srem`
+            # at the end of `settle_watch_entry`, and that function swallows
+            # its own `RedisError` because its post-commit precondition makes
+            # the failure un-actionable by any caller. Nothing else in this
+            # module's call chain touches Redis. Catching it here was not
+            # merely redundant, it was harmful: a Redis blip made a fire that
+            # really happened arrive as "trigger evaluation failed; skipping
+            # it", and cost the caller its count of it.
             #
             # The rollback is not optional: a real SQL-level failure (as
             # opposed to a plain Python raise) leaves Postgres refusing
@@ -307,16 +306,22 @@ async def fill_at_session_open(
         for instrument_id in sorted(touched):
             try:
                 await settle_watch_entry(session, redis, instrument_id=instrument_id)
-            except (SQLAlchemyError, RedisError):
+            except SQLAlchemyError:
                 # Absorbed here rather than at a per-row guard, because this
                 # necessarily sits *outside* the per-order `try` above: it
                 # can only run once this portfolio's fills are committed.
                 # Letting it escape would abandon every later portfolio's
-                # queued orders over bookkeeping that corrects itself -- the
-                # failure is only ever in the safe direction (see
-                # `settle_watch_entry`'s docstring): a watch-set entry left
-                # behind for a plan that is gone, costing one wasted tick
-                # query until the next `refresh_watch_set`.
+                # queued orders over bookkeeping that corrects itself.
+                #
+                # `SQLAlchemyError` only: `settle_watch_entry` swallows its
+                # own `RedisError`, so the sole fault that still reaches here
+                # is a database failure in its one SELECT -- and that one
+                # does need the rollback below, because a poisoned
+                # transaction would otherwise fail the *next* instrument and
+                # the next portfolio's fills too. The rollback is safe here
+                # in a way it is not in `place_order`: this loop reads only
+                # plain ints afterwards, never an ORM object a rollback would
+                # expire.
                 await session.rollback()
                 log.warning(
                     "fill_at_session_open: instrument %s's watch-set entry could not be "
@@ -537,12 +542,15 @@ async def fire_due_exit_dates(
                     data_quality,
                     source_date,
                 )
-        except (ValueError, DomainError, SQLAlchemyError, RedisError):
+        except (ValueError, DomainError, SQLAlchemyError):
             # Same guard, same reasoning, as the trigger pass in
             # `fill_at_session_open` above -- see its comment for why the
-            # exception set is this specific enumerable one (including
-            # `RedisError`, fix round 3) and why the rollback (not a
-            # per-plan `SAVEPOINT`) is mandatory rather than optional.
+            # exception set is this specific enumerable one, why `RedisError`
+            # is deliberately absent again (round 5: it is unreachable now
+            # that `settle_watch_entry` swallows its own, and catching it
+            # here reported real fires as skipped *and* lost the §4.3 audit
+            # line below), and why the rollback (not a per-plan `SAVEPOINT`)
+            # is mandatory rather than optional.
             await session.rollback()
             log.warning(
                 "fire_due_exit_dates: plan %s's exit-date trigger failed; "

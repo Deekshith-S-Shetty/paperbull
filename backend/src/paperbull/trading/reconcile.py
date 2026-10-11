@@ -45,7 +45,6 @@ import logging
 from datetime import datetime
 
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -175,27 +174,31 @@ async def reconcile_missed_triggers(
                 # trying a later bar after this one would report a trigger that
                 # never happened at that later price.
                 break
-        except (ValueError, DomainError, SQLAlchemyError, RedisError):
+        except (ValueError, DomainError, SQLAlchemyError):
             # One plan's failure skips that plan, not the rest. Same shape as
             # the two per-plan guards in sweeps.py, and the stakes are higher
             # here: a sweep runs again tomorrow, whereas this runs once per
             # start and the cursor moves past the replayed window as soon as
             # ticks resume, so a plan abandoned here is abandoned for good.
             #
-            # The set is the three types this call chain can actually raise
+            # The set is the two types this call chain can actually raise
             # today -- `DomainError` (`OrderNotFillable` from `execute_fill`'s
-            # guards), `SQLAlchemyError` (the `IntegrityError` `fire_trigger`
-            # deliberately re-raises for an unrelated schema fault, the
-            # `MissingGreenlet` the survey above is shaped to avoid, or any
-            # other database-layer failure) and `RedisError` (the watch-set
-            # `srem` at the end of a successful `fire_trigger`, which fails
-            # independently of Postgres and only ever leaves a stale entry
-            # because the commit precedes it) -- plus `ValueError`, which is
-            # carried rather than reachable: `fire_trigger`'s chain reaches
-            # `apply_slippage`, whose unknown-side guard raises `ValueError`,
-            # and only its hard-coded `OrderSide.SELL` keeps that out of
-            # reach. Checked, not copied: `evaluate_candle` is pure Decimal
-            # comparisons and raises nothing at all.
+            # guards) and `SQLAlchemyError` (the `IntegrityError`
+            # `fire_trigger` deliberately re-raises for an unrelated schema
+            # fault, the `MissingGreenlet` the survey above is shaped to
+            # avoid, or any other database-layer failure) -- plus
+            # `ValueError`, which is carried rather than reachable:
+            # `fire_trigger`'s chain reaches `apply_slippage`, whose
+            # unknown-side guard raises `ValueError`, and only its hard-coded
+            # `OrderSide.SELL` keeps that out of reach. Checked, not copied:
+            # `evaluate_candle` is pure Decimal comparisons and raises
+            # nothing at all.
+            #
+            # `RedisError` is deliberately absent (round 5): the watch-set
+            # `srem` at the end of a successful `fire_trigger` swallows its
+            # own, because it runs strictly after the commit and so cannot
+            # mean this replay failed. Catching it here would have reported a
+            # breach that *was* reconciled as one that was skipped.
             #
             # The rollback is not optional. A real SQL-level failure leaves
             # Postgres refusing every further statement on this transaction

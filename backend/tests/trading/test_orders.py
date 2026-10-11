@@ -5,12 +5,15 @@ from decimal import Decimal
 
 import pytest
 from redis.exceptions import RedisError
+from sqlalchemy import text
 
 from paperbull.market_data.calendar.domain import CalendarDay, TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
+from paperbull.trading import exit_plans as exit_plans_module
 from paperbull.trading import ledger
 from paperbull.trading.enums import (
     DataQuality,
@@ -978,6 +981,11 @@ async def test_a_watch_set_failure_does_not_fail_an_order_that_already_filled(
     # safe by construction (a watch-set entry left behind for a plan that is
     # gone, corrected by the streamer's next refresh), so absorbing it is
     # right -- but absorbing it silently would not be, hence the log.
+    #
+    # Round 5: the absorbing now happens inside `settle_watch_entry` itself
+    # rather than in this function's guard, because its post-commit
+    # precondition holds at every call site -- so the log line asserted below
+    # is that function's, not `place_order`'s.
     clock = FakeClock(OPEN)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
@@ -1000,15 +1008,79 @@ async def test_a_watch_set_failure_does_not_fail_an_order_that_already_filled(
             sessions=sessions(),
         )
 
-    # Readable, not expired: the guard absorbs the `RedisError` without
-    # rolling back, precisely so the order it is about to return is still
-    # usable by the route that renders it. An earlier version of the guard
-    # did roll back and this assertion is what caught it -- every attribute
-    # read below raised `MissingGreenlet` instead.
     assert placed.order.status == OrderStatus.FILLED
     assert placed.fill is not None
     # Postgres is still the record: the plan is gone, only its watch-set
     # entry was left behind.
     assert await get_plan(db_session, holding_id=holding.id) is None
     assert inst.id in await watched_instruments(redis_client)  # stale, not evicted
-    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)
+    assert any("watch-set entry could not be removed" in r.message for r in caplog.records)
+
+
+async def test_a_database_fault_in_the_watch_set_settle_does_not_fail_a_filled_order(
+    db_session, redis_client, monkeypatch, caplog
+) -> None:
+    """X1 (round 5). `settle_watch_entry` swallows its own `RedisError`, but
+
+    its one Postgres read it does not -- a transient database fault there
+    still reaches `place_order`, on an order that is already committed,
+    filled and plan-spent. Reporting that as a failure is the worst possible
+    answer: a trader who re-submits on it doubles a buy or double-sells.
+
+    Round 4's guard caught `RedisError` alone and justified excluding
+    `SQLAlchemyError` by claiming the response could not be rendered from a
+    poisoned session anyway. That claim was false, and this test is also what
+    disproves it: the session below is *genuinely* poisoned by a failed
+    flush, and every read the route performs still succeeds, because
+    `expire_on_commit=False` (platform/db.py) leaves them as identity-map
+    hits that issue no SQL. Hence the deliberate absence of a rollback --
+    which would expire `order` and break exactly those reads.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    holding_id = holding.id  # captured for the post-rollback reads at the end
+
+    async def _poisoning_settle(session, redis, *, instrument_id):
+        # A failing *statement*, which is the shape of the real fault: the
+        # only thing `settle_watch_entry` does before the `srem` is one
+        # SELECT. Deliberately not a failing flush -- that additionally
+        # leaves a pending ORM object and sets the session's own
+        # `_rollback_exception`, which makes even identity-map reads raise
+        # `PendingRollbackError` and so would be testing a harsher fault
+        # than this code path can produce.
+        await session.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(exit_plans_module, "settle_watch_entry", _poisoning_settle)
+
+    with caplog.at_level(logging.WARNING):
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=market_sell(inst, "100"),
+            sessions=sessions(),
+        )
+
+    # Returned normally rather than raising -- the order really did fill.
+    assert placed.order.status == OrderStatus.FILLED
+    assert placed.fill is not None
+    # Everything `routes.py`'s `_order_out` reads to render the response,
+    # read here on the poisoned session exactly as the route would.
+    assert placed.order.qty == Decimal("100")
+    assert placed.order.side == OrderSide.SELL
+    assert await db_session.get(Instrument, inst.id) is not None
+    assert any("could not be settled" in r.message for r in caplog.records)
+    order_id = placed.order.id
+    # The fill is durable despite the poisoned transaction, because
+    # `place_order` committed before the settle ran. The rollback here is the
+    # test's own cleanup -- it is what `get_db` does at request end -- and it
+    # expires every ORM object, which is why the two ids were captured first.
+    await db_session.rollback()
+    assert await get_plan(db_session, holding_id=holding_id) is None
+    settled = await db_session.get(Order, order_id)
+    assert settled is not None and settled.status == OrderStatus.FILLED

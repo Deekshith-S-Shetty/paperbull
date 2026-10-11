@@ -12,7 +12,7 @@ from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import reconcile as reconcile_module
 from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
-from paperbull.trading.exit_plans import get_plan, set_plan
+from paperbull.trading.exit_plans import get_plan, set_plan, watched_instruments
 from paperbull.trading.models import Fill, Holding, Order
 from paperbull.trading.reconcile import reconcile_missed_triggers
 
@@ -472,24 +472,25 @@ async def _unusable_srem(*args, **kwargs):
     raise RedisError("the watch set is unavailable")
 
 
-async def test_a_failing_plan_does_not_abandon_the_rest_of_the_replay(
+async def test_a_watch_set_failure_costs_a_reconciled_fire_nothing_but_a_stale_entry(
     db_session, clock, nse_sessions, redis_client, monkeypatch, caplog
 ) -> None:
-    """This function had no per-plan guard at all, and unlike the two sweeps
+    """A broken watch-set write must not make a reconciled breach look
 
-    it gets no second chance: it runs once per streamer start, and the tick
-    path then advances `TRIGGER_CURSOR_KEY` past the window just replayed, so
-    a plan skipped here is never reconciled on a later restart either -- its
-    breach has fallen behind the floor. One Redis hiccup was enough to make
-    every plan after the first one disappear that way.
+    unreconciled. Round 4 had `RedisError` in this function's per-plan
+    guard, so a Redis hiccup reported a breach that *was* replayed, filled
+    and committed as "replay failed; skipping it" -- and this matters more
+    here than anywhere else, because this runs once per streamer start and
+    the tick path then advances `TRIGGER_CURSOR_KEY` past the window just
+    replayed. A breach recorded as skipped is one nobody will ever look at
+    again.
 
-    The fault injected is the reachable one: the watch-set `srem` at the end
-    of a successful `fire_trigger`, which fails independently of Postgres and
-    only after the fill is durable. It fires on *every* plan, so whichever of
-    the two the (unordered) survey visits first rolls the transaction back --
-    which also makes this the pin for the scalar-id survey, since an
-    ORM-entity survey leaves the second plan's object expired and reading an
-    attribute off it raises `MissingGreenlet`.
+    Round 5 moved that failure's handling into `settle_watch_entry`, which
+    swallows and logs it: the `srem` runs strictly after the commit, so the
+    fill is already durable and "this replay failed" is not a true thing to
+    say. The guard itself -- and the scalar-id survey it needs -- is pinned
+    by `test_a_poisoned_transaction_is_rolled_back_so_the_next_plan_can_replay`
+    below, whose fault really does poison the transaction.
     """
     portfolio = await make_portfolio(db_session)
     first_inst = await make_instrument(db_session, symbol="FRST", isin="INE0000FRST1")
@@ -535,10 +536,10 @@ async def test_a_failing_plan_does_not_abandon_the_rest_of_the_replay(
             since=outage_start,
         )
 
-    # Zero, accurately: `fire_trigger` raised on the `srem` after committing,
-    # so it never returned either order it had already filled. What matters is
-    # that *both* breaches were reconciled -- the second plan was reached.
-    assert fired == 0
+    # Both breaches counted. Round 4 returned 0 here, because `fire_trigger`
+    # raised on the `srem` after committing and so never returned the orders
+    # it had already filled.
+    assert fired == 2
     for instrument_id, holding_id in pairs:
         order = await db_session.scalar(
             select(Order).where(
@@ -549,7 +550,12 @@ async def test_a_failing_plan_does_not_abandon_the_rest_of_the_replay(
         fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
         assert fill is not None and fill.data_quality == DataQuality.RECONCILED
         assert await get_plan(db_session, holding_id=holding_id) is None
-    assert sum("replay failed" in r.message for r in caplog.records) == 2
+    # The whole cost: both instruments stay watched with no live plan left.
+    watched = await watched_instruments(redis_client)
+    assert {instrument_id for instrument_id, _ in pairs} <= watched
+    assert any("watch-set entry could not be removed" in r.message for r in caplog.records)
+    # Nothing reported as failed or skipped, because nothing was.
+    assert not any("replay failed" in r.message for r in caplog.records)
 
 
 async def test_a_poisoned_transaction_is_rolled_back_so_the_next_plan_can_replay(

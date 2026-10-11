@@ -28,10 +28,12 @@ entry for a plan that is still live in Postgres, which silently stops that
 plan's triggers from ever firing -- not an acceptable failure mode.
 """
 
+import logging
 from datetime import date
 from decimal import Decimal
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +43,8 @@ from paperbull.platform.clock import IST, SystemClock
 from paperbull.trading.errors import ExitPlanInvalid
 from paperbull.trading.models import ExitPlan, Holding
 from paperbull.trading.pricing import align_to_tick
+
+log = logging.getLogger("paperbull.trading.exit_plans")
 
 WATCH_KEY = "pb:exit_watch"  # a Redis set of instrument ids with a live plan
 
@@ -218,15 +222,24 @@ async def settle_watch_entry(session: AsyncSession, redis: Redis, *, instrument_
     transaction which ended up rolling back is harmless: the plan is still
     there, so nothing is evicted.
 
-    Raises rather than swallowing, so a caller inside a per-row loop can skip
-    the row and carry on. **Every failure here is in the safe direction**:
-    the plan's deletion is already durable by the time this runs, so the only
-    consequence of not reaching the `srem` is a *stale* watch-set entry --
-    one wasted tick query, corrected by the next `refresh_watch_set` -- never
-    an evicted entry for a plan still live in Postgres. A caller with nothing
-    above it to catch (a request path, or work already committed) should
-    therefore absorb the failure and log it rather than report the committed
-    work as having failed.
+    **The `srem`'s own failure is swallowed and logged here, not raised.**
+    That post-commit precondition is what makes this the right place for it,
+    and it holds at every call site that can exist: by the time this runs,
+    the plan's deletion and the fill that spent it are already durable. So a
+    Redis failure here cannot mean the caller's work failed -- it means one
+    *stale* watch-set entry survives, costing a single wasted tick query
+    until the next `refresh_watch_set` recounts it, and never an evicted
+    entry for a plan still live in Postgres. Raising instead made every
+    caller pay for a fault none of them could act on: a fired trigger went
+    uncounted, `fire_due_exit_dates` skipped the §4.3 audit line that
+    establishes a real fire's price provenance and logged "trigger failed;
+    skipping it" when it had neither failed nor been skipped, and
+    `DELETE /exit-plan` answered 500 for a plan it had in fact deleted.
+
+    The Postgres read above is deliberately *not* swallowed: it is the one
+    statement here that can poison the caller's transaction, and only the
+    caller knows whether recovering means rolling back and continuing to the
+    next row (the sweeps) or simply returning committed work (`place_order`).
     """
     other_plan_on_instrument = await session.scalar(
         select(ExitPlan.id)
@@ -235,7 +248,16 @@ async def settle_watch_entry(session: AsyncSession, redis: Redis, *, instrument_
         .limit(1)
     )
     if other_plan_on_instrument is None:
-        await redis.srem(WATCH_KEY, instrument_id)
+        try:
+            await redis.srem(WATCH_KEY, instrument_id)
+        except RedisError:
+            log.warning(
+                "settle_watch_entry: instrument %s's watch-set entry could not be removed, "
+                "so it stays watched with no live plan; the next refresh_watch_set will "
+                "recount it. The plan's deletion itself is already committed.",
+                instrument_id,
+                exc_info=True,
+            )
 
 
 async def clear_plan(session: AsyncSession, redis: Redis, *, holding_id: int) -> None:

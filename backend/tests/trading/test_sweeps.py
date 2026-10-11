@@ -1005,7 +1005,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
         target=None,
         exit_date=None,
     )
-    bad_plan = await set_plan(
+    await set_plan(
         db_session,
         redis_client,
         holding=bad_holding,
@@ -1031,17 +1031,24 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
         sessions=sessions(),
     )
     assert placed.order.status == OrderStatus.PENDING
-    # Captured before any rollback below can expire it -- a rollback
-    # expires *every* object in the identity map, this test's own
-    # `bad_plan` reference included, so a live `bad_plan.id` access could
-    # itself raise `MissingGreenlet` if a later plan's call into this same
-    # function happened after an earlier rollback.
-    bad_plan_id = bad_plan.id
+    bad_inst_id = bad_inst.id
+    order_id = placed.order.id
+    instrument_ids = (good_inst.id, bad_inst.id)
 
     real_fire_trigger = sweeps_module.fire_trigger
+    calls = 0
 
     async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
-        if plan.id == bad_plan_id:
+        # Keyed on the call *count*, not on a named plan (round 5). The
+        # survey has no ORDER BY, so targeting one plan by id meant this
+        # only exercised "the bad plan was reached first" when the row order
+        # happened to cooperate -- and reverting round 2's scalar-id survey
+        # to ORM entities then went undetected. Failing whichever plan is
+        # reached first makes the *second* plan the one that has to survive a
+        # rollback, every run.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
             # A real SQL-level failure (a foreign-key violation), reached
             # by a real flush -- not a plain Python raise before any I/O.
             # No savepoint of its own protects this insert (unlike
@@ -1050,7 +1057,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
             # the per-plan guard above must recover from.
             bogus = Order(
                 portfolio_id=999_999_999,
-                instrument_id=bad_inst.id,
+                instrument_id=bad_inst_id,
                 side=OrderSide.SELL,
                 type=OrderType.MARKET,
                 qty=Decimal("1"),
@@ -1077,18 +1084,25 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
             db_session, clock, sessions=sessions(), redis=redis_client
         )
 
-    # The queued buy on the *good* instrument still fills -- the bad plan's
-    # raise did not abort the loop below.
+    # The queued buy still fills -- the failing plan did not abort the loop
+    # below it.
     assert filled == 1
-    await db_session.refresh(placed.order)
-    assert placed.order.status == OrderStatus.FILLED
-    # The good plan's own trigger still fired despite the bad one raising
-    # first (query order is by nothing in particular, so this also covers
-    # "bad plan happened to be evaluated before good").
-    good_trigger_order = await db_session.scalar(
-        select(Order).where(Order.trigger_reason.is_not(None), Order.instrument_id == good_inst.id)
-    )
-    assert good_trigger_order is not None and good_trigger_order.status == OrderStatus.FILLED
+    queued = await db_session.get(Order, order_id)
+    assert queued is not None and queued.status == OrderStatus.FILLED
+    # Both plans were evaluated: one failed, and the *other* still fired. The
+    # second one can only be reached on a transaction the guard rolled back,
+    # and can only be read at all because the survey re-fetches it by id
+    # rather than holding an entity the rollback expired.
+    assert calls == 2
+    survivors = (
+        await db_session.scalars(
+            select(Order).where(
+                Order.instrument_id.in_(instrument_ids), Order.trigger_reason.is_not(None)
+            )
+        )
+    ).all()
+    assert len(survivors) == 1
+    assert survivors[0].status == OrderStatus.FILLED
     assert any("trigger evaluation failed" in r.message for r in caplog.records)
 
 
@@ -1269,7 +1283,7 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
     good_inst = await make_instrument(db_session, symbol="GOOD", isin="INE0000GOOD3")
     bad_holding = await make_holding(db_session, portfolio.id, bad_inst.id)
     good_holding = await make_holding(db_session, portfolio.id, good_inst.id)
-    bad_plan = await set_plan(
+    await set_plan(
         db_session,
         redis_client,
         holding=bad_holding,
@@ -1301,19 +1315,26 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
     await db_session.commit()
     # Captured before any rollback below can expire it -- the production
     # code's own `rollback()` after the bad plan's fault expires *every*
-    # object in the identity map, this test's own `bad_plan` reference
-    # included, so comparing against `bad_plan.id` live (rather than this
-    # plain int) would itself raise `MissingGreenlet` on the *next*
-    # (good) plan's call into this same function.
-    bad_plan_id = bad_plan.id
+    # object in the identity map, this test's own fixtures included.
+    bad_inst_id = bad_inst.id
+    instrument_ids = (good_inst.id, bad_inst.id)
 
     real_fire_trigger = sweeps_module.fire_trigger
+    calls = 0
 
     async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
-        if plan.id == bad_plan_id:
+        # Keyed on the call *count* rather than a named plan (round 5), for
+        # the same reason as the trigger-pass test above: the survey has no
+        # ORDER BY, so failing whichever plan is reached first is what makes
+        # the *second* plan -- the one that has to survive the rollback and
+        # be re-fetched by id -- the subject on every run rather than only
+        # when the row order cooperates.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
             bogus = Order(
                 portfolio_id=999_999_999,
-                instrument_id=bad_inst.id,
+                instrument_id=bad_inst_id,
                 side=OrderSide.SELL,
                 type=OrderType.MARKET,
                 qty=Decimal("1"),
@@ -1337,12 +1358,17 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
         )
 
     assert fired == 1
-    good_order = await db_session.scalar(
-        select(Order).where(
-            Order.instrument_id == good_inst.id, Order.trigger_reason == TriggerReason.EXIT_DATE
+    assert calls == 2  # both plans due the same day were evaluated
+    survivors = (
+        await db_session.scalars(
+            select(Order).where(
+                Order.instrument_id.in_(instrument_ids),
+                Order.trigger_reason == TriggerReason.EXIT_DATE,
+            )
         )
-    )
-    assert good_order is not None and good_order.status == OrderStatus.FILLED
+    ).all()
+    assert len(survivors) == 1
+    assert survivors[0].status == OrderStatus.FILLED
     assert any("exit-date trigger failed" in r.message for r in caplog.records)
 
 
@@ -1397,31 +1423,37 @@ async def test_a_long_missed_exit_date_on_an_unpriceable_instrument_is_refused(
     assert any("older than the" in r.message for r in caplog.records)
 
 
-# --- fix round 4: a Redis failure in the watch-set settle ----------------
+# --- fix round 5: a Redis failure in the watch-set settle costs nothing --
 #
-# Both per-plan guards list `RedisError` in their caught set, and nothing
-# proved they needed to: removing it from both passed the whole suite. These
-# two tests are what makes that entry load-bearing. The reachable failure is
-# the `srem` at the end of a successful `fire_trigger` -- by then the fill
-# and the plan's deletion are committed, so the only possible consequence is
-# a stale watch-set entry, which is exactly why skipping the plan and
-# carrying on is the right response rather than aborting the sweep.
+# Round 4 had these two tests assert that a broken `srem` made the sweeps
+# *skip* the plan: `fired == 0` for fires that had really happened, a
+# "trigger failed; skipping it" warning for a trigger that had neither
+# failed nor been skipped, and -- worst -- `fire_due_exit_dates`'s §4.3
+# audit line silently absent, because it sits inside `if order is not None`.
+# That behaviour came from `RedisError` being in the per-plan guards' caught
+# sets, which round 4 pinned.
 #
-# Each also pins round 2's identity-map fix in the sweep it covers, which was
-# itself unpinned: the fault here fires on *every* plan, so whichever plan the
-# (unordered) survey visits first rolls the transaction back, and the next
-# plan is then reached only because the survey selected scalar ids and
-# re-fetches the `ExitPlan` fresh. An ORM-entity survey leaves that next
-# plan's object expired, and reading an attribute off it raises
-# `MissingGreenlet` -- deterministically, unlike the two existing guard tests
-# whose injected fault targets one named plan and so depends on row order.
+# Round 5 reverses it deliberately. `settle_watch_entry` now swallows and
+# logs its own `RedisError`: it runs strictly after the commit at every call
+# site, so the fill and the plan's deletion are already durable and "this
+# plan failed" is never a true thing to say. `RedisError` is therefore gone
+# from the three per-plan guards, where it is now unreachable -- the
+# replacement guarantee is unreachability, not a caught-exception test, so
+# these two tests now assert the *opposite* outcome: the fire counts, the
+# audit line survives, and the only trace is a stale watch-set entry.
+#
+# What they no longer pin is round 2's identity-map fix, which needed the
+# rollback this fault used to cause. That moved to the two per-plan guard
+# tests above, whose injection is now call-count-based (first plan reached,
+# whichever it is) rather than keyed to a named plan -- which makes them
+# deterministic, the order-dependence the reviewer flagged in round 4.
 
 
 async def _unusable_srem(*args, **kwargs):
     raise RedisError("the watch set is unavailable")
 
 
-async def test_a_watch_set_failure_after_a_gapped_fire_does_not_abort_the_sweep(
+async def test_a_watch_set_failure_costs_a_gapped_fire_nothing_but_a_stale_entry(
     db_session, redis_client, monkeypatch, caplog
 ) -> None:
     clock = FakeClock(CLOSED_PREVIOUS_EVENING)
@@ -1464,11 +1496,6 @@ async def test_a_watch_set_failure_after_a_gapped_fire_does_not_abort_the_sweep(
     await _seed_open(db_session, first_inst, price="1100.00")
     await _seed_open(db_session, second_inst, price="1100.00")
     clock.set(OPEN_TS + timedelta(minutes=2))
-    # Plain ints, captured before the call: the production guard rolls back,
-    # and `rollback()` expires every object in the identity map -- these
-    # fixtures included. Reading `first_inst.id` after the sweep would raise
-    # `MissingGreenlet` from the *test*, which is the same trap round 2 hit
-    # and is why every guard test in this file captures ids up front.
     instrument_ids = (first_inst.id, second_inst.id)
     holding_ids = (first_holding.id, second_holding.id)
     order_id = placed.order.id
@@ -1482,8 +1509,8 @@ async def test_a_watch_set_failure_after_a_gapped_fire_does_not_abort_the_sweep(
             db_session, clock, sessions=sessions(), redis=redis_client
         )
 
-    # The queued buy below the trigger pass still filled: neither plan's
-    # Redis failure stopped the loop it is in, nor the loop after it.
+    # The queued buy below the trigger pass still filled, and so did both
+    # fires: nothing about a broken watch-set write reaches the sweep.
     assert filled == 1
     queued = await db_session.get(Order, order_id)
     assert queued is not None and queued.status == OrderStatus.FILLED
@@ -1494,17 +1521,20 @@ async def test_a_watch_set_failure_after_a_gapped_fire_does_not_abort_the_sweep(
             )
         )
         assert order is not None and order.status == OrderStatus.FILLED
-    # Postgres is the record: both plans are gone even though neither watch-set
-    # entry could be removed -- the stale direction, which self-corrects.
     for holding_id in holding_ids:
         assert await get_plan(db_session, holding_id=holding_id) is None
-    assert any("trigger evaluation failed" in r.message for r in caplog.records)
-    # The queued-order loop's own post-commit settle is a third, separate
-    # place this fault surfaces, outside the per-order `try` by necessity.
-    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)
+    # The whole cost of the fault, and the only cost: both instruments stay
+    # watched with no live plan left. One wasted tick query each until the
+    # streamer's next `refresh_watch_set` recounts them.
+    watched = await watched_instruments(redis_client)
+    assert set(instrument_ids) <= watched
+    assert any("watch-set entry could not be removed" in r.message for r in caplog.records)
+    # The regression this is really here for: a fire that happened must never
+    # be reported as one that failed or was skipped.
+    assert not any("trigger evaluation failed" in r.message for r in caplog.records)
 
 
-async def test_a_watch_set_failure_after_an_exit_date_fire_does_not_abort_the_sweep(
+async def test_a_watch_set_failure_costs_an_exit_date_fire_neither_count_nor_audit_line(
     db_session, redis_client, monkeypatch, caplog
 ) -> None:
     clock = FakeClock(EXIT_FRIDAY_1520_IST)
@@ -1536,23 +1566,18 @@ async def test_a_watch_set_failure_after_an_exit_date_fire_does_not_abort_the_sw
             )
         )
     await db_session.commit()
-    # Plain ints before the call, for the same reason as the test above: the
-    # guard's `rollback()` expires every object in the identity map,
-    # including these fixtures.
     pairs = ((first_inst.id, first_holding.id), (second_inst.id, second_holding.id))
     monkeypatch.setattr(redis_client, "srem", _unusable_srem)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         fired = await fire_due_exit_dates(
             db_session, clock, sessions=sessions(), redis=redis_client
         )
 
-    # Counted as zero, and that is accurate about what this function saw:
-    # `fire_trigger` raised on the `srem` *after* committing, so it never
-    # returned the order it had already filled. The database, not the return
-    # value, is what says the instruction was carried out -- asserted below,
-    # for both plans, which is the point: the second plan was still reached.
-    assert fired == 0
+    # Both fires are counted. Round 4 returned 0 here -- `fire_trigger` raised
+    # on the `srem` after committing, so it never returned the orders it had
+    # already filled -- which under-reported real work to the Celery job.
+    assert fired == 2
     for instrument_id, holding_id in pairs:
         order = await db_session.scalar(
             select(Order).where(
@@ -1562,4 +1587,98 @@ async def test_a_watch_set_failure_after_an_exit_date_fire_does_not_abort_the_sw
         )
         assert order is not None and order.status == OrderStatus.FILLED
         assert await get_plan(db_session, holding_id=holding_id) is None
-    assert sum("exit-date trigger failed" in r.message for r in caplog.records) == 2
+    # The §4.3 audit line survives, for both fires. This is the real harm the
+    # old behaviour did: the `log.info` sits inside `if order is not None`, so
+    # a Redis blip destroyed the price provenance of a fire that happened --
+    # the exact thing C1 was added to establish.
+    assert sum("fired against instrument" in r.message for r in caplog.records) == 2
+    # Nothing reported as failed or skipped, because nothing was.
+    assert not any("exit-date trigger failed" in r.message for r in caplog.records)
+    assert any("watch-set entry could not be removed" in r.message for r in caplog.records)
+
+
+async def test_a_failing_watch_set_settle_does_not_abandon_a_later_portfolios_orders(
+    db_session, redis_client, monkeypatch, caplog
+) -> None:
+    """The queued-order loop's post-commit settle has its own guard, and
+
+    round 5 narrowed it to `SQLAlchemyError` -- the only fault that still
+    reaches it now that `settle_watch_entry` swallows its own `RedisError`.
+    Nothing pinned it afterwards, so this does.
+
+    It necessarily sits *outside* the per-order `try`, because it can only
+    run once the portfolio's fills are committed. So a fault there has
+    nothing above it: unguarded, one portfolio's bookkeeping failure
+    abandons every later portfolio's queued orders -- orders that would
+    simply never fill, with nothing on any screen to say why.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    first = await make_portfolio(db_session)
+    second = await make_portfolio(db_session, email="second@example.com")
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    order_ids = []
+    for portfolio in (first, second):
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.MARKET,
+                qty=Decimal("1"),
+                limit_price=None,
+                validity=Validity.GTC,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        order_ids.append(placed.order.id)
+
+    await _seed_open(db_session, inst)
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    calls = 0
+
+    async def _poisoning_settle(session, redis, *, instrument_id):
+        # A real SQL fault, so the transaction is genuinely poisoned rather
+        # than merely interrupted -- which is what makes the guard's
+        # `rollback()` load-bearing and not decorative: without it the next
+        # portfolio's `SELECT ... FOR UPDATE` fails too.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            session.add(
+                Order(
+                    portfolio_id=999_999_999,
+                    instrument_id=instrument_id,
+                    side=OrderSide.BUY,
+                    type=OrderType.MARKET,
+                    qty=Decimal("1"),
+                    limit_price=None,
+                    validity=Validity.DAY,
+                    status=OrderStatus.PENDING,
+                    placed_at=clock.now(),
+                )
+            )
+            await session.flush()  # raises IntegrityError: fk_orders_portfolio
+
+    monkeypatch.setattr(sweeps_module, "settle_watch_entry", _poisoning_settle)
+
+    with caplog.at_level(logging.WARNING):
+        filled = await fill_at_session_open(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
+
+    # Both portfolios' orders filled: the first one's settle failing did not
+    # take the second one's order down with it.
+    assert filled == 2
+    assert calls == 2
+    for order_id in order_ids:
+        order = await db_session.get(Order, order_id)
+        assert order is not None and order.status == OrderStatus.FILLED
+    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)
