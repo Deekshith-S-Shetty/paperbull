@@ -1,7 +1,9 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
@@ -9,8 +11,8 @@ from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import reconcile as reconcile_module
-from paperbull.trading.enums import DataQuality
-from paperbull.trading.exit_plans import set_plan
+from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.exit_plans import get_plan, set_plan
 from paperbull.trading.models import Fill, Holding, Order
 from paperbull.trading.reconcile import reconcile_missed_triggers
 
@@ -461,3 +463,187 @@ async def test_a_stale_since_cursor_from_an_earlier_session_is_clamped(
     )
 
     assert fired == 0
+
+
+# --- fix round 4: one bad plan must not abandon every plan after it -------
+
+
+async def _unusable_srem(*args, **kwargs):
+    raise RedisError("the watch set is unavailable")
+
+
+async def test_a_failing_plan_does_not_abandon_the_rest_of_the_replay(
+    db_session, clock, nse_sessions, redis_client, monkeypatch, caplog
+) -> None:
+    """This function had no per-plan guard at all, and unlike the two sweeps
+
+    it gets no second chance: it runs once per streamer start, and the tick
+    path then advances `TRIGGER_CURSOR_KEY` past the window just replayed, so
+    a plan skipped here is never reconciled on a later restart either -- its
+    breach has fallen behind the floor. One Redis hiccup was enough to make
+    every plan after the first one disappear that way.
+
+    The fault injected is the reachable one: the watch-set `srem` at the end
+    of a successful `fire_trigger`, which fails independently of Postgres and
+    only after the fill is durable. It fires on *every* plan, so whichever of
+    the two the (unordered) survey visits first rolls the transaction back --
+    which also makes this the pin for the scalar-id survey, since an
+    ORM-entity survey leaves the second plan's object expired and reading an
+    attribute off it raises `MissingGreenlet`.
+    """
+    portfolio = await make_portfolio(db_session)
+    first_inst = await make_instrument(db_session, symbol="FRST", isin="INE0000FRST1")
+    second_inst = await make_instrument(db_session, symbol="SCND", isin="INE0000SCND1")
+    first_holding = await make_holding(db_session, portfolio.id, first_inst.id)
+    second_holding = await make_holding(db_session, portfolio.id, second_inst.id)
+    for held in (first_holding, second_holding):
+        await set_plan(
+            db_session,
+            redis_client,
+            holding=held,
+            stop_loss=Decimal("1200.00"),
+            target=None,
+            exit_date=None,
+        )
+    outage_start = datetime(2026, 9, 11, 4, 30, tzinfo=UTC)
+    for inst in (first_inst, second_inst):
+        db_session.add(
+            CandleMinute(
+                instrument_id=inst.id,
+                ts=outage_start,
+                open=Decimal("1240.00"),
+                high=Decimal("1245.00"),
+                low=Decimal("1180.00"),  # through the stop, so both plans fire
+                close=Decimal("1190.00"),
+                volume=100,
+                source="upstox_ws",
+            )
+        )
+    await db_session.commit()
+    # Plain ints before the call: the guard's `rollback()` expires every
+    # object in the identity map, these fixtures included.
+    pairs = ((first_inst.id, first_holding.id), (second_inst.id, second_holding.id))
+    clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))
+    monkeypatch.setattr(redis_client, "srem", _unusable_srem)
+
+    with caplog.at_level(logging.WARNING):
+        fired = await reconcile_missed_triggers(
+            db_session,
+            clock,
+            sessions=nse_sessions,
+            redis=redis_client,
+            since=outage_start,
+        )
+
+    # Zero, accurately: `fire_trigger` raised on the `srem` after committing,
+    # so it never returned either order it had already filled. What matters is
+    # that *both* breaches were reconciled -- the second plan was reached.
+    assert fired == 0
+    for instrument_id, holding_id in pairs:
+        order = await db_session.scalar(
+            select(Order).where(
+                Order.instrument_id == instrument_id, Order.trigger_reason.is_not(None)
+            )
+        )
+        assert order is not None
+        fill = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+        assert fill is not None and fill.data_quality == DataQuality.RECONCILED
+        assert await get_plan(db_session, holding_id=holding_id) is None
+    assert sum("replay failed" in r.message for r in caplog.records) == 2
+
+
+async def test_a_poisoned_transaction_is_rolled_back_so_the_next_plan_can_replay(
+    db_session, clock, nse_sessions, redis_client, monkeypatch, caplog
+) -> None:
+    # The guard's rollback, specifically. A real SQL-level fault (not a bare
+    # Python raise) leaves Postgres refusing every further statement on the
+    # transaction until one happens, so a guard that caught and logged without
+    # rolling back would still abandon every later plan -- round 2's mistake,
+    # found and fixed in the sweeps, and this function's guard is new enough
+    # to have repeated it. The fault is injected on the first plan reached,
+    # whichever that is, so the test does not depend on row order.
+    portfolio = await make_portfolio(db_session)
+    first_inst = await make_instrument(db_session, symbol="FRS2", isin="INE0000FRST2")
+    second_inst = await make_instrument(db_session, symbol="SCN2", isin="INE0000SCND2")
+    first_holding = await make_holding(db_session, portfolio.id, first_inst.id)
+    second_holding = await make_holding(db_session, portfolio.id, second_inst.id)
+    for held in (first_holding, second_holding):
+        await set_plan(
+            db_session,
+            redis_client,
+            holding=held,
+            stop_loss=Decimal("1200.00"),
+            target=None,
+            exit_date=None,
+        )
+    outage_start = datetime(2026, 9, 11, 4, 30, tzinfo=UTC)
+    for inst in (first_inst, second_inst):
+        db_session.add(
+            CandleMinute(
+                instrument_id=inst.id,
+                ts=outage_start,
+                open=Decimal("1240.00"),
+                high=Decimal("1245.00"),
+                low=Decimal("1180.00"),
+                close=Decimal("1190.00"),
+                volume=100,
+                source="upstox_ws",
+            )
+        )
+    await db_session.commit()
+    instrument_ids = (first_inst.id, second_inst.id)
+    clock.set(datetime(2026, 9, 11, 4, 36, tzinfo=UTC))
+
+    real_fire_trigger = reconcile_module.fire_trigger
+    calls = 0
+
+    async def _flaky_fire_trigger(session, clock, *, plan, decision, data_quality, redis):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # A foreign-key violation reached by a real flush, with no
+            # savepoint of its own around it -- so the transaction is
+            # genuinely poisoned, not merely interrupted.
+            session.add(
+                Order(
+                    portfolio_id=999_999_999,
+                    instrument_id=plan.holding_id,
+                    side=OrderSide.SELL,
+                    type=OrderType.MARKET,
+                    qty=Decimal("1"),
+                    limit_price=None,
+                    validity=Validity.DAY,
+                    status=OrderStatus.PENDING,
+                    placed_at=clock.now(),
+                )
+            )
+            await session.flush()  # raises IntegrityError: fk_orders_portfolio
+            return None  # unreachable
+        return await real_fire_trigger(
+            session, clock, plan=plan, decision=decision, data_quality=data_quality, redis=redis
+        )
+
+    monkeypatch.setattr(reconcile_module, "fire_trigger", _flaky_fire_trigger)
+
+    with caplog.at_level(logging.WARNING):
+        fired = await reconcile_missed_triggers(
+            db_session,
+            clock,
+            sessions=nse_sessions,
+            redis=redis_client,
+            since=outage_start,
+        )
+
+    # The second plan fired for real, which it could only do on a transaction
+    # the guard actually recovered.
+    assert fired == 1
+    assert calls == 2
+    reconciled = (
+        await db_session.scalars(
+            select(Order).where(
+                Order.instrument_id.in_(instrument_ids), Order.trigger_reason.is_not(None)
+            )
+        )
+    ).all()
+    assert len(reconciled) == 1
+    assert any("replay failed" in r.message for r in caplog.records)

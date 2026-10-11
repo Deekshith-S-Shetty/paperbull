@@ -48,6 +48,7 @@ from paperbull.trading.enums import (
     PortfolioStatus,
     TriggerReason,
 )
+from paperbull.trading.exit_plans import settle_watch_entry
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
 from paperbull.trading.opening import fills_at_open, opening_price
@@ -94,9 +95,9 @@ async def fill_at_session_open(
     committing after each portfolio so this sweep never holds every affected
     row across every portfolio locked at once.
 
-    `redis` exists on this signature only for the trigger pass below --
-    `fire_trigger` clears a plan it fires (see triggers.py), which needs
-    the watch set.
+    `redis` exists on this signature only to narrow the watch set: a fill
+    that closes a holding spends its exit plan (fills.py), and both the
+    trigger pass below and the queued-order loop can produce one.
     """
     today = clock.now().astimezone(IST).date()
     if sessions.session_bounds(today) is None:
@@ -173,15 +174,18 @@ async def fill_at_session_open(
             # guards, including the `is_suspended` backstop); `SQLAlchemyError`
             # (an `IntegrityError` `fire_trigger` deliberately re-raises
             # for an unrelated schema fault, or any other database-layer
-            # failure); `RedisError` (fix round 3 -- `fire_trigger` now
-            # calls `clear_plan` on every successful fire, and that call's
-            # own `srem` can fail independently of Postgres. Safe to treat
-            # the same as the other three: by the time `clear_plan` ever
-            # touches Redis, its own `session.commit()` has already made
-            # the plan's deletion durable, so a Redis failure here can only
-            # ever leave a *stale* watch-set entry -- the safe direction
+            # failure); `RedisError` (every successful fire closes its
+            # position, so `fire_trigger` ends by narrowing the watch set,
+            # and that `srem` can fail independently of Postgres. Safe to
+            # treat the same as the other three: `fire_trigger` commits
+            # before it touches Redis, so the fill and the plan's deletion
+            # are already durable by then and a Redis failure can only ever
+            # leave a *stale* watch-set entry -- the safe direction
             # exit_plans.py's own docstring already prefers -- never an
-            # incorrectly-evicted one for a plan still live in Postgres).
+            # incorrectly-evicted one for a plan still live in Postgres. The
+            # cost is that this plan's fire is not counted by the caller,
+            # since `fire_trigger` never got to return its order; the fill
+            # itself stands.)
             #
             # The rollback is not optional: a real SQL-level failure (as
             # opposed to a plain Python raise) leaves Postgres refusing
@@ -226,6 +230,11 @@ async def fill_at_session_open(
     rates = await rates_for(session, today)
     filled = 0
     for portfolio_id in sorted({portfolio_id for _, portfolio_id in due}):
+        # Collected across this portfolio's orders and settled only after its
+        # commit below -- the portfolio row stays locked for the whole loop,
+        # so there is no committing earlier (see the per-portfolio commit
+        # shape this mirrors from `expire_due_orders`).
+        touched: set[int] = set()
         await session.execute(
             select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
         )
@@ -287,7 +296,36 @@ async def fill_at_session_open(
                 rates=rates,
             )
             filled += 1
+            touched.add(order.instrument_id)
         await session.commit()
+        # After the commit, never before: a sell this loop filled may have
+        # taken its holding to zero, in which case `execute_fill` deleted
+        # that holding's exit plan (fills.py), and the watch set may only be
+        # narrowed once the deletion is durable. `settle_watch_entry` rechecks
+        # Postgres itself, so this carries no copy of the rule and is a plain
+        # indexed read for every instrument that still has a live plan.
+        for instrument_id in sorted(touched):
+            try:
+                await settle_watch_entry(session, redis, instrument_id=instrument_id)
+            except (SQLAlchemyError, RedisError):
+                # Absorbed here rather than at a per-row guard, because this
+                # necessarily sits *outside* the per-order `try` above: it
+                # can only run once this portfolio's fills are committed.
+                # Letting it escape would abandon every later portfolio's
+                # queued orders over bookkeeping that corrects itself -- the
+                # failure is only ever in the safe direction (see
+                # `settle_watch_entry`'s docstring): a watch-set entry left
+                # behind for a plan that is gone, costing one wasted tick
+                # query until the next `refresh_watch_set`.
+                await session.rollback()
+                log.warning(
+                    "fill_at_session_open: instrument %s's watch-set entry could not be "
+                    "settled after portfolio %s's fills; the next watch-set refresh will "
+                    "correct it",
+                    instrument_id,
+                    portfolio_id,
+                    exc_info=True,
+                )
     return filled
 
 
@@ -412,8 +450,9 @@ async def fire_due_exit_dates(
     docstring for that asymmetry; it is specific to the target row of the
     table and does not extend here).
 
-    `redis` exists on this signature only for `fire_trigger`, which clears
-    the plan it fires (triggers.py) and needs the watch set to do it.
+    `redis` exists on this signature only for `fire_trigger`: its fire
+    closes the position, which spends the plan (fills.py), and the watch
+    set has to be narrowed to match.
     """
     today = clock.now().astimezone(IST).date()
     # Scalar columns, not the ORM entity: a plan loaded here and held
@@ -458,9 +497,10 @@ async def fire_due_exit_dates(
             # same row (`fills.py`), reappears in the `qty > 0` filter
             # above, and this same past `exit_date` would still compare
             # `<= today` on every later sweep -- liquidating the new
-            # position too. `fire_trigger` closes that gap itself now (it
-            # clears the whole plan on every fire, triggers.py), so there
-            # is nothing left to do about it here.
+            # position too. That gap is closed in the fill path: any sell
+            # that takes a holding to zero deletes its plan (fills.py), so
+            # the re-bought holding has no plan left to re-fire and there is
+            # nothing for this function to bookkeep.
             continue
         try:
             priced = await _current_price(session, instrument_id, today=today, sessions=sessions)
@@ -486,10 +526,10 @@ async def fire_due_exit_dates(
             )
             if order is not None:
                 fired += 1
-                # `fire_trigger` has already cleared the whole plan (it
-                # sold the whole position, triggers.py) and committed --
-                # nothing left to do here but record the audit line C1
-                # asked for.
+                # `fire_trigger` has already committed the fill, the closed
+                # holding and the plan's deletion, and narrowed the watch
+                # set -- nothing left to do here but record the audit line
+                # C1 asked for.
                 log.info(
                     "fire_due_exit_dates: plan %s fired against instrument %s's %s close from %s",
                     plan_id,

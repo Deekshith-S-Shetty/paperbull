@@ -170,39 +170,64 @@ async def get_plan(session: AsyncSession, *, holding_id: int) -> ExitPlan | None
     return plan
 
 
-async def clear_plan(session: AsyncSession, redis: Redis, *, holding_id: int) -> None:
-    """Delete a holding's exit plan, if it has one.
+async def delete_plan(session: AsyncSession, *, holding_id: int) -> bool:
+    """Delete a holding's exit plan row, if it has one, without committing.
 
-    An instrument leaves the watch set only once nothing watches it any
-    longer: a different portfolio can hold the same instrument with its own
-    live plan, and clearing this one must not stop that plan's triggers.
+    The transactional half of `clear_plan`, split out so a caller that is
+    already mid-transaction can spend a plan as part of its own work: the
+    delete belongs to whatever transaction is open, so the thing that spent
+    the plan and the plan's disappearance commit together or not at all.
+    `execute_fill` (fills.py) is that caller -- a sell that takes a holding
+    to zero spends its plan, and the fill and the deletion must not be able
+    to land separately.
+
+    Deliberately does NOT touch the watch set. That write may only happen
+    once the delete above is durable (see this module's docstring), which is
+    by definition after the *caller's* commit, not this function's -- so it
+    is `settle_watch_entry`'s job, and the caller runs that afterwards.
+    Returns True if a row was actually deleted.
     """
     plan = await session.scalar(
         select(ExitPlan).where(ExitPlan.holding_id == holding_id).with_for_update()
     )
     if plan is None:
-        return
-
-    holding = await session.get(Holding, holding_id)
-    # ExitPlan.holding_id FKs to holdings (ON DELETE CASCADE): a plan cannot
-    # outlive the holding row it was read from above.
-    assert holding is not None
-    instrument_id = holding.instrument_id
-
+        return False
     await session.delete(plan)
-    await session.commit()
+    await session.flush()
+    return True
 
-    # Recounted strictly AFTER the delete above has committed -- not before,
-    # which is what this used to do and is exactly backwards: deciding
-    # before commit and then committing anyway leaves a full commit
-    # round-trip, with no re-check, between the decision and the `srem`
-    # below. A plan created on a sibling holding of the same instrument in
-    # that gap would have been missed, and evicting the instrument while
-    # that plan is still live means its triggers silently stop firing --
-    # the dangerous direction (see the module docstring: a stale entry only
-    # costs one wasted tick query; a missing one loses a trigger outright).
-    # Reading after commit, with nothing but this one statement between the
-    # read and the `srem`, is as late as this check can be made.
+
+async def settle_watch_entry(session: AsyncSession, redis: Redis, *, instrument_id: int) -> None:
+    """Make the watch set agree with Postgres about one instrument.
+
+    Carries no rule of its own: it asks Postgres whether *any* live plan
+    still names `instrument_id` and evicts the watch-set entry only if none
+    does. That makes it safe -- and cheap, one indexed read and nothing else
+    -- to call after any fill at all, a buy included, so no caller has to
+    re-decide whether a plan was spent. The decision lives in exactly one
+    place (`execute_fill`); this is only the Redis bookkeeping that follows
+    from it.
+
+    The recount is what keeps an instrument watched when a *different*
+    portfolio holds it with its own live plan: an unconditional `srem` would
+    silently stop that plan's triggers from ever firing.
+
+    Call this strictly AFTER the transaction that deleted the plan has
+    committed, never before -- see the module docstring. Because it rechecks
+    Postgres rather than trusting the caller's intent, a call that follows a
+    transaction which ended up rolling back is harmless: the plan is still
+    there, so nothing is evicted.
+
+    Raises rather than swallowing, so a caller inside a per-row loop can skip
+    the row and carry on. **Every failure here is in the safe direction**:
+    the plan's deletion is already durable by the time this runs, so the only
+    consequence of not reaching the `srem` is a *stale* watch-set entry --
+    one wasted tick query, corrected by the next `refresh_watch_set` -- never
+    an evicted entry for a plan still live in Postgres. A caller with nothing
+    above it to catch (a request path, or work already committed) should
+    therefore absorb the failure and log it rather than report the committed
+    work as having failed.
+    """
     other_plan_on_instrument = await session.scalar(
         select(ExitPlan.id)
         .join(Holding, Holding.id == ExitPlan.holding_id)
@@ -211,6 +236,44 @@ async def clear_plan(session: AsyncSession, redis: Redis, *, holding_id: int) ->
     )
     if other_plan_on_instrument is None:
         await redis.srem(WATCH_KEY, instrument_id)
+
+
+async def clear_plan(session: AsyncSession, redis: Redis, *, holding_id: int) -> None:
+    """Delete a holding's exit plan, if it has one, and commit.
+
+    The whole operation, for a caller whose only job is removing a plan --
+    today the explicit `DELETE /holdings/{id}/exit-plan` route. A caller that
+    is spending a plan as part of a larger transaction wants the two halves
+    separately (`delete_plan`, then `settle_watch_entry` after its own
+    commit) rather than this function's commit landing in the middle of its
+    work.
+
+    An instrument leaves the watch set only once nothing watches it any
+    longer: a different portfolio can hold the same instrument with its own
+    live plan, and clearing this one must not stop that plan's triggers.
+    """
+    holding = await session.get(Holding, holding_id)
+    if holding is None:
+        # Nothing to clear, and no instrument to settle against. ExitPlan
+        # FKs to holdings ON DELETE CASCADE, so a missing holding means a
+        # missing plan too.
+        return
+    instrument_id = holding.instrument_id
+
+    if not await delete_plan(session, holding_id=holding_id):
+        return
+    await session.commit()
+
+    # Recounted strictly AFTER the delete above has committed -- not before,
+    # which is what this used to do and is exactly backwards: deciding
+    # before commit and then committing anyway leaves a full commit
+    # round-trip, with no re-check, between the decision and the `srem`.
+    # A plan created on a sibling holding of the same instrument in that gap
+    # would have been missed, and evicting the instrument while that plan is
+    # still live means its triggers silently stop firing -- the dangerous
+    # direction (see the module docstring: a stale entry only costs one
+    # wasted tick query; a missing one loses a trigger outright).
+    await settle_watch_entry(session, redis, instrument_id=instrument_id)
 
 
 async def watched_instruments(redis: Redis) -> set[int]:

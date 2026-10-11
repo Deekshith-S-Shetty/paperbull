@@ -1,14 +1,17 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.calendar.domain import TradingCalendar
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.market_data.live.store import Quote
+from paperbull.market_data.live.store import Quote, TickStore
+from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import (
     DataQuality,
@@ -20,6 +23,7 @@ from paperbull.trading.enums import (
 )
 from paperbull.trading.exit_plans import WATCH_KEY, get_plan, watched_instruments
 from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
+from paperbull.trading.orders import place_order
 from paperbull.trading.portfolios import reset_portfolio
 from paperbull.trading.triggers import (
     TRIGGER_CURSOR_KEY,
@@ -29,6 +33,7 @@ from paperbull.trading.triggers import (
     evaluate_triggers_for,
     fire_trigger,
 )
+from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import NOW, make_portfolio
 from .test_schema import make_holding, make_instrument
@@ -287,8 +292,19 @@ async def test_firing_a_stop_sells_the_whole_holding_with_its_reason(
     assert order.type == OrderType.MARKET
     assert order.qty == expected_qty
     assert order.trigger_reason == TriggerReason.STOP_LOSS
-    assert order.exit_plan_id == plan_with_stop.id
     assert order.status == OrderStatus.FILLED
+
+    # `exit_plan_id` is NULL in the database, not the plan's id: the fire
+    # closed the position, which spends the plan (fills.py), and deleting the
+    # plan row fires `fk_orders_exit_plan`'s ON DELETE SET NULL. That is the
+    # intended outcome -- the plan genuinely no longer exists, and
+    # `trigger_reason` above is what still records why this order was placed.
+    # Read back as a scalar column rather than off `order`: the in-memory
+    # attribute was never marked dirty, so it still holds the id it was
+    # constructed with and asserting on it would be asserting on a value the
+    # database does not have.
+    stored_plan_id = await db_session.scalar(select(Order.exit_plan_id).where(Order.id == order.id))
+    assert stored_plan_id is None
 
 
 async def test_a_stop_fill_is_worse_than_the_trigger_price(
@@ -820,3 +836,119 @@ async def test_a_failure_opening_the_session_is_swallowed_and_logged(
 
     assert fired == 0
     assert any("evaluate_triggers_for failed" in r.message for r in caplog.records)
+
+
+# --- the sequence the rule is actually for -------------------------------
+
+
+async def _tradeable(db_session, store: TickStore, instrument_id: int, price: str) -> None:
+    """A live tick and a prior daily close, so `place_order` can quote and
+
+    fill a market order against this instrument at `price`.
+    """
+    await store.publish([_tick(instrument_id, price)])
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument_id,
+            trade_date=date(2026, 9, 25),
+            open=Decimal(price),
+            high=Decimal(price),
+            low=Decimal(price),
+            close=Decimal(price),
+            prev_close=Decimal(price),
+            volume=1_000_000,
+            turnover=Decimal("1150000000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.commit()
+
+
+def _market(instrument_id: int, side: str, qty: str) -> OrderRequest:
+    return OrderRequest(
+        instrument_id=instrument_id,
+        side=side,
+        type=OrderType.MARKET,
+        qty=Decimal(qty),
+        limit_price=None,
+        validity=Validity.DAY,
+    )
+
+
+async def test_a_hand_sold_and_rebought_position_is_not_liquidated_by_the_old_stop(
+    db_session, db_sessionmaker, redis_client, clock, holding, plan_with_stop
+) -> None:
+    """The sequence a reviewer drove end to end, and the reason the rule is
+
+    "a position reaching zero spends its plan" rather than "a trigger fire
+    spends the plan": sell the whole position by hand, re-buy some, one tick.
+    A stop that the market has already reached is at or above the last price
+    by definition, so an old stop left behind on the re-bought holding fires
+    on the very next tick and liquidates a position the trader never set it
+    for -- identical harm to the route a trigger fire takes, via the
+    sequence a user takes every day.
+
+    Every step runs through real code: `place_order` for both the sell and
+    the re-buy (so `execute_fill`'s own BUY-side holding-reuse path is what
+    puts quantity back on the same row, not a hand-set `qty`), and
+    `evaluate_triggers_for` for the tick.
+    """
+    store = TickStore(redis_client, clock)
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    # 1150 is below the fixture's 1200 stop, so a surviving stop would fire
+    # on the tick at the end -- which is what makes that assertion mean
+    # something rather than pass vacuously.
+    await _tradeable(db_session, store, holding.instrument_id, "1150.00")
+    portfolio = await db_session.get(Portfolio, holding.portfolio_id)
+    assert portfolio is not None
+
+    sold = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=_market(holding.instrument_id, OrderSide.SELL, "100"),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert sold.order.status == OrderStatus.FILLED
+    assert holding.qty == Decimal("0")
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    assert holding.instrument_id not in await watched_instruments(redis_client)
+
+    rebought = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=_market(holding.instrument_id, OrderSide.BUY, "50"),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert rebought.order.status == OrderStatus.FILLED
+    assert holding.qty == Decimal("50")  # the same row, reused by execute_fill
+
+    # Put the instrument back in the watch set by hand before the tick. Not
+    # because anything would (a `refresh_watch_set` rebuild derives the set
+    # from live plans, and there is none) but to make the Postgres half
+    # independently load-bearing: with the entry restored, the tick path does
+    # open a session and does run its query, so "nothing fires" can only be
+    # because the plan row is gone -- not because the cheap Redis
+    # short-circuit happened to hide a plan that was left behind.
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+    await db_session.commit()
+
+    fired = await evaluate_triggers_for(
+        db_sessionmaker, clock, redis_client, quotes=[_tick(holding.instrument_id, "1150.00")]
+    )
+
+    assert fired == 0
+    await db_session.refresh(holding)
+    assert holding.qty == Decimal("50")  # the new position is untouched
+    sells = (
+        await db_session.scalars(
+            select(Order).where(
+                Order.instrument_id == holding.instrument_id, Order.side == OrderSide.SELL
+            )
+        )
+    ).all()
+    assert len(sells) == 1  # the trader's own sell, and nothing else
+    assert sells[0].trigger_reason is None

@@ -12,9 +12,11 @@ reservation) is read or written. All three entry points below lock
 portfolio-then-order, so none of them can deadlock against each other.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,13 +24,15 @@ from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import Clock
+from paperbull.trading import exit_plans, ledger
 from paperbull.trading import fills as fills_module
-from paperbull.trading import ledger
 from paperbull.trading.enums import OrderSide, OrderStatus, PortfolioStatus, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
+
+log = logging.getLogger("paperbull.trading.orders")
 
 GTC_DAYS = 30
 
@@ -136,6 +140,47 @@ async def place_order(
             rates=quote.rates,
         )
         await session.commit()
+        # A sell that took the holding to zero has had its exit plan deleted
+        # by `execute_fill` (fills.py), and the watch set may only be
+        # narrowed once that deletion is durable -- hence after the commit,
+        # never before. Called unconditionally and for buys too: the
+        # function asks Postgres whether any live plan still names this
+        # instrument and does nothing if one does, so it carries no copy of
+        # the rule for this call site to get wrong, and a buy pays one
+        # indexed read.
+        try:
+            await exit_plans.settle_watch_entry(
+                session, store.redis, instrument_id=order.instrument_id
+            )
+        except RedisError:
+            # Absorbed, not propagated. This is a request path: the order is
+            # filled and committed by now, so raising would show the trader a
+            # failed order that actually succeeded. And a Redis failure here
+            # is only ever in the safe direction -- see `settle_watch_entry`'s
+            # docstring: the worst outcome is a watch-set entry left behind
+            # for a plan that is gone, costing one wasted tick query until
+            # the streamer's next `refresh_watch_set` recounts it.
+            #
+            # Deliberately NOT rolled back, and deliberately `RedisError`
+            # alone rather than the `(SQLAlchemyError, RedisError)` pair the
+            # sweeps catch. Both follow from the same fact: `order` is about
+            # to be returned to the route, which reads it to render the
+            # response. `rollback()` expires every object in the identity
+            # map, so rolling back here would hand the route an expired
+            # `order` and turn a successful request into `MissingGreenlet`
+            # (this comment is not speculative -- the test below it caught
+            # exactly that). No rollback is needed either: the only statement
+            # `settle_watch_entry` issues before the `srem` is a SELECT, so a
+            # `RedisError` leaves this transaction perfectly healthy. A
+            # genuine `SQLAlchemyError` from that SELECT *would* poison it,
+            # and is left to propagate precisely because the response could
+            # not be rendered from a poisoned session anyway.
+            log.warning(
+                "place_order: order %s filled but its instrument's watch-set entry could "
+                "not be settled; the next watch-set refresh will correct it",
+                order.id,
+                exc_info=True,
+            )
         return PlacedOrder(order=order, warnings=quote.warnings, fill=fill)
 
     if request.side == OrderSide.BUY:

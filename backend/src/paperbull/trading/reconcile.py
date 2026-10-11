@@ -45,12 +45,15 @@ import logging
 from datetime import datetime
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
+from paperbull.platform.errors import DomainError
 from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.models import ExitPlan, Holding, Portfolio
 from paperbull.trading.triggers import evaluate_candle, fire_trigger
@@ -78,12 +81,19 @@ async def reconcile_missed_triggers(
     gone through) -- this function adds no locking of its own because it
     does not need to.
 
-    `redis` exists on this signature only because `fire_trigger` clears
-    the whole plan it fires (Task 12's fix round 3: every fire sells the
-    whole position, so there is never anything left for the plan to
-    protect) and needs the watch set to do it. A reconciled fire is a
-    closing fire exactly like any other -- there is nothing special about
-    this module that would exempt it.
+    `redis` exists on this signature only because a fire closes the position
+    it was protecting, which spends that position's plan (fills.py), and the
+    watch set has to be narrowed to match. A reconciled fire is a closing
+    fire exactly like any other -- there is nothing special about this
+    module that would exempt it.
+
+    One bad plan is skipped, not allowed to abort the rest: unlike the
+    sweeps, this runs exactly once per streamer start and the tick path then
+    advances `TRIGGER_CURSOR_KEY` past the window it was replaying, so a
+    plan this call never looked at is not reconciled on a later restart
+    either -- the window has moved on. "Skipped one plan" and "silently
+    abandoned every plan after the first bad one, permanently" are very
+    different failures, and only a per-plan guard keeps it to the first.
     """
     now = clock.now()
     bounds = sessions.session_bounds(now.astimezone(IST).date())
@@ -107,9 +117,18 @@ async def reconcile_missed_triggers(
     # archived portfolio's plans are read-only history, not something a
     # restart should be firing orders against (fire_trigger would refuse
     # them anyway, but there is no reason to pay for the candle walk first).
+    # Scalar columns (`ExitPlan.id`), not the ORM entity, for the same
+    # reason the two sweeps survey this way (sweeps.py): the per-plan guard
+    # below rolls back, and `rollback()` expires *every* object in the
+    # identity map, not only the one involved in the failed statement -- so
+    # a plan entity loaded here and first touched on a later iteration would
+    # need an implicit lazy reload, which AsyncSession refuses outside its
+    # own greenlet bridge (`MissingGreenlet`). Re-fetching by id inside the
+    # loop is a properly bridged call that refreshes an expired row
+    # correctly regardless of what an earlier iteration did.
     rows = (
         await session.execute(
-            select(ExitPlan, Holding.instrument_id)
+            select(ExitPlan.id, Holding.instrument_id)
             .join(Holding, Holding.id == ExitPlan.holding_id)
             .join(Portfolio, Portfolio.id == Holding.portfolio_id)
             .where(Holding.qty > 0, Portfolio.status == PortfolioStatus.ACTIVE)
@@ -117,39 +136,82 @@ async def reconcile_missed_triggers(
     ).all()
 
     fired = 0
-    for plan, instrument_id in rows:
-        # Fetched in full before any fire_trigger call below: fire_trigger
-        # commits the session, and holding an open result cursor for this
-        # instrument's candles across that commit is not something to rely
-        # on -- the walk itself is pure Python once the rows are in hand.
-        candles = (
-            await session.scalars(
-                select(CandleMinute)
-                .where(CandleMinute.instrument_id == instrument_id, CandleMinute.ts >= floor)
-                .order_by(CandleMinute.ts.asc())
-            )
-        ).all()
+    for plan_id, instrument_id in rows:
+        try:
+            # Fetched in full before any fire_trigger call below: fire_trigger
+            # commits the session, and holding an open result cursor for this
+            # instrument's candles across that commit is not something to rely
+            # on -- the walk itself is pure Python once the rows are in hand.
+            candles = (
+                await session.scalars(
+                    select(CandleMinute)
+                    .where(CandleMinute.instrument_id == instrument_id, CandleMinute.ts >= floor)
+                    .order_by(CandleMinute.ts.asc())
+                )
+            ).all()
 
-        for candle in candles:
-            decision = evaluate_candle(
-                plan, open_price=candle.open, high=candle.high, low=candle.low
+            plan = await session.get(ExitPlan, plan_id)
+            if plan is None:
+                continue  # cleared between the survey above and now
+            for candle in candles:
+                decision = evaluate_candle(
+                    plan, open_price=candle.open, high=candle.high, low=candle.low
+                )
+                if decision is None:
+                    continue
+                order = await fire_trigger(
+                    session,
+                    clock,
+                    plan=plan,
+                    decision=decision,
+                    data_quality=DataQuality.RECONCILED,
+                    redis=redis,
+                )
+                if order is not None:
+                    fired += 1
+                # The moment this trigger happened is fixed by the first
+                # breaching bar, whether or not fire_trigger actually won (a
+                # concurrent manual sell could have closed the holding first):
+                # trying a later bar after this one would report a trigger that
+                # never happened at that later price.
+                break
+        except (ValueError, DomainError, SQLAlchemyError, RedisError):
+            # One plan's failure skips that plan, not the rest. Same shape as
+            # the two per-plan guards in sweeps.py, and the stakes are higher
+            # here: a sweep runs again tomorrow, whereas this runs once per
+            # start and the cursor moves past the replayed window as soon as
+            # ticks resume, so a plan abandoned here is abandoned for good.
+            #
+            # The set is the three types this call chain can actually raise
+            # today -- `DomainError` (`OrderNotFillable` from `execute_fill`'s
+            # guards), `SQLAlchemyError` (the `IntegrityError` `fire_trigger`
+            # deliberately re-raises for an unrelated schema fault, the
+            # `MissingGreenlet` the survey above is shaped to avoid, or any
+            # other database-layer failure) and `RedisError` (the watch-set
+            # `srem` at the end of a successful `fire_trigger`, which fails
+            # independently of Postgres and only ever leaves a stale entry
+            # because the commit precedes it) -- plus `ValueError`, which is
+            # carried rather than reachable: `fire_trigger`'s chain reaches
+            # `apply_slippage`, whose unknown-side guard raises `ValueError`,
+            # and only its hard-coded `OrderSide.SELL` keeps that out of
+            # reach. Checked, not copied: `evaluate_candle` is pure Decimal
+            # comparisons and raises nothing at all.
+            #
+            # The rollback is not optional. A real SQL-level failure leaves
+            # Postgres refusing every further statement on this transaction
+            # until one happens, so logging and continuing without it would
+            # make the *next* plan's otherwise-healthy replay fail too --
+            # which is precisely the "every remaining plan skipped" outcome
+            # this guard exists to prevent. A full rollback rather than a
+            # SAVEPOINT, for the same reason as in sweeps.py: every
+            # successful `fire_trigger` has already committed for real, so
+            # there is never earlier, uncommitted work here for a rollback to
+            # discard.
+            await session.rollback()
+            log.warning(
+                "reconcile_missed_triggers: exit plan %s's replay failed; skipping it "
+                "rather than abandoning every plan after it",
+                plan_id,
+                exc_info=True,
             )
-            if decision is None:
-                continue
-            order = await fire_trigger(
-                session,
-                clock,
-                plan=plan,
-                decision=decision,
-                data_quality=DataQuality.RECONCILED,
-                redis=redis,
-            )
-            if order is not None:
-                fired += 1
-            # The moment this trigger happened is fixed by the first
-            # breaching bar, whether or not fire_trigger actually won (a
-            # concurrent manual sell could have closed the holding first):
-            # trying a later bar after this one would report a trigger that
-            # never happened at that later price.
-            break
     return fired

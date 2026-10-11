@@ -1,8 +1,10 @@
 import asyncio
+import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from redis.exceptions import RedisError
 
 from paperbull.market_data.calendar.domain import CalendarDay, TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily
@@ -19,13 +21,14 @@ from paperbull.trading.enums import (
     Validity,
 )
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
+from paperbull.trading.exit_plans import get_plan, set_plan, watched_instruments
 from paperbull.trading.models import Order
 from paperbull.trading.orders import PlacedOrder, cancel_order, expire_due_orders, place_order
 from paperbull.trading.portfolios import STARTING_CAPITAL, reset_portfolio
 from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import make_portfolio
-from .test_schema import make_instrument
+from .test_schema import make_holding, make_instrument
 
 OPEN = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)  # Monday 10:30 IST
 CLOSED = datetime(2026, 9, 28, 13, 0, tzinfo=UTC)  # Monday 18:30 IST
@@ -835,3 +838,177 @@ async def test_a_second_sale_the_same_day_is_not_rejected_for_a_charge_it_will_n
     assert second.fill is not None
     assert Decimal(second.fill.charges["dp"]) == Decimal("0.00")
     assert await ledger.balance(db_session, portfolio.id) > Decimal("0.50")
+
+
+# --- §4.3: a position reaching zero spends its exit plan, end to end ------
+#
+# `test_fills.py` pins the rule itself (the plan row disappears inside
+# `execute_fill`). These two pin the half that only this module can: the
+# watch-set entry, which `place_order` narrows *after* its commit, because
+# Redis must never be written ahead of the Postgres write it reflects.
+#
+# `EXIT_DATE` has to sit in the real future: `set_plan` validates it against
+# `SystemClock`, not the `FakeClock` these tests run on -- the same reason
+# test_sweeps.py's exit-date fixtures are dated December 2026.
+EXIT_DATE = date(2026, 12, 25)
+
+
+async def _held_with_a_plan(db_session, redis_client, portfolio, inst):
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1100.00"),
+        target=Decimal("1400.00"),
+        exit_date=EXIT_DATE,
+    )
+    assert inst.id in await watched_instruments(redis_client)  # the premise
+    return holding
+
+
+def market_sell(inst, qty: str) -> OrderRequest:
+    return OrderRequest(
+        instrument_id=inst.id,
+        side=OrderSide.SELL,
+        type=OrderType.MARKET,
+        qty=Decimal(qty),
+        limit_price=None,
+        validity=Validity.DAY,
+    )
+
+
+async def test_selling_the_whole_position_by_hand_spends_the_plan_and_unwatches_it(
+    db_session, redis_client
+) -> None:
+    # The sequence a trader takes every day, driven through the real order
+    # path: hold 100 with a stop, sell all 100 at the market. Both halves are
+    # asserted, because each can fail on its own -- the row (Postgres, inside
+    # the fill) and the watch-set entry (Redis, after the commit).
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_sell(inst, "100"),
+        sessions=sessions(),
+    )
+
+    assert placed.order.status == OrderStatus.FILLED
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    assert inst.id not in await watched_instruments(redis_client)
+
+
+async def test_selling_part_of_the_position_by_hand_keeps_the_plan_and_the_watch(
+    db_session, redis_client
+) -> None:
+    # 100 -> 60. §4.3 keeps the plan for the remaining quantity, so the stop,
+    # the target and the exit date all survive -- and the instrument has to
+    # stay watched, or the surviving stop would never fire again.
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_sell(inst, "40"),
+        sessions=sessions(),
+    )
+
+    assert placed.order.status == OrderStatus.FILLED
+    assert holding.qty == Decimal("60")
+    survived = await get_plan(db_session, holding_id=holding.id)
+    assert survived is not None
+    assert survived.stop_loss == Decimal("1100.0000")
+    assert survived.target == Decimal("1400.0000")
+    assert survived.exit_date == EXIT_DATE
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_closing_one_portfolios_position_keeps_a_siblings_instrument_watched(
+    db_session, redis_client
+) -> None:
+    # Two portfolios holding the same instrument, each with its own plan. One
+    # sells out completely: its plan goes, the other's stays, and the
+    # instrument must stay in the watch set -- an unconditional `srem` after
+    # the fill would pass the test above and silently stop the sibling's stop
+    # from ever firing.
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    other = await make_portfolio(db_session, email="other@example.com")
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    sibling = await _held_with_a_plan(db_session, redis_client, other, inst)
+
+    await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=market_sell(inst, "100"),
+        sessions=sessions(),
+    )
+
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    assert await get_plan(db_session, holding_id=sibling.id) is not None
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_a_watch_set_failure_does_not_fail_an_order_that_already_filled(
+    db_session, redis_client, monkeypatch, caplog
+) -> None:
+    # `place_order` is a request path with no per-row guard above it, so the
+    # post-commit watch-set settle must not be able to turn a filled,
+    # committed order into an error the trader sees. The failure direction is
+    # safe by construction (a watch-set entry left behind for a plan that is
+    # gone, corrected by the streamer's next refresh), so absorbing it is
+    # right -- but absorbing it silently would not be, hence the log.
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst)
+    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+
+    async def _unusable_srem(*args, **kwargs):
+        raise RedisError("the watch set is unavailable")
+
+    monkeypatch.setattr(redis_client, "srem", _unusable_srem)
+
+    with caplog.at_level(logging.WARNING):
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=market_sell(inst, "100"),
+            sessions=sessions(),
+        )
+
+    # Readable, not expired: the guard absorbs the `RedisError` without
+    # rolling back, precisely so the order it is about to return is still
+    # usable by the route that renders it. An earlier version of the guard
+    # did roll back and this assertion is what caught it -- every attribute
+    # read below raised `MissingGreenlet` instead.
+    assert placed.order.status == OrderStatus.FILLED
+    assert placed.fill is not None
+    # Postgres is still the record: the plan is gone, only its watch-set
+    # entry was left behind.
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    assert inst.id in await watched_instruments(redis_client)  # stale, not evicted
+    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)

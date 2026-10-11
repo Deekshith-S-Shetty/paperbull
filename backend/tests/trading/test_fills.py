@@ -16,13 +16,14 @@ from paperbull.trading.enums import (
     Validity,
 )
 from paperbull.trading.errors import OrderNotFillable
+from paperbull.trading.exit_plans import get_plan
 from paperbull.trading.fills import dp_charge_applies, execute_fill
-from paperbull.trading.models import Fill, Order
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order
 from paperbull.trading.portfolios import STARTING_CAPITAL, reset_portfolio
 
 from .test_charges import RATES
 from .test_ledger import make_portfolio
-from .test_schema import make_instrument
+from .test_schema import make_holding, make_instrument
 
 NOW = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)
 TODAY = date(2026, 9, 28)
@@ -548,3 +549,120 @@ async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
         "total",
     }
     assert Decimal(fill.charges["total"]) == fill.charges_total
+
+
+# --- §4.3: a position reaching zero spends its exit plan -----------------
+#
+# The rule lives in `execute_fill`'s sell branch rather than in any one
+# caller, because it is a property of the holding reaching zero and not of
+# what took it there. These two tests are that boundary, exercised at the
+# source: `execute_fill` directly, with no trigger anywhere in sight.
+
+
+async def _plan_on(db_session, holding: Holding) -> ExitPlan:
+    """A plan with all three instructions set, written directly rather than
+
+    through `set_plan` -- `set_plan` validates `exit_date` against the real
+    `SystemClock` and commits, neither of which this file wants.
+    """
+    plan = ExitPlan(
+        holding_id=holding.id,
+        stop_loss=Decimal("1100.0000"),
+        target=Decimal("1400.0000"),
+        exit_date=date(2026, 12, 25),
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(plan)
+    await db_session.flush()
+    return plan
+
+
+async def test_a_manual_sell_of_the_whole_position_spends_its_exit_plan(db_session) -> None:
+    # The everyday sequence a reviewer drove end to end: sell out by hand and
+    # the plan has to go, exactly as it would if a stop had done the selling.
+    # Nothing about a manual sell makes the position less closed.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="100", price="1300"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=sell,
+        price=Decimal("1300.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("0")
+    # Gone, not blanked: a plan "lives" by row presence (exit_plans.py), so
+    # the absence of the row is the whole claim.
+    assert await get_plan(db_session, holding_id=holding.id) is None
+
+
+async def test_a_manual_partial_sell_keeps_the_plan_for_the_remaining_quantity(
+    db_session,
+) -> None:
+    # §4.3 is explicit that a partial sell keeps the plan: 40 of 100 sold
+    # leaves 60 shares that the trader's stop, target and exit date all still
+    # protect. This is the other side of the `== 0` boundary above, and the
+    # one a too-eager version of that rule breaks -- so every field is
+    # asserted individually rather than just the row's existence.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="40", price="1300"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=sell,
+        price=Decimal("1300.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("60")
+    survived = await get_plan(db_session, holding_id=holding.id)
+    assert survived is not None
+    assert survived.stop_loss == Decimal("1100.0000")
+    assert survived.target == Decimal("1400.0000")
+    assert survived.exit_date == date(2026, 12, 25)
+
+
+async def test_a_buy_leaves_an_exit_plan_alone(db_session) -> None:
+    # The `== 0` guard sits in the sell branch, so a buy cannot reach it --
+    # but §4.3's "buying more of a held stock keeps one plan" is the claim
+    # that makes that placement load-bearing rather than incidental, and a
+    # rule hoisted out of the sell branch to the end of the function would
+    # pass every test above while silently deleting a plan on a buy.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    buy = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="50", price="1250"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=buy,
+        price=Decimal("1250.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("150")
+    assert await get_plan(db_session, holding_id=holding.id) is not None

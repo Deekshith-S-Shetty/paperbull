@@ -53,7 +53,7 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.exit_plans import clear_plan, watched_instruments
+from paperbull.trading.exit_plans import settle_watch_entry, watched_instruments
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
@@ -167,10 +167,13 @@ async def fire_trigger(
     out from under a still-live plan).
 
     Every successful fire sells `holding.qty` in full -- there is no
-    partial-fill path here -- so it always closes the position, and
-    `clear_plan` runs at the end for exactly that reason (see the comment
-    above that call). `redis` exists on this signature only because that
-    call needs it.
+    partial-fill path here -- so it always closes the position, which means
+    `execute_fill` deletes this plan as part of the same transaction (§4.3's
+    "a position reaching zero spends its plan"; the rule, and the reasoning
+    behind it, live in fills.py's sell branch and are deliberately not
+    restated here). `redis` exists on this signature only to narrow the
+    watch set afterwards, which can only be done once that transaction has
+    committed.
 
     Lock order: portfolio, then holding, then order. This is NOT what a
     literal reading of this task's own step list says (lock the holding,
@@ -314,34 +317,27 @@ async def fire_trigger(
         )
 
     rates = await rates_for(session, today)
+    instrument_id = holding.instrument_id
     await execute_fill(
         session, clock, order=order, price=price, data_quality=data_quality, rates=rates
     )
-    # Every fire sells the whole position (qty=holding.qty above), so the
-    # plan this decision came from is no longer meaningful to anything --
-    # unlike a manual *partial* sell (§4.3's "keeps the plan for the
-    # remaining quantity"), there is no remaining quantity here. Nulling
-    # only `exit_date` (an earlier, narrower attempt at this fix) left a
-    # stop/target still live against a qty-0 holding -- and because a
-    # stop that just fired is by definition at or above the current
-    # price, it would fire again the instant a later buy made the
-    # holding positive again, repeatedly, with (at the time of writing)
-    # no UI path to remove the plan and stop it. `clear_plan` is the real
-    # fix: it deletes the plan and recounts the watch set, not just blanks
-    # a field.
-    #
-    # Its own `session.commit()` below is deliberately the *only* commit
-    # in this function from here on -- the explicit one this replaced is
-    # gone. The fill (just flushed by `execute_fill`, not yet committed)
-    # and the plan's deletion land in one atomic commit, so a crash
-    # between them can never leave "filled" without "plan cleared" --
-    # narrowing that window to zero rather than to merely small. Only
-    # after that one commit does `clear_plan`'s own Redis `srem` run,
-    # matching its own documented discipline (exit_plans.py): a crash
-    # before the `srem` leaves a merely stale watch-set entry (safe,
-    # self-correcting on the next `refresh_watch_set`), never an evicted
-    # one for a plan still live in Postgres.
-    await clear_plan(session, redis, holding_id=plan.holding_id)
+    # One commit for the whole call. `execute_fill` above sold `holding.qty`
+    # in full, so it drove the holding to zero and deleted this plan on the
+    # way (fills.py owns that rule) -- committing here is what makes the
+    # fill, the holding's new quantity and the plan's disappearance land
+    # together. A crash anywhere before this point leaves none of them, and
+    # there is no point at which "filled" exists without "plan gone".
+    await session.commit()
+    # Strictly after that commit, never before (exit_plans.py's ordering
+    # discipline). A failure here -- a Redis blip, nothing else -- can only
+    # leave a *stale* watch-set entry, which costs one wasted tick query and
+    # is corrected by the next `refresh_watch_set`; the opposite order could
+    # evict an instrument whose plan is still live, which loses a trigger
+    # outright. It is allowed to propagate: every caller runs this inside a
+    # per-row guard that skips the row and carries on (sweeps.py,
+    # reconcile.py) or swallows and logs (evaluate_triggers_for below), and
+    # none of them can undo a commit that has already happened.
+    await settle_watch_entry(session, redis, instrument_id=instrument_id)
     return order
 
 
