@@ -122,3 +122,52 @@ def fills_at_open(order: Order, open_price: Decimal) -> bool:
     if order.side == OrderSide.SELL:
         return open_price >= limit
     raise ValueError(f"fills_at_open: unknown order side {order.side!r}")
+
+
+def crosses(order: Order, ltp: Decimal) -> bool:
+    """Section 4.2, for a limit order still pending after the session opened.
+
+    The intraday twin of `fills_at_open`, with the identical comparison --
+    `ltp <= limit` for a buy, `ltp >= limit` for a sell -- and deliberately
+    a separate function rather than one `price`-taking function the two
+    share. `fills_at_open` is asked about the *session's opening price*, a
+    fact about the first minute of a session that exists exactly once;
+    `crosses` is asked about *a tick*, which exists every few seconds, live
+    or delayed, for as long as the order stays pending. Collapsing the two
+    into one signature would make every call site pass a bare `price` and
+    lose that distinction -- a caller could pass an opening price here, or a
+    tick to `fills_at_open`, and nothing in either function's signature
+    would say so.
+
+    Only a LIMIT order can "cross" like this at all: a market order was
+    always going to fill immediately, either at placement (the market was
+    open) or at the next session's open (`fill_at_session_open`, above) --
+    it never has a limit for a later tick to compare against. The caller
+    (`fill_crossing_limits`, sweeps.py) only ever queries for PENDING LIMIT
+    orders, so reaching here with anything else is a corrupted row, not a
+    price question, and this raises for the same reason `fills_at_open`
+    raises on an unrecognised type: there is no safe default to guess at,
+    and the caller's own per-order `try` (mirroring `fill_at_session_open`'s,
+    for the same reason: a corrupt `side` must not abort every *other*
+    order's intraday check) is what turns this into a skipped row rather
+    than a dead sweep.
+
+    `ltp` is expected already quantized to `_PRICE`, exactly as `open_price`
+    is expected quantized when it reaches `fills_at_open` -- this function
+    trusts its caller rather than re-quantizing.
+    """
+    if order.type != OrderType.LIMIT:
+        raise ValueError(f"crosses: unknown order type {order.type!r}")
+    limit = order.limit_price
+    if limit is None:
+        # Same unreachable-in-practice case `fills_at_open` guards: validated
+        # out at placement, so this is a corrupted row. Refusing to cross
+        # (not raising) is the same safe answer for the same reason -- it
+        # leaves the order visible and pending rather than crossing it
+        # against a limit nobody specified.
+        return False
+    if order.side == OrderSide.BUY:
+        return ltp <= limit
+    if order.side == OrderSide.SELL:
+        return ltp >= limit
+    raise ValueError(f"crosses: unknown order side {order.side!r}")

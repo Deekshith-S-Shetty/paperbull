@@ -29,7 +29,8 @@ async def _purge_sessions(session: AsyncSession, deps: JobDeps, day: date) -> st
 
 
 async def _expire_orders(session: AsyncSession, deps: JobDeps, day: date) -> str:
-    expired = await expire_due_orders(session, deps.clock)
+    assert deps.redis is not None  # run_scheduled always supplies one
+    expired = await expire_due_orders(session, deps.clock, redis=deps.redis)
     return f"expired {expired} orders"
 
 

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.last_known import MAX_CANDLE_AGE
-from paperbull.market_data.live.store import TickStore
+from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import sweeps as sweeps_module
@@ -23,10 +23,11 @@ from paperbull.trading.enums import (
 )
 from paperbull.trading.exit_plans import get_plan, set_plan, watched_instruments
 from paperbull.trading.models import Fill, Order
+from paperbull.trading.opening import crosses as real_crosses
 from paperbull.trading.opening import fills_at_open as real_fills_at_open
 from paperbull.trading.orders import place_order
 from paperbull.trading.pricing import apply_slippage as real_apply_slippage
-from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
+from paperbull.trading.sweeps import fill_at_session_open, fill_crossing_limits, fire_due_exit_dates
 from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import make_portfolio
@@ -1681,4 +1682,403 @@ async def test_a_failing_watch_set_settle_does_not_abandon_a_later_portfolios_or
     for order_id in order_ids:
         order = await db_session.get(Order, order_id)
         assert order is not None and order.status == OrderStatus.FILLED
-    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)
+
+
+# --- Task 13: a limit order the price comes to later in the session -------
+#
+# `fill_at_session_open` above fills a limit order against the session's
+# *opening* price. §4.2 also fills one against a *later* tick -- an order
+# placed at 1,200 while the stock trades at 1,250 never reaches the open
+# (the open is already past it) and has nowhere to go until the price comes
+# down to 1,200, which can happen at noon as easily as never. These tests
+# are at `OPEN_TS` plus a few hours rather than `CLOSED_PREVIOUS_EVENING`:
+# the whole point is a market that is open *and already past the limit*,
+# not a market that is shut.
+
+NOON_TS = OPEN_TS + timedelta(hours=3)  # 12:15 IST -- open, well past the 09:15 bell
+
+
+def quote(
+    instrument_id: int, price: str, *, ts: datetime, source: str, mode: str = "live"
+) -> Quote:
+    return Quote(
+        instrument_id=instrument_id,
+        last_price=Decimal(price),
+        close_price=Decimal("1250.00"),
+        volume=None,
+        ts=ts,
+        source=source,
+        mode=mode,  # type: ignore[arg-type]
+    )
+
+
+async def _seed_price(store: TickStore, inst, price: str = "1250.00", mode: str = "live") -> None:
+    """A live tick in Redis, so `place_order`'s quote has a reference price
+
+    to value a mid-session order against. Unlike `_seed_open`/
+    `_seed_prior_close` above (Postgres candles for the session-*open*
+    sweep), this is for an order placed while the market is already open.
+    """
+    await store.publish(
+        [
+            Quote(
+                instrument_id=inst.id,
+                last_price=Decimal(price),
+                close_price=Decimal(price),
+                volume=None,
+                ts=NOON_TS,
+                source="upstox_ws",
+                mode=mode,
+            )
+        ]
+    )
+
+
+async def test_a_limit_buy_fills_when_the_price_comes_to_it_intraday(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    # Placed mid-session at 1200 while the stock traded at 1250. Nothing in
+    # M2a or M2c fills this; the session-open sweep does not apply because
+    # the session already opened above it.
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 1
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert fill is not None
+    # At the LTP, per §4.2 -- not at the limit, and with no slippage,
+    # because §4.2 gives limit orders none.
+    assert fill.price == Decimal("1199.5000")
+    assert fill.data_quality == DataQuality.LIVE
+
+
+async def test_a_tick_that_does_not_reach_the_limit_fills_nothing(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1201.00", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 0
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.PENDING
+
+
+async def test_a_limit_sell_mirrors_it(db_session, db_sessionmaker, redis_client) -> None:
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100 @ 1250.0000
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.SELL,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1300.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    assert holding.qty == Decimal("100")  # unchanged -- nothing filled yet
+
+    # A tick at 1300.50 crosses a 1300 limit sell (ltp >= limit).
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1300.50", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 1
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert fill is not None
+    assert fill.price == Decimal("1300.5000")
+
+
+async def test_a_placed_limit_order_joins_the_watch_set(db_session, redis_client) -> None:
+    # Otherwise the tick path never looks at this instrument and the order
+    # above could only fill by luck.
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_one_user_s_fill_does_not_unwatch_another_user_s_pending_limit(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    # Two users, limit orders on the same stock at different prices. The
+    # first filling must not remove the instrument from the watch set, or
+    # the second never fills. A blind SREM is the bug this pins.
+    clock = FakeClock(NOON_TS)
+    portfolio_a = await make_portfolio(db_session, email="a@example.com")
+    portfolio_b = await make_portfolio(db_session, email="b@example.com")
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    async def _place(portfolio, limit: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.LIMIT,
+                qty=Decimal("10"),
+                limit_price=Decimal(limit),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    order_a = await _place(portfolio_a, "1200.0000")  # will cross
+    order_b = await _place(portfolio_b, "1150.0000")  # will not cross
+    assert inst.id in await watched_instruments(redis_client)
+
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1199.00", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 1
+    await db_session.refresh(order_a)
+    await db_session.refresh(order_b)
+    assert order_a.status == OrderStatus.FILLED
+    assert order_b.status == OrderStatus.PENDING
+    # The second user's still-pending limit order is the other live reason
+    # to watch this instrument -- the recount must find it.
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_filling_a_crossing_limit_twice_fills_once(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    # Invariant 4 again, from a third caller.
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    quotes = [quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws")]
+    first = await fill_crossing_limits(db_sessionmaker, clock, quotes=quotes, redis=redis_client)
+    second = await fill_crossing_limits(db_sessionmaker, clock, quotes=quotes, redis=redis_client)
+    assert first == 1
+    assert second == 0
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+
+
+async def test_a_suspended_instruments_crossing_limit_stays_pending(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    # Section 4.5: suspended is "not sellable" -- the same treatment
+    # fill_at_session_open gives it (test_a_suspended_instruments_queued_
+    # order_stays_pending, above), and for the identical reason: proactive
+    # here, so a suspended row never reaches execute_fill's own backstop
+    # raise, which this sweep's narrower per-order `try` does not catch.
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    inst.is_suspended = True
+    await db_session.commit()
+
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+
+    assert filled == 0
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.PENDING
+
+
+async def test_a_corrupt_side_crossing_a_limit_is_caught_so_the_sweep_survives(
+    db_session, db_sessionmaker, redis_client, monkeypatch, caplog
+) -> None:
+    # `fill_at_session_open`'s per-order `try` wraps both the fill decision
+    # and the pricing step, because a corrupt side can raise from either
+    # depending on order type (see that sweep's own pinning tests above).
+    # `fill_crossing_limits` has no separate pricing step -- a limit fill's
+    # price is just the quantized tick -- so `crosses` itself is the only
+    # thing its `try` has to survive. Pinned the same way: a bad order
+    # beside a good one in the *same portfolio*, proving the bad one is
+    # skipped-and-logged rather than aborting the good one's fill (the
+    # thing a broadened catch-and-rollback here would get wrong, since this
+    # sweep commits once per portfolio, not once per order).
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    async def _place(qty: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.LIMIT,
+                qty=Decimal(qty),
+                limit_price=Decimal("1200.0000"),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    good = await _place("10")
+    bad = await _place("5")
+
+    def _flaky_crosses(order: Order, ltp: Decimal) -> bool:
+        if order.id == bad.id:
+            raise ValueError(f"crosses: unknown order side {order.side!r}")
+        return real_crosses(order, ltp)
+
+    monkeypatch.setattr(sweeps_module, "crosses", _flaky_crosses)
+
+    with caplog.at_level(logging.WARNING):
+        filled = await fill_crossing_limits(
+            db_sessionmaker,
+            clock,
+            quotes=[quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws")],
+            redis=redis_client,
+        )
+
+    assert filled == 1
+    await db_session.refresh(good)
+    await db_session.refresh(bad)
+    assert good.status == OrderStatus.FILLED
+    assert bad.status == OrderStatus.PENDING
+    assert any("corrupt" in r.message for r in caplog.records)

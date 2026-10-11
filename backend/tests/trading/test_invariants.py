@@ -245,7 +245,9 @@ async def _request_for(
     )
 
 
-async def _cancel_oldest_pending(db_session, clock: FakeClock, portfolio_id: int) -> None:
+async def _cancel_oldest_pending(
+    db_session, clock: FakeClock, portfolio_id: int, redis_client
+) -> None:
     """Cancel the oldest still-pending order in this portfolio, or do nothing.
 
     Every order in one example shares a single `FakeClock` instant, so
@@ -265,7 +267,7 @@ async def _cancel_oldest_pending(db_session, clock: FakeClock, portfolio_id: int
     # A no-op outcome (nothing pending to cancel any more) is legitimate, not
     # a bug -- same treatment as OrderRejected below.
     with contextlib.suppress(OrderNotCancellable):
-        await cancel_order(db_session, clock, order=oldest)
+        await cancel_order(db_session, clock, order=oldest, redis=redis_client)
 
 
 async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
@@ -400,7 +402,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
 
     for kind, pct, which in sequence:
         if kind == CANCEL_OLDEST:
-            await _cancel_oldest_pending(db_session, clock, user_portfolio.id)
+            await _cancel_oldest_pending(db_session, clock, user_portfolio.id, redis_client)
         elif kind == SESSION_OPEN:
             # Invariant 4, now reachable: a pending limit buy gapped through
             # by the TODAY candle above fills here, and a second SESSION_OPEN

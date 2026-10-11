@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.errors import ExitPlanInvalid
 from paperbull.trading.exit_plans import (
     WATCH_KEY,
@@ -12,11 +13,12 @@ from paperbull.trading.exit_plans import (
     get_plan,
     refresh_watch_set,
     set_plan,
+    settle_watch_entry,
     watched_instruments,
 )
-from paperbull.trading.models import ExitPlan, Holding
+from paperbull.trading.models import ExitPlan, Holding, Order
 
-from .test_ledger import make_portfolio
+from .test_ledger import NOW, make_portfolio
 from .test_schema import make_holding, make_instrument
 
 
@@ -129,6 +131,97 @@ async def test_clearing_one_holdings_plan_keeps_the_instrument_watched_if_anothe
 
     assert holding.instrument_id in await watched_instruments(redis_client)
     assert await get_plan(db_session, holding_id=other_holding.id) is not None
+
+
+# --- Task 13: the recount's second reason -- a pending limit order --------
+
+
+def _pending_limit_order(portfolio_id: int, instrument_id: int, limit: str = "1200.00") -> Order:
+    return Order(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        side=OrderSide.BUY,
+        type=OrderType.LIMIT,
+        qty=Decimal("10"),
+        limit_price=Decimal(limit),
+        validity=Validity.DAY,
+        status=OrderStatus.PENDING,
+        placed_at=NOW,
+    )
+
+
+async def test_a_pending_limit_order_keeps_an_instrument_watched_with_no_plan_at_all(
+    db_session, redis_client, holding
+) -> None:
+    # settle_watch_entry's recount now has two reasons to keep an
+    # instrument watched, not one -- a pending limit order is the second
+    # (place_order adds it to WATCH_KEY directly; this proves the *recount*
+    # every removal call site shares also honours it), with zero exit plans
+    # anywhere in the picture. Without this, a lone pending limit order's
+    # cancellation elsewhere, or any other caller's settle, would evict an
+    # instrument this order still needs watched.
+    db_session.add(_pending_limit_order(holding.portfolio_id, holding.instrument_id))
+    await db_session.commit()
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)  # what place_order would have done
+
+    await settle_watch_entry(db_session, redis_client, instrument_id=holding.instrument_id)
+
+    assert holding.instrument_id in await watched_instruments(redis_client)
+
+
+async def test_settle_evicts_an_instrument_with_neither_a_plan_nor_a_pending_order(
+    db_session, redis_client, holding
+) -> None:
+    # The mirror of the test above: with genuinely nothing live on this
+    # instrument (no plan, no pending limit order -- just a stale Redis
+    # entry), the recount must still evict it. Proves the new OR in the
+    # recount query didn't turn it into something that never evicts.
+    await redis_client.sadd(WATCH_KEY, holding.instrument_id)
+
+    await settle_watch_entry(db_session, redis_client, instrument_id=holding.instrument_id)
+
+    assert holding.instrument_id not in await watched_instruments(redis_client)
+
+
+async def test_refresh_rebuilds_the_watch_set_for_a_pending_limit_order_too(
+    db_session, redis_client, holding
+) -> None:
+    # refresh_watch_set now rebuilds from both sources -- a Redis flush
+    # must not silently stop a pending limit order from ever crossing,
+    # any more than it stops an exit plan from ever firing.
+    db_session.add(_pending_limit_order(holding.portfolio_id, holding.instrument_id))
+    await db_session.commit()
+    assert await watched_instruments(redis_client) == set()  # nothing in Redis yet
+
+    count = await refresh_watch_set(db_session, redis_client)
+
+    assert count == 1
+    assert holding.instrument_id in await watched_instruments(redis_client)
+
+
+async def test_refresh_unions_a_plan_and_a_pending_order_on_different_instruments(
+    db_session, redis_client, holding
+) -> None:
+    other_portfolio = await make_portfolio(db_session, email="limit-order@example.com")
+    other_inst = await make_instrument(db_session, symbol="TCS", isin="INE467B01029")
+    db_session.add(_pending_limit_order(other_portfolio.id, other_inst.id))
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    await db_session.commit()
+    await redis_client.delete(WATCH_KEY)
+
+    count = await refresh_watch_set(db_session, redis_client)
+
+    assert count == 2
+    watched = await watched_instruments(redis_client)
+    assert holding.instrument_id in watched
+    assert other_inst.id in watched
 
 
 async def test_replacing_a_plan_keeps_one_row(db_session, redis_client, holding) -> None:

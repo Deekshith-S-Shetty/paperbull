@@ -493,7 +493,7 @@ async def test_a_trigger_against_an_archived_portfolio_is_a_no_op(
     # reached the insert.
     portfolio = await db_session.get(Portfolio, holding.portfolio_id)
     assert portfolio is not None
-    await reset_portfolio(db_session, clock, portfolio)  # archives it in place
+    await reset_portfolio(db_session, clock, portfolio, redis=redis_client)  # archives it in place
 
     decision = evaluate_tick(plan_with_stop, ltp=Decimal("1200.00"))
     assert decision is not None

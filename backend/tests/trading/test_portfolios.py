@@ -39,7 +39,9 @@ async def test_get_portfolio_enforces_ownership(db_session) -> None:
         await get_portfolio(db_session, 999_999, user_id=mine.user_id)
 
 
-async def test_reset_archives_the_old_portfolio_and_funds_a_new_one(db_session) -> None:
+async def test_reset_archives_the_old_portfolio_and_funds_a_new_one(
+    db_session, redis_client
+) -> None:
     clock = FakeClock(NOW)
     original = await make_portfolio(db_session)
     await ledger.append(
@@ -50,7 +52,7 @@ async def test_reset_archives_the_old_portfolio_and_funds_a_new_one(db_session) 
         clock=clock,
     )
 
-    fresh = await reset_portfolio(db_session, clock, original)
+    fresh = await reset_portfolio(db_session, clock, original, redis=redis_client)
 
     assert fresh.id != original.id
     assert fresh.name == original.name
@@ -60,20 +62,20 @@ async def test_reset_archives_the_old_portfolio_and_funds_a_new_one(db_session) 
     assert await ledger.balance(db_session, original.id) == Decimal("500000.00")
 
 
-async def test_reset_refuses_an_already_archived_portfolio(db_session) -> None:
+async def test_reset_refuses_an_already_archived_portfolio(db_session, redis_client) -> None:
     clock = FakeClock(NOW)
     original = await make_portfolio(db_session)
-    await reset_portfolio(db_session, clock, original)
+    await reset_portfolio(db_session, clock, original, redis=redis_client)
     assert original.status == PortfolioStatus.ARCHIVED
 
     with pytest.raises(PortfolioAlreadyArchived):
-        await reset_portfolio(db_session, clock, original)
+        await reset_portfolio(db_session, clock, original, redis=redis_client)
 
 
-async def test_list_returns_active_before_archived(db_session) -> None:
+async def test_list_returns_active_before_archived(db_session, redis_client) -> None:
     clock = FakeClock(NOW)
     original = await make_portfolio(db_session)
-    fresh = await reset_portfolio(db_session, clock, original)
+    fresh = await reset_portfolio(db_session, clock, original, redis=redis_client)
     listed = await list_portfolios(db_session, original.user_id)
     assert [p.id for p in listed] == [fresh.id, original.id]
 
@@ -109,7 +111,7 @@ async def test_reset_cancels_pending_orders_and_releases_their_cash(
     assert placed.order.status == OrderStatus.PENDING
     assert placed.order.reserved_amount is not None
 
-    await reset_portfolio(db_session, clock, portfolio)
+    await reset_portfolio(db_session, clock, portfolio, redis=redis_client)
     await db_session.refresh(placed.order)
 
     assert placed.order.status == OrderStatus.CANCELLED
@@ -179,7 +181,7 @@ async def test_reset_racing_a_cancel_does_not_deadlock(
                 fresh = await session.get(Portfolio, portfolio.id)
                 assert fresh is not None
                 try:
-                    return await reset_portfolio(session, clock, fresh)
+                    return await reset_portfolio(session, clock, fresh, redis=redis_client)
                 except Exception as exc:  # the thing under test is *which* exception, if any
                     return exc
 
@@ -188,7 +190,7 @@ async def test_reset_racing_a_cancel_does_not_deadlock(
                 order = await session.get(Order, placed.order.id)
                 assert order is not None
                 try:
-                    return await cancel_order(session, clock, order=order)
+                    return await cancel_order(session, clock, order=order, redis=redis_client)
                 except Exception as exc:
                     return exc
 

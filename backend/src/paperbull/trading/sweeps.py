@@ -13,6 +13,14 @@ the trader's own protective instruction wins over an order they placed
 before the gap existed. `fill_at_session_open` does that below, immediately
 above the queued-order loop.
 
+§4.2 has a second half `fill_at_session_open` does not cover: a limit order
+the open never reached, left pending, that a *later* tick in the same
+session crosses -- placed at 1,200 while the stock trades at 1,250, it never
+fills at the open (the open is already above it) and has nowhere else to go
+until the price comes down to it at noon. `fill_crossing_limits`, below, is
+that other half: the tick path's hook, run from `Streamer._record` alongside
+`evaluate_triggers_for`, with no opening price involved at all.
+
 This module also carries `fire_due_exit_dates`: §4.3's *other* clock-driven
 trigger, a market sell at 15:20 IST on the last trading day at or before a
 plan's exit date. It has nothing to do with the opening price -- it is run
@@ -24,18 +32,20 @@ callers of it.
 """
 
 import logging
+from collections.abc import Sequence
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 from redis.asyncio import Redis
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.last_known import MAX_CANDLE_AGE
+from paperbull.market_data.live.store import Quote
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
 from paperbull.platform.errors import DomainError
@@ -50,7 +60,7 @@ from paperbull.trading.enums import (
 from paperbull.trading.exit_plans import settle_watch_entry
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
-from paperbull.trading.opening import fills_at_open, opening_price
+from paperbull.trading.opening import crosses, fills_at_open, opening_price
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
 from paperbull.trading.triggers import TriggerDecision, evaluate_open, fire_trigger
 
@@ -332,6 +342,173 @@ async def fill_at_session_open(
                     exc_info=True,
                 )
     return filled
+
+
+async def fill_crossing_limits(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    clock: Clock,
+    *,
+    quotes: Sequence[Quote],
+    redis: Redis,
+) -> int:
+    """Section 4.2's other half: a pending limit order a *later* tick crosses.
+
+    `fill_at_session_open` fills a limit order against the session's
+    opening price; this fills the same kind of order against a live tick,
+    for the order the open never reached -- placed at 1,200 while the stock
+    traded at 1,250, it stays pending through the open and has nowhere else
+    to go until the price comes down to 1,200, which can happen at any
+    point in the session, not only at 09:15. `crosses` (opening.py) is the
+    comparison; this is the sweep that finds which pending orders it
+    applies to and fills them, run from the tick path
+    (`Streamer._record`) rather than a scheduled job.
+
+    Takes a sessionmaker, not an open session -- the same shape
+    `evaluate_triggers_for` (triggers.py) uses for the identical reason: a
+    tick batch arrives every few seconds for up to 500 instruments, almost
+    none of which have a pending limit order, and the caller must not pay
+    for an open session before this function has had a chance to decide
+    there is nothing to do. `_record` reads the watch set itself (shared
+    with `evaluate_triggers_for`'s own check -- one Redis set, now grown to
+    cover both reasons, per exit_plans.py's module docstring) and passes
+    down only the quotes for instruments actually worth checking; an empty
+    `quotes` here costs nothing but the one check below.
+
+    No slippage, ever: §4.2 gives a limit order none, and this fills at the
+    tick price itself (quantized, never the order's own `limit_price`) --
+    mirroring `_priced`'s treatment of a limit order above, not a market
+    order's. `data_quality` is taken from the quote's own mode, mapped
+    exactly as `pricing.reference_quote` maps it: a `live` tick is `LIVE`,
+    anything else (a reconnect replay, a stale carry-forward) is `DELAYED`.
+    Mislabelling a delayed tick's fill as live would overstate the
+    confidence of a price that was not, in fact, observed live.
+
+    Locking and commit shape mirror `fill_at_session_open` exactly:
+    portfolio-then-order, `ACTIVE` portfolios only, commit per portfolio --
+    so this sweep never holds every affected row across every portfolio
+    locked at once, and inverting the order against `place_order` /
+    `cancel_order` / `expire_due_orders` would buy a deadlock against them
+    for nothing.
+
+    The per-order `try` below wraps `crosses` only (there is no separate
+    pricing step the way `_priced` is for a market order -- a limit fill's
+    price is just the quantized tick, which cannot raise) and catches only
+    `ValueError`, exactly as `fill_at_session_open`'s queued-order loop
+    does, and for the same reason laid out there: this loop commits once
+    per *portfolio*, not once per order, so a broader catch that rolled the
+    session back would discard every order already filled earlier in the
+    same portfolio's loop, still uncommitted at that point -- not merely
+    the failing order's own work. A suspended instrument is checked here,
+    proactively, for the identical reason `fill_at_session_open` checks it
+    rather than letting `execute_fill`'s own backstop raise
+    `OrderNotFillable` (a `DomainError`, which this narrower catch does not
+    catch): Section 4.5 treats "not sellable" as "stays pending", not an
+    error, and raising here would abort every other order in this
+    portfolio's batch over one suspended row. `execute_fill`'s own checks
+    (the archived-portfolio guard and this same suspended-instrument guard)
+    stay in place regardless, as the backstop for whichever caller skips
+    them -- this one does not skip the portfolio guard (the survey query
+    and the `with_for_update` lock below already restrict to `ACTIVE`
+    portfolios, and that lock is held for the rest of this loop, so
+    `execute_fill`'s own re-check can never actually fire here) and does
+    not duplicate writing a new rejection for either; it just avoids
+    reaching the one raise this loop cannot safely absorb.
+    """
+    if not quotes:
+        return 0
+    by_instrument: dict[int, Quote] = {quote.instrument_id: quote for quote in quotes}
+
+    async with sessionmaker() as session:
+        due = list(
+            await session.execute(
+                select(Order.id, Order.portfolio_id)
+                .join(Portfolio, Portfolio.id == Order.portfolio_id)
+                .where(
+                    Order.status == OrderStatus.PENDING,
+                    Order.type == OrderType.LIMIT,
+                    Order.instrument_id.in_(by_instrument),
+                    Portfolio.status == PortfolioStatus.ACTIVE,
+                )
+            )
+        )
+        if not due:
+            return 0
+
+        today = clock.now().astimezone(IST).date()
+        rates = await rates_for(session, today)
+        filled = 0
+        for portfolio_id in sorted({portfolio_id for _, portfolio_id in due}):
+            # Collected across this portfolio's orders and settled only after
+            # its commit below -- see fill_at_session_open's identical
+            # comment on `touched` for why.
+            touched: set[int] = set()
+            await session.execute(
+                select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+            )
+            orders = list(
+                await session.scalars(
+                    select(Order)
+                    .where(
+                        Order.portfolio_id == portfolio_id,
+                        Order.status == OrderStatus.PENDING,
+                        Order.type == OrderType.LIMIT,
+                        Order.instrument_id.in_(by_instrument),
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            for order in orders:
+                quote = by_instrument[order.instrument_id]
+                try:
+                    instrument = await session.get(Instrument, order.instrument_id)
+                    if instrument is not None and instrument.is_suspended:
+                        continue
+                    ltp = quote.last_price.quantize(_PRICE, rounding=ROUND_HALF_UP)
+                    if not crosses(order, ltp):
+                        continue
+                except ValueError:
+                    log.warning(
+                        "fill_crossing_limits: order %s has a corrupt type or side; "
+                        "skipping it rather than stopping the whole sweep",
+                        order.id,
+                        exc_info=True,
+                    )
+                    continue
+
+                quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED
+                await execute_fill(
+                    session, clock, order=order, price=ltp, data_quality=quality, rates=rates
+                )
+                filled += 1
+                touched.add(order.instrument_id)
+            await session.commit()
+            # After the commit, never before -- same reasoning as
+            # fill_at_session_open's identical post-commit loop: a fill that
+            # closed a holding has already spent its exit plan (fills.py),
+            # and this portfolio's fills may also have been the last pending
+            # limit order on an instrument, so the watch set may only be
+            # narrowed once both are durable. `settle_watch_entry` rechecks
+            # Postgres for *either* reason itself, so this carries no copy
+            # of that rule.
+            for instrument_id in sorted(touched):
+                try:
+                    await settle_watch_entry(session, redis, instrument_id=instrument_id)
+                except SQLAlchemyError:
+                    # Safe to roll back here (unlike inside the per-order
+                    # `try` above): this loop reads only plain ints
+                    # afterwards, never an ORM object a rollback would
+                    # expire.
+                    await session.rollback()
+                    log.warning(
+                        "fill_crossing_limits: instrument %s's watch-set entry could not be "
+                        "settled after portfolio %s's fills; the next watch-set refresh will "
+                        "correct it",
+                        instrument_id,
+                        portfolio_id,
+                        exc_info=True,
+                    )
+        return filled
 
 
 async def _current_price(

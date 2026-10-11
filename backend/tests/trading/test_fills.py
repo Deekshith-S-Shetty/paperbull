@@ -456,7 +456,7 @@ async def test_a_buy_that_would_overdraw_cash_is_not_fillable(db_session) -> Non
     assert fill_row is None
 
 
-async def test_filling_into_an_archived_portfolio_is_refused(db_session) -> None:
+async def test_filling_into_an_archived_portfolio_is_refused(db_session, redis_client) -> None:
     # Spec 4.5: a reset leaves the old portfolio read-only. `reset_portfolio`
     # never touches holdings or exit plans (nothing in portfolios.py
     # mentions either), so both can survive on an archived portfolio --
@@ -466,7 +466,8 @@ async def test_filling_into_an_archived_portfolio_is_refused(db_session) -> None
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
-    await reset_portfolio(db_session, clock, portfolio)  # archives `portfolio` in place
+    # archives `portfolio` in place
+    await reset_portfolio(db_session, clock, portfolio, redis=redis_client)
 
     order = await pending_order(
         db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250"

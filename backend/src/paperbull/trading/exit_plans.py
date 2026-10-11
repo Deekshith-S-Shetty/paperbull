@@ -11,11 +11,26 @@ least one live exit plan -- exactly as the streamer already keeps its own
 interest set -- and the tick path is expected to read that set once per batch
 and touch the database only for instruments it names.
 
+Section 4.2 gives the tick path a second reason to care about an
+instrument's ticks: a pending LIMIT order the session's open didn't resolve,
+still waiting for a later price to cross it (`fill_crossing_limits`,
+sweeps.py). `WATCH_KEY` covers both reasons in one set rather than two,
+because the tick path's hook (`Streamer._record`) needs exactly one
+question answered per instrument -- "is this worth a database trip at
+all" -- and a second, parallel set would mean reading (and keeping
+consistent) two sets for what is one yes/no decision downstream. Every
+function below that decides whether an instrument still belongs in the set
+(`settle_watch_entry`, `refresh_watch_set`) now checks both sources; nothing
+that only adds to the set (`set_plan`, `place_order`) needs to know about
+the other source at all, because adding is never wrong to do twice.
+
 A plan "lives" by row presence: there is no active/inactive flag, so a row
-in `exit_plans` is live and the absence of one is not. `refresh_watch_set`
+in `exit_plans` is live and the absence of one is not. A pending limit
+order "lives" the same way: `orders.status == 'pending'` and
+`orders.type == 'limit'`, with no separate flag either. `refresh_watch_set`
 rebuilds the set from Postgres from scratch and is meant to run once at
 streamer startup, so a flushed or expired Redis degrades to a rebuild rather
-than to triggers that silently never fire again.
+than to triggers (or crossing limits) that silently never fire again.
 
 Every write to the watch set in this module happens *after* the Postgres
 write it reflects has committed, never before. Redis is not transactional
@@ -34,19 +49,20 @@ from decimal import Decimal
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.platform.clock import IST, SystemClock
+from paperbull.trading.enums import OrderStatus, OrderType
 from paperbull.trading.errors import ExitPlanInvalid
-from paperbull.trading.models import ExitPlan, Holding
+from paperbull.trading.models import ExitPlan, Holding, Order
 from paperbull.trading.pricing import align_to_tick
 
 log = logging.getLogger("paperbull.trading.exit_plans")
 
-WATCH_KEY = "pb:exit_watch"  # a Redis set of instrument ids with a live plan
+WATCH_KEY = "pb:exit_watch"  # instrument ids with a live plan *or* a pending limit order
 
 # alembic/versions/0016_exit_plans.py: sa.UniqueConstraint("holding_id", name=...).
 # Named explicitly (not auto-generated) so set_plan can recognise exactly this
@@ -205,16 +221,27 @@ async def settle_watch_entry(session: AsyncSession, redis: Redis, *, instrument_
     """Make the watch set agree with Postgres about one instrument.
 
     Carries no rule of its own: it asks Postgres whether *any* live plan
-    still names `instrument_id` and evicts the watch-set entry only if none
-    does. That makes it safe -- and cheap, one indexed read and nothing else
-    -- to call after any fill at all, a buy included, so no caller has to
-    re-decide whether a plan was spent. The decision lives in exactly one
-    place (`execute_fill`); this is only the Redis bookkeeping that follows
-    from it.
+    still names `instrument_id`, OR whether any pending LIMIT order still
+    does, and evicts the watch-set entry only if neither does. That makes it
+    safe -- and cheap, one query and nothing else -- to call after any fill,
+    cancellation or expiry at all, a buy included, so no caller has to
+    re-decide whether a plan was spent or a limit order was the last one on
+    this instrument. The decision lives in exactly two places (`execute_fill`
+    for a plan; `status == PENDING` for an order); this is only the Redis
+    bookkeeping that follows from either.
 
     The recount is what keeps an instrument watched when a *different*
-    portfolio holds it with its own live plan: an unconditional `srem` would
-    silently stop that plan's triggers from ever firing.
+    portfolio holds it with its own live plan, or has its own pending limit
+    order on it: an unconditional `srem` would silently stop that plan's
+    triggers -- or that order's intraday fill -- from ever happening. Two
+    users with limit orders on the same stock is exactly this case: the
+    first one filling must not evict the instrument out from under the
+    second's still-pending order.
+
+    The two conditions are checked as one query (two `EXISTS` subqueries
+    joined by `OR`), not two round trips -- this runs after every fill in
+    every sweep and on the tick path, so halving its own query count here is
+    not a micro-optimisation to skip.
 
     Call this strictly AFTER the transaction that deleted the plan has
     committed, never before -- see the module docstring. Because it rechecks
@@ -241,13 +268,23 @@ async def settle_watch_entry(session: AsyncSession, redis: Redis, *, instrument_
     caller knows whether recovering means rolling back and continuing to the
     next row (the sweeps) or simply returning committed work (`place_order`).
     """
-    other_plan_on_instrument = await session.scalar(
+    plan_exists = (
         select(ExitPlan.id)
         .join(Holding, Holding.id == ExitPlan.holding_id)
         .where(Holding.instrument_id == instrument_id)
-        .limit(1)
+        .exists()
     )
-    if other_plan_on_instrument is None:
+    pending_limit_order_exists = (
+        select(Order.id)
+        .where(
+            Order.instrument_id == instrument_id,
+            Order.status == OrderStatus.PENDING,
+            Order.type == OrderType.LIMIT,
+        )
+        .exists()
+    )
+    still_watched = await session.scalar(select(or_(plan_exists, pending_limit_order_exists)))
+    if not still_watched:
         try:
             await redis.srem(WATCH_KEY, instrument_id)
         except RedisError:
@@ -304,20 +341,34 @@ async def watched_instruments(redis: Redis) -> set[int]:
 
 
 async def refresh_watch_set(session: AsyncSession, redis: Redis) -> int:
-    """Rebuild the watch set from Postgres from scratch.
+    """Rebuild the watch set from Postgres from scratch, from both sources.
 
     Meant to run once at streamer startup: a flushed or expired Redis then
     degrades to paying for this rebuild rather than to every live exit plan
-    silently never firing again. Returns the number of distinct instruments
-    now watched.
+    -- or every pending limit order -- silently never firing/filling again.
+    Returns the number of distinct instruments now watched.
+
+    Two queries, not a single `UNION`: this runs rarely (streamer startup,
+    then every `watch_refresh_interval` as a drift backstop), so there is no
+    hot-path reason to fuse them, and two plain `distinct()` selects read
+    more directly than a `UNION` would for the one-off cost of a second
+    round trip.
     """
-    instrument_ids = set(
+    plan_instrument_ids = set(
         await session.scalars(
             select(Holding.instrument_id)
             .join(ExitPlan, ExitPlan.holding_id == Holding.id)
             .distinct()
         )
     )
+    pending_limit_order_instrument_ids = set(
+        await session.scalars(
+            select(Order.instrument_id)
+            .where(Order.status == OrderStatus.PENDING, Order.type == OrderType.LIMIT)
+            .distinct()
+        )
+    )
+    instrument_ids = plan_instrument_ids | pending_limit_order_instrument_ids
     async with redis.pipeline(transaction=True) as pipe:
         pipe.delete(WATCH_KEY)
         if instrument_ids:

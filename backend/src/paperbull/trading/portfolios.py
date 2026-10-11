@@ -1,6 +1,7 @@
 from decimal import Decimal
 from uuid import UUID
 
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,8 +66,15 @@ async def list_portfolios(session: AsyncSession, user_id: UUID) -> list[Portfoli
     return list(rows)
 
 
-async def reset_portfolio(session: AsyncSession, clock: Clock, portfolio: Portfolio) -> Portfolio:
-    """Archive this portfolio read-only and hand back a freshly funded one (§4.5)."""
+async def reset_portfolio(
+    session: AsyncSession, clock: Clock, portfolio: Portfolio, *, redis: Redis
+) -> Portfolio:
+    """Archive this portfolio read-only and hand back a freshly funded one (§4.5).
+
+    `redis` exists on this signature only to pass through to `cancel_order`
+    below, for the same reason `cancel_order` needs it: a cancelled pending
+    limit order may have been the last reason its instrument was watched.
+    """
     if portfolio.status != PortfolioStatus.ACTIVE:
         raise PortfolioAlreadyArchived(f"Portfolio {portfolio.id} is already {portfolio.status}.")
     # Cancel before archiving, not after: `cancel_order` releases the
@@ -97,7 +105,7 @@ async def reset_portfolio(session: AsyncSession, clock: Clock, portfolio: Portfo
         )
     ).all()
     for order in pending:
-        await cancel_order(session, clock, order=order)
+        await cancel_order(session, clock, order=order, redis=redis)
     portfolio.status = PortfolioStatus.ARCHIVED
     await session.flush()
     fresh = await create_portfolio(

@@ -376,7 +376,7 @@ async def test_placing_against_an_archived_portfolio_is_rejected(db_session, red
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    await reset_portfolio(db_session, clock, portfolio)  # archives `portfolio` in place
+    await reset_portfolio(db_session, clock, portfolio, redis=redis_client)  # archives in place
 
     with pytest.raises(OrderRejected, match="archived"):
         await place_order(
@@ -499,9 +499,44 @@ async def test_cancelling_a_pending_order_releases_its_reservation(
     )
     assert await ledger.balance(db_session, portfolio.id) < STARTING_CAPITAL
 
-    cancelled = await cancel_order(db_session, clock, order=placed.order)
+    cancelled = await cancel_order(db_session, clock, order=placed.order, redis=redis_client)
     assert cancelled.status == OrderStatus.CANCELLED
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_cancelling_the_only_pending_limit_order_unwatches_its_instrument(
+    db_session, redis_client
+) -> None:
+    # Task 13: a pending limit order is the second reason to watch an
+    # instrument (exit_plans.py). place_order added it to the watch set when
+    # it left this order pending; cancelling it is the only live reason left,
+    # so the recount in settle_watch_entry must now evict it.
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1000.00"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert inst.id in await watched_instruments(redis_client)
+
+    await cancel_order(db_session, clock, order=placed.order, redis=redis_client)
+
+    assert inst.id not in await watched_instruments(redis_client)
 
 
 async def test_cancelling_a_filled_order_is_refused(db_session, redis_client) -> None:
@@ -519,7 +554,7 @@ async def test_cancelling_a_filled_order_is_refused(db_session, redis_client) ->
         sessions=sessions(),
     )
     with pytest.raises(OrderNotCancellable):
-        await cancel_order(db_session, clock, order=placed.order)
+        await cancel_order(db_session, clock, order=placed.order, redis=redis_client)
 
 
 async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, redis_client) -> None:
@@ -569,7 +604,8 @@ async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, red
     )
 
     clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST
-    assert await expire_due_orders(db_session, clock) == 2  # both DAY orders, in both portfolios
+    # both DAY orders, in both portfolios
+    assert await expire_due_orders(db_session, clock, redis=redis_client) == 2
 
     await db_session.refresh(day.order)
     await db_session.refresh(gtc.order)
@@ -582,6 +618,39 @@ async def test_expiry_releases_reserves_and_marks_orders_expired(db_session, red
         STARTING_CAPITAL - gtc.order.reserved_amount
     )
     assert await ledger.balance(db_session, other_portfolio.id) == STARTING_CAPITAL
+
+
+async def test_expiring_the_only_pending_limit_order_unwatches_its_instrument(
+    db_session, redis_client
+) -> None:
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1000.00"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    assert inst.id in await watched_instruments(redis_client)
+
+    clock.set(datetime(2026, 9, 28, 11, 0, tzinfo=UTC))  # after 15:30 IST: due to expire
+    assert await expire_due_orders(db_session, clock, redis=redis_client) == 1
+
+    assert inst.id not in await watched_instruments(redis_client)
 
 
 async def test_two_concurrent_market_buys_cannot_overspend_the_portfolio(
@@ -663,7 +732,7 @@ async def test_two_concurrent_cancels_of_the_same_order_do_not_double_release(
             order = await session.get(Order, order_id)
             assert order is not None
             try:
-                return await cancel_order(session, clock, order=order)
+                return await cancel_order(session, clock, order=order, redis=redis_client)
             except OrderNotCancellable as exc:
                 return exc
 
@@ -709,13 +778,13 @@ async def test_expiry_racing_a_cancel_does_not_double_release(
             order = await session.get(Order, order_id)
             assert order is not None
             try:
-                return await cancel_order(session, clock, order=order)
+                return await cancel_order(session, clock, order=order, redis=redis_client)
             except OrderNotCancellable as exc:
                 return exc
 
     async def attempt_expire() -> int:
         async with db_sessionmaker() as session:
-            return await expire_due_orders(session, clock)
+            return await expire_due_orders(session, clock, redis=redis_client)
 
     cancel_result, expired_count = await asyncio.gather(attempt_cancel(), attempt_expire())
 

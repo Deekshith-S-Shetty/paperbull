@@ -24,8 +24,9 @@ from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import IST, Clock, SystemClock
-from paperbull.trading.exit_plans import refresh_watch_set
+from paperbull.trading.exit_plans import refresh_watch_set, watched_instruments
 from paperbull.trading.reconcile import reconcile_missed_triggers
+from paperbull.trading.sweeps import fill_crossing_limits
 from paperbull.trading.triggers import TRIGGER_CURSOR_KEY, evaluate_triggers_for
 
 log = logging.getLogger(__name__)
@@ -153,16 +154,18 @@ class Streamer:
         # primary product and must keep flowing no matter what happens to
         # this -- mirrors the "degrade, don't die" choice already made for
         # poll_loop/flush_loop (streamer.py:220's comment). This is a
-        # second layer on top of evaluate_triggers_for's own try/except: it
-        # also catches a failure in opening the session itself (or in
-        # anything else hooked here later), so that failure cannot escape
-        # into `_consume_feed`'s per-tick loop and force a full websocket
-        # reconnect over what is really just a trigger-evaluation hiccup.
+        # second layer on top of evaluate_triggers_for's (and
+        # fill_crossing_limits's) own try/except: it also catches a failure
+        # in opening the session itself (or in anything else hooked here
+        # later), so that failure cannot escape into `_consume_feed`'s
+        # per-tick loop and force a full websocket reconnect over what is
+        # really just a trigger-evaluation or limit-crossing hiccup.
         if self.sessionmaker is None:
             # `Streamer.sessionmaker` is required in production
             # (`build_streamer` always supplies one); this guard exists for
             # test configurations that construct a `Streamer` with none,
-            # where there is nothing to evaluate triggers against at all.
+            # where there is nothing to evaluate triggers (or crossing
+            # limits) against at all.
             return
         try:
             await evaluate_triggers_for(
@@ -170,6 +173,33 @@ class Streamer:
             )
         except Exception:
             log.exception("tick-path trigger evaluation failed")
+
+        # §4.2's other reason to care about this tick: a pending limit order
+        # the session's open never resolved, still waiting for a price to
+        # cross it (`fill_crossing_limits`, sweeps.py). `WATCH_KEY` now
+        # covers both reasons in one Redis set (exit_plans.py's module
+        # docstring), so this read -- not a second, parallel one -- is what
+        # gates both `evaluate_triggers_for` above (which still does its own
+        # internal check; that is unchanged here) and `fill_crossing_limits`
+        # below, which has no watch-set check of its own and relies entirely
+        # on the caller to narrow `quotes` before ever opening a session --
+        # exactly the `evaluate_triggers_for`-style "no database work for an
+        # unwatched tick" promise, just enforced here instead of inside the
+        # callee.
+        try:
+            watched = await watched_instruments(self.store.redis)
+        except Exception:
+            log.exception("tick-path watch-set read for crossing limits failed")
+            return
+        relevant = [quote for quote in quotes if quote.instrument_id in watched]
+        if not relevant:
+            return
+        try:
+            await fill_crossing_limits(
+                self.sessionmaker, self.clock, quotes=relevant, redis=self.store.redis
+            )
+        except Exception:
+            log.exception("tick-path limit-crossing fill failed")
 
     async def poll_once(self) -> str:
         if self._feed_healthy:

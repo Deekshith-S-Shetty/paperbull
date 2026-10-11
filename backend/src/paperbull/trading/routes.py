@@ -438,11 +438,12 @@ async def reset_portfolio(
     portfolio_id: int,
     db: DbSession,
     clock: ClockDep,
+    redis: RedisDep,
     ctx: Annotated[SessionContext, Depends(require_csrf)],
 ) -> PortfolioOut:
     """Archive this portfolio (read-only from now on) and hand back a freshly funded one."""
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
-    fresh = await portfolios_module.reset_portfolio(db, clock, portfolio)
+    fresh = await portfolios_module.reset_portfolio(db, clock, portfolio, redis=redis)
     return await _portfolio_out(db, fresh)
 
 
@@ -608,6 +609,7 @@ async def cancel_order(
     order_id: int,
     db: DbSession,
     clock: ClockDep,
+    redis: RedisDep,
     ctx: Annotated[SessionContext, Depends(require_csrf)],
 ) -> OrderOut:
     order = await db.get(Order, order_id)
@@ -616,7 +618,7 @@ async def cancel_order(
     # Ownership is checked on the order's own portfolio, never on a
     # caller-supplied id, and before the order is touched.
     await portfolios_module.get_portfolio(db, order.portfolio_id, user_id=ctx.user.id)
-    cancelled = await orders_module.cancel_order(db, clock, order=order)
+    cancelled = await orders_module.cancel_order(db, clock, order=order, redis=redis)
     return await _order_out(db, cancelled)
 
 
