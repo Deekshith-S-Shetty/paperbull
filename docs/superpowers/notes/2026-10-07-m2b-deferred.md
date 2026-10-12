@@ -505,3 +505,24 @@ because the product does not behave the way its own screens promise.
   effect is the same: a user who reads the ticket places an order expecting
   to have to re-place it by hand, and an order they have forgotten about
   fills at the next open.
+
+## Recommended before the next migration
+
+- **No migration down/up round-trip is tested anywhere.** `grep` finds no
+  `downgrade` in `backend/tests`, so nothing exercises a downgrade followed
+  by a re-upgrade. This milestone's `0016_exit_plans.py` had exactly that
+  defect — its downgrade succeeded while leaving `orders.exit_plan_id`
+  populated, so the next `upgrade head` failed on `Key (exit_plan_id)=(1) is
+  not present in table "exit_plans"` — and it was found by a reviewer running
+  the round trip by hand against a throwaway container, not by the suite.
+  The fix landed in `a441d23`; the *gap that let it ship* did not.
+
+  Deliberately not closed inside this milestone. A real test needs its own
+  throwaway container and a decision about where migration tests live and
+  what they are allowed to do, which is a repo-wide testing choice rather
+  than an M2b one — and taking it unasked, on the last pass before a merge,
+  is how a milestone's scope quietly doubles.
+
+  **The recommendation is to build it before writing `0017`**, because every
+  migration after this one inherits the same blind spot, and a downgrade that
+  cannot be re-upgraded is only discovered by someone who needs it to work.
