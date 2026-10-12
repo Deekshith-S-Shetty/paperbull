@@ -179,6 +179,35 @@ mode nothing else in the process catches.
   (`:354`, `:588`), which is also the one place a rollback is safe: it runs
   after the commit and reads only plain ints afterwards.
 
+- **`evaluate_triggers_for` is the one caller of `fire_trigger` with no
+  per-row guard, and it advances the reconciliation cursor before it
+  evaluates anything.** A raise from any plan in its `for plan,
+  instrument_id in rows` loop propagates to the function-level
+  `except Exception` and abandons every remaining plan in that tick batch.
+  The other three callers — both sweeps and `reconcile_missed_triggers` —
+  isolate per row, each with a comment saying why: *"'Skipped one plan' and
+  'silently abandoned every plan after the first bad one, permanently' are
+  very different failures"* (`reconcile.py`). The reachable trigger is
+  `OrderNotFillable` from `execute_fill`'s own guards, which is exactly the
+  case the sweeps absorb per row by design.
+
+  Separately, `TRIGGER_CURSOR_KEY` is written from the batch's own latest
+  timestamp **before** any evaluation happens, so a batch whose triggers all
+  failed still advances the reconciliation floor past itself. The cursor
+  then means "ticks up to here were *seen*" while `reconcile.py` reads it as
+  "were *evaluated*". This self-heals while the process keeps running — the
+  next tick re-evaluates the still-live plan — so the exposure is a crash
+  immediately after a failed batch.
+
+  A one-minute edge noted with it: the cursor is a tick timestamp but the
+  replay filters `CandleMinute.ts >= floor`, and a minute bar's `ts` is its
+  start — so a cursor at 09:30:45 skips the 09:30:00 bar whose second half
+  was never evaluated.
+
+  Carried because the likelihood is low and the common case self-heals. The
+  cost worth naming is the inconsistency: three of four callers isolate per
+  row, one does not, and nothing says that is deliberate.
+
 - **Nothing monitors a persistent Redis outage.** Every Redis fault on the
   tick and fill paths is swallowed by design under a stale-is-safe
   discipline, and each individual swallow is correct and separately argued
@@ -217,12 +246,56 @@ mode nothing else in the process catches.
   exit-date fires per run. So what remains is that the *shipped* suite lacks
   the actions — tidiness, not risk.
 
+  **Correction, from the whole-branch review and re-measured in the fix
+  wave: "tidiness, not risk" is true of the `ExitPlan` actions and not of
+  the suite as a whole.** It was established for trigger work specifically,
+  and it still holds there. What it does not cover is how weak the shipped
+  suite is against the code that enforces invariant 1 at all:
+
+  | Sabotage | `test_invariants.py` | What actually caught it |
+  |---|---|---|
+  | delete the sell-side `_refuse_if_it_overdraws` (`fills.py:201`) | **green** | one unit test, `test_fills.py`'s `test_a_sell_whose_charges_exceed_its_proceeds_is_not_fillable_without_cash_to_cover_it` |
+  | delete the buy-side `_refuse_if_it_overdraws` (`fills.py:150-154`) | **green**, twice | one unit test, `test_fills.py`'s `test_a_buy_that_would_overdraw_cash_is_not_fillable` |
+
+  So invariant 1 ("cash never negative"), asserted after every generated
+  action, is inert against the only code that enforces it. The reason is
+  structural rather than a weight-tuning problem: every generated action
+  reaches `execute_fill` through `place_order`, whose `validate()` /
+  `quote_order` layer rejects an unaffordable order first (and the suite
+  suppresses `OrderRejected`), so the backstop never gets to be
+  load-bearing on that path. The path where it *is* load-bearing is
+  `fire_trigger`, which builds its order directly and never goes through
+  validation — and the suite cannot reach it, because it sets no plan. Of
+  the five code paths that can now fill an order, §4.7's suite reaches
+  exactly one: `fill_at_session_open`, via `SESSION_OPEN`.
+  `fill_crossing_limits`, `fire_trigger`, `fire_due_exit_dates` and
+  `reconcile_missed_triggers` are all outside it.
+
+  **Carried rather than fixed, and worth fixing before M3.** Both guards are
+  correct and each has a real unit test, so no shipped behaviour is wrong.
+  What is wrong is that §4.7 is advertised as property-enforced and, in the
+  one place the spec names it, is not — which is a claim about the process,
+  not about the code, and the kind that is only ever discovered by
+  sabotaging a guard and watching the suite stay green.
+
   Why it holds is worth writing down, because it is not obvious: a trigger
   fire sells the whole holding, so a one-share ₹2.00 position can fire a stop
   whose proceeds the flat ₹15.34 DP charge dwarfs — the shape of this
   milestone's cash bugs. `_refuse_if_it_overdraws` covers sells explicitly
   for that reason, which is why the generated fires could not break
   invariant 1.
+
+- **`opening.py`'s `crosses` has zero coverage on all three of its
+  defensive branches** — `:160` (unknown order type), `:168` (a limit order
+  with a null limit price) and `:173` (unknown side) — because the test that
+  looks like it covers them,
+  `test_a_corrupt_side_crossing_a_limit_is_caught_so_the_sweep_survives`,
+  monkeypatches `crosses` wholesale and therefore exercises only the
+  *sweep's* guard around it. Its twin `fills_at_open` has all three covered,
+  which is what makes this worth recording rather than shrugging at: the
+  asymmetry is in the tests, not in the code. If `crosses` returned `True`
+  on an unknown side, nothing in the suite would notice — and what that
+  would do is fill a limit order the price never actually reached.
 
 - **Nothing asserts that `run_scheduled` hands its jobs a usable Redis
   client**, which is what the three asserts above rest on.
@@ -235,6 +308,60 @@ mode nothing else in the process catches.
   line that builds it is executed.
 
 ## Known behaviours, recorded for the next milestone to find
+
+- **No fill path consults `expires_at`.** `place_order` writes it and
+  `expire_due_orders` is its only reader anywhere in `trading/`. Both sweeps
+  query `status == PENDING` with no expiry predicate, and `execute_fill`
+  checks only `status`, so either sweep will fill an order that has already
+  expired but that the expiry beat has not yet swept. The windows are
+  structural rather than hypothetical: `expire-orders` runs `*/10` over
+  hours 9–15 while `session-open-fills` runs at 09:17, so a GTC order
+  expiring between the 09:10 and 09:20 expiry runs is filled at the open by
+  a sweep that should not have seen it — and the tick path is worse in kind,
+  since `fill_crossing_limits` runs on every tick batch all session while
+  expiry runs ten-minutely. No test in `test_sweeps.py`, `test_triggers.py`
+  or `test_reconcile.py` mentions `expires_at` at all.
+
+  Carried because the windows are minutes and the direction is benign (an
+  order the user did want fills slightly late, rather than one they did
+  not), and the fix is one predicate in two queries. What is wrong is where
+  the correctness currently lives: in the relative phase of two Celery Beat
+  entries, which is not a place a rule should be kept.
+
+- **`reset_portfolio` drops its portfolio lock on each `cancel_order`
+  commit.** It takes `SELECT … FOR UPDATE` on the portfolio and then calls
+  `cancel_order` per pending order — and `cancel_order` commits internally,
+  which releases that lock. Between the last cancel's commit and
+  `create_portfolio`'s commit (the one that actually persists
+  `status = ARCHIVED`), a concurrent `place_order` can take the lock,
+  observe `ACTIVE`, and book a new pending order with a fresh cash
+  reservation onto a portfolio that is about to be archived. Both sweeps
+  then filter it out (`Portfolio.status == ACTIVE`) and `execute_fill`
+  refuses it, so it strands pending forever with reserved cash against a
+  read-only portfolio — the exact outcome `82f9cb4` ("a reset cancels
+  pending orders instead of stranding them") set out to remove.
+
+  Carried because it needs two concurrent requests from one user and loses
+  no money, only a stranded reservation on an archived portfolio. The clean
+  fix is to archive first, under the lock, and cancel after — or to inline
+  the release rather than reusing a helper that commits.
+
+- **The ORM metadata declares neither 0016's named unique constraint nor its
+  partial index.** `ExitPlan.holding_id` declares `unique=True`, which under
+  `create_all` yields Postgres's default name `exit_plans_holding_id_key` —
+  not the `uq_exit_plans_holding` that `set_plan` matches on to recognise its
+  create race — and no `__table_args__` anywhere declares
+  `ix_orders_one_active_trigger`, so the metadata carries no partial unique
+  index at all.
+
+  Harmless today only because `tests/conftest.py` runs real Alembic
+  migrations, so the suite exercises the real schema (which is why
+  sabotaging the index's `unique=True` was caught). But anything that ever
+  builds the schema from metadata — a future fast unit-test path, a dev
+  bootstrap — silently loses both the double-fire guarantee and `set_plan`'s
+  race-retry, with every test still green. That is the failure mode this
+  note exists for: the guarantee would not be removed, it would just stop
+  being there.
 
 - **Two watch-set reads per tick batch** where Task 13's brief specified one.
   `evaluate_triggers_for` keeps its own `watched_instruments` read
