@@ -31,7 +31,7 @@ from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.exit_plans import set_plan, watched_instruments
-from paperbull.trading.models import ExitPlan, Order
+from paperbull.trading.models import ExitPlan, Fill, Order
 from paperbull.trading.orders import place_order
 from paperbull.trading.triggers import TRIGGER_CURSOR_KEY
 from paperbull.trading.validation import OrderRequest
@@ -1345,6 +1345,88 @@ async def test_the_tick_path_hands_the_crossing_limit_fill_only_watched_quotes(
     # `_record` makes on `fill_crossing_limits`'s behalf.
     await streamer._record([quote(other.id, "500", ts=OPEN, source="upstox_ws")])
     assert seen == [[watched_inst.id]]
+
+
+# --- _record's ordering: triggers before crossing limits --------------------
+
+
+async def test_a_stop_sells_before_a_crossing_limit_buy_adds_to_the_position(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    """`_record` evaluates triggers before it fills crossing limits, and that
+
+    order is a guarantee rather than an accident of how the function reads.
+    The session-open twin of it is pinned
+    (`test_a_gapped_stop_sells_before_a_queued_buy_adds_to_the_position`,
+    test_sweeps.py); this path was not, and swapping the two calls in
+    `_record` left 299 tests green.
+
+    One tick at 1,199 resolves both instructions on the same instrument: it
+    is at or below the stop (1,200), and at or below the pending limit buy's
+    price (1,200). The trader's protective instruction has to win -- a stop
+    must sell the position it was set for before an order placed earlier,
+    when that price was not yet reached, adds to it.
+
+    Both halves are asserted because each fails on its own. The holding's
+    final quantity is the outcome the trader sees: triggers first sells the
+    10 held shares and then buys 5, leaving 5 held with no plan; limits
+    first buys 5 into a position of 10 and then stops out all 15, leaving
+    the trader flat -- a different outcome, reached by a rule nobody chose.
+    The `Fill.id` comparison is the ordering itself, pinned the same way its
+    session-open twin is: both fills share one `FakeClock` instant, so
+    `filled_at` would be a tie, while `id` reflects the real INSERT order.
+    """
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    clock = FakeClock(OPEN)
+    store = TickStore(redis_client, clock)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    holding.qty = Decimal("10")  # a position small enough to read the arithmetic off
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    # 1250 is above the 1200 limit below, so `place_order` leaves the buy
+    # pending rather than filling it on placement.
+    await store.publish([quote(inst.id, "1250", ts=OPEN, source="upstox_ws")])
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("5"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert placed.order.status == OrderStatus.PENDING  # the premise
+    await db_session.commit()  # make both visible to db_sessionmaker's connection
+
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])
+
+    trigger_order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert trigger_order is not None and trigger_order.status == OrderStatus.FILLED
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+
+    trigger_fill = await db_session.scalar(select(Fill).where(Fill.order_id == trigger_order.id))
+    limit_fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert trigger_fill is not None and limit_fill is not None
+    assert trigger_fill.id < limit_fill.id
+
+    await db_session.refresh(holding)
+    assert holding.qty == Decimal("5")  # the 10 held were stopped out, then 5 bought
 
 
 # --- watch_refresh_loop (Task 12) -------------------------------------------
