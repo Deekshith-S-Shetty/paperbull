@@ -565,3 +565,40 @@ async def test_replacing_a_plan_updates_the_exit_date(db_session, redis_client, 
         exit_date=replaced,
     )
     assert second.exit_date == replaced
+
+
+async def test_a_plan_cannot_be_set_on_a_position_that_has_been_closed(
+    db_session, redis_client, holding
+) -> None:
+    """The other direction of §4.3's one-plan-per-holding rule.
+
+    `execute_fill` deletes a plan when a sell takes the holding to zero
+    (fills.py, the only place that rule lives) -- but the qty-0 row itself
+    survives on purpose, so nothing stopped a `PUT /exit-plan` arriving a
+    moment later from writing a fresh plan onto a closed position. The
+    order ticket could do it with a full sell plus anything typed; any
+    other client could too, which is why the refusal is here.
+
+    What it prevents is concrete, not tidiness: `fills.py` reuses the row on
+    a re-buy, so a stop left on a zero holding fires the instant the holding
+    goes positive again and liquidates a position the trader never set it
+    for.
+    """
+    holding.qty = Decimal("0")
+    await db_session.flush()
+
+    with pytest.raises(ExitPlanInvalid, match="no longer hold"):
+        await set_plan(
+            db_session,
+            CLOCK,
+            redis_client,
+            holding=holding,
+            stop_loss=Decimal("1100.00"),
+            target=None,
+            exit_date=None,
+        )
+
+    assert await get_plan(db_session, holding_id=holding.id) is None
+    # And nothing was added to the watch set for an instrument with no live
+    # plan -- the refusal happens before any Redis write.
+    assert holding.instrument_id not in await watched_instruments(redis_client)

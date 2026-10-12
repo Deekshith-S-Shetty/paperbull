@@ -137,6 +137,25 @@ async def set_plan(
     the suite had to pin every such fixture to a real future date, which is
     an expiry date on the test suite rather than a test.
     """
+    if holding.qty <= 0:
+        # A closed position cannot be given a plan. This is NOT a second copy
+        # of "a position reaching zero spends its plan" -- that rule lives in
+        # `execute_fill`'s sell branch (fills.py) and stays there, the only
+        # place anything deletes a plan. This is the other direction, which
+        # nothing enforced: `holding_for` deliberately keeps the qty-0 row
+        # after a full sell (fills.py reuses it on a re-buy), so
+        # `_holding_or_404` resolves it happily and a `PUT /exit-plan`
+        # arriving right after a closing sell wrote a live plan back onto it.
+        # fills.py:218-248 spells out what that costs: a stop stranded on a
+        # zero holding fires the instant a later re-buy makes that row
+        # positive again, liquidating a position the trader never set it for.
+        # The order ticket could reach this with a full sell plus anything
+        # typed; the guard belongs here rather than only in that client,
+        # because the next client would reach it too.
+        raise ExitPlanInvalid(
+            "You no longer hold this stock, so there is no position to attach an exit plan to."
+        )
+
     now = clock.now()
     # "Not in the past" is judged in IST (NSE's clock), not the server's
     # local time or UTC -- matching every other trading-day boundary in this

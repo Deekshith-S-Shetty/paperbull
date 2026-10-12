@@ -270,8 +270,13 @@ Two findings from Task 16's browser round trip. Neither is a §4 requirement
 gap — the engine matches the spec in both cases — and both are recorded
 because the product does not behave the way its own screens promise.
 
-- **An exit plan cannot be attached to an order that has not filled, so
-  setting a stop with a buy silently fails whenever the market is closed.**
+- ~~**An exit plan cannot be attached to an order that has not filled, so
+  setting a stop with a buy silently fails whenever the market is closed.**~~
+  **The silent failure is closed; the feature behind it is deferred to M2d
+  by Ruling 49** — see the named deferral after this entry. The engine
+  behaviour described below is unchanged and correct; what changed is that
+  the order ticket no longer offers fields it cannot save. Kept in full
+  because the reasoning is what produced the ruling:
   §4.3 keys a plan on a holding ("one exit plan per holding"), and the
   implementation is faithful: `PUT /portfolios/{id}/holdings/{iid}/exit-plan`
   resolves the holding first and raises `HoldingNotFound` → **404** if there
@@ -298,6 +303,40 @@ because the product does not behave the way its own screens promise.
   stop offering the inputs until then. A plan attached to a pending order
   would also need an answer for what happens when that order is cancelled or
   expires.
+
+- **Deferred to M2d, by Ruling 49: a stop, target or exit date typed
+  alongside an order that will not fill yet.** The second of the two options
+  above — remembering the intent and applying it at fill time — is what a
+  real broker does and is the one this product eventually wants. It is
+  deferred rather than built because it needs **server-side storage of a
+  pending plan that §4.3 does not describe**: §4.3 keys a plan on a holding
+  ("one exit plan per holding"), and there is no row, column or endpoint
+  anywhere for an instruction attached to an *order*. Building it inside
+  this milestone would have meant inventing a schema the spec does not have,
+  plus answers to three questions it also does not have:
+
+  1. What happens to the stored intent when the order is **cancelled** or
+     **expires** (`expire_due_orders`)? It has to go with the order, which
+     is a second and third place something deletes a plan — against a rule
+     this milestone deliberately keeps in exactly one place
+     (`execute_fill`'s sell branch).
+  2. What happens when the buy fills into a holding that **already has a
+     plan**? §4.3's keep/replace prompt is a question asked before
+     placement; at fill time there is nobody to ask, and picking either
+     answer silently is what item 1 of this fix wave was about.
+  3. What is validated **when**? "Stop below target" is checkable at type
+     time, but "the exit date is not in the past" is a different verdict on
+     the day the order finally fills than on the day it was typed — and with
+     `set_plan` now reading the injected clock, whichever instant is chosen
+     is a deliberate decision rather than whatever the wall clock said.
+
+  Until then M2b takes the first option: **the order ticket stops offering
+  what cannot be saved, and says why.** It asks "will a holding exist for
+  this instrument after this order, and does it already have a plan?" and
+  tells the user a stop attaches once they hold the shares, instead of
+  taking three figures and answering with the server's raw
+  `No holding on instrument <id> in this portfolio`. Nothing typed is
+  dropped, because nothing is offered to type.
 
 - **Five surfaces still tell the user that nothing fills a pending order.**
   That is what M2b just built, so the copy is now false wherever it appears:

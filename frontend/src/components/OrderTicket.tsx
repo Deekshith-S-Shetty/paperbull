@@ -89,29 +89,35 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     retry: false,
   });
 
-  // Whether the user currently holds this instrument -- the one piece of
-  // state the exit-plan section needs that the preview endpoint cannot give
-  // it, since the preview only returns `holding_qty` once a quantity has
-  // been typed. Only fetched while selling: on a buy, the section is shown
-  // regardless of any existing holding (opening a new position still wants
-  // a stop), so this signal is never consulted there.
+  // Whether the user currently holds this instrument, and how much -- the
+  // one piece of state the exit-plan section needs that the preview
+  // endpoint cannot give it, since the preview only returns `holding_qty`
+  // once a quantity has been typed. Fetched on **both** sides: a buy needs
+  // it as much as a sell, because an exit plan is keyed on a holding and
+  // only a fill creates one (`execute_fill`), so a buy that will be left
+  // pending by a user who holds nothing has nothing to attach a plan to --
+  // and offering the inputs anyway is what made `PUT /exit-plan` answer the
+  // server's raw "No holding on instrument <id> in this portfolio" in the
+  // panel where the figures were typed. The market is closed for most of a
+  // day, so that was the ordinary path, not an edge case.
   const holdings = useQuery({
     queryKey: ["holdings", selectedId],
     queryFn: () => {
       if (selectedId === null) throw new Error("holdings query ran without a selected portfolio");
       return tradingApi.holdings(selectedId);
     },
-    enabled: selectedId !== null && side === "sell",
+    enabled: selectedId !== null,
     retry: false,
   });
-  const holdsPosition = (holdings.data ?? []).some(
-    (h: Holding) => h.instrument_id === instrumentId && Number(h.qty) !== 0,
-  );
+  const heldQty = (holdings.data ?? []).find(
+    (h: Holding) => h.instrument_id === instrumentId,
+  )?.qty;
+  const holdsPosition = heldQty !== undefined && Number(heldQty) !== 0;
 
-  // An exit plan on a position the user neither has nor is opening is
-  // meaningless, and on a sell that merely closes the position it is noise
-  // -- so the whole section, including its own fetch, only exists in the
-  // other two cases.
+  // The section exists on a buy, and on a sell only for someone who holds
+  // the stock -- a sell by a non-holder is rejected before anything can be
+  // attached to anything. What the section *offers* inside that is
+  // `planAttachment` below, which is a different question.
   const showExitPlan = side === "buy" || holdsPosition;
 
   // 404 is the server's deliberate "no plan" signal (so a plan with every
@@ -143,9 +149,95 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   const planKnown = !exitPlan.isPending && !exitPlan.isError;
   const planData = exitPlan.data;
   const hasExistingPlan = planKnown && planData !== null && planData !== undefined;
-  // The keep/replace prompt (section 4.3): shown once, the first time a known existing plan meets
-  // a buy, and stays shown until the user actually answers it.
-  const askKeepOrReplace = side === "buy" && hasExistingPlan && planDecision === null;
+
+  // True while the quote on screen no longer corresponds to the order as
+  // currently entered -- either the debounce timer hasn't caught up with the
+  // latest keystroke, or the request for the settled value is still in
+  // flight. Showing the previous quote through this window would be exactly
+  // the stale figure the preview endpoint exists to prevent.
+  const calculating = body !== null && (body !== debounced || preview.isFetching);
+
+  // --- Will a holding exist for this instrument after this order, and does
+  //     it already have a plan? -------------------------------------------
+  //
+  // Three facts were each defensible alone and together lost a user's
+  // stop-loss: this section showed on a sell for anyone holding the stock,
+  // the keep/replace prompt was gated on `side === "buy"` (so an existing
+  // plan was invisible on the sell path, and the inputs were never
+  // pre-filled there), and `PUT /exit-plan` is a full replace that sends
+  // `null` for every blank field. A holder with a live stop and target who
+  // sold part of the position and typed only a new target therefore wiped
+  // the stop-loss silently -- against §4.3, which keeps the plan for the
+  // remaining quantity, and which the engine honours (`fills.py` deletes
+  // only at `qty == 0`). A *full* sell plus anything typed was worse: it
+  // wrote a plan back onto the surviving zero-quantity holding, the one
+  // state `fills.py` spends a commit making impossible.
+  //
+  // Patching those three separately would leave the question all of them
+  // turn on unanswered, so it is answered once, here:
+  //
+  // | This order | Holding afterwards | Existing plan | What is offered |
+  // |---|---|---|---|
+  // | buy that fills now | yes | no | the three inputs |
+  // | buy that fills now | yes | yes | keep/replace, pre-filled (§4.3) |
+  // | buy left pending, holds nothing | none -- and none can be created | impossible | nothing, and it says a plan attaches once the shares are held |
+  // | buy left pending, already holds | the existing one | either | inputs, or keep/replace: the holding is there now |
+  // | sell of part of the position | yes | either | inputs, or keep/replace: §4.3 keeps it for the remainder |
+  // | sell of the whole position | none | spent by the fill | nothing, and it says the plan goes with the position |
+  //
+  // `fills_now` is the server's verdict, never re-derived here, and it is
+  // simply unknown until a quantity has been typed and the preview has
+  // answered -- so there is a fourth state, and while the answer is unknown
+  // this says so rather than offering fields whose fate it cannot predict.
+  // Nothing can be dropped silently either way: `placeDisabled` below
+  // requires `preview.data`, so by the time anything is sent the verdict is
+  // always settled.
+  //
+  // An existing plan being *proof of a holding* is load-bearing: a plan is
+  // keyed on a holding, only `execute_fill` creates one, and the engine
+  // deletes it the moment the holding reaches zero -- so `hasExistingPlan`
+  // means a position exists even before the holdings query has answered.
+  const positionExists = holdsPosition || hasExistingPlan;
+  const fillsNow = calculating || preview.data === undefined ? null : preview.data.fills_now;
+  // Integer share counts, compared only to decide what this section
+  // renders. No money arithmetic, and nothing computed here is stored or
+  // sent -- the server owns the real comparison and rejects a sell larger
+  // than the holding before anything fills.
+  const sellClosesPosition =
+    side === "sell" &&
+    fillsNow === true &&
+    qty.trim() !== "" &&
+    heldQty !== undefined &&
+    Number(qty) >= Number(heldQty);
+  const planAttachment: "attachable" | "closing" | "needs-a-holding" | "unknown" =
+    sellClosesPosition
+      ? "closing"
+      : positionExists || fillsNow === true
+        ? "attachable"
+        : fillsNow === false
+          ? "needs-a-holding"
+          : "unknown";
+
+  // The keep/replace prompt (§4.3). No longer buy-only: its job is to make
+  // an existing plan visible wherever that plan can be overwritten, and the
+  // sell path can overwrite it just as thoroughly. Shown from the moment a
+  // known existing plan meets an order that can carry one, until the user
+  // actually answers it.
+  const askKeepOrReplace =
+    hasExistingPlan && planDecision === null && planAttachment === "attachable";
+
+  // One boolean for "the three inputs are on screen", used by the render
+  // below *and* by the PUT gate in `place.onSuccess`, so what the user can
+  // see is exactly what can be sent. Keeping those two in step is the whole
+  // point: typed values survive a side switch or a quantity change (Task
+  // 15 made them persist deliberately), so a gate that re-derived its own
+  // conditions could fire a PUT for inputs that are no longer displayed.
+  const showPlanInputs =
+    showExitPlan &&
+    planAttachment === "attachable" &&
+    planKnown &&
+    !askKeepOrReplace &&
+    planDecision !== "keep";
 
   const setPlan = useMutation({
     mutationFn: (args: { portfolioId: number; instrumentId: number; body: ExitPlanIn }) =>
@@ -202,14 +294,16 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
 
       // The exit plan is written only now, after the order it belongs to
       // has actually gone through -- attaching it before placement would
-      // let it outlive an order that got rejected. "Keep" means the user
-      // was shown the existing plan and chose not to touch it, so no PUT
-      // fires at all in that case. Otherwise, three blank fields is just as
-      // much a no-op as "keep" -- sending them would be the empty-plan body
-      // the server itself rejects with 422, for no reason, since nothing
-      // was actually asked for.
+      // let it outlive an order that got rejected. The gate is
+      // `showPlanInputs`, the same boolean that puts the three fields on
+      // screen: "keep" takes them away, so does a sell that closes the
+      // position, and so does an order that will not fill for someone
+      // holding nothing -- and in each of those cases there is nothing here
+      // to send. Three blank fields is a no-op too: sending them would be
+      // the empty-plan body the server rejects with 422, for no reason,
+      // since nothing was actually asked for.
       let wrotePlan = false;
-      if (selectedId !== null && showExitPlan && planDecision !== "keep") {
+      if (selectedId !== null && showPlanInputs) {
         const typedSomething = stopLoss.trim() !== "" || target.trim() !== "" || exitDate.trim() !== "";
         if (typedSomething) {
           wrotePlan = true;
@@ -295,12 +389,6 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
     return <p className="text-slate-500">{NO_PORTFOLIO}</p>;
   }
 
-  // True while the quote on screen no longer corresponds to the order as
-  // currently entered -- either the debounce timer hasn't caught up with the
-  // latest keystroke, or the request for the settled value is still in
-  // flight. Showing the previous quote through this window would be exactly
-  // the stale figure the preview endpoint exists to prevent.
-  const calculating = body !== null && (body !== debounced || preview.isFetching);
   const placeDisabled =
     body === null || calculating || preview.isError || !preview.data || place.isPending;
 
@@ -474,8 +562,10 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       )}
 
       {/* An exit plan on a position the user neither has nor is opening is
-          meaningless, and on a sell that only closes it is noise -- so this
-          whole section, fetch included, is gated on `showExitPlan`. */}
+          meaningless, so this whole section, fetch included, is gated on
+          `showExitPlan` -- and what it offers inside that is `planAttachment`
+          (see its table above), because "this section applies" and "a plan
+          can be written right now" are two different questions. */}
       {showExitPlan && (
         <div className="space-y-3 rounded-md border border-slate-200 p-3">
           <h3 className="text-sm font-semibold text-slate-700">Exit plan</h3>
@@ -490,12 +580,55 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
               {exitPlan.error.message}
             </p>
           ) : !planKnown ? (
+            // Ordered before the verdicts below on purpose: `planAttachment`
+            // reads `hasExistingPlan`, so until the plan is known it would
+            // be answering with half the facts.
             <p className="text-sm text-slate-500">Loading exit plan…</p>
+          ) : planAttachment === "closing" ? (
+            // The state the engine spends a commit making impossible, said
+            // out loud instead of offered: a sell of the whole position
+            // leaves no holding for a plan to belong to, and the plan it
+            // had is spent by the same fill (fills.py).
+            <p className="text-sm text-slate-600">
+              This order sells your whole position, so there will be no holding left to attach an
+              exit plan to.
+              {hasExistingPlan
+                ? " The plan now on it is cleared when the sell fills, exactly as it would be if a stop had done the selling."
+                : ""}
+            </p>
+          ) : planAttachment === "needs-a-holding" ? (
+            // Item 2: a plan is keyed on a holding and only a fill creates
+            // one, so a `PUT` here would 404 with the server's raw message.
+            // Saying so beforehand is the honest version -- the inputs are
+            // not offered, so nothing the user typed can be dropped.
+            <p className="text-sm text-slate-600">
+              This order will be left pending, and a stop-loss, target or exit date attaches to
+              shares you actually hold &mdash; so one cannot be set yet. Once this order fills,
+              set it here or from the portfolio screen.
+            </p>
+          ) : planAttachment === "unknown" ? (
+            <p className="text-sm text-slate-500">
+              Enter a quantity: whether a stop-loss, target or exit date can be attached depends on
+              whether this order fills, since a plan attaches to shares you hold.
+            </p>
           ) : askKeepOrReplace ? (
             <div className="space-y-2 rounded-md bg-amber-50 p-3 text-sm text-amber-900">
+              {/* The existing plan's own values, shown rather than
+                  described. This prompt is the only thing standing between
+                  a full-replace `PUT` and a stop-loss the user set last
+                  week, so the figures at risk have to be on screen -- blank
+                  fields beside the words "already has an exit plan" is what
+                  read as "no plan set" on the sell path. */}
+              <p>This holding already has an exit plan:</p>
+              <ul className="list-inside list-disc">
+                {planData?.stop_loss ? <li>Stop-loss {formatMoney(planData.stop_loss)}</li> : null}
+                {planData?.target ? <li>Target {formatMoney(planData.target)}</li> : null}
+                {planData?.exit_date ? <li>Exit date {planData.exit_date}</li> : null}
+              </ul>
               <p>
-                This holding already has an exit plan. Keep it, or replace it with what you set
-                below?
+                {side === "sell"
+                  ? "Selling part of your position keeps it for the shares you do not sell (section 4.3). Keep it, or replace it with what you set below?"
+                  : "Keep it, or replace it with what you set below?"}
               </p>
               <div className="flex gap-2">
                 <button
