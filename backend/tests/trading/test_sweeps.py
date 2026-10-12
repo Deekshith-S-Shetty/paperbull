@@ -7,7 +7,6 @@ from sqlalchemy import select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
-from paperbull.market_data.last_known import MAX_CANDLE_AGE
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
@@ -839,13 +838,14 @@ async def test_an_exit_date_trigger_skips_an_archived_portfolio(db_session, redi
 async def test_an_exit_date_trigger_refuses_to_fire_against_a_stale_daily_close(
     db_session, redis_client, caplog
 ) -> None:
-    # The only unbounded price source anywhere in the codebase, before this
-    # fix: a close from 400 days ago (beyond MAX_CANDLE_AGE's 365) must be
-    # refused, not filled against. Section 4.5 calls a holding this stale
-    # suspended or delisted and explicitly "not sellable" -- the right
-    # response is to leave the plan unfired, exactly like "no price data at
-    # all", not to widen the bound and invent a sell nobody could have
-    # placed.
+    # The only unbounded price source anywhere in the codebase, before fix
+    # round 1: a close from 400 days ago must be refused, not filled
+    # against. The right response is to leave the plan unfired, exactly like
+    # "no price data at all", not to widen the bound and invent a sell
+    # nobody could have placed. Round 1 bounded this at `MAX_CANDLE_AGE`
+    # (365 days, a *display* bound), which left 364 days of the same problem
+    # permitted; the bound is now the previous trading session, pinned by
+    # the two tests below.
     clock = FakeClock(EXIT_FRIDAY_1520_IST)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
@@ -886,13 +886,14 @@ async def test_an_exit_date_trigger_refuses_to_fire_against_a_stale_daily_close(
     assert any("older than the" in r.message and str(inst.id) in r.message for r in caplog.records)
 
 
-async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_staleness_bound(
-    db_session, redis_client
-) -> None:
-    # The companion to the refusal test above: a close that is old but
-    # still within MAX_CANDLE_AGE must not be refused -- the bound is a
-    # staleness rule, not a "no daily-close fallback at all" rule.
-    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+async def _plan_priced_only_by_a_daily_close(db_session, redis_client, clock, *, trade_date):
+    """A due exit-date plan whose only price on file is one daily close.
+
+    No minute bar at all, so `_current_price` has to fall through to the
+    daily close -- which is the branch the staleness bound guards. The two
+    tests below differ in exactly one value, `trade_date`, which is the
+    point: the bound is the only thing deciding between them.
+    """
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
     holding = await make_holding(db_session, portfolio.id, inst.id)
@@ -905,12 +906,10 @@ async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_stale
         target=None,
         exit_date=EXIT_FRIDAY,
     )
-    assert MAX_CANDLE_AGE.days > 30  # the fixture below must stay inside the real bound
-    recent_date = EXIT_FRIDAY - timedelta(days=30)
     db_session.add(
         CandleDaily(
             instrument_id=inst.id,
-            trade_date=recent_date,
+            trade_date=trade_date,
             open=Decimal("1300.00"),
             high=Decimal("1300.00"),
             low=Decimal("1300.00"),
@@ -922,12 +921,61 @@ async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_stale
         )
     )
     await db_session.commit()
+    return inst
+
+
+async def test_an_exit_date_trigger_fires_against_the_previous_sessions_close(
+    db_session, redis_client
+) -> None:
+    # The companion to the refusal test above, and the reason the bound is
+    # the previous session rather than today: the bhavcopy lands around
+    # 18:30 IST (§3.2), hours after this 15:20 sweep, so the freshest daily
+    # close on file at fire time is *always* the previous session's. A bound
+    # of "today" would delete the daily fallback entirely -- it exists for
+    # the deployment with no minute bars at all.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    await _plan_priced_only_by_a_daily_close(
+        db_session,
+        redis_client,
+        clock,
+        trade_date=sessions().previous_trading_day(EXIT_FRIDAY),
+    )
 
     fired = await fire_due_exit_dates(db_session, clock, sessions=sessions(), redis=redis_client)
 
     assert fired == 1
     order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
     assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_an_exit_date_trigger_refuses_a_close_older_than_the_previous_session(
+    db_session, redis_client, caplog
+) -> None:
+    # One session further back than the test above -- the Wednesday, not the
+    # Thursday -- and the answer has to flip. Under the old 365-day bound
+    # this fired, and so did a close 364 days older than this one: that is
+    # the whole gap this bound closes, and 400-days-vs-30-days could not
+    # measure it. §4.2 prices a market order at the LTP or at the session's
+    # open, never off a close from a session that has already been and gone.
+    clock = FakeClock(EXIT_FRIDAY_1520_IST)
+    two_sessions_back = sessions().previous_trading_day(
+        sessions().previous_trading_day(EXIT_FRIDAY)
+    )
+    inst = await _plan_priced_only_by_a_daily_close(
+        db_session, redis_client, clock, trade_date=two_sessions_back
+    )
+
+    with caplog.at_level(logging.WARNING):
+        fired = await fire_due_exit_dates(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
+
+    assert fired == 0
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+    assert any(
+        "older than the previous trading session" in r.message and str(inst.id) in r.message
+        for r in caplog.records
+    )
 
 
 # --- fix round 1: is_suspended on the queued-order path (Critical 2) ------
@@ -1256,7 +1304,7 @@ async def test_a_successful_exit_date_fire_logs_its_source_date(
         target=None,
         exit_date=EXIT_FRIDAY,
     )
-    source_date = EXIT_FRIDAY - timedelta(days=5)
+    source_date = sessions().previous_trading_day(EXIT_FRIDAY)
     db_session.add(
         CandleDaily(
             instrument_id=inst.id,

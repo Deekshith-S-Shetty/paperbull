@@ -44,7 +44,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.market_data.last_known import MAX_CANDLE_AGE
 from paperbull.market_data.live.store import Quote
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
@@ -621,18 +620,52 @@ async def fill_crossing_limits(
 async def _current_price(
     session: AsyncSession, instrument_id: int, *, today: date, sessions: MarketSessions
 ) -> tuple[Decimal, str, date] | None:
-    """The best price Postgres alone can offer for "right now", bounded by
+    """The best price Postgres alone can offer for "right now", bounded to
 
-    `MAX_CANDLE_AGE` -- the same staleness rule `last_known_quotes`
-    (`market_data/last_known.py`) already enforces, reused rather than
-    reinvented. A close older than that is not "the best price we have":
-    §4.5 calls a holding this stale suspended or delisted, frozen at its
-    last traded price and explicitly *not sellable* -- so this refuses
-    (returns `None`) rather than widening the bound and filling anyway.
-    Unbounded, this function was the only price source anywhere in the
-    codebase with no staleness check at all: `opening_price` bounds its own
-    daily fallback to the exact day, and `last_known_quotes` bounds to
-    `MAX_CANDLE_AGE` the same way this now does.
+    the previous trading session -- a close older than that is refused
+    (returns `None`) rather than filled against.
+
+    **The bound is counted in sessions, not days, and is deliberately not
+    `MAX_CANDLE_AGE`.** This used `MAX_CANDLE_AGE` (`last_known.py`), which
+    is 365 days and chosen for *display*: its own comment says "a close that
+    old isn't worth showing", and `frontend/src/lib/dataQuality.ts` records
+    that it was widened precisely so a suspended holding keeps its last
+    print rather than blanking out. A bound for what is worth *showing* is
+    the wrong bound for what is worth *filling at*: booking a full-position
+    market sell against a print the market has not seen in months is a
+    fabricated price, not a stale label, and the earlier fix that stopped a
+    900-day-old close filling a sell at Rs 4,850 still permitted 365.
+
+    Why the previous session exactly, and not something tighter:
+
+    - §4.2 prices a market order at the LTP while the session is open, or at
+      the next session's open while it is closed. It never prices one off a
+      stored close, so the honest reading of §4.3's "Market sell" is "this
+      session's price".
+    - §3.3's only staleness rule -- "no data from any source > 5 min during
+      market hours" -- cannot be applied here and is not meant to be:
+      `fire_due_exit_dates` is a clock event at 15:20 IST with no
+      `TickStore` on its signature at all (§4.3's exit date is a time, not a
+      price crossing a level), so the freshest thing it can read is today's
+      last minute bar.
+    - "Today only" would delete the daily fallback's whole purpose. The
+      bhavcopy lands around 18:30 IST (§3.2), hours after the 15:20 fire, so
+      at fire time the freshest daily close on file is *always* the previous
+      session's. The fallback exists for the day with no minute bars at all
+      (a token-less deployment, an instrument the streamer never covered),
+      and the previous session's close is exactly what it has.
+
+    §4.5's "not sellable" for a suspended or delisted holding is enforced
+    where the fact actually lives -- `instrument.is_suspended`, checked by
+    `fire_trigger` and backstopped in `execute_fill` -- not by inferring
+    suspension from a date here. What this bound answers is the narrower
+    question of whether the price is real enough to book money at.
+
+    Refusing leaves the plan armed: `fire_due_exit_dates` compares
+    `effective <= today`, so the next sweep tries again, and the first
+    session that prints a bar fires it. That is the established behaviour of
+    this function's other refusal (no price data at all) and the reversible
+    direction, which is why it wins over selling at a price nobody quoted.
 
     The source date comes back alongside the price on every path, not just
     the refusing one: `fire_due_exit_dates` logs it on a successful fire
@@ -699,15 +732,20 @@ async def _current_price(
         )
         return None
     close, trade_date = row
-    if today - trade_date > MAX_CANDLE_AGE:
+    # Counted by the calendar, not by subtracting days: a Tuesday fire after
+    # a Friday-to-Monday holiday stretch must still accept the Thursday
+    # close that is genuinely the last session's, and a fixed day count
+    # either refuses that or re-admits a week of silence to allow it.
+    oldest_acceptable = sessions.previous_trading_day(today)
+    if trade_date < oldest_acceptable:
         log.warning(
             "fire_due_exit_dates: instrument %s's latest close is from %s "
-            "(%d days old) -- older than the %d-day staleness bound, "
+            "(%d days old) -- older than the previous trading session (%s), "
             "refusing to fire rather than sell at a price this stale",
             instrument_id,
             trade_date,
             (today - trade_date).days,
-            MAX_CANDLE_AGE.days,
+            oldest_acceptable,
         )
         return None
     return (
