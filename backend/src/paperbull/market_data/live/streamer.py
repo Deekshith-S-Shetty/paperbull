@@ -176,16 +176,27 @@ class Streamer:
 
         # §4.2's other reason to care about this tick: a pending limit order
         # the session's open never resolved, still waiting for a price to
-        # cross it (`fill_crossing_limits`, sweeps.py). `WATCH_KEY` now
-        # covers both reasons in one Redis set (exit_plans.py's module
-        # docstring), so this read -- not a second, parallel one -- is what
-        # gates both `evaluate_triggers_for` above (which still does its own
-        # internal check; that is unchanged here) and `fill_crossing_limits`
+        # cross it (`fill_crossing_limits`, sweeps.py). `WATCH_KEY` covers
+        # both reasons in one Redis set (exit_plans.py's module docstring),
+        # so the *set* is shared -- but the reads of it are not. There are
+        # two per tick batch, deliberately: `evaluate_triggers_for` above
+        # does its own `watched_instruments` read inside itself
+        # (triggers.py), after writing its cursor from the batch's own
+        # latest timestamp -- which it has to do whether or not any quote in
+        # the batch is watched, so it cannot be handed a pre-filtered batch.
+        # This is the second read, and it gates only `fill_crossing_limits`
         # below, which has no watch-set check of its own and relies entirely
-        # on the caller to narrow `quotes` before ever opening a session --
-        # exactly the `evaluate_triggers_for`-style "no database work for an
-        # unwatched tick" promise, just enforced here instead of inside the
-        # callee.
+        # on this caller to narrow `quotes` before a session is ever opened
+        # -- the same "no database work for an unwatched tick" promise
+        # `evaluate_triggers_for` keeps internally, kept here instead of
+        # inside the callee.
+        #
+        # Task 13's brief asked for one read serving both, and this is the
+        # one place to say plainly that it is not what the code does:
+        # carried, because collapsing them means reshaping
+        # `evaluate_triggers_for` around a batch it must see unfiltered, and
+        # the cost of not doing so is one extra `SMEMBERS` per poll interval
+        # against local Redis.
         try:
             watched = await watched_instruments(self.store.redis)
         except Exception:

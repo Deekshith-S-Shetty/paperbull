@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -210,18 +211,43 @@ async def place_order(
         # the commit above -- exit_plans.py's Redis-after-Postgres ordering
         # discipline -- never before.
         #
-        # Deliberately NOT wrapped in a try/except the way the post-fill
-        # `settle_watch_entry` call below is: that one swallows a Redis
-        # fault because evicting too eagerly is the dangerous direction and
-        # a *stale* entry is harmless, but this is the opposite case -- the
-        # add. A `sadd` that fails here is `set_plan`'s own situation
-        # (exit_plans.py), not `settle_watch_entry`'s: missing this entry
-        # entirely would mean nothing on the tick path ever looks at this
-        # instrument for this order's sake until the next
-        # `refresh_watch_set` rebuild, which is the harm this module's own
-        # docstring calls out as the one worth avoiding, not merely
-        # tolerating.
-        await store.redis.sadd(exit_plans.WATCH_KEY, order.instrument_id)
+        # Missing this entry really is the dangerous direction, unlike the
+        # stale *remove* that `settle_watch_entry` swallows: until the next
+        # `refresh_watch_set` rebuild, nothing on the tick path looks at this
+        # instrument for this order's sake. But that is not a reason to let
+        # the fault out, because **raising does not add the entry.** The
+        # order above is committed either way and the entry is missing either
+        # way; raising buys nothing at all and costs a duplicate order, since
+        # `api/errors.py` turns it into a 500 and a trader who reasonably
+        # re-submits places a *second* pending order with a second cash
+        # reservation. That is the same harm the post-fill
+        # `settle_watch_entry` guard above refuses, and placing an order is
+        # not idempotent in any sense -- there is no `holding_id` upsert to
+        # absorb the retry the way `set_plan`'s `PUT /exit-plan` has.
+        #
+        # What actually recovers the entry is `refresh_watch_set`
+        # (exit_plans.py), which rebuilds from *both* sources -- live plans
+        # and pending limit orders -- on the streamer's periodic rebuild. So
+        # the exposure is bounded by that interval, not open-ended.
+        #
+        # `RedisError` alone, and that is complete rather than narrow: the
+        # `sadd` is the only statement in this block, and the two attribute
+        # reads around it (`order.type` above, `order.instrument_id` here)
+        # issue no SQL -- with `expire_on_commit=False` (platform/db.py) and
+        # no rollback anywhere on this path, `order` is unexpired and both
+        # are identity-map hits. There is no `SQLAlchemyError` to catch here
+        # the way there is at the `settle_watch_entry` call above, whose
+        # Postgres recount can fail.
+        try:
+            await store.redis.sadd(exit_plans.WATCH_KEY, order.instrument_id)
+        except RedisError:
+            log.warning(
+                "place_order: order %s is pending but its instrument could not be added to "
+                "the watch set, so the tick path will not fill it until the next "
+                "refresh_watch_set rebuild recounts it. The order itself is committed.",
+                order.id,
+                exc_info=True,
+            )
     return PlacedOrder(order=order, warnings=quote.warnings, fill=None)
 
 

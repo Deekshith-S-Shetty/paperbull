@@ -296,14 +296,49 @@ async def fill_at_session_open(
                 )
                 continue
 
-            await execute_fill(
-                session,
-                clock,
-                order=order,
-                price=price,
-                data_quality=open_.data_quality,
-                rates=rates,
-            )
+            try:
+                await execute_fill(
+                    session,
+                    clock,
+                    order=order,
+                    price=price,
+                    data_quality=open_.data_quality,
+                    rates=rates,
+                )
+            except DomainError:
+                # The twin of `fill_crossing_limits`'s identical guard --
+                # see that function's docstring for the full reasoning, in
+                # particular why this catch needs no `session.rollback()`
+                # and why adding one would be actively wrong here. In
+                # short: every raise in `execute_fill` precedes that
+                # function's first session write, so the refused order
+                # leaves no partial work of its own behind, while this loop
+                # commits once per *portfolio* -- so a rollback would throw
+                # away every fill already made earlier in this portfolio's
+                # batch, not merely the failing order's.
+                #
+                # The reachable case is the same one: two pending limit
+                # sells each for the whole holding, both accepted at
+                # placement because `validation.py` compares each against
+                # the holding alone and nothing reserves shares against a
+                # sibling pending sell. Without this, the first order's
+                # legitimate fill was rolled back with the sweep and every
+                # later portfolio's queued orders were never reached.
+                #
+                # Kept separate from the `ValueError` guard above (which
+                # covers `opening_price`, the suspended check,
+                # `fills_at_open` and `_priced`): a corrupt row and an
+                # order the engine correctly refuses are different
+                # failures, and the two log lines have to say which
+                # happened. `SQLAlchemyError` stays uncaught in both, for
+                # the reason set out in `fill_crossing_limits`'s docstring.
+                log.warning(
+                    "fill_at_session_open: order %s was resolved by the open but the fill "
+                    "was refused; leaving it pending rather than stopping the whole sweep",
+                    order.id,
+                    exc_info=True,
+                )
+                continue
             filled += 1
             touched.add(order.instrument_id)
         await session.commit()
@@ -390,29 +425,58 @@ async def fill_crossing_limits(
     `cancel_order` / `expire_due_orders` would buy a deadlock against them
     for nothing.
 
-    The per-order `try` below wraps `crosses` only (there is no separate
-    pricing step the way `_priced` is for a market order -- a limit fill's
-    price is just the quantized tick, which cannot raise) and catches only
-    `ValueError`, exactly as `fill_at_session_open`'s queued-order loop
-    does, and for the same reason laid out there: this loop commits once
-    per *portfolio*, not once per order, so a broader catch that rolled the
-    session back would discard every order already filled earlier in the
-    same portfolio's loop, still uncommitted at that point -- not merely
-    the failing order's own work. A suspended instrument is checked here,
-    proactively, for the identical reason `fill_at_session_open` checks it
-    rather than letting `execute_fill`'s own backstop raise
-    `OrderNotFillable` (a `DomainError`, which this narrower catch does not
-    catch): Section 4.5 treats "not sellable" as "stays pending", not an
-    error, and raising here would abort every other order in this
-    portfolio's batch over one suspended row. `execute_fill`'s own checks
-    (the archived-portfolio guard and this same suspended-instrument guard)
+    Two per-order guards sit below, not one, because the two failures they
+    absorb are different things and their log lines have to say which
+    happened.
+
+    The first wraps the fill *decision* -- `session.get(Instrument, ...)`,
+    the suspended check, the quantize and `crosses` -- and catches
+    `ValueError`: a corrupt type or side, which `crosses` raises rather
+    than guess at. (There is no separate pricing step the way `_priced` is
+    for a market order; a limit fill's price is just the quantized tick,
+    which cannot raise.) The second wraps the `execute_fill` call alone
+    and catches `DomainError`: an order the engine itself refuses. The
+    reachable case is `OrderNotFillable` from the oversell guard
+    (fills.py), because nothing reserves shares against another *pending*
+    sell -- `validation.py` compares each order against the holding alone,
+    so two limit sells each for the whole position are both accepted at
+    placement, and when a tick crosses both only the first can fill.
+
+    Neither catch rolls back, and the `DomainError` one does not need to:
+    every raise in `execute_fill` happens before that function's first
+    session write. Its guards are all reads -- the status check, the
+    portfolio and instrument `get`s, the holding read and the derived-cash
+    balance read -- so a refused order leaves none of its own partial work
+    in the session and the transaction is not poisoned. Skipping it keeps
+    the siblings' already-flushed fills intact for the commit below. A
+    rollback would do the exact opposite: this loop commits once per
+    *portfolio*, not once per order, so it would discard every fill made
+    earlier in the same portfolio's batch, which is the harm this guard
+    exists to prevent.
+
+    `SQLAlchemyError` is deliberately *not* caught, even though the
+    `session.get` inside the first guard can raise it. A database fault
+    there poisons the transaction: catching it without a rollback runs
+    straight into `PendingRollbackError` on the next statement, and
+    catching it *with* one discards exactly the siblings the `DomainError`
+    catch is here to protect. So a database fault still aborts the whole
+    sweep -- the honest outcome, and no worse than having no guard at all.
+    The post-commit settle loop at the end of this function is the one
+    place `SQLAlchemyError` is caught, and the one place the rollback is
+    safe: it runs after the commit and reads only plain ints afterwards.
+
+    A suspended instrument is still checked proactively in the first
+    guard rather than left to `execute_fill`'s backstop raise, even now
+    that the backstop would be absorbed rather than escape: §4.5 treats
+    "not sellable" as "stays pending", not an error, so it belongs in the
+    quiet `continue` beside a limit the tick has not reached, not in a
+    warning log beside genuine refusals. `execute_fill`'s own checks (the
+    archived-portfolio guard and this same suspended-instrument guard)
     stay in place regardless, as the backstop for whichever caller skips
-    them -- this one does not skip the portfolio guard (the survey query
-    and the `with_for_update` lock below already restrict to `ACTIVE`
-    portfolios, and that lock is held for the rest of this loop, so
-    `execute_fill`'s own re-check can never actually fire here) and does
-    not duplicate writing a new rejection for either; it just avoids
-    reaching the one raise this loop cannot safely absorb.
+    them -- this one does not skip the portfolio guard, because the survey
+    query and the `with_for_update` lock below already restrict to
+    `ACTIVE` portfolios and that lock is held for the rest of this loop,
+    so `execute_fill`'s own re-check can never actually fire here.
     """
     if not quotes:
         return 0
@@ -477,9 +541,36 @@ async def fill_crossing_limits(
                     continue
 
                 quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED
-                await execute_fill(
-                    session, clock, order=order, price=ltp, data_quality=quality, rates=rates
-                )
+                try:
+                    await execute_fill(
+                        session, clock, order=order, price=ltp, data_quality=quality, rates=rates
+                    )
+                except DomainError:
+                    # A second, separate `try` from the `ValueError` one
+                    # above rather than one widened block, deliberately:
+                    # the no-rollback claim in this function's docstring is
+                    # a property of `execute_fill` specifically (every one
+                    # of its raises precedes its first session write), so
+                    # the guard that relies on it wraps that one call and
+                    # nothing else. Widened over the `session.get` above,
+                    # it would silently start covering a statement whose
+                    # raise-before-write property nobody had checked.
+                    #
+                    # The order stays PENDING, which is correct: an
+                    # oversell refusal is not a reason to cancel or reject
+                    # the order, it is a reason to leave it alone -- it
+                    # expires at end of day like any other limit order the
+                    # market never resolved. Logged at WARNING rather than
+                    # swallowed, because this is the engine refusing an
+                    # order it was asked to fill, not a routine "the tick
+                    # did not reach the limit" skip.
+                    log.warning(
+                        "fill_crossing_limits: order %s crossed its limit but the fill was "
+                        "refused; leaving it pending rather than stopping the whole sweep",
+                        order.id,
+                        exc_info=True,
+                    )
+                    continue
                 filled += 1
                 touched.add(order.instrument_id)
             await session.commit()

@@ -1682,6 +1682,113 @@ async def test_a_failing_watch_set_settle_does_not_abandon_a_later_portfolios_or
     for order_id in order_ids:
         order = await db_session.get(Order, order_id)
         assert order is not None and order.status == OrderStatus.FILLED
+    assert any("watch-set entry could not be settled" in r.message for r in caplog.records)
+
+
+async def test_an_oversell_in_one_batch_costs_neither_a_sibling_nor_a_stranger_their_fill(
+    db_session, db_sessionmaker, redis_client, caplog
+) -> None:
+    """The queued-order loop's `execute_fill` can refuse an order outright,
+
+    and until fix round 1 that refusal escaped the whole sweep.
+
+    Two pending limit sells on one holding, each for the whole quantity, are
+    both accepted at placement -- `validation.py` compares each order against
+    the holding alone and nothing reserves shares against a sibling pending
+    sell. When the open resolves both, the first fills the position to zero
+    and the second hits `execute_fill`'s oversell guard
+    (`OrderNotFillable`, a `DomainError`).
+
+    Measured at `ff99961`, before the guard: the raise escaped before this
+    portfolio's `commit()`, so the *first* order's legitimate fill was rolled
+    back with it (order 1 pending, zero `Fill` rows) and the later
+    portfolio's perfectly ordinary order was never reached at all. All three
+    orders pending, nothing filled.
+
+    Read through a fresh session, not the one under test: the point is what
+    actually committed.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    first = await make_portfolio(db_session)
+    second = await make_portfolio(db_session, email="second@example.com")
+    assert first.id < second.id  # the stranger is the *later* portfolio in the loop
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+    await make_holding(db_session, first.id, inst.id)  # qty=100
+    await make_holding(db_session, second.id, inst.id)  # qty=100
+
+    async def _sell(portfolio, qty: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.SELL,
+                type=OrderType.LIMIT,
+                qty=Decimal(qty),
+                limit_price=Decimal("1200.0000"),
+                validity=Validity.GTC,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    one = await _sell(first, "100")
+    two = await _sell(first, "100")  # accepted: 100 held, nothing reserved against `one`
+    stranger = await _sell(second, "10")
+
+    await _seed_open(db_session, inst)  # 1250, which crosses a 1200 limit sell
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    with caplog.at_level(logging.WARNING):
+        filled = await fill_at_session_open(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
+
+    assert filled == 2  # `one` and `stranger`; `two` was refused, not counted
+    await _assert_oversell_settled(db_sessionmaker, one, two, stranger)
+    assert any("the fill was refused" in r.message for r in caplog.records)
+    # The refusal is reported as a refusal, not as the corrupt-row case the
+    # other per-order guard covers.
+    assert not any("corrupt type or side" in r.message for r in caplog.records)
+
+    # The next day's sweep changes nothing: `two` can never fill, and must
+    # not, while `one` and `stranger` are already FILLED and out of the query.
+    with caplog.at_level(logging.WARNING):
+        again = await fill_at_session_open(
+            db_session, clock, sessions=sessions(), redis=redis_client
+        )
+    assert again == 0
+    await _assert_oversell_settled(db_sessionmaker, one, two, stranger)
+
+
+async def _assert_oversell_settled(
+    db_sessionmaker, one: Order, two: Order, stranger: Order
+) -> None:
+    """Committed state after an oversold sibling was skipped, read through a
+
+    fresh session on its own connection -- the session under test may hold
+    uncommitted work, and at `ff99961` the whole question was which half of
+    it survived.
+    """
+    async with db_sessionmaker() as fresh:
+        statuses = dict((await fresh.execute(select(Order.id, Order.status))).all())
+        fills = set(await fresh.scalars(select(Fill.order_id)))
+    # The sibling's fill survived the refusal beside it.
+    assert statuses[one.id] == OrderStatus.FILLED
+    assert one.id in fills
+    # The oversell stays pending with no fill: it can never fill, and must
+    # not -- it expires at end of day like any other unresolved limit order.
+    assert statuses[two.id] == OrderStatus.PENDING
+    assert two.id not in fills
+    # A higher-numbered portfolio is still reached: one user stacking two
+    # sells must not deny another user the fill they earned.
+    assert statuses[stranger.id] == OrderStatus.FILLED
+    assert stranger.id in fills
 
 
 # --- Task 13: a limit order the price comes to later in the session -------
@@ -2082,3 +2189,199 @@ async def test_a_corrupt_side_crossing_a_limit_is_caught_so_the_sweep_survives(
     assert good.status == OrderStatus.FILLED
     assert bad.status == OrderStatus.PENDING
     assert any("corrupt" in r.message for r in caplog.records)
+
+
+async def test_an_oversold_sibling_does_not_cost_a_crossing_limit_its_fill(
+    db_session, db_sessionmaker, redis_client, caplog
+) -> None:
+    """The same oversell as the session-open sweep's version of this test
+
+    above, on the tick path -- where it matters more. The open sweep runs
+    once a day through a job runner that records a failure an operator can
+    see; this runs from `Streamer._record`, which deliberately swallows and
+    logs whatever reaches it because prices are the primary product. So an
+    escaping `OrderNotFillable` here recurred on every tick for the rest of
+    the session, silently, taking every higher-numbered portfolio's crossing
+    limit orders with it.
+
+    Measured at `ff99961`: `OrderNotFillable` raised out of
+    `fill_crossing_limits`, all three orders pending, zero `Fill` rows,
+    identical on the next tick.
+    """
+    clock = FakeClock(NOON_TS)
+    first = await make_portfolio(db_session)
+    second = await make_portfolio(db_session, email="second@example.com")
+    assert first.id < second.id  # the stranger is the *later* portfolio in the loop
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+    await make_holding(db_session, first.id, inst.id)  # qty=100
+    await make_holding(db_session, second.id, inst.id)  # qty=100
+
+    async def _sell(portfolio, qty: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.SELL,
+                type=OrderType.LIMIT,
+                qty=Decimal(qty),
+                limit_price=Decimal("1300.0000"),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    one = await _sell(first, "100")
+    two = await _sell(first, "100")  # accepted: 100 held, nothing reserved against `one`
+    stranger = await _sell(second, "10")
+
+    quotes = [quote(inst.id, "1300.50", ts=NOON_TS, source="upstox_ws")]
+    with caplog.at_level(logging.WARNING):
+        filled = await fill_crossing_limits(
+            db_sessionmaker, clock, quotes=quotes, redis=redis_client
+        )
+
+    assert filled == 2  # `one` and `stranger`; `two` was refused, not counted
+    await _assert_oversell_settled(db_sessionmaker, one, two, stranger)
+    assert any("the fill was refused" in r.message for r in caplog.records)
+    assert not any("corrupt type or side" in r.message for r in caplog.records)
+
+    # The next tick three seconds later: `two` is refused again and still
+    # changes nothing, and the two fills are not repeated.
+    with caplog.at_level(logging.WARNING):
+        again = await fill_crossing_limits(
+            db_sessionmaker, clock, quotes=quotes, redis=redis_client
+        )
+    assert again == 0
+    await _assert_oversell_settled(db_sessionmaker, one, two, stranger)
+
+
+async def test_a_delayed_ticks_crossing_fill_is_recorded_as_delayed_not_live(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """A price's data quality has to be honest: §4.2's fills record the
+
+    quality of the price they were struck at, and a delayed price must never
+    be stored as live.
+
+    This is not a theoretical branch. `Streamer._record` labels a tick
+    `"delayed"` whenever it is older than `stream_stale_after_seconds`, which
+    is exactly what Upstox's `initial_feed` snapshot replay looks like on
+    every websocket reconnect -- so delayed quotes reach this sweep routinely.
+    Until fix round 1 nothing held the mapping in place: replacing it with
+    `quality = DataQuality.LIVE` unconditionally passed the whole suite.
+    """
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        # The reconnect-replay shape: a crossing price, but not one observed
+        # live.
+        quotes=[quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws", mode="delayed")],
+        redis=redis_client,
+    )
+
+    assert filled == 1
+    fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert fill is not None
+    assert fill.price == Decimal("1199.5000")  # still the tick, not the limit
+    assert fill.data_quality == DataQuality.DELAYED
+
+
+async def test_a_tick_at_exactly_the_limit_crosses_it(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """§4.2 is `LTP <= limit` for a buy and `LTP >= limit` for a sell, and
+
+    equality is the *likeliest* crossing value rather than an edge case:
+    limit prices are validated tick-aligned (`validation.py`) and NSE ticks
+    arrive tick-aligned, so a limit order is usually reached exactly, not
+    overshot. Until fix round 1 nothing held the boundary in place --
+    strict `<`/`>` in `crosses` passed the whole suite, under which a limit
+    order at exactly the traded price never fills.
+
+    Both sides in one test, because the two comparisons are separate lines
+    in `crosses` and either could be tightened alone. One tick each, because
+    an order that stays pending at placement needs its limit on the far side
+    of the market -- a buy *below* it, a sell *above* it -- so no single
+    price can sit exactly on both.
+    """
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+    await make_holding(db_session, portfolio.id, inst.id)  # qty=100, so the sell is coverable
+
+    async def _place(side: str, limit: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=side,
+                type=OrderType.LIMIT,
+                qty=Decimal("10"),
+                limit_price=Decimal(limit),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    bid = await _place(OrderSide.BUY, "1200.0000")  # below the 1250 market
+    ask = await _place(OrderSide.SELL, "1300.0000")  # above it
+
+    async def _tick(price: str) -> int:
+        return await fill_crossing_limits(
+            db_sessionmaker,
+            clock,
+            quotes=[quote(inst.id, price, ts=NOON_TS, source="upstox_ws")],
+            redis=redis_client,
+        )
+
+    # `ltp == limit` on the buy: 1200 <= 1200. The sell's 1300 is untouched
+    # by this tick, which is what makes the count below a real measurement.
+    assert await _tick("1200.00") == 1
+    # `ltp == limit` on the sell: 1300 >= 1300.
+    assert await _tick("1300.00") == 1
+
+    async with db_sessionmaker() as fresh:
+        statuses = dict((await fresh.execute(select(Order.id, Order.status))).all())
+        prices = dict((await fresh.execute(select(Fill.order_id, Fill.price))).all())
+    assert statuses[bid.id] == OrderStatus.FILLED
+    assert statuses[ask.id] == OrderStatus.FILLED
+    # At the tick, which here happens to equal each order's own limit.
+    assert prices[bid.id] == Decimal("1200.0000")
+    assert prices[ask.id] == Decimal("1300.0000")

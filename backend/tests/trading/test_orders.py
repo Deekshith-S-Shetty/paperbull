@@ -1153,3 +1153,66 @@ async def test_a_database_fault_in_the_watch_set_settle_does_not_fail_a_filled_o
     assert await get_plan(db_session, holding_id=holding_id) is None
     settled = await db_session.get(Order, order_id)
     assert settled is not None and settled.status == OrderStatus.FILLED
+
+
+async def test_a_watch_set_failure_does_not_fail_a_pending_limit_order_either(
+    db_session, redis_client, monkeypatch, caplog
+) -> None:
+    """The mirror of the two tests above, on the *other* watch-set write.
+
+    `place_order` adds a pending limit order's instrument to the watch set
+    after its commit, and that `sadd` has the same post-commit shape as the
+    `settle_watch_entry` call on the filled path: the order is already
+    durable, with its cash reservation already booked, so raising cannot
+    un-place it. It can only report a placed order as failed -- which
+    `api/errors.py` renders as a 500 -- and a trader who re-submits on that
+    places a *second* order with a second reservation.
+
+    Missing the *add* is genuinely the dangerous direction, unlike the stale
+    *remove* `settle_watch_entry` swallows. It is still not a reason to
+    raise, because raising does not add the entry: the entry is missing
+    either way, and only `refresh_watch_set` (tested in `test_exit_plans.py`)
+    recovers it. So the asserted outcome is a placed order, a stale-free
+    watch set, and a log line saying so.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    async def _unusable_sadd(*args, **kwargs):
+        raise RedisError("the watch set is unavailable")
+
+    monkeypatch.setattr(redis_client, "sadd", _unusable_sadd)
+
+    request = OrderRequest(
+        instrument_id=inst.id,
+        side=OrderSide.BUY,
+        type=OrderType.LIMIT,
+        qty=Decimal("10"),
+        limit_price=Decimal("1200.00"),  # below the 1250 market, so it stays pending
+        validity=Validity.DAY,
+    )
+    with caplog.at_level(logging.WARNING):
+        placed = await place_order(
+            db_session, clock, store, portfolio=portfolio, request=request, sessions=sessions()
+        )
+
+    # Returned normally rather than raising -- the order really was placed.
+    assert placed.order.status == OrderStatus.PENDING
+    assert placed.fill is None
+    assert placed.order.reserved_amount is not None  # cash really is reserved
+    # Everything `routes.py`'s `_order_out` reads to render the response, read
+    # here exactly as the route would -- there is no rollback on this path, so
+    # these are identity-map hits that issue no SQL.
+    assert placed.order.qty == Decimal("10")
+    assert placed.order.limit_price == Decimal("1200.0000")
+    # Postgres is the record and it is correct; only the Redis half is missing.
+    assert inst.id not in await watched_instruments(redis_client)
+    assert any("could not be added to the watch set" in r.message for r in caplog.records)
+
+    order_id = placed.order.id
+    await db_session.rollback()  # what `get_db` does at request end
+    committed = await db_session.get(Order, order_id)
+    assert committed is not None and committed.status == OrderStatus.PENDING

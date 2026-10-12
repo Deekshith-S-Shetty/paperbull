@@ -9,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
+from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.live import streamer as streamer_module
 from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import Quote, TickStore
@@ -21,15 +23,18 @@ from paperbull.market_data.live.streamer import (
     build_streamer,
 )
 from paperbull.market_data.live.ticks import Tick
+from paperbull.market_data.sessions import NseSessions
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
-from paperbull.trading.enums import OrderStatus
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.exit_plans import set_plan, watched_instruments
 from paperbull.trading.models import ExitPlan, Order
+from paperbull.trading.orders import place_order
 from paperbull.trading.triggers import TRIGGER_CURSOR_KEY
+from paperbull.trading.validation import OrderRequest
 from tests.trading.test_ledger import make_portfolio
 from tests.trading.test_schema import make_holding
 from tests.trading.test_schema import make_instrument as make_trading_instrument
@@ -1230,6 +1235,108 @@ async def test_a_tick_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
     streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
 
     await streamer._record([quote(1, "1250", ts=OPEN, source="upstox_ws")])  # must not raise
+
+
+# --- _record's crossing-limit hook (Task 13) --------------------------------
+#
+# `_record` is the feature's entire production wiring: `place_order` adds a
+# pending limit order's instrument to the watch set, and this hook is the only
+# thing in production that reads the set for that purpose. Until fix round 1
+# nothing tested it -- deleting the whole block (the watch-set read, the
+# `relevant` filter, the call and its guard) left the suite green, so the
+# feature could have shipped inert with every limit order silently never
+# filling intraday.
+
+
+async def test_a_tick_for_a_watched_instrument_fills_its_crossing_limit_order(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    """End to end through the real hook, not a spy: a pending limit order the
+
+    market comes to fills because a tick arrived, with no sweep called by
+    hand anywhere.
+    """
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    clock = FakeClock(OPEN)
+    store = TickStore(redis_client, clock)
+    # A reference price so `place_order` can quote a mid-session order; 1250
+    # is above the 1200 limit below, so the order stays pending.
+    await store.publish([quote(inst.id, "1250", ts=OPEN, source="upstox_ws")])
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    await db_session.commit()  # make it visible to db_sessionmaker's connection
+    assert inst.id in await watched_instruments(redis_client)  # the premise
+
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    await streamer._record([quote(inst.id, "1199.50", ts=OPEN, source="upstox_ws")])
+
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+
+
+async def test_the_tick_path_hands_the_crossing_limit_fill_only_watched_quotes(
+    redis_client, db_session, db_sessionmaker, monkeypatch
+) -> None:
+    """The filter itself, which the end-to-end test above cannot measure.
+
+    Inverted, it would pass an unwatched instrument's quotes down and drop
+    the watched one's -- so this asserts both halves of what `relevant`
+    selects, from a single batch carrying one of each.
+    """
+    portfolio = await make_portfolio(db_session)
+    watched_inst = await make_trading_instrument(db_session)
+    other = await make_instrument(db_session, symbol="OTHER", isin="INE000000099")
+    clock = FakeClock(OPEN)
+    holding = await make_holding(db_session, portfolio.id, watched_inst.id)
+    await set_plan(
+        db_session,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=Decimal("9999.00"),  # unreachable, so the trigger pass does nothing
+        exit_date=None,
+    )
+    await db_session.commit()
+    assert await watched_instruments(redis_client) == {watched_inst.id}
+
+    seen: list[list[int]] = []
+
+    async def _spy(sessionmaker, clock_, *, quotes, redis):
+        seen.append([q.instrument_id for q in quotes])
+        return 0
+
+    monkeypatch.setattr(streamer_module, "fill_crossing_limits", _spy)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._record(
+        [
+            quote(other.id, "500", ts=OPEN, source="upstox_ws"),
+            quote(watched_inst.id, "1199", ts=OPEN, source="upstox_ws"),
+        ]
+    )
+    assert seen == [[watched_inst.id]]
+
+    # A batch with nothing watched in it must not reach the sweep at all --
+    # the "no database work for an unwatched tick" promise the comment in
+    # `_record` makes on `fill_crossing_limits`'s behalf.
+    await streamer._record([quote(other.id, "500", ts=OPEN, source="upstox_ws")])
+    assert seen == [[watched_inst.id]]
 
 
 # --- watch_refresh_loop (Task 12) -------------------------------------------
