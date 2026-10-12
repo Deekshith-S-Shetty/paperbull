@@ -526,3 +526,56 @@ because the product does not behave the way its own screens promise.
   **The recommendation is to build it before writing `0017`**, because every
   migration after this one inherits the same blind spot, and a downgrade that
   cannot be re-upgraded is only discovered by someone who needs it to work.
+
+## Found by the fix wave's re-review, carried deliberately
+
+Three findings from the last gate before the merge. All three were measured
+by mutation, none is a live defect except F3's copy, and all three were
+carried rather than fixed because the fix wave is one pass: adding
+unreviewed changes at the final gate is how a correct file acquires a
+defect. Recorded precisely enough to act on without re-deriving them.
+
+- **F1 — `showPlanInputs` is read only by the PUT gate; the render
+  re-derives the same condition.** They are clause-for-clause equivalent
+  today (`planKnown` already implies `!isError`), so there is no live bug.
+  But dropping `!askKeepOrReplace` from the gate widens it past the render
+  **with the whole suite green** — which is the same two-expressions-drifting
+  shape as the defect this wave just closed, where the render showed inputs
+  the gate would send for a holding that did not exist. The one-line fix is
+  to make the render consume the boolean it already computes:
+  `) : showPlanInputs ? (…) : null`. Worth doing in M2d, in a pass that can
+  be reviewed.
+
+- **F2 — the `side === "sell"` clause in `sellClosesPosition` is
+  unmeasured.** Dropping it makes a **buy** of 20 shares against a holding
+  of 10 announce "This order sells your whole position" and hide the
+  exit-plan inputs — measured with a probe, and no test fails. There is no
+  live defect (the clause is present and correct); the gap is that nothing
+  covers **buy + a real holding + `fills_now`**, so the clause is free to
+  disappear. One test closes it.
+
+- **F3 — the keep/replace prompt's copy over-claims in two states.** It
+  asserts §4.3's partial-sell sentence before any quantity has been typed,
+  and on a whole-position sell that will not fill now (the market-closed
+  path, which is most of a day). The *gate* is right — the prompt belongs in
+  both states, because an existing plan must be visible wherever a
+  full-replace `PUT` can overwrite it — but the sentence states a retention
+  rule that does not apply yet. The comment table above it has the same
+  omission: its sell rows do not carry the `fills_now` condition the code
+  checks. This is the only one of the three a user can see, and it is the
+  same class as the "nothing fills a pending order" copy this wave removed:
+  the product asserting something its engine does not do.
+
+Also recorded from the same review: **`put_exit_plan` reads the holding
+unlocked**, so there is a microsecond TOCTOU between resolving the holding
+and `set_plan`'s new zero-quantity guard. Strictly better than before the
+guard existed (which had no check at all), and not worth a lock on a route
+whose write is idempotent.
+
+The **fills-now e2e branch has never been exercised in a browser.** Both
+Playwright runs in this milestone landed after midnight IST and took the
+market-closed path; the reviewer measured which branch it got rather than
+assuming (a probe printed `willFill=false` at 01:10 IST). The Vitest suite
+covers the filled branch, so this is a gap in the browser leg only — but it
+means the one assertion that depends on a real fill has only ever run
+against a pending order.
