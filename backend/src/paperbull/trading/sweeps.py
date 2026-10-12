@@ -556,6 +556,22 @@ async def fill_crossing_limits(
                     # it would silently start covering a statement whose
                     # raise-before-write property nobody had checked.
                     #
+                    # `DomainError` rather than `OrderNotFillable`, which is
+                    # the only subclass `execute_fill`'s call graph can
+                    # raise today, so the two are equivalent now and the
+                    # narrower one looks like free future-proofing. It is
+                    # not free. If a subclass ever does become reachable
+                    # here, the narrow catch lets it escape -- and on the
+                    # tick path `_record` swallows whatever escapes
+                    # (streamer.py), so the sweep would abort silently on
+                    # every tick for the rest of the session, denying fills
+                    # to every later portfolio including other users'. That
+                    # is precisely the defect this guard was added to close,
+                    # re-created for the next subclass. Catching the base
+                    # class confines any future member's harm to the one
+                    # order it belongs to and logs a warning per
+                    # occurrence, which is the strictly better failure.
+                    #
                     # The order stays PENDING, which is correct: an
                     # oversell refusal is not a reason to cancel or reject
                     # the order, it is a reason to leave it alone -- it
