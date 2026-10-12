@@ -121,7 +121,7 @@ PAPERBULL_LIVE_SOURCE=off docker compose up -d --force-recreate api worker strea
 yfinance, else replay. See `.env.example` for the poll interval, quote/interest
 TTLs and the stale-after threshold that control how the feed behaves.
 
-## Paper trading (M2a)
+## Paper trading (M2a, M2b)
 
 Every portfolio starts with ₹10,00,000 of virtual cash. Cash is never a stored
 column -- it is the running sum of an append-only ledger, so no code path can
@@ -138,13 +138,29 @@ for its full quantity or not at all; there are no partial fills. Placing an
 order while the market is closed is not an error: it is accepted and left
 `pending` until the next session opens.
 
-**A pending order does not fill on its own.** Nothing in this milestone acts
-on an order once it goes `pending` -- a market order fills immediately when
-placed during market hours, and a limit order fills immediately if it already
-crosses the market, but an order that cannot fill at that instant just sits
-there. The next milestone (M2b) adds session-open fills for orders placed
-while the market was closed, plus tick-driven stop-loss/target/exit-date
-triggers.
+**A pending order does fill on its own, three ways.** A market order fills
+immediately when placed during market hours, and a limit order fills
+immediately if it already crosses the market. An order that cannot fill at
+that instant is picked up later by one of:
+
+- **the session-open sweep**, which fills queued market orders at the next
+  session's *opening* price (a buy slipped up, a sell slipped down) and any
+  limit order the open has already crossed -- at the open itself, with no
+  slippage, never at the limit;
+- **the tick path**, which fills a pending limit order the moment a tick
+  reaches its limit, at the tick price, with no slippage;
+- **expiry**, which runs every ten minutes through the session and closes out
+  DAY orders (expired at 15:30) and GTC orders (30 calendar days), releasing
+  their reserved cash.
+
+The session-open sweep runs at 09:17 IST rather than 09:15: the opening price
+is the first minute bar's `open`, so that minute has to close and the
+aggregator has to flush it. Two minutes late at the real opening price beats
+instant at a price that is not the open.
+
+A fill is always labelled with the quality of the price it used -- an
+opening price resolved from a daily candle is `delayed`, never `live`.
+Nothing synthetic or stale is ever recorded as a live fill.
 
 **Fill pricing and slippage.** A fill prices off the latest live tick if the
 streamer has one, or the last daily close otherwise -- the same source
@@ -156,6 +172,57 @@ slipped price is then aligned to the instrument's tick size, again always
 against the trader (a buy rounds up to the next tick, a sell rounds down). A
 limit order never slips: it either crosses the market and fills at its own
 limit or better, or stays pending.
+
+**Exit plans.** A holding can carry one exit plan: a stop-loss, a target, an
+exit date, or any combination of the three. A plan is not an order -- nothing
+is resting at the exchange -- it is a standing instruction the engine
+evaluates, and when one of its levels is reached it places an ordinary market
+sell for the whole holding and stamps that order with the reason it fired
+(`stop_loss`, `target` or `exit_date`), so every triggered exit is traceable
+to the rule that caused it. A plan is set from the order ticket alongside a
+buy; buying more of a stock that already has one prompts you to keep or
+replace it. A partial sell keeps the plan for the remaining quantity, and a
+position reaching zero -- however it got there, by hand or by its own stop --
+spends its plan, so a later re-buy of the same stock never inherits a stop
+set for a position you no longer had.
+
+How a plan is evaluated:
+
+- **On every tick** for instruments that are actually watched. A tick for an
+  instrument with no exit plan and no pending limit order opens no database
+  session at all; the watch set is a Redis set rebuilt from Postgres every
+  five minutes, so a plan is never watched on trust.
+- **On the opening price**, which is where gaps are handled. A stop the market
+  gapped straight through fills **at the open, not at the stop** -- the stop
+  price never traded, and filling there would invent money the trader never
+  had. A gapped stop also sells *before* any queued buy on the same instrument
+  adds to the position.
+- **At 15:20 IST** for exit dates, on the last trading day at or before the
+  date -- so a Saturday exit date fires on the Friday, ten minutes before the
+  close, while there is still a session to fill in.
+- **On streamer restart**, by replaying the candles since the last evaluation.
+  A stop breached while the streamer was down still fires, priced from the
+  *earliest* breaching candle rather than the latest price, and the resulting
+  fill is labelled **`reconciled`** so it is never mistaken for one booked
+  live at the time it happened.
+
+Where a single candle contains both the stop and the target, the **stop** is
+assumed to have come first. That is deliberately the pessimistic reading: with
+candle-only data the order of the two is unknowable, and guessing the
+profitable one would flatter every backtest the platform produces.
+
+Two triggers racing on one plan produce exactly one fill, enforced by a
+partial unique index on pending trigger orders rather than by a check the
+database could let two callers pass at once. A trigger on a holding a manual
+sell has already closed is a quiet no-op, not an error on the tick path.
+
+**Circuit-band gating is not implemented.** The spec asks for a buy at the
+upper circuit (or a sell at the lower) to stay pending rather than fill, and
+for a triggered sell blocked by a circuit lock to retry each tick. Neither is
+built, because no source this project ingests carries circuit bands -- the NSE
+cash bhavcopy does not have them. Until that data is sourced, no order here
+can be circuit-locked, and an order the real exchange would have frozen fills
+normally. See `docs/superpowers/notes/2026-10-07-m2b-deferred.md`.
 
 **Charges** model a real, zero-brokerage discount broker on NSE delivery
 equity:
@@ -241,14 +308,27 @@ see is what gets booked.
 Outside market hours (or for a limit order that does not cross), the ticket
 says so before you commit: the submit button itself reads "Place pending
 order" rather than "Place order", and a bordered notice above it states
-plainly that **nothing in this milestone fills a pending order** -- that
-arrives with M2b's session-open fills and triggers. An order placed now sits
-in `pending` until you cancel it.
+plainly that nothing fills a pending order.
+
+**That notice is now out of date, and is the one thing in this README that
+describes the UI rather than the engine.** M2b's session-open sweep and tick
+path do fill pending orders (see *Paper trading*, above), so the ticket, the
+Orders screen and the Dashboard all still tell the user something untrue.
+The copy was left in place rather than edited during M2b's documentation
+pass, because three Vitest tests pin the phrase and the matching `POST
+/orders` docstring feeds the generated API types -- so correcting it is a UI
+change that wants reviewing as one. Tracked in
+`docs/superpowers/notes/2026-10-07-m2b-deferred.md`.
+
+Setting an exit plan has the same shape of gap: a plan is keyed on a holding,
+and a pending order has no holding yet, so a stop set alongside a buy placed
+while the market is closed is refused rather than stored. The ticket reports
+the refusal instead of appearing to have saved it.
 
 **Orders** -- every order for the selected portfolio, filterable by status,
-each pending row cancellable. The same "nothing fills a pending order yet"
-notice appears here too. Cancelling releases the order's reserved cash back
-to the portfolio exactly.
+each pending row cancellable. The same (now stale) "nothing fills a pending
+order yet" notice appears here too. Cancelling releases the order's reserved
+cash back to the portfolio exactly.
 
 **Portfolio** -- the same summary tiles as the Dashboard, the full holdings
 table, every fill (not trade: see *Deferred*), and portfolio reset. Resetting

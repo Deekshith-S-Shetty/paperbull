@@ -1,0 +1,327 @@
+# M2b deferred items
+
+What the fill-and-trigger milestone deliberately did not build, and what it
+built differently from its own plan. Every entry was re-verified against the
+code at the end of the milestone rather than copied forward from the round
+that raised it — several had been closed by a later round, and those are
+struck through with the commit that closed them rather than deleted, so a
+reader can tell "fixed" from "never recorded".
+
+The point of the note: **a dropped requirement and a deferred one look
+identical in the code.** Silence about a spec requirement is the one failure
+mode nothing else in the process catches.
+
+## Spec requirements not built
+
+- **Circuit-band gating — §4.2 and §4.3, both halves.** Neither is
+  implemented, and neither is a bug: this project ingests no circuit data
+  from any source, which is the same reason M2a deferred §4.1's half ("limit
+  price within circuit band when known"). The two halves are:
+
+  - §4.2's fill rule, *"Buy while at upper circuit / sell while at lower
+    circuit → Not filled; stays pending"*. Nothing in `place_order`,
+    `fill_at_session_open` or `fill_crossing_limits` consults a band, so such
+    an order fills normally.
+  - §4.3's retry rule, *"If the circuit lock prevents a triggered sell, the
+    order stays pending and retries each tick"*. `fire_trigger` has no
+    circuit-locked outcome at all: a fire either completes, loses the race on
+    `ix_orders_one_active_trigger`, or finds nothing to sell. There is no
+    state in which a triggered sell sits pending waiting for a band to lift,
+    so there is nothing for a per-tick retry to retry.
+
+  The only mention of circuits anywhere in the backend is the deliberate
+  absence recorded in `trading/validation.py:7-8`. Sourcing the data is the
+  decision that unblocks all three halves at once: the NSE cash bhavcopy does
+  not carry bands, Upstox's full-mode websocket feed does. Until then, *no
+  order in this engine can be circuit-locked*, and a simulation that silently
+  fills what the real exchange would have frozen is optimistic in the
+  trader's favour — which is the direction this project is otherwise careful
+  never to lean.
+
+- **§4.3's fill-price asymmetry needs the project owner's ruling, not a code
+  change.** The spec says two different things and the code had to pick one:
+
+  | §4.3 says | Implication |
+  |---|---|
+  | the table: stop-loss fills at `LTP − slippage`, target fills at `LTP` | slippage on the stop only |
+  | the sentence beneath: "A trigger creates a normal market sell order" | a market order pays slippage, so both |
+
+  The table is the more specific statement, so it wins:
+  `triggers.py`'s `applies_slippage` is `True` for a stop and `False` for a
+  target (`triggers.py:83-85`, `:98-102`, `:130-134`, applied at `:302-312`),
+  and the reasoning is recorded in that module's own docstring at `:20-26`.
+
+  **Why it is worth a ruling rather than leaving as-is:** the asymmetry
+  flatters the simulation on the target side. Every stop pays a cost the
+  trader would really pay; no target does. That is a bias in the trader's
+  favour in exactly the half of the outcome distribution a paper-trading
+  platform exists to measure honestly. Resolving it either way — slippage on
+  both, or a documented statement that a target is modelled as a resting
+  limit order and therefore does not slip — is a one-line change to
+  `applies_slippage`; knowing which the owner intends is the blocker.
+
+## Answered, not open
+
+- ~~**Partial-sell plan retention, and what happens at zero.**~~
+  **Answered in Task 12's round 5** (`cfd814d`), and recorded here because
+  the question was asked, not because anything is outstanding.
+
+  §4.3's "manual partial sells keep the plan for remaining quantity" holds,
+  and the rule that makes it hold lives in **`fills.py:216-249`**, inside
+  `execute_fill`'s sell branch under the pre-existing `if holding.qty == 0:`
+  guard: a position reaching zero spends its plan, wherever it closed. Three
+  consequences worth knowing:
+
+  1. **A partial sell keeps the plan** because the guard is `== 0`, not "a
+     sell happened" — probed at 100 → 60 shares with the stop and the exit
+     date both intact afterwards.
+  2. **All five sell routes are covered by one rule**, because every one of
+     them reduces a holding through `execute_fill`. An earlier attempt put
+     the rule in `fire_trigger` instead, which covered only the trigger route
+     and left the everyday sequence — sell out by hand, then re-buy — still
+     broken.
+  3. **A trigger fire is covered incidentally, not by a rule of its own.**
+     `fire_trigger` sells `holding.qty` at fire time rather than a stored
+     quantity, so it always drives the holding to zero and therefore always
+     takes the branch above. Nothing in the trigger path spends a plan
+     itself; `triggers.py:169-176` says so and deliberately does not restate
+     the rule.
+
+  And the case the spec does not mention — a manual sell that closes the
+  position entirely — is handled by the same guard, which is why no
+  `ExitPlan` row survives on a zero-qty holding and no instrument is left in
+  the watch set doing per-tick database work to discover there is nothing to
+  do. The watch-set half is `settle_watch_entry`, run by each caller after
+  its own commit. Leaving the plan behind would have been worse than untidy:
+  a stop the market has just reached is at or above the last price by
+  definition, so a stop stranded on a zero holding fires the instant a later
+  re-buy makes that holding row positive again (`fills.py` reuses the row),
+  liquidating a position the trader never set it for.
+
+## Comments and docstrings that claim more than their code
+
+- **`tests/trading/test_orders.py:1102` contradicts the test it documents.**
+  `test_a_database_fault_in_the_watch_set_settle_does_not_fail_a_filled_order`
+  says in its docstring that "the session below is *genuinely* poisoned by a
+  failed flush", while the fixture it describes injects a failing `SELECT`
+  (`text("SELECT 1 / 0")`) and the comment four lines above it says so
+  explicitly: *"Deliberately not a failing flush -- that additionally leaves
+  a pending ORM object and sets the session's own `_rollback_exception`"*.
+
+  Not a nitpick about wording: the docstring's version behaves **oppositely**
+  to the code's. A failed flush makes even an identity-map read raise
+  `PendingRollbackError`; a failed statement does not, which is the entire
+  reason the route can still render its response from the poisoned session
+  and the entire basis of the guard this test pins. The docstring describes
+  the harsher fault the code deliberately avoided, so a reader who trusts it
+  draws the opposite conclusion about why there is no rollback.
+
+- ~~Two comments in `trading/triggers.py` made false by round 4's move of the
+  plan-clearing rule out of `fire_trigger`.~~
+  **Closed in `cfd814d`.** Both now attribute the deletion correctly:
+  `:169-176` says `execute_fill` deletes the plan as part of the same
+  transaction and that the rule and its reasoning live in `fills.py`'s sell
+  branch, and `:325-335` says the fill, the holding's new quantity and the
+  plan's disappearance land together.
+
+- ~~`market_data/live/streamer.py:99` names `clear_plan`, which no longer
+  exists — it was split into `delete_plan` and `settle_watch_entry`.~~
+  **Not a defect: the premise was wrong.** `clear_plan` still exists
+  (`exit_plans.py:300`) and is still what `DELETE /exit-plan` calls; the
+  `cfd814d` split extracted `delete_plan` and `settle_watch_entry` *from* it
+  and kept it as the orchestrator. The comment names a real function.
+
+  What survives the correction is narrower and is the next item: the comment
+  attributes the TOCTOU to `clear_plan`, and it is now reachable from every
+  immediate-fill call site, not only that route.
+
+## Error handling carried deliberately
+
+- **`settle_watch_entry`'s TOCTOU is unchanged in kind but wider in reach.**
+  Between its recount (`exit_plans.py:286`) and its `srem` (`:289`), a plan
+  created on a sibling holding of the same instrument is missed, and the
+  `srem` then evicts an instrument whose plan is live — whose triggers
+  silently stop firing, which is the dangerous direction. Previously
+  reachable only through `DELETE /exit-plan`; now reachable after every
+  immediate fill, because every committing caller runs the settle. Bounded to
+  **≤ 5 minutes** by `refresh_watch_set`, which the streamer re-runs on a
+  300-second interval (`streamer.py:93-104`) precisely to re-add a wrongly
+  evicted instrument.
+
+- **`clear_plan`'s settle call is unguarded**, so a database fault inside
+  `settle_watch_entry`'s one Postgres read returns **500** from
+  `DELETE /exit-plan` for a plan that was in fact deleted and committed
+  (`exit_plans.py:324-335`). This is the same shape as the X1 finding fixed
+  at three other call sites, carried here rather than fixed **because this
+  route is idempotent**: a client that retries on the 500 deletes an
+  already-deleted plan, which costs nothing. That is not true of
+  `place_order`, where a retry doubles a buy — which is why the same shape
+  was a Critical there and is a carry here.
+
+- **A `SQLAlchemyError` from the per-order `session.get` aborts the whole
+  sweep rather than one order.** Both per-portfolio order loops have a
+  `DomainError` guard around `execute_fill` that skips one refused order and
+  keeps its siblings' flushed fills (`sweeps.py:308` in
+  `fill_at_session_open`, `:548` in `fill_crossing_limits`), but the
+  `session.get(Instrument, ...)` in the guard above it (`:265`, and its twin)
+  is covered only by `except ValueError`. A database fault there escapes and
+  ends the sweep for every remaining portfolio.
+
+  **Deliberate, and the least-bad of three options** (Ruling 42; the argument
+  is also in `fill_crossing_limits`'s own docstring at `sweeps.py:457-466`):
+  a database fault poisons the transaction, so catching it *without* a
+  `session.rollback()` runs straight into `PendingRollbackError` on the next
+  statement, and catching it *with* one discards exactly the sibling fills
+  the `DomainError` guard exists to protect — this loop commits once per
+  portfolio, not once per order. So the fault still aborts the sweep, which
+  is the honest outcome and no worse than having no guard at all. The one
+  place `SQLAlchemyError` *is* caught is the post-commit settle loop
+  (`:354`, `:588`), which is also the one place a rollback is safe: it runs
+  after the commit and reads only plain ints afterwards.
+
+- **Nothing monitors a persistent Redis outage.** Every Redis fault on the
+  tick and fill paths is swallowed by design under a stale-is-safe
+  discipline, and each individual swallow is correct and separately argued
+  (`settle_watch_entry`'s `srem`, `triggers.py`'s per-batch guard,
+  `orders.py`'s watch-set `sadd`). Nothing alerts if they stop being
+  individual. A prolonged outage degrades the tick path silently — plans stay
+  unwatched, triggers do not fire, and the only evidence is log lines nobody
+  is watching.
+
+  **This is the one item here that is a gap in the *system* rather than in
+  the code.** No code change would fix it: it wants a counter or a health
+  signal that something reads, which belongs with the operational work the
+  spec puts in §3.6 / §9.1.
+
+- **`python -O` strips three `assert deps.redis is not None` statements**
+  (`worker/tasks.py:32`, `:44`, `:55`), after which `redis=None` would reach
+  `settle_watch_entry` and fail on `None.srem`. Unreachable today because
+  `run_scheduled` always supplies a client (`worker/runtime.py:31`), and the
+  asserts document that contract rather than defend against a caller that
+  exists. Carried as a property of all three together rather than treated as
+  a new defect in the one this milestone added — if the convention is ever
+  worth changing, it should change for all three at once.
+
+## Test coverage
+
+- **The shipped §4.7 Hypothesis suite never creates an `ExitPlan`**, so none
+  of the four invariants is checked against any trigger work.
+  `test_invariants.py`'s action strategy is `MARKET_BUY`, `LIMIT_BUY_PENDING`,
+  `MARKET_SELL`, `CANCEL_OLDEST` and `SESSION_OPEN` (`:150-167`) — no plan is
+  ever set and no trigger ever fires inside a generated sequence.
+
+  **Record the evidence alongside the gap: Ruling 40 established by probe
+  that nothing is hiding.** The shipped suite plus `SET_PLAN` and
+  `EXIT_DATE_SWEEP` actions, run at 400 examples three times, produced **no
+  falsifying example**, at roughly 85 plans, 25 trigger fires and 40
+  exit-date fires per run. So what remains is that the *shipped* suite lacks
+  the actions — tidiness, not risk.
+
+  Why it holds is worth writing down, because it is not obvious: a trigger
+  fire sells the whole holding, so a one-share ₹2.00 position can fire a stop
+  whose proceeds the flat ₹15.34 DP charge dwarfs — the shape of this
+  milestone's cash bugs. `_refuse_if_it_overdraws` covers sells explicitly
+  for that reason, which is why the generated fires could not break
+  invariant 1.
+
+- **Nothing asserts that `run_scheduled` hands its jobs a usable Redis
+  client**, which is what the three asserts above rest on.
+  `test_run_scheduled_records_job_for_ist_date` does run the real
+  `run_scheduled` end to end, so the `Redis.from_url` at
+  `worker/runtime.py:31` is constructed — but that test's job never reads
+  `deps.redis`, and `from_url` is lazy, so a connection is never opened and
+  nothing checks the client is non-`None`. The wiring between the client and
+  the three jobs that dereference it is therefore untested, even though the
+  line that builds it is executed.
+
+## Known behaviours, recorded for the next milestone to find
+
+- **Two watch-set reads per tick batch** where Task 13's brief specified one.
+  `evaluate_triggers_for` keeps its own `watched_instruments` read
+  (`triggers.py:401`) because it needs the unfiltered batch to write its
+  cursor, and the streamer's `_record` adds a second (`streamer.py:201`) to
+  filter the batch before handing it on. Costs one extra `SMEMBERS` per poll
+  interval (~3 s) against local Redis — not against the Upstox request
+  budget, which is the budget that matters. The carry is stated in the
+  streamer's own comment (`:181-199`), not only here.
+
+- **`settle_watch_entry`'s pending-order recount omits
+  `Portfolio.status == ACTIVE`.** Its `pending_limit_order_exists` subquery
+  filters on instrument, `PENDING` and `LIMIT` only
+  (`exit_plans.py:277-285`), while `fill_crossing_limits` additionally
+  requires an active portfolio (`sweeps.py:494`) — so the two queries
+  disagree about which instruments are worth watching, and an archived
+  portfolio's pending limit order can hold an instrument in the watch set
+  that no sweep will ever act on. Unreachable in practice, because Task 3
+  made `reset_portfolio` cancel pending orders before archiving; it is a
+  latent disagreement between two queries that should answer the same
+  question, not a live bug.
+
+- **The order ticket's exit-plan inputs are not gated on
+  `setPlan.isPending`.** All three are `disabled={place.isPending}`
+  (`OrderTicket.tsx:548`, `:562`, `:575`), so they stay editable while the
+  plan `PUT` is in flight. More visible after Task 15's fix, which makes
+  typed values persist instead of vanishing: a user can now edit a stop
+  mid-flight and end up looking at a value the server never received.
+
+## Surfaced by the implementation, unanticipated by the plan
+
+Two findings from Task 16's browser round trip. Neither is a §4 requirement
+gap — the engine matches the spec in both cases — and both are recorded
+because the product does not behave the way its own screens promise.
+
+- **An exit plan cannot be attached to an order that has not filled, so
+  setting a stop with a buy silently fails whenever the market is closed.**
+  §4.3 keys a plan on a holding ("one exit plan per holding"), and the
+  implementation is faithful: `PUT /portfolios/{id}/holdings/{iid}/exit-plan`
+  resolves the holding first and raises `HoldingNotFound` → **404** if there
+  is none (`routes.py:694`, `:318-329`), and a `Holding` row is created in
+  exactly one place — `execute_fill` (`fills.py:175`). A pending order has no
+  holding.
+
+  The order ticket nonetheless offers the stop, target and exit-date inputs
+  on every buy, held position or not (`showExitPlan = side === "buy" || holdsPosition`,
+  `OrderTicket.tsx:115`), and writes the plan only after placement succeeds
+  (`:203-226`). Outside market hours that write 404s, and what the user sees
+  is the raw server message **"No holding on instrument `<id>` in this
+  portfolio"** in the panel where they typed the figures. Confirmed in the
+  browser, both ways, by `frontend/e2e/exit-plans.spec.ts` — which is why
+  that spec asserts two different documented outcomes instead of one, and
+  why its market-closed branch asserts the failure honestly rather than
+  pretending the plan round-tripped.
+
+  Why it matters more than it looks: the market is closed for most of the day
+  and all weekend, and "place a buy with a stop" is the single most natural
+  thing to do with this feature. The fix is a product decision, not a bug
+  fix — either attach the plan to the *order* and transfer it on fill, or
+  tell the user up front that a stop can only be set once the order fills and
+  stop offering the inputs until then. A plan attached to a pending order
+  would also need an answer for what happens when that order is cancelled or
+  expires.
+
+- **Five surfaces still tell the user that nothing fills a pending order.**
+  That is what M2b just built, so the copy is now false wherever it appears:
+
+  | Where | What it says |
+  |---|---|
+  | `OrderTicket.tsx:733-738` | "Nothing in this version fills a pending order, so you would need to cancel it and place it again" |
+  | `OrderTicket.tsx:313-316` | the same claim, in a code comment explaining the amber styling |
+  | `OrdersPage.tsx:75` | "nothing fills a pending order — session-open fills and stop-loss and target triggers…" |
+  | `DashboardPage.tsx:218` | the same notice |
+  | `OrdersTable.tsx:5` | "nothing fills it in this…", in a comment |
+  | `trading/routes.py:507-508` | the `POST /orders` docstring, which propagates into `openapi.json` and `schema.ts:208` |
+
+  Left for a deliberate pass rather than edited inside the documentation
+  task, because three Vitest tests pin the phrase
+  (`OrderTicket.test.tsx:149`, `OrdersPage.test.tsx:53`,
+  `DashboardPage.test.tsx:101`) and the backend docstring is a generated-API
+  input, so `make check`'s `api-types-check` leg regenerates
+  `openapi.json`/`schema.ts` with it. Removing it is six source files plus
+  three test files plus a regeneration — small, but it is a behaviour change
+  to the UI, and it should be reviewed as one rather than slipped into a
+  commit whose message says "docs".
+
+  It is recorded here with the same seriousness as a code defect because its
+  effect is the same: a user who reads the ticket places an order expecting
+  to have to re-place it by hand, and an order they have forgotten about
+  fills at the next open.
