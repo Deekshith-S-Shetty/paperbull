@@ -503,9 +503,12 @@ async def create_order(
 ) -> PlaceOrderOut:
     """Place an order.
 
-    An order that cannot fill immediately is accepted and left pending. In
-    this milestone nothing fills a pending order: session-open fills and
-    stop-loss/target trigger evaluation arrive in the next milestone.
+    An order that cannot fill immediately is accepted and left pending, and
+    is filled later without any further request: a pending market order at
+    the next session's open, a pending limit order as soon as a tick reaches
+    its price (or at the open, if the session opens past it). Stop-loss and
+    target triggers on a holding's exit plan are evaluated on every tick and
+    against the opening price; an exit date fires at 15:20 IST.
     """
     portfolio = await portfolios_module.get_portfolio(db, body.portfolio_id, user_id=ctx.user.id)
     # Sessions are looked up from the instrument's own asset class -- not

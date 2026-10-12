@@ -44,13 +44,22 @@ describe("OrdersPage", () => {
     await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
   });
 
-  it("says plainly that nothing fills a pending order yet", async () => {
+  it("says plainly when a pending order will fill, and no longer that nothing fills one", async () => {
+    // This page used to say "nothing fills a pending order", which was true
+    // when it was written and false the moment the fills existed. The
+    // assertion is on what is now true -- and on the absence of the old
+    // claim, because a screen that contradicts the engine in the engine's
+    // own voice is worse than one that says nothing.
     mockFetch({
       "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
       "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
     });
     renderWithPortfolio(<OrdersPage />);
-    await waitFor(() => expect(screen.getByText(/nothing fills a pending order/i)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText(/fills at the next session's open/i)).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/as soon as a tick reaches its price/i)).toBeInTheDocument();
+    expect(screen.queryByText(/nothing fills a pending order/i)).not.toBeInTheDocument();
   });
 
   it("filters by status when a tab is chosen", async () => {

@@ -338,8 +338,22 @@ because the product does not behave the way its own screens promise.
   `No holding on instrument <id> in this portfolio`. Nothing typed is
   dropped, because nothing is offered to type.
 
-- **Five surfaces still tell the user that nothing fills a pending order.**
-  That is what M2b just built, so the copy is now false wherever it appears:
+- ~~**Five surfaces still tell the user that nothing fills a pending
+  order.**~~ **Closed in the fix wave.** All five now say what the engine
+  does -- a pending market order fills at the next session's open, a pending
+  limit order when a tick reaches its price, and stop-loss and target
+  triggers are evaluated on every tick -- and the three Vitest tests that
+  pinned the old phrase now assert the new truth *and* the absence of the
+  old claim. The two page-level paragraphs, which were character-for-
+  character identical, share one constant (`frontend/src/lib/orderCopy.ts`),
+  so the next change to what the engine does has one fewer place to miss;
+  the ticket's own notice stays separate because it knows which order it is
+  describing and names only the path that applies. Neither says anything
+  about the equity curve, `portfolio_snapshots` or the Nifty benchmark,
+  which really do arrive in M2d. Recorded in full below because what it cost
+  is the point: the copy was true when written and false the moment the
+  feature it denied existed, and nothing in the process noticed for a whole
+  milestone.
 
   | Where | What it says |
   |---|---|

@@ -1817,7 +1817,7 @@
     },
     "/api/v1/orders": {
       "post": {
-        "description": "Place an order.\n\nAn order that cannot fill immediately is accepted and left pending. In\nthis milestone nothing fills a pending order: session-open fills and\nstop-loss/target trigger evaluation arrive in the next milestone.",
+        "description": "Place an order.\n\nAn order that cannot fill immediately is accepted and left pending, and\nis filled later without any further request: a pending market order at\nthe next session's open, a pending limit order as soon as a tick reaches\nits price (or at the open, if the session opens past it). Stop-loss and\ntarget triggers on a holding's exit plan are evaluated on every tick and\nagainst the opening price; an exit date fires at 15:20 IST.",
         "operationId": "create_order_api_v1_orders_post",
         "requestBody": {
           "content": {

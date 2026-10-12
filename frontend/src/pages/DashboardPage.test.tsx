@@ -95,10 +95,18 @@ describe("DashboardPage", () => {
     await waitFor(() => expect(screen.getByText(/equity curve/i)).toBeInTheDocument());
   });
 
-  it("says plainly that nothing fills a pending order yet", async () => {
+  it("says plainly when a pending order will fill, and no longer that nothing fills one", async () => {
+    // The equity-curve notice just above this one is still correct -- those
+    // really do arrive with the next milestone -- so only the pending-order
+    // sentence changes. Asserting the absence of the old claim is what keeps
+    // the two apart.
     routes();
     renderWithPortfolio(<DashboardPage />);
-    await waitFor(() => expect(screen.getByText(/nothing fills a pending order/i)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText(/fills at the next session's open/i)).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/triggers are evaluated on every tick/i)).toBeInTheDocument();
+    expect(screen.queryByText(/nothing fills a pending order/i)).not.toBeInTheDocument();
   });
 
   it("asks a new user to create a portfolio", async () => {

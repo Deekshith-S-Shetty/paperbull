@@ -167,13 +167,15 @@ describe("OrderTicket", () => {
     // `data_quality: "delayed"` there are now two role="status" nodes (the
     // data-quality chip and this promoted sentence), so a bare
     // `findByRole("status")` would find both. The warnings list also
-    // mentions the market being closed, but only this sentence is this
-    // specific phrase -- nothing in this milestone fills a pending order,
-    // so it must say that plainly rather than promising a fill that never
-    // comes.
-    const status = await screen.findByText(/nothing.*fills a pending order/i);
+    // mentions the market being closed, but only this sentence says when
+    // this particular order fills -- which is the thing the user needs
+    // before they place it, and which this used to deny outright by telling
+    // them to cancel and re-place by hand.
+    const status = await screen.findByText(/accepted and left pending/i);
     expect(status).toHaveAttribute("role", "status");
     expect(status).toHaveTextContent(/market is closed/i);
+    expect(status).toHaveTextContent(/fills at the next session's open/i);
+    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
   });
 
   it("shows the rejection message in place of a total", async () => {
@@ -691,7 +693,7 @@ describe("OrderTicket", () => {
     // stays disabled throughout regardless.
     expect(screen.queryByRole("button", { name: /place pending order/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Place order" })).toBeDisabled();
-    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/accepted and left pending/i)).not.toBeInTheDocument();
   });
 
   it("keeps the plain 'Place order' label when the preview will fill now", async () => {

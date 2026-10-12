@@ -401,7 +401,8 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   // Pending placement is styled and labelled distinctly -- a market order
   // confirms in green because it is settled in seconds; a pending order
   // needs the same attention whether the trader notices the sentence above
-  // the button or not, because nothing in this version ever fills it later.
+  // the button or not, because it will fill later, unattended, at a price
+  // nobody has seen yet.
   // Gated on `!calculating` too: without it, the button and the promoted
   // block below would keep describing the *previous* order's pending state
   // while a newer edit is still being priced -- exactly the staleness
@@ -859,15 +860,21 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
       {/* Promoted out of the panel and given its own border, tint and
           role="status": said before the user places, not after, and said
           where it cannot be mistaken for an ordinary line among the money
-          rows. Nothing in this version fills a pending order -- no
-          session-open fill, no trigger evaluation -- so a user who is not
-          told this in the one place the decision is made has been misled by
-          omission. */}
+          rows. What a user needs told here is *when* this order will fill,
+          since it will not be now -- and unlike the page-level notice
+          (`PENDING_ORDER_NOTICE`) this knows which order it is talking
+          about, so it names the one path that applies instead of listing
+          all of them. Until M2b built the fills this denied them outright,
+          telling the user to cancel and re-place by hand; an order they had
+          forgotten about would now fill at the next open, which is the
+          opposite instruction. */}
       {!calculating && preview.data && !preview.data.fills_now && (
         <p role="status" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
           {preview.data.market_open ? null : "The market is closed. "}
-          This order will be accepted and left pending. Nothing in this version fills a pending
-          order, so you would need to cancel it and place it again once you want it to trade.
+          This order will be accepted and left pending.{" "}
+          {type === "limit"
+            ? "It fills as soon as a tick reaches your limit price, or at the next session's open if the session opens past it."
+            : "It fills at the next session's open, at the opening price plus or minus slippage."}
         </p>
       )}
 

@@ -2,9 +2,10 @@ import { Link } from "react-router";
 import type { Order, OrderStatus } from "../api/types";
 import { DASH, formatMoney, formatPrice, formatQty } from "../lib/money";
 
-// A pending order is *waiting*, not in flight -- nothing fills it in this
-// milestone -- so it reads neutral rather than hopeful. Rejected and expired
-// are terminal and muted; only filled is a success colour.
+// A pending order is *waiting*, not in flight: it fills at the next session's
+// open, or when a tick reaches its limit, so it reads neutral rather than
+// hopeful. Rejected and expired are terminal and muted; only filled is a
+// success colour.
 const PILL: Record<OrderStatus, string> = {
   pending: "bg-slate-100 text-slate-700",
   filled: "bg-emerald-100 text-emerald-800",
