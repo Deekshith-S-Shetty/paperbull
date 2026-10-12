@@ -563,8 +563,8 @@ async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
 async def _plan_on(db_session, holding: Holding) -> ExitPlan:
     """A plan with all three instructions set, written directly rather than
 
-    through `set_plan` -- `set_plan` validates `exit_date` against the real
-    `SystemClock` and commits, neither of which this file wants.
+    through `set_plan`, which commits -- this file drives `execute_fill`
+    inside one transaction and asserts on it before any commit.
     """
     plan = ExitPlan(
         holding_id=holding.id,

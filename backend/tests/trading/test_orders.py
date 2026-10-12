@@ -919,16 +919,17 @@ async def test_a_second_sale_the_same_day_is_not_rejected_for_a_charge_it_will_n
 # watch-set entry, which `place_order` narrows *after* its commit, because
 # Redis must never be written ahead of the Postgres write it reflects.
 #
-# `EXIT_DATE` has to sit in the real future: `set_plan` validates it against
-# `SystemClock`, not the `FakeClock` these tests run on -- the same reason
-# test_sweeps.py's exit-date fixtures are dated December 2026.
-EXIT_DATE = date(2026, 12, 25)
+# Two days after `OPEN`, on the injected `FakeClock` `set_plan` now reads --
+# so this fixture is in the future for every run of this suite rather than
+# only until a real calendar date passes.
+EXIT_DATE = date(2026, 9, 30)
 
 
-async def _held_with_a_plan(db_session, redis_client, portfolio, inst):
+async def _held_with_a_plan(db_session, clock, redis_client, portfolio, inst):
     holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1100.00"),
@@ -962,7 +963,7 @@ async def test_selling_the_whole_position_by_hand_spends_the_plan_and_unwatches_
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    holding = await _held_with_a_plan(db_session, clock, redis_client, portfolio, inst)
 
     placed = await place_order(
         db_session,
@@ -989,7 +990,7 @@ async def test_selling_part_of_the_position_by_hand_keeps_the_plan_and_the_watch
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    holding = await _held_with_a_plan(db_session, clock, redis_client, portfolio, inst)
 
     placed = await place_order(
         db_session,
@@ -1024,8 +1025,8 @@ async def test_closing_one_portfolios_position_keeps_a_siblings_instrument_watch
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
-    sibling = await _held_with_a_plan(db_session, redis_client, other, inst)
+    holding = await _held_with_a_plan(db_session, clock, redis_client, portfolio, inst)
+    sibling = await _held_with_a_plan(db_session, clock, redis_client, other, inst)
 
     await place_order(
         db_session,
@@ -1060,7 +1061,7 @@ async def test_a_watch_set_failure_does_not_fail_an_order_that_already_filled(
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    holding = await _held_with_a_plan(db_session, clock, redis_client, portfolio, inst)
 
     async def _unusable_srem(*args, **kwargs):
         raise RedisError("the watch set is unavailable")
@@ -1110,7 +1111,7 @@ async def test_a_database_fault_in_the_watch_set_settle_does_not_fail_a_filled_o
     inst = await make_instrument(db_session)
     store = TickStore(redis_client, clock)
     await seed_price(db_session, store, inst)
-    holding = await _held_with_a_plan(db_session, redis_client, portfolio, inst)
+    holding = await _held_with_a_plan(db_session, clock, redis_client, portfolio, inst)
     holding_id = holding.id  # captured for the post-rollback reads at the end
 
     async def _poisoning_settle(session, redis, *, instrument_id):

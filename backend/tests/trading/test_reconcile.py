@@ -50,6 +50,7 @@ async def test_a_stop_breached_during_a_streamer_outage_fires_on_restart(
 ) -> None:
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -103,6 +104,7 @@ async def test_reconciliation_fires_the_earliest_breach_not_the_worst(
     # candle's 1190, not the later candle's far-worse 1000.
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -165,6 +167,7 @@ async def test_a_cold_start_reconciles_only_this_session(
     # without the session-start floor this candle would fire.
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1050.00"),
@@ -202,6 +205,7 @@ async def test_reconciliation_is_idempotent(
     # index and Task 11's zero-qty check are what make the second run a no-op.
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -266,6 +270,7 @@ async def test_the_per_plan_break_prevents_selling_a_reopened_holding_at_a_stale
     """
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -351,6 +356,7 @@ async def test_a_cold_start_on_a_non_trading_day_still_bounds_the_floor(
     # 900-day-old close filled a real sell at Rs 4850).
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1050.00"),
@@ -389,6 +395,7 @@ async def test_a_since_cursor_inside_todays_session_narrows_the_walk(
     # session every time, rather than only the genuine gap.
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -433,6 +440,7 @@ async def test_a_stale_since_cursor_from_an_earlier_session_is_clamped(
     # today's session start is allowed to act as the real floor.
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1050.00"),
@@ -500,6 +508,7 @@ async def test_a_watch_set_failure_costs_a_reconciled_fire_nothing_but_a_stale_e
     for held in (first_holding, second_holding):
         await set_plan(
             db_session,
+            clock,
             redis_client,
             holding=held,
             stop_loss=Decimal("1200.00"),
@@ -576,6 +585,7 @@ async def test_a_poisoned_transaction_is_rolled_back_so_the_next_plan_can_replay
     for held in (first_holding, second_holding):
         await set_plan(
             db_session,
+            clock,
             redis_client,
             holding=held,
             stop_loss=Decimal("1200.00"),

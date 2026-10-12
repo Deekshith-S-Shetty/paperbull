@@ -54,7 +54,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.platform.clock import IST, SystemClock
+from paperbull.platform.clock import IST, Clock
 from paperbull.trading.enums import OrderStatus, OrderType
 from paperbull.trading.errors import ExitPlanInvalid
 from paperbull.trading.models import ExitPlan, Holding, Order
@@ -71,7 +71,13 @@ WATCH_KEY = "pb:exit_watch"  # instrument ids with a live plan *or* a pending li
 _UNIQUE_HOLDING_CONSTRAINT = "uq_exit_plans_holding"
 
 
-def _validate(stop_loss: Decimal | None, target: Decimal | None, exit_date: date | None) -> None:
+def _validate(
+    stop_loss: Decimal | None,
+    target: Decimal | None,
+    exit_date: date | None,
+    *,
+    today: date,
+) -> None:
     if stop_loss is None and target is None and exit_date is None:
         # An empty plan is a deletion, not a no-op update -- the caller
         # should have called `clear_plan` instead.
@@ -85,17 +91,13 @@ def _validate(stop_loss: Decimal | None, target: Decimal | None, exit_date: date
         # legitimate. Only a stop at or above the target is contradictory
         # under every reading, so that is the only pair this rejects.
         raise ExitPlanInvalid("The stop-loss must sit below the target.")
-    if exit_date is not None:
-        # "Not in the past" is judged in IST (NSE's clock), not the server's
-        # local time or UTC -- matching every other trading-day boundary in
-        # this codebase (see fills.py, sweeps.py, quoting.py).
-        today = SystemClock().now().astimezone(IST).date()
-        if exit_date < today:
-            raise ExitPlanInvalid("The exit date must not be in the past.")
+    if exit_date is not None and exit_date < today:
+        raise ExitPlanInvalid("The exit date must not be in the past.")
 
 
 async def set_plan(
     session: AsyncSession,
+    clock: Clock,
     redis: Redis,
     *,
     holding: Holding,
@@ -122,8 +124,25 @@ async def set_plan(
     replace instead of surfacing an opaque 500 -- the winner's row becomes
     the one this call updates, and the loser's (this call's) values are what
     end up stored, exactly as if the two calls had arrived a second apart.
+
+    `clock` is §2.4's injected one, not the wall clock, and it decides two
+    things: which day an exit date is compared against, and the row's
+    `created_at`/`updated_at`. Both come from one `now()` call, so a plan's
+    timestamps and the date its exit date was judged against can never
+    describe two different instants -- and a caller that fakes the clock
+    (the suite, `ReplaySource`, §4.6's model portfolios) gets a plan written
+    on the same clock as the `orders.placed_at` and `fills.filled_at` of the
+    operation it belongs to. Reading `SystemClock()` here instead, as this
+    did, made an exit-date fixture's validity depend on the real calendar:
+    the suite had to pin every such fixture to a real future date, which is
+    an expiry date on the test suite rather than a test.
     """
-    _validate(stop_loss, target, exit_date)
+    now = clock.now()
+    # "Not in the past" is judged in IST (NSE's clock), not the server's
+    # local time or UTC -- matching every other trading-day boundary in this
+    # codebase (see fills.py, sweeps.py, quoting.py). Injecting the clock
+    # changes which instant is read, never which timezone decides the day.
+    _validate(stop_loss, target, exit_date, today=now.astimezone(IST).date())
 
     if stop_loss is not None or target is not None:
         instrument = await session.get(Instrument, holding.instrument_id)
@@ -140,7 +159,6 @@ async def set_plan(
             # chosen) never happens by rounding alone.
             target = align_to_tick(target, tick, direction="up")
 
-    now = SystemClock().now()
     existing = await session.scalar(
         select(ExitPlan).where(ExitPlan.holding_id == holding.id).with_for_update()
     )

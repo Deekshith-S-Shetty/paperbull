@@ -686,6 +686,7 @@ async def put_exit_plan(
     instrument_id: int,
     body: ExitPlanIn,
     db: DbSession,
+    clock: ClockDep,
     redis: RedisDep,
     ctx: Annotated[SessionContext, Depends(require_csrf)],
 ) -> ExitPlanOut:
@@ -702,6 +703,7 @@ async def put_exit_plan(
     # and this call without re-checking that invariant.
     plan = await exit_plans.set_plan(
         db,
+        clock,
         redis,
         holding=holding,
         stop_loss=body.stop_loss,

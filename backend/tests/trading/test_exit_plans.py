@@ -1,10 +1,11 @@
 import asyncio
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 
+from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
 from paperbull.trading.errors import ExitPlanInvalid
 from paperbull.trading.exit_plans import (
@@ -20,6 +21,14 @@ from paperbull.trading.models import ExitPlan, Holding, Order
 
 from .test_ledger import NOW, make_portfolio
 from .test_schema import make_holding, make_instrument
+
+# `set_plan` takes the injected clock (§2.4), so "today" in this file is
+# `NOW` -- Monday 2026-09-28, 09:30 IST -- and every exit-date fixture below
+# is positioned relative to it rather than to the real calendar.
+CLOCK = FakeClock(NOW)
+TOMORROW = date(2026, 9, 29)
+NEXT_WEEK = date(2026, 10, 5)
+YESTERDAY = date(2026, 9, 27)
 
 
 @pytest.fixture
@@ -39,6 +48,7 @@ async def test_setting_a_plan_adds_the_instrument_to_the_watch_set(
 ) -> None:
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -53,6 +63,7 @@ async def test_clearing_a_plan_removes_it_from_the_watch_set(
 ) -> None:
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -82,6 +93,7 @@ async def test_clearing_a_never_set_plan_is_an_idempotent_no_op(
     other_holding = await make_holding(db_session, other_portfolio.id, holding.instrument_id)
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=other_holding,
         stop_loss=Decimal("1100.00"),
@@ -112,6 +124,7 @@ async def test_clearing_one_holdings_plan_keeps_the_instrument_watched_if_anothe
 
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -120,6 +133,7 @@ async def test_clearing_one_holdings_plan_keeps_the_instrument_watched_if_anothe
     )
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=other_holding,
         stop_loss=Decimal("1100.00"),
@@ -207,6 +221,7 @@ async def test_refresh_unions_a_plan_and_a_pending_order_on_different_instrument
     db_session.add(_pending_limit_order(other_portfolio.id, other_inst.id))
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -229,6 +244,7 @@ async def test_replacing_a_plan_keeps_one_row(db_session, redis_client, holding)
     # user, and "replace" overwrites rather than adding a second plan.
     first = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -237,6 +253,7 @@ async def test_replacing_a_plan_keeps_one_row(db_session, redis_client, holding)
     )
     second = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -252,6 +269,7 @@ async def test_an_empty_plan_is_refused(db_session, redis_client, holding) -> No
     with pytest.raises(ExitPlanInvalid, match="at least one"):
         await set_plan(
             db_session,
+            CLOCK,
             redis_client,
             holding=holding,
             stop_loss=None,
@@ -264,6 +282,7 @@ async def test_a_stop_above_the_target_is_refused(db_session, redis_client, hold
     with pytest.raises(ExitPlanInvalid, match="stop"):
         await set_plan(
             db_session,
+            CLOCK,
             redis_client,
             holding=holding,
             stop_loss=Decimal("1400.00"),
@@ -279,6 +298,7 @@ async def test_a_stop_above_cost_is_allowed(db_session, redis_client, holding) -
     await db_session.flush()
     plan = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1100.00"),
@@ -289,17 +309,57 @@ async def test_a_stop_above_cost_is_allowed(db_session, redis_client, holding) -
 
 
 async def test_an_exit_date_in_the_past_is_refused(db_session, redis_client, holding) -> None:
-    # `set_plan` has no clock to fake, so this is judged against the real
-    # wall clock (in IST) -- safe because 2020-01-01 is unambiguously past
-    # no matter when this test actually runs.
+    # Judged against the *injected* clock, in IST -- so "the past" is the day
+    # before `CLOCK`'s, not the day before whenever this test happens to run.
     with pytest.raises(ExitPlanInvalid, match="exit date"):
         await set_plan(
             db_session,
+            CLOCK,
             redis_client,
             holding=holding,
             stop_loss=None,
             target=None,
-            exit_date=date(2020, 1, 1),
+            exit_date=YESTERDAY,
+        )
+
+
+async def test_an_exit_date_is_judged_against_the_injected_clock_not_the_wall_clock(
+    db_session, redis_client, holding
+) -> None:
+    """The one test that makes §2.4's "all now comes from the injected Clock"
+
+    true of this module rather than merely intended. Both halves matter and
+    neither alone is enough: a date in the real, distant past is accepted
+    because the injected clock says it is still ahead, and a date in the
+    real future is refused because that same clock says it has passed. On
+    `SystemClock` the two verdicts are exactly reversed, so this test cannot
+    pass by accident on the wall clock -- and, unlike the suite's old
+    workaround of pinning fixtures to real future dates, it is as true in
+    2030 as today.
+    """
+    past_clock = FakeClock(datetime(2020, 6, 1, 4, 0, tzinfo=UTC))
+    plan = await set_plan(
+        db_session,
+        past_clock,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=None,
+        exit_date=date(2020, 6, 2),  # tomorrow for `past_clock`, long past for the wall clock
+    )
+    assert plan.exit_date == date(2020, 6, 2)
+    assert plan.created_at == past_clock.now()  # stamped from the injected clock too
+
+    future_clock = FakeClock(datetime(2099, 6, 1, 4, 0, tzinfo=UTC))
+    with pytest.raises(ExitPlanInvalid, match="exit date"):
+        await set_plan(
+            db_session,
+            future_clock,
+            redis_client,
+            holding=holding,
+            stop_loss=None,
+            target=None,
+            exit_date=date(2099, 5, 31),  # yesterday for `future_clock`, far ahead in real time
         )
 
 
@@ -310,6 +370,7 @@ async def test_refresh_rebuilds_the_watch_set_from_postgres(
     # never fire. This runs at streamer start.
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -339,6 +400,7 @@ async def test_a_concurrent_create_race_on_the_same_holding_becomes_a_replace(
         async with db_sessionmaker() as session:
             return await set_plan(
                 session,
+                CLOCK,
                 redis_client,
                 holding=holding,
                 stop_loss=Decimal(stop_loss),
@@ -400,6 +462,7 @@ async def test_the_create_races_savepoint_does_not_discard_the_rest_of_the_trans
             marker_holding = await make_holding(session, holding.portfolio_id, marker_inst.id)
             plan = await set_plan(
                 session,
+                CLOCK,
                 redis_client,
                 holding=holding,
                 stop_loss=Decimal(stop_loss),
@@ -433,6 +496,7 @@ async def test_a_misaligned_stop_loss_rounds_down_to_the_tick(
     # case that actually exercises the direction.
     plan = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.07"),
@@ -447,6 +511,7 @@ async def test_a_misaligned_target_rounds_up_to_the_tick(db_session, redis_clien
     # 5-paise tick, so a target here must round up, never down.
     plan = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -460,9 +525,10 @@ async def test_an_exit_date_is_stored_and_read_back(db_session, redis_client, ho
     # Fix round 1, finding I4: forcing exit_date to None on the insert
     # branch of set_plan passes every other test here, since none of them
     # assert on it after a fresh create.
-    chosen = date(2026, 12, 25)
+    chosen = TOMORROW
     plan = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -481,15 +547,17 @@ async def test_replacing_a_plan_updates_the_exit_date(db_session, redis_client, 
     # test_replacing_a_plan_keeps_one_row never sets an exit_date at all.
     await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,
         target=None,
-        exit_date=date(2026, 11, 1),
+        exit_date=TOMORROW,
     )
-    replaced = date(2026, 12, 25)
+    replaced = NEXT_WEEK
     second = await set_plan(
         db_session,
+        CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,

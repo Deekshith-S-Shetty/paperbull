@@ -41,6 +41,11 @@ from tests.trading.test_schema import make_instrument as make_trading_instrument
 
 OPEN = datetime(2026, 9, 11, 5, 0, tzinfo=UTC)  # 10:30 IST, inside the session
 CLOSED = datetime(2026, 9, 11, 13, 0, tzinfo=UTC)  # 18:30 IST
+# The clock `set_plan` stamps its rows with and judges an exit date against.
+# Shared, because no plan seeded in this file carries an exit date -- the
+# tick path reads stop-loss and target only -- and several tests build their
+# own `clock` only after the plan exists.
+PLAN_CLOCK = FakeClock(OPEN)
 
 
 # No shared instrument factory exists yet in this test package (there is no
@@ -1177,6 +1182,7 @@ async def test_a_tick_for_a_watched_instrument_evaluates_its_plan(
     holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -1207,6 +1213,7 @@ async def test_a_failing_trigger_evaluation_does_not_stop_the_publish(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -1306,6 +1313,7 @@ async def test_the_tick_path_hands_the_crossing_limit_fill_only_watched_quotes(
     holding = await make_holding(db_session, portfolio.id, watched_inst.id)
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -1474,6 +1482,7 @@ async def test_reconcile_on_startup_fires_a_trigger_missed_while_down(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -1546,6 +1555,7 @@ async def test_reconcile_on_startup_reads_the_cursor_and_narrows_the_walk(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -1591,6 +1601,7 @@ async def test_reconcile_on_startup_clamps_a_stale_cursor_from_an_earlier_sessio
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        PLAN_CLOCK,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1050.00"),

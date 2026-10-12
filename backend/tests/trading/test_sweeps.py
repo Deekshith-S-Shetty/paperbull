@@ -39,18 +39,16 @@ OPEN_TS = datetime(2026, 9, 11, 3, 45, tzinfo=UTC)  # 09:15 IST, the session's o
 # leaves a market order PENDING with cash reserved rather than filling it.
 CLOSED_PREVIOUS_EVENING = datetime(2026, 9, 10, 13, 0, tzinfo=UTC)
 
-# Exit-date plans are validated against the *real* wall clock (`set_plan`
-# rejects a past `exit_date` using `SystemClock`, not the `FakeClock` these
-# tests otherwise run on), so every exit-date fixture below has to sit in the
-# real future -- unlike `DAY`/`OPEN_TS` above, which only ever face a
-# `FakeClock` and so are free to be any trading day at all. December 2026 is
-# safely ahead of this suite being written; Dec 25 is a Friday and Dec 26 a
-# Saturday under the *empty* `TradingCalendar` these tests use (no holiday
-# overrides), independent of whichever days NSE actually observes.
-EXIT_FRIDAY = date(2026, 12, 25)
-EXIT_SATURDAY = date(2026, 12, 26)
-EXIT_FRIDAY_OPEN_TS = datetime(2026, 12, 25, 3, 45, tzinfo=UTC)  # 09:15 IST
-EXIT_FRIDAY_1520_IST = datetime(2026, 12, 25, 9, 50, tzinfo=UTC)  # 15:20 IST
+# The exit-date fixtures: the Friday after `DAY` and the Saturday after it,
+# under the *empty* `TradingCalendar` these tests use (no holiday overrides),
+# independent of whichever days NSE actually observes. Like `DAY`/`OPEN_TS`
+# above they only ever face a `FakeClock` -- `set_plan` judges a past exit
+# date against the injected clock (§2.4), not `SystemClock` -- so nothing
+# here depends on the real calendar and no fixture below expires.
+EXIT_FRIDAY = date(2026, 9, 18)
+EXIT_SATURDAY = date(2026, 9, 19)
+EXIT_FRIDAY_OPEN_TS = datetime(2026, 9, 18, 3, 45, tzinfo=UTC)  # 09:15 IST
+EXIT_FRIDAY_1520_IST = datetime(2026, 9, 18, 9, 50, tzinfo=UTC)  # 15:20 IST
 
 
 def sessions() -> NseSessions:
@@ -555,6 +553,7 @@ async def test_a_stock_that_gapped_below_its_stop_sells_at_the_open(
     holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -597,6 +596,7 @@ async def test_a_gapped_stop_sells_before_a_queued_buy_adds_to_the_position(
     holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -652,6 +652,7 @@ async def test_an_exit_date_fires_on_the_last_trading_day_before_it(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -695,11 +696,12 @@ async def test_an_exit_date_in_the_future_does_not_fire(db_session, redis_client
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
         target=None,
-        exit_date=date(2026, 12, 31),
+        exit_date=EXIT_FRIDAY + timedelta(days=7),
     )
     db_session.add(
         CandleMinute(
@@ -734,6 +736,7 @@ async def test_the_exit_date_trigger_prices_off_the_latest_minute_bar_not_a_stal
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -789,6 +792,7 @@ async def test_an_exit_date_due_with_no_price_data_at_all_is_skipped_and_logged(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -814,6 +818,7 @@ async def test_an_exit_date_trigger_skips_an_archived_portfolio(db_session, redi
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -847,6 +852,7 @@ async def test_an_exit_date_trigger_refuses_to_fire_against_a_stale_daily_close(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -892,6 +898,7 @@ async def test_an_exit_date_trigger_fires_against_a_daily_close_within_the_stale
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -1000,6 +1007,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
     bad_holding = await make_holding(db_session, portfolio.id, bad_inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=good_holding,
         stop_loss=Decimal("1200.00"),
@@ -1008,6 +1016,7 @@ async def test_a_failing_trigger_evaluation_does_not_abort_the_rest_of_the_sweep
     )
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=bad_holding,
         stop_loss=Decimal("1200.00"),
@@ -1116,12 +1125,18 @@ async def test_a_missed_beat_run_still_fires_on_a_later_day(db_session, redis_cl
     # EXIT_FRIDAY was itself missed (an outage), the instruction must still
     # execute on a later day -- §4.3 says "on or before the exit date", not
     # "exactly on it, or never". Three days later (the following Monday).
+    #
+    # Two clocks on purpose, which is what production does: the plan is set
+    # while its exit date is still ahead (`set_plan` refuses a past one), and
+    # the sweep that should have fired on EXIT_FRIDAY runs three days late.
     clock = FakeClock(EXIT_FRIDAY_1520_IST + timedelta(days=3))
+    plan_clock = FakeClock(EXIT_FRIDAY_OPEN_TS)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        plan_clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -1177,6 +1192,7 @@ async def test_a_fired_exit_date_does_not_refire_after_a_rebuy(db_session, redis
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=Decimal("1200.00"),
@@ -1233,6 +1249,7 @@ async def test_a_successful_exit_date_fire_logs_its_source_date(
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -1286,6 +1303,7 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
     good_holding = await make_holding(db_session, portfolio.id, good_inst.id)
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=bad_holding,
         stop_loss=None,
@@ -1294,6 +1312,7 @@ async def test_a_failing_exit_date_trigger_does_not_abort_the_rest_of_the_sweep(
     )
     await set_plan(
         db_session,
+        clock,
         redis_client,
         holding=good_holding,
         stop_loss=None,
@@ -1387,11 +1406,15 @@ async def test_a_long_missed_exit_date_on_an_unpriceable_instrument_is_refused(
     # two honest outcomes for a holding this stale: sell at a fabricated
     # price, or refuse -- refusal is the reversible one, and must win.
     clock = FakeClock(EXIT_FRIDAY_1520_IST + timedelta(days=400))
+    # Set while the exit date was still ahead; the catch-up sweep runs on
+    # `clock`, 400 days later. (See the missed-beat test above.)
+    plan_clock = FakeClock(EXIT_FRIDAY_OPEN_TS)
     portfolio = await make_portfolio(db_session)
     inst = await make_instrument(db_session)
     holding = await make_holding(db_session, portfolio.id, inst.id)
     await set_plan(
         db_session,
+        plan_clock,
         redis_client,
         holding=holding,
         stop_loss=None,
@@ -1468,6 +1491,7 @@ async def test_a_watch_set_failure_costs_a_gapped_fire_nothing_but_a_stale_entry
     for held in (first_holding, second_holding):
         await set_plan(
             db_session,
+            clock,
             redis_client,
             holding=held,
             stop_loss=Decimal("1200.00"),
@@ -1547,6 +1571,7 @@ async def test_a_watch_set_failure_costs_an_exit_date_fire_neither_count_nor_aud
     for held in (first_holding, second_holding):
         await set_plan(
             db_session,
+            clock,
             redis_client,
             holding=held,
             stop_loss=None,
