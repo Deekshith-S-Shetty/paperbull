@@ -12,23 +12,29 @@ reservation) is read or written. All three entry points below lock
 portfolio-then-order, so none of them can deadlock against each other.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import Clock
+from paperbull.trading import exit_plans, ledger
 from paperbull.trading import fills as fills_module
-from paperbull.trading import ledger
-from paperbull.trading.enums import OrderSide, OrderStatus, PortfolioStatus, Validity
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, PortfolioStatus, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
 from paperbull.trading.models import Fill, Order, Portfolio
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
+
+log = logging.getLogger("paperbull.trading.orders")
 
 GTC_DAYS = 30
 
@@ -136,6 +142,53 @@ async def place_order(
             rates=quote.rates,
         )
         await session.commit()
+        # A sell that took the holding to zero has had its exit plan deleted
+        # by `execute_fill` (fills.py), and the watch set may only be
+        # narrowed once that deletion is durable -- hence after the commit,
+        # never before. Called unconditionally and for buys too: the
+        # function asks Postgres whether any live plan still names this
+        # instrument and does nothing if one does, so it carries no copy of
+        # the rule for this call site to get wrong, and a buy pays one
+        # indexed read.
+        try:
+            await exit_plans.settle_watch_entry(
+                session, store.redis, instrument_id=order.instrument_id
+            )
+        except SQLAlchemyError:
+            # Absorbed, not propagated. By this point the order is committed,
+            # filled, and its holding's exit plan spent -- all durable. The
+            # only work left was bookkeeping the trader cannot see, so
+            # raising here would report a *successful* order as failed, and a
+            # trader who re-submits on that error doubles a buy or
+            # double-sells. That is strictly worse than a watch-set entry
+            # left behind for a plan that is gone, which costs one wasted
+            # tick query until the streamer's next `refresh_watch_set`
+            # recounts it.
+            #
+            # `SQLAlchemyError`, not `RedisError`: the `srem` is swallowed
+            # inside `settle_watch_entry` itself (its post-commit
+            # precondition makes that correct at every call site), so the
+            # only fault that still reaches here is a database failure in its
+            # one SELECT.
+            #
+            # Deliberately NOT rolled back. `rollback()` expires every object
+            # in the identity map, `order` included, and `order` is about to
+            # be returned to the route that renders the response -- an
+            # earlier version of this guard did roll back and turned a
+            # successful request into `MissingGreenlet` from this very log
+            # line. Nor is a rollback needed for the route's sake: with
+            # `expire_on_commit=False` (platform/db.py) the reads that render
+            # the response (`routes.py`'s `_order_out`, and `db.get` for the
+            # instrument) are all identity-map hits that issue no SQL, so
+            # they succeed on a poisoned transaction. The session is closed,
+            # and the transaction with it, by `get_db`'s `async with` when
+            # the request ends.
+            log.warning(
+                "place_order: order %s filled but its instrument's watch-set entry could "
+                "not be settled; the next watch-set refresh will correct it",
+                order.id,
+                exc_info=True,
+            )
         return PlacedOrder(order=order, warnings=quote.warnings, fill=fill)
 
     if request.side == OrderSide.BUY:
@@ -149,10 +202,56 @@ async def place_order(
             ref_id=order.id,
         )
     await session.commit()
+    if order.type == OrderType.LIMIT:
+        # A pending limit order is the second reason to watch an
+        # instrument's ticks (exit_plans.py's module docstring): without
+        # this, `fill_crossing_limits` never has a reason to look at this
+        # order again, and it could only fill later by `fill_at_session_open`
+        # resolving a future day's open or by sheer luck. Added only after
+        # the commit above -- exit_plans.py's Redis-after-Postgres ordering
+        # discipline -- never before.
+        #
+        # Missing this entry really is the dangerous direction, unlike the
+        # stale *remove* that `settle_watch_entry` swallows: until the next
+        # `refresh_watch_set` rebuild, nothing on the tick path looks at this
+        # instrument for this order's sake. But that is not a reason to let
+        # the fault out, because **raising does not add the entry.** The
+        # order above is committed either way and the entry is missing either
+        # way; raising buys nothing at all and costs a duplicate order, since
+        # `api/errors.py` turns it into a 500 and a trader who reasonably
+        # re-submits places a *second* pending order with a second cash
+        # reservation. That is the same harm the post-fill
+        # `settle_watch_entry` guard above refuses, and placing an order is
+        # not idempotent in any sense -- there is no `holding_id` upsert to
+        # absorb the retry the way `set_plan`'s `PUT /exit-plan` has.
+        #
+        # What actually recovers the entry is `refresh_watch_set`
+        # (exit_plans.py), which rebuilds from *both* sources -- live plans
+        # and pending limit orders -- on the streamer's periodic rebuild. So
+        # the exposure is bounded by that interval, not open-ended.
+        #
+        # `RedisError` alone, and that is complete rather than narrow: the
+        # `sadd` is the only statement in this block, and the two attribute
+        # reads around it (`order.type` above, `order.instrument_id` here)
+        # issue no SQL -- with `expire_on_commit=False` (platform/db.py) and
+        # no rollback anywhere on this path, `order` is unexpired and both
+        # are identity-map hits. There is no `SQLAlchemyError` to catch here
+        # the way there is at the `settle_watch_entry` call above, whose
+        # Postgres recount can fail.
+        try:
+            await store.redis.sadd(exit_plans.WATCH_KEY, order.instrument_id)
+        except RedisError:
+            log.warning(
+                "place_order: order %s is pending but its instrument could not be added to "
+                "the watch set, so the tick path will not fill it until the next "
+                "refresh_watch_set rebuild recounts it. The order itself is committed.",
+                order.id,
+                exc_info=True,
+            )
     return PlacedOrder(order=order, warnings=quote.warnings, fill=None)
 
 
-async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order) -> Order:
+async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, redis: Redis) -> Order:
     # Portfolio-then-order, matching place_order and expire_due_orders. The
     # order is re-read FOR UPDATE here rather than trusting the caller's
     # (possibly stale, possibly already-committed-elsewhere) object --
@@ -185,10 +284,33 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order) -> 
         fresh.reserved_amount = None
     fresh.status = OrderStatus.CANCELLED
     await session.commit()
+    # After the commit, never before (exit_plans.py's Redis-after-Postgres
+    # discipline): a cancelled limit order may have been the only reason
+    # this instrument was watched. `settle_watch_entry` recounts Postgres
+    # for *either* reason (a live plan or a pending limit order) itself, so
+    # this carries no copy of that rule and pays one indexed read even for a
+    # market order that was never watched to begin with.
+    try:
+        await exit_plans.settle_watch_entry(session, redis, instrument_id=fresh.instrument_id)
+    except SQLAlchemyError:
+        # Absorbed, not propagated, and deliberately NOT rolled back --
+        # `fresh` is returned below to a caller that may still read it (the
+        # route rendering a response, or `reset_portfolio`'s loop moving on
+        # to its next order); `rollback()` expires every object in the
+        # identity map and would turn a genuinely successful cancel into
+        # `MissingGreenlet` the moment either caller touches `fresh` again.
+        # Mirrors `place_order`'s identical post-fill guard, for the
+        # identical reason.
+        log.warning(
+            "cancel_order: order %s cancelled but its instrument's watch-set entry could "
+            "not be settled; the next watch-set refresh will correct it",
+            fresh.id,
+            exc_info=True,
+        )
     return fresh
 
 
-async def expire_due_orders(session: AsyncSession, clock: Clock) -> int:
+async def expire_due_orders(session: AsyncSession, clock: Clock, *, redis: Redis) -> int:
     """Expire pending orders past their validity, releasing any reserved cash.
 
     M2b schedules this; it lives here so DAY and GTC mean something today.
@@ -200,6 +322,10 @@ async def expire_due_orders(session: AsyncSession, clock: Clock) -> int:
     Committing after each portfolio also means a sweep never holds a lock on
     every affected row across every portfolio at once, only on the one it is
     currently expiring.
+
+    `redis` exists on this signature only to narrow the watch set: an
+    expired limit order may have been the last reason its instrument was
+    watched, exactly as a cancelled one may be (`cancel_order`, above).
     """
     now = clock.now()
     due = list(
@@ -229,6 +355,11 @@ async def expire_due_orders(session: AsyncSession, clock: Clock) -> int:
                 .execution_options(populate_existing=True)
             )
         )
+        # Collected across this portfolio's orders and settled only after
+        # its commit below -- same shape as fill_at_session_open's `touched`
+        # set, and for the same reason: the watch set may only be narrowed
+        # once the expiry that might be the last reason for it is durable.
+        touched: set[int] = set()
         for order in orders:
             if order.reserved_amount:
                 await ledger.release(
@@ -242,5 +373,21 @@ async def expire_due_orders(session: AsyncSession, clock: Clock) -> int:
                 order.reserved_amount = None
             order.status = OrderStatus.EXPIRED
             expired += 1
+            touched.add(order.instrument_id)
         await session.commit()
+        for instrument_id in sorted(touched):
+            try:
+                await exit_plans.settle_watch_entry(session, redis, instrument_id=instrument_id)
+            except SQLAlchemyError:
+                # Safe to roll back here (unlike cancel_order's single-order
+                # guard above): this loop reads only plain ints afterwards,
+                # never an ORM object a rollback would expire.
+                await session.rollback()
+                log.warning(
+                    "expire_due_orders: instrument %s's watch-set entry could not be settled "
+                    "after portfolio %s's expiries; the next watch-set refresh will correct it",
+                    instrument_id,
+                    portfolio_id,
+                    exc_info=True,
+                )
     return expired

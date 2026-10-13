@@ -44,6 +44,7 @@ async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 ClockDep = Annotated[Clock, Depends(get_clock)]
+RedisDep = Annotated[Redis, Depends(get_redis)]
 
 
 def get_accounts(db: DbSession, clock: ClockDep, settings: AppSettings) -> AccountsService:

@@ -4,6 +4,7 @@ import { tradingApi } from "../api/trading";
 import type { OrderStatus } from "../api/types";
 import { OrdersTable } from "../components/OrdersTable";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
+import { PENDING_ORDER_NOTICE } from "../lib/orderCopy";
 
 // Labels match the backend's own status values, which are also the words a
 // trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
@@ -71,9 +72,7 @@ export function OrdersPage() {
     <section className="space-y-4">
       <h1 className="text-2xl font-semibold">Orders</h1>
       <p className="text-sm text-slate-600">
-        An order that cannot fill immediately is accepted and left pending. In this milestone
-        nothing fills a pending order — session-open fills and stop-loss and target triggers
-        arrive in the next one.
+        {PENDING_ORDER_NOTICE}
       </p>
       <div className="flex flex-wrap gap-1">
         {TABS.map((tab) => (

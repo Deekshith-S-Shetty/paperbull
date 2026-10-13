@@ -33,10 +33,27 @@ A generated sell then only ever asks for "some percentage of what I hold",
 which is always at least one share when anything is held -- so a small sale
 of the low-priced instrument, into a portfolio funnelled down like this, is a
 sequence this strategy can and does reach.
+
+A fifth action kind, added for M2b: SESSION_OPEN, which runs
+`fill_at_session_open` itself, interleaved with the other four by Hypothesis
+rather than hand-sequenced. Invariant 4 ("no order filled twice") was only
+ever a schema guarantee before this milestone -- no sequence of
+`place_order`/`cancel_order` alone could construct a second attempt at a
+fill, so nothing could stress the sweep's own `status == PENDING` predicate.
+The sweep is the first caller that can attempt one, which is the entire
+reason this action exists: a cancel racing a sweep, a sweep run twice over
+the same order, or a sweep landing between two placements are all states
+this interleaving can reach that a hand-written sequence would not think to
+try. Each instrument gets a second `CandleDaily` row, gapped down to exactly
+its own pending limit price and dated the example's single fixed "today" --
+without it the sweep would have nothing to fill, since a pending limit buy's
+whole point is a limit the *current* price can never cross, and
+`opening_price`'s fallback would otherwise answer with that same current
+price.
 """
 
 import contextlib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
@@ -45,7 +62,7 @@ from hypothesis import strategies as st
 from sqlalchemy import select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
-from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.candles.models import CandleDaily, CandleMinute
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
@@ -56,12 +73,14 @@ from paperbull.trading.holdings import holding_for, holding_qty
 from paperbull.trading.models import Fill, Order
 from paperbull.trading.orders import cancel_order, place_order
 from paperbull.trading.portfolios import STARTING_CAPITAL
+from paperbull.trading.sweeps import fill_at_session_open
 from paperbull.trading.validation import OrderRequest
 
 from .test_ledger import make_portfolio
 from .test_schema import make_instrument
 
 OPEN = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)  # Monday 10:30 IST
+TODAY = date(2026, 9, 28)  # OPEN's own IST calendar date
 _PAISE = Decimal("0.01")
 
 BIG = "big"
@@ -82,6 +101,12 @@ MARKET_BUY = "market_buy"
 MARKET_SELL = "market_sell"
 LIMIT_BUY_PENDING = "limit_buy_pending"
 CANCEL_OLDEST = "cancel_oldest"
+# A fifth kind: run the session-open sweep itself, interleaved with the other
+# four. Before M2b's fill/trigger work this had nothing to attempt a second
+# fill against (see the module-level ruling this test extends); now it does,
+# and this is how a cancel racing a sweep, or two sweeps either side of a
+# fresh placement, gets generated instead of hand-written.
+SESSION_OPEN = "session_open"
 
 # A percentage of live capacity, not an absolute share count -- see the
 # module docstring for why an absolute count can never reach the bug this
@@ -132,6 +157,13 @@ action = st.one_of(
     st.tuples(st.just(MARKET_SELL), _low_pct, _mostly_penny),
     st.tuples(st.just(MARKET_SELL), _low_pct, _mostly_penny),
     st.tuples(st.just(CANCEL_OLDEST), _low_pct, _either),
+    # `pct`/`which` are unused for this kind -- fixed placeholders so the
+    # tuple shape every action shares still unpacks the same way. Weighted
+    # the same as CANCEL_OLDEST (1-in-10): frequent enough that most
+    # sequences call the sweep at least once, including more than once in a
+    # row, without swamping the buy-heavy cash-draining geometry the other
+    # weights are tuned around.
+    st.tuples(st.just(SESSION_OPEN), st.just(0), st.just(BIG)),
 )
 
 actions = st.lists(action, min_size=1, max_size=12)
@@ -213,7 +245,9 @@ async def _request_for(
     )
 
 
-async def _cancel_oldest_pending(db_session, clock: FakeClock, portfolio_id: int) -> None:
+async def _cancel_oldest_pending(
+    db_session, clock: FakeClock, portfolio_id: int, redis_client
+) -> None:
     """Cancel the oldest still-pending order in this portfolio, or do nothing.
 
     Every order in one example shares a single `FakeClock` instant, so
@@ -233,7 +267,7 @@ async def _cancel_oldest_pending(db_session, clock: FakeClock, portfolio_id: int
     # A no-op outcome (nothing pending to cancel any more) is legitimate, not
     # a bug -- same treatment as OrderRejected below.
     with contextlib.suppress(OrderNotCancellable):
-        await cancel_order(db_session, clock, order=oldest)
+        await cancel_order(db_session, clock, order=oldest, redis=redis_client)
 
 
 async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
@@ -333,12 +367,52 @@ async def test_invariants_hold_for_any_sequence_of_orders(
                 source="nse_bhavcopy",
             )
         )
+        # A second row, dated TODAY (no CandleMinute exists for it, so
+        # `opening_price`'s daily fallback is what `fill_at_session_open`
+        # resolves): without this, SESSION_OPEN is a pure no-op in every
+        # example -- a pending LIMIT_BUY_PENDING's whole point is a limit
+        # that can never cross the *current* price (see the module
+        # docstring), and `opening_price` would otherwise answer with that
+        # same current price, so the sweep could never find anything to
+        # fill. Gapping this row's own `open` down to the pending limit
+        # (never below it, so the fill price itself stays a legitimate
+        # "crossed at the open") is what gives the sweep a real pending
+        # order to attempt a fill against -- which is the entire reason
+        # this action exists. `close`/`high`/`low`/`turnover`/`volume` stay
+        # identical to the row above on purpose: `average_daily_traded`
+        # averages both rows together, and an identical turnover on each
+        # leaves that average -- and therefore every slippage fraction this
+        # file's other actions depend on -- completely unchanged.
+        db_session.add(
+            CandleDaily(
+                instrument_id=instruments[which].id,
+                trade_date=TODAY,
+                open=PENDING_LIMIT_PRICES[which],
+                high=PRICES[which],
+                low=PENDING_LIMIT_PRICES[which],
+                close=PRICES[which],
+                prev_close=PRICES[which],
+                volume=1_000_000,
+                turnover=PRICES[which] * 1_000_000,
+                source="nse_bhavcopy",
+            )
+        )
     await db_session.flush()
     sessions = NseSessions(TradingCalendar([]))
 
     for kind, pct, which in sequence:
         if kind == CANCEL_OLDEST:
-            await _cancel_oldest_pending(db_session, clock, user_portfolio.id)
+            await _cancel_oldest_pending(db_session, clock, user_portfolio.id, redis_client)
+        elif kind == SESSION_OPEN:
+            # Invariant 4, now reachable: a pending limit buy gapped through
+            # by the TODAY candle above fills here, and a second SESSION_OPEN
+            # later in the same sequence -- or one racing a CANCEL_OLDEST
+            # that is about to touch the very same order -- must not fill it
+            # again. The sweep's own `status == PENDING` predicate is what
+            # this is testing; nothing here suppresses an exception the way
+            # the `else` branch suppresses `OrderRejected`, because nothing
+            # about calling this sweep is ever a legitimate rejection.
+            await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client)
         else:
             request = await _request_for(
                 db_session, kind, which, pct, instruments[which].id, user_portfolio.id
@@ -394,3 +468,92 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     ).all()
     assert len(fill_order_ids) == len(set(fill_order_ids))
     assert all(qty >= 0 for qty in held_by_instrument.values())
+
+
+# Closed-market clock, then the next session's open -- the same two-instant
+# shape `test_sweeps.py` uses, kept local here rather than imported so this
+# file's own fixtures (`make_portfolio`/`make_instrument` above) are the only
+# ones a reader needs to track.
+_CLOSED_PREVIOUS_EVENING = datetime(2026, 9, 10, 13, 0, tzinfo=UTC)  # Thursday 18:30 IST
+_NEXT_OPEN = datetime(2026, 9, 11, 3, 45, tzinfo=UTC)  # Friday 09:15 IST
+
+
+async def test_running_the_session_open_sweep_twice_fills_nothing_the_second_time(
+    db_session, redis_client
+) -> None:
+    """Invariant 4 ("no order filled twice"), now reachable for the first
+    time by a real caller rather than only the schema's own UNIQUE
+    constraint on `fills.order_id`. A Beat retry, an overlapping worker, or a
+    manual re-run all call this sweep the same way a second time would --
+    none of them may fill the order again.
+    """
+    clock = FakeClock(_CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session, "sweep-twice@example.com")
+    instrument = await make_instrument(db_session, symbol="SWEEP2X", isin="INESWEEP2XAB")
+    store = TickStore(redis_client, clock)
+    sessions = NseSessions(TradingCalendar([]))
+
+    # A reference close so `place_order` has something to quote and reserve
+    # against while the market is shut -- the sweep's own fill price comes
+    # from the opening minute bar seeded below, not from this.
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument.id,
+            trade_date=date(2026, 9, 10),
+            open=Decimal("1250.00"),
+            high=Decimal("1255.00"),
+            low=Decimal("1245.00"),
+            close=Decimal("1250.00"),
+            prev_close=Decimal("1250.00"),
+            volume=1_000_000,
+            turnover=Decimal("1250000000"),
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.flush()
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=instrument.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions,
+    )
+    order = placed.order
+    assert order.status == OrderStatus.PENDING
+
+    # The next session's opening minute bar -- what the sweep actually fills
+    # against.
+    db_session.add(
+        CandleMinute(
+            instrument_id=instrument.id,
+            ts=_NEXT_OPEN,
+            open=Decimal("1250.00"),
+            high=Decimal("1255.00"),
+            low=Decimal("1249.00"),
+            close=Decimal("1252.00"),
+            volume=500,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    clock.set(_NEXT_OPEN + timedelta(minutes=2))
+
+    assert await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client) == 1
+    await db_session.refresh(order)
+    assert order.status == OrderStatus.FILLED
+
+    # The retry: the order is no longer PENDING, so the second run must find
+    # nothing to do at all -- not re-fill it, not raise.
+    assert await fill_at_session_open(db_session, clock, sessions=sessions, redis=redis_client) == 0
+
+    fills = (await db_session.scalars(select(Fill).where(Fill.order_id == order.id))).all()
+    assert len(fills) == 1

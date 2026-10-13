@@ -48,12 +48,55 @@ const preview = {
   warnings: [],
 };
 
+// No holding and no exit plan by default -- the common case for a symbol a
+// test hasn't deliberately set up a position or a plan for. Both are real
+// network calls the ticket now makes unconditionally (holdings while
+// selling, the exit plan whenever the section is shown at all), so every
+// test that doesn't override them needs a defined answer or `mockFetch`
+// throws "Unmocked fetch" the moment either fires.
 function routes(overrides: Record<string, () => { status: number; body?: unknown }> = {}) {
   return mockFetch({
     "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
     "POST /api/v1/orders/preview": () => ({ status: 200, body: preview }),
+    "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [] }),
+    "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+      status: 404,
+      body: { error: { code: "not_found", message: "No exit plan for this holding." } },
+    }),
     ...overrides,
   });
+}
+
+const existingPlan = {
+  stop_loss: "1100.00",
+  target: "1500.00",
+  exit_date: "2026-12-31",
+  updated_at: "2026-10-01T00:00:00Z",
+};
+
+// A real position in this instrument. The exit-plan section's whole
+// behaviour turns on whether one of these exists, so the tests that care
+// seed it rather than relying on the empty default.
+function held(qty: string) {
+  return {
+    instrument_id: 7,
+    qty,
+    avg_cost: "1200.00",
+    opened_at: "2026-09-01T00:00:00Z",
+    data_quality: "live",
+    is_suspended: false,
+    last_price: "1250.00",
+    market_value: "12500.00",
+    realised_pnl: "0.00",
+    symbol: "RELIANCE",
+    unrealised_pnl: "500.00",
+  };
+}
+
+function putBodies(fetchMock: ReturnType<typeof mockFetch>) {
+  return fetchMock.mock.calls
+    .filter(([url, init]) => String(url).endsWith("/exit-plan") && init?.method === "PUT")
+    .map(([, init]) => JSON.parse(String(init?.body)));
 }
 
 // Active observers for ["holdings", ...] / ["orders", ...], mounted alongside
@@ -124,13 +167,15 @@ describe("OrderTicket", () => {
     // `data_quality: "delayed"` there are now two role="status" nodes (the
     // data-quality chip and this promoted sentence), so a bare
     // `findByRole("status")` would find both. The warnings list also
-    // mentions the market being closed, but only this sentence is this
-    // specific phrase -- nothing in this milestone fills a pending order,
-    // so it must say that plainly rather than promising a fill that never
-    // comes.
-    const status = await screen.findByText(/nothing.*fills a pending order/i);
+    // mentions the market being closed, but only this sentence says when
+    // this particular order fills -- which is the thing the user needs
+    // before they place it, and which this used to deny outright by telling
+    // them to cancel and re-place by hand.
+    const status = await screen.findByText(/accepted and left pending/i);
     expect(status).toHaveAttribute("role", "status");
     expect(status).toHaveTextContent(/market is closed/i);
+    expect(status).toHaveTextContent(/fills at the next session's open/i);
+    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
   });
 
   it("shows the rejection message in place of a total", async () => {
@@ -313,6 +358,15 @@ describe("OrderTicket", () => {
       if (key === "GET /api/v1/portfolios") {
         return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
       }
+      // Side stays "buy" throughout this test, so the exit-plan section is
+      // always shown and always fetches -- a bare 404 (no plan) keeps this
+      // test about the preview race, not about the plan.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       throw new Error(`Unmocked fetch: ${key}`);
     });
     vi.stubGlobal("fetch", fetchFn);
@@ -357,6 +411,14 @@ describe("OrderTicket", () => {
         // The forced refetch below -- held pending so the stale-vs-calculating
         // window can be observed before it resolves.
         return new Promise<Response>((resolve) => resolvers.push(resolve));
+      }
+      // Side stays "buy" throughout, so the exit-plan section always
+      // fetches -- irrelevant to what this test is about, so a bare 404.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       throw new Error(`Unmocked fetch: ${key}`);
     });
@@ -483,6 +545,14 @@ describe("OrderTicket", () => {
         return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (key === "POST /api/v1/orders") return pending;
+      // Side stays "buy" throughout, so the exit-plan section always
+      // fetches -- irrelevant to what this test is about, so a bare 404.
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       throw new Error(`Unmocked fetch: ${key}`);
     });
     vi.stubGlobal("fetch", fetchFn);
@@ -623,7 +693,7 @@ describe("OrderTicket", () => {
     // stays disabled throughout regardless.
     expect(screen.queryByRole("button", { name: /place pending order/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Place order" })).toBeDisabled();
-    expect(screen.queryByText(/nothing.*fills a pending order/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/accepted and left pending/i)).not.toBeInTheDocument();
   });
 
   it("keeps the plain 'Place order' label when the preview will fill now", async () => {
@@ -654,5 +724,444 @@ describe("OrderTicket", () => {
     renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
     await userEvent.type(screen.getByLabelText(/quantity/i), "100");
     await waitFor(() => expect(screen.getByText("Delayed")).toBeInTheDocument());
+  });
+
+  it("offers no exit plan fields for a stock the user neither holds nor is buying", async () => {
+    // Selling out of a position: an exit plan on what you are closing is
+    // noise. `routes()`'s defaults give this instrument no holding and no
+    // existing plan, and a quantity is typed first so the preview answers
+    // `fills_now` -- on a buy that fills now the fields do show, which is
+    // what proves the subsequent disappearance is a real transition rather
+    // than a section that was never there.
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    expect(await screen.findByLabelText(/stop-loss/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("offers nothing until the preview says whether the order fills, rather than fields it cannot honour", async () => {
+    // The fourth state of the question this section turns on: with no
+    // quantity typed the preview has not run, so `fills_now` is not
+    // "false", it is unknown -- and for a user holding nothing that is the
+    // difference between a plan that can be saved and a `PUT` that 404s.
+    // Saying so beats either guess.
+    routes();
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+
+    expect(await screen.findByText(/enter a quantity/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("sends the stop and target with the placement", async () => {
+    const fetchMock = routes({
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 30, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 200,
+        // The server aligns to tick size -- shown back as something other
+        // than the "1200"/"1400" typed, so a later test reading the screen
+        // rather than the request body would catch a component that
+        // rendered the typed value back instead of the server's.
+        body: { stop_loss: "1200.00", target: "1400.00", exit_date: null, updated_at: "2026-10-09T00:00:00Z" },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200");
+    await userEvent.type(screen.getByLabelText(/target/i), "1400");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+
+    await waitFor(() => {
+      const put = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/exit-plan") && init?.method === "PUT",
+      );
+      if (put === undefined) throw new Error("expected a PUT .../exit-plan call");
+      expect(JSON.parse(String(put[1]?.body))).toMatchObject({ stop_loss: "1200", target: "1400" });
+    });
+  });
+
+  it("asks before replacing an existing plan when buying more", async () => {
+    // Section 4.3: buying more of a held stock prompts keep/replace.
+    // Silently overwriting a stop the user set last week is the failure
+    // mode. The ask is keyed off the plan's own existence (this GET), not
+    // off a separate holdings check -- the component only consults
+    // holdings at all while selling, to decide whether this section shows.
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /keep/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /replace/i })).toBeInTheDocument();
+    // Asking, not editing: the stop-loss input is not offered until the
+    // user actually answers the prompt.
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the existing plan when the user chooses keep", async () => {
+    // And sends no PUT at all -- "keep" means do not touch it.
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 31, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(await screen.findByRole("button", { name: /keep/i }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toBeInTheDocument());
+
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, init]) => String(url).endsWith("/exit-plan") && init?.method === "PUT",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("distinguishes a failed exit-plan fetch from having no plan", async () => {
+    // 503, not 404. "No plan" and "we could not find out" are different
+    // facts, and must not render the same way -- a failed fetch rendered
+    // as "no plan" would invite the user to set a stop they already have.
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 503,
+        body: { error: { code: "internal_error", message: "Exit plan service unavailable" } },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/unavailable/i);
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+  });
+
+  it("disables the exit plan inputs while a placement is in flight", async () => {
+    const resolver: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const pending = new Promise<Response>((resolve) => {
+      resolver.resolve = resolve;
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const key = `${init?.method ?? "GET"} ${url}`;
+      if (key === "GET /api/v1/portfolios") {
+        return new Response(JSON.stringify([portfolio]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "POST /api/v1/orders/preview") {
+        return new Response(JSON.stringify(preview), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (key === "GET /api/v1/portfolios/7/holdings/7/exit-plan") {
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "No exit plan." } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (key === "POST /api/v1/orders") return pending;
+      throw new Error(`Unmocked fetch: ${key}`);
+    });
+    vi.stubGlobal("fetch", fetchFn);
+
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+
+    await waitFor(() => expect(screen.getByLabelText(/stop-loss/i)).toBeDisabled());
+
+    resolver.resolve?.(
+      new Response(
+        JSON.stringify({ order: { id: 32, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+  });
+
+  it("surfaces a rejected Replace instead of silently reverting to the old plan", async () => {
+    // C1: a 422 on the replace path must not look like the Replace click
+    // never landed. Reverting `planDecision` to null would bring the
+    // keep/replace prompt back as though the user had never answered it,
+    // while the previous plan stays live and unmentioned underneath --
+    // exactly the failure this covers.
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 422,
+        body: { error: { code: "validation_error", message: "Stop-loss must be below target." } },
+      }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 50, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(await screen.findByRole("button", { name: /replace/i }));
+    // Deliberately above the prefilled target (1500.00), so the server's
+    // rejection is the realistic "stop must be below target" case.
+    await userEvent.clear(screen.getByLabelText(/stop-loss/i));
+    await userEvent.type(screen.getByLabelText(/stop-loss/i), "1600");
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/stop-loss must be below target/i);
+    // Not reverted: the prompt does not reappear, and the rejected value
+    // is still on screen for the user to see and fix.
+    expect(screen.queryByText(/already has an exit plan/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/stop-loss/i)).toHaveValue("1600");
+  });
+
+  it("keeps the typed stop and target after the server rejects a new plan, instead of blanking them first", async () => {
+    // I1: the alert is correctly shown, but clearing the inputs before it
+    // renders would leave the user retyping values they can no longer
+    // see -- including the exact ones the server just objected to.
+    routes({
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({
+        status: 422,
+        body: { error: { code: "validation_error", message: "Stop-loss must be below target." } },
+      }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 51, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1600");
+    await userEvent.type(screen.getByLabelText(/target/i), "1400");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/stop-loss must be below target/i);
+    expect(screen.getByLabelText(/stop-loss/i)).toHaveValue("1600");
+    expect(screen.getByLabelText(/target/i)).toHaveValue("1400");
+  });
+
+  it("shows exit plan fields when selling a position the user actually holds", async () => {
+    // I2: the brief contradicted itself on this exact branch -- "shown
+    // only when the user holds the stock or is buying it" versus "on a
+    // sell ... is noise". The milestone's own ruling settled it: a plan
+    // survives a partial sell, so a holder trimming a position still
+    // wants to see and edit it. Already correct; pinned here so a future
+    // "simplify" doesn't quietly narrow this back to buy-only.
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({
+        status: 200,
+        body: [
+          {
+            instrument_id: 7,
+            qty: "10.00000000",
+            avg_cost: "1200.00",
+            opened_at: "2026-09-01T00:00:00Z",
+            data_quality: "live",
+            is_suspended: false,
+            last_price: "1250.00",
+            market_value: "12500.00",
+            realised_pnl: "0.00",
+            symbol: "RELIANCE",
+            unrealised_pnl: "500.00",
+          },
+        ],
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    expect(await screen.findByLabelText(/stop-loss/i)).toBeInTheDocument();
+  });
+
+  it("pre-fills Replace from the server's aligned values, not the ones the user typed", async () => {
+    // I3: the server aligns a stop down and a target up to tick size, so
+    // what comes back can differ from what was typed. This is the one
+    // place a user could be shown a price that is not the one their
+    // trigger will actually use, so the pre-fill must come from the
+    // refetched plan, not from whatever local state still held.
+    let exitPlanCalls = 0;
+    const alignedPlan = {
+      stop_loss: "1200.05", // typed "1200.07" -- a stop rounds down
+      target: "1400.10", // typed "1400.03" -- a target rounds up
+      exit_date: null,
+      updated_at: "2026-10-10T00:00:00Z",
+    };
+    routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => {
+        exitPlanCalls += 1;
+        // 404 (no plan) the first time; the aligned plan on the refetch
+        // that `setPlan`'s own onSuccess triggers after the PUT below.
+        return exitPlanCalls === 1
+          ? { status: 404, body: { error: { code: "not_found", message: "No exit plan." } } }
+          : { status: 200, body: alignedPlan };
+      },
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: alignedPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 52, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200.07");
+    await userEvent.type(screen.getByLabelText(/target/i), "1400.03");
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    // The plan the PUT above just created is now the "existing" plan --
+    // still buying, so the prompt comes back on its own once the refetch
+    // lands.
+    await userEvent.click(await screen.findByRole("button", { name: /replace/i }));
+
+    expect(screen.getByLabelText(/stop-loss/i)).toHaveValue("1200.05");
+    expect(screen.getByLabelText(/target/i)).toHaveValue("1400.10");
+  });
+  // --- "Will a holding exist after this order, and does it already have a
+  //     plan?" -- the four combinations, each with an existing plan seeded
+  //     so the thing at risk is real ------------------------------------
+
+  it("shows the existing plan on a partial sell and keeps the stop the user did not touch", async () => {
+    // The everyday gesture that lost a stop-loss: a holder with a live stop
+    // of 1,100 and a target of 1,500 trims 4 of 10 shares and types a new
+    // target. The prompt was buy-only and nothing pre-filled on the sell
+    // path, so all three fields read blank -- which reads as "no plan set"
+    // -- and the full-replace PUT then sent `stop_loss: null`. §4.3 keeps
+    // the plan for the remaining quantity and `fills.py` honours that, so
+    // the UI destroyed it in the same gesture.
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 60, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "4");
+
+    // The figures at risk are on screen, not merely alluded to.
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.getByText(/Stop-loss ₹1,100.00/)).toBeInTheDocument();
+    expect(screen.getByText(/Target ₹1,500.00/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /replace/i }));
+    expect(screen.getByLabelText(/stop-loss/i)).toHaveValue("1100.00");
+    await userEvent.clear(screen.getByLabelText(/target/i));
+    await userEvent.type(screen.getByLabelText(/target/i), "1600");
+    // The button stays disabled until the preview for this order has
+    // landed; clicking a disabled button is a no-op, so waiting is what
+    // makes the placement below actually happen.
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Place/ })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+
+    await waitFor(() => expect(putBodies(fetchMock)).toHaveLength(1));
+    // The stop the user never touched survives, because the field it lives
+    // in was pre-filled rather than blank.
+    expect(putBodies(fetchMock)[0]).toMatchObject({ stop_loss: "1100.00", target: "1600" });
+  });
+
+  it("writes no plan at all when the sell closes the whole position, even with values already in the fields", async () => {
+    // The harm the engine spends a commit preventing, reached from the
+    // client: the sell drives the holding to zero and `execute_fill`
+    // deletes the plan, then this PUT would land on the surviving
+    // zero-quantity row -- where a stop fires the instant a later re-buy
+    // makes that row positive again, liquidating a position nobody set it
+    // for. Values are deliberately already in the inputs (pre-filled by
+    // Replace on the buy side) before the order becomes a closing sell, so
+    // this tests the gate that fires the PUT and not merely which fields
+    // happen to be rendered.
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 61, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(await screen.findByRole("button", { name: /replace/i }));
+    expect(screen.getByLabelText(/stop-loss/i)).toHaveValue("1100.00");
+
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "10");
+
+    expect(await screen.findByText(/no holding left to attach an exit plan to/i)).toBeInTheDocument();
+    expect(screen.getByText(/cleared when the sell fills/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+    expect(putBodies(fetchMock)).toHaveLength(0);
+  });
+
+  it("says a plan attaches once the shares are held, rather than showing the server's 404, for a pending buy by a non-holder", async () => {
+    // The ordinary path, not an edge case: the market is closed for most of
+    // a day, so a buy with a stop by someone holding nothing is the normal
+    // way to meet this. A plan is keyed on a holding and only a fill
+    // creates one, so the PUT 404s -- and what the user used to see was the
+    // server's raw "No holding on instrument 7 in this portfolio" in the
+    // panel where they had just typed their stop.
+    const fetchMock = routes({
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: false, fills_now: false, data_quality: "delayed" },
+      }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 62, status: "pending" }, fill: null, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+
+    expect(await screen.findByText(/attaches to shares you actually hold/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/pending/i));
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(screen.queryByText(/no holding on instrument/i)).not.toBeInTheDocument();
+  });
+
+  it("still offers the plan on a buy that will not fill when the user already holds the stock", async () => {
+    // The combination a fix gated on `fills_now` alone would break, which
+    // is why it is pinned: the holding is already there, so the plan has
+    // something to attach to no matter what this order does. §4.3's
+    // keep/replace prompt belongs here too -- it is "buying more of a held
+    // stock" verbatim.
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: false, fills_now: false, data_quality: "delayed" },
+      }),
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "PUT /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 63, status: "pending" }, fill: null, warnings: [] },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await userEvent.click(await screen.findByRole("button", { name: /replace/i }));
+
+    await userEvent.clear(screen.getByLabelText(/stop-loss/i));
+    await userEvent.type(screen.getByLabelText(/stop-loss/i), "1150");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /place pending order/i })).toBeEnabled(),
+    );
+    await userEvent.click(screen.getByRole("button", { name: /place pending order/i }));
+
+    await waitFor(() => expect(putBodies(fetchMock)).toHaveLength(1));
+    expect(putBodies(fetchMock)[0]).toMatchObject({ stop_loss: "1150", target: "1500.00" });
   });
 });

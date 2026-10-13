@@ -11,6 +11,10 @@ Accounting choices, stated rather than implied:
   sell; they were already deducted from cash on the day they were paid.
 * A holding row survives quantity reaching zero (qty 0, avg_cost 0) so closed
   trades remain visible.
+* A holding reaching zero spends its exit plan (§4.3). The rule lives in the
+  sell branch below rather than in any of this function's callers, because it
+  is a property of the *position closing*, not of what closed it -- see the
+  comment there.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
@@ -19,13 +23,14 @@ from decimal import ROUND_HALF_UP, Decimal
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.platform.clock import IST, Clock
+from paperbull.trading import exit_plans, ledger
 from paperbull.trading import holdings as holdings_module
-from paperbull.trading import ledger
 from paperbull.trading.charges import ChargeRates, charge_breakdown
-from paperbull.trading.enums import LedgerType, OrderSide, OrderStatus
+from paperbull.trading.enums import LedgerType, OrderSide, OrderStatus, PortfolioStatus
 from paperbull.trading.errors import OrderNotFillable
-from paperbull.trading.models import Fill, Holding, Order
+from paperbull.trading.models import Fill, Holding, Order, Portfolio
 
 _PAISE = Decimal("0.01")
 _PRICE = Decimal("0.0001")
@@ -87,6 +92,38 @@ async def execute_fill(
 ) -> Fill:
     if order.status != OrderStatus.PENDING:
         raise OrderNotFillable(f"Order {order.id} is {order.status} and cannot fill.")
+
+    # "An archived portfolio cannot be filled into" (spec 4.5: reset leaves
+    # the old portfolio read-only) is an invariant about fills, not a rule
+    # each of this function's callers should be trusted to remember --
+    # `reset_portfolio` never touches holdings or exit plans, so a reset
+    # leaves both live on a portfolio a later fill must refuse. This is the
+    # backstop; `fire_trigger` also checks this itself, under the portfolio
+    # lock it already holds, so that a tick-path caller gets a quiet `None`
+    # rather than this raise.
+    portfolio = await session.get(Portfolio, order.portfolio_id)
+    if portfolio is None or portfolio.status != PortfolioStatus.ACTIVE:
+        status = portfolio.status if portfolio is not None else "missing"
+        raise OrderNotFillable(
+            f"Portfolio {order.portfolio_id} is {status} and cannot be filled into."
+        )
+
+    # Section 4.5: a suspended or delisted instrument is frozen at its last
+    # traded price and explicitly "not sellable" -- this is the same
+    # backstop-for-whichever-caller-forgets pattern as the archived-portfolio
+    # check just above. `place_order`'s own `validate()` (validation.py)
+    # already refuses a suspended instrument before ever reaching here, but
+    # `fire_trigger` builds its order directly and calls this function
+    # without going through that validation at all, and the session-open
+    # sweep's queued-order loop does the same -- both are the callers this
+    # guards, each of which also checks proactively where it fits (see
+    # `fire_trigger` and `fill_at_session_open`), with this as the backstop
+    # for whichever one does not.
+    instrument = await session.get(Instrument, order.instrument_id)
+    if instrument is not None and instrument.is_suspended:
+        raise OrderNotFillable(
+            f"{instrument.symbol} is suspended from trading and cannot be filled."
+        )
 
     now = clock.now()
     today = now.astimezone(IST).date()
@@ -178,6 +215,38 @@ async def execute_fill(
         holding.qty = holding.qty - order.qty
         if holding.qty == 0:
             holding.avg_cost = Decimal("0.0000")
+            # §4.3: a position reaching zero spends its exit plan. An exit
+            # plan says how to get *out* of a position, so once there is no
+            # position there is nothing left for it to say -- and this is a
+            # property of the holding reaching zero, not of what took it
+            # there. A manual sell of the whole position closes it exactly as
+            # completely as a stop firing does, which is why the rule lives
+            # here, in the one place every sell route reduces a holding,
+            # rather than in `fire_trigger` (where an earlier attempt put it
+            # and so covered only the trigger route, leaving the everyday
+            # sequence -- sell out by hand, re-buy some -- still broken).
+            #
+            # Why leaving it behind is harmful rather than merely untidy: a
+            # stop that the market has just reached is at or above the last
+            # price by definition, so a stop left on a zero holding fires the
+            # instant a later re-buy makes that same holding row positive
+            # again (fills.py reuses the row), liquidating a position the
+            # trader never set it for. The same goes for an exit date already
+            # in the past, which `fire_due_exit_dates` compares as "due".
+            #
+            # A *partial* sell keeps the plan for the remaining quantity
+            # (§4.3), which is exactly what the `== 0` guard above says: the
+            # plan survives every sell but the last one.
+            #
+            # Only the Postgres half happens here, so the deletion and the
+            # fill that caused it commit together or neither does. The watch
+            # set is narrowed by `settle_watch_entry`, which each committing
+            # caller runs *after* its commit -- exit_plans.py's ordering
+            # discipline: Redis is never written before the Postgres write it
+            # reflects is durable, because the other order can evict an
+            # instrument whose plan is still live and silently kill its
+            # triggers.
+            await exit_plans.delete_plan(session, holding_id=holding.id)
         holding.updated_at = now
 
     await ledger.append(

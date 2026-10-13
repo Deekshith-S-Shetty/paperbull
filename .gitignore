@@ -13,3 +13,7 @@ frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
 backend/var/
+
+# Review worktrees: isolated checkouts so a reviewer breaking things on purpose
+# cannot corrupt a concurrent implementer's test signal. Scratch, never committed.
+.worktrees/

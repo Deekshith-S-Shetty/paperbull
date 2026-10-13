@@ -27,3 +27,15 @@ class OrderNotCancellable(DomainError):
 
 class OrderNotFillable(DomainError):
     code, status_code = "order_not_fillable", 409
+
+
+class ExitPlanInvalid(DomainError):
+    code, status_code = "exit_plan_invalid", 422
+
+
+class HoldingNotFound(DomainError):
+    code, status_code = "holding_not_found", 404
+
+
+class ExitPlanNotFound(DomainError):
+    code, status_code = "exit_plan_not_found", 404

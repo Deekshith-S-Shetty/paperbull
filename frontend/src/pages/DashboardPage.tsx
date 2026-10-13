@@ -7,6 +7,7 @@ import { OrdersTable } from "../components/OrdersTable";
 import { formatMoney, formatSignedMoney } from "../lib/money";
 import { valuation } from "../lib/valuation";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
+import { PENDING_ORDER_NOTICE } from "../lib/orderCopy";
 
 export function DashboardPage() {
   const { selectedId, isPending, isError } = usePortfolio();
@@ -214,9 +215,7 @@ export function DashboardPage() {
           </Link>
         </div>
         <p className="text-sm text-slate-600">
-          An order that cannot fill immediately is accepted and left pending. In this milestone
-          nothing fills a pending order — session-open fills and stop-loss and target triggers
-          arrive in the next one.
+          {PENDING_ORDER_NOTICE}
         </p>
         {orders.isError ? (
           <p role="alert" className="text-rose-600">

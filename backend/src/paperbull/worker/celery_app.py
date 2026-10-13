@@ -62,6 +62,39 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.global_cues_sync",
         "schedule": crontab(minute=0, hour=6),
     },
+    # Every ten minutes from 9 AM through the end of hour 15 -- that single
+    # range already reaches 15:40, so there is no separate "after close"
+    # entry: a DAY order expires at 15:30, and this is the run that catches
+    # it ten minutes later. The rest of the ticks through the session keep a
+    # GTC order's 30-day expiry from lingering a whole day, and keep reserved
+    # cash from sitting against an order that can no longer fill.
+    "expire-orders": {
+        "task": "paperbull.expire_orders",
+        "schedule": crontab(minute="*/10", hour="9-15"),
+    },
+    # 09:17, not 09:15: the opening price is the first minute bar's `open`, so
+    # that minute has to close and the streamer's aggregator has to flush it
+    # (flush_interval is 60s). Two minutes late at the real opening price beats
+    # instant at a price that is not the open.
+    "session-open-fills": {
+        "task": "paperbull.session_open_fills",
+        "schedule": crontab(minute=17, hour=9),
+    },
+    # 15:20 IST, per §4.3 -- ten minutes before the 15:30 close, so a market
+    # sell triggered here still has a session left to fill in.
+    #
+    # `timezone="Asia/Kolkata"` below (not `enable_utc`) is what governs how
+    # every crontab in this file is read: Celery's `timezone` setting
+    # controls crontab interpretation, while `enable_utc` only affects
+    # message timestamps. That this file's hours are already IST, not UTC,
+    # is confirmed by "eod-ingest-1830" above using hour=18 for a job this
+    # same file's own comment documents as running at 18:30 IST -- an entry
+    # that would be wrong by five and a half hours if `hour` here meant UTC.
+    # So `hour=15, minute=20` is 15:20 IST directly, with no conversion.
+    "exit-date-triggers": {
+        "task": "paperbull.exit_date_triggers",
+        "schedule": crontab(minute=20, hour=15),
+    },
 }
 
 

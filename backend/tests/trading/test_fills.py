@@ -16,13 +16,14 @@ from paperbull.trading.enums import (
     Validity,
 )
 from paperbull.trading.errors import OrderNotFillable
+from paperbull.trading.exit_plans import get_plan
 from paperbull.trading.fills import dp_charge_applies, execute_fill
-from paperbull.trading.models import Fill, Order
-from paperbull.trading.portfolios import STARTING_CAPITAL
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order
+from paperbull.trading.portfolios import STARTING_CAPITAL, reset_portfolio
 
 from .test_charges import RATES
 from .test_ledger import make_portfolio
-from .test_schema import make_instrument
+from .test_schema import make_holding, make_instrument
 
 NOW = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)
 TODAY = date(2026, 9, 28)
@@ -455,6 +456,73 @@ async def test_a_buy_that_would_overdraw_cash_is_not_fillable(db_session) -> Non
     assert fill_row is None
 
 
+async def test_filling_into_an_archived_portfolio_is_refused(db_session, redis_client) -> None:
+    # Spec 4.5: a reset leaves the old portfolio read-only. `reset_portfolio`
+    # never touches holdings or exit plans (nothing in portfolios.py
+    # mentions either), so both can survive on an archived portfolio --
+    # this is the backstop against filling into one anyway, for whichever
+    # caller forgets to check first (place_order already does; the tick-path
+    # trigger engine is the caller this guards against).
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    # archives `portfolio` in place
+    await reset_portfolio(db_session, clock, portfolio, redis=redis_client)
+
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250"
+    )
+    with pytest.raises(OrderNotFillable, match="archived"):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    # Rejected before anything was staged -- same contract as every other
+    # not-fillable guard in this file: order still pending, no fill row.
+    assert order.status == OrderStatus.PENDING
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill_row is None
+
+
+async def test_filling_a_suspended_instrument_is_refused(db_session) -> None:
+    # Spec 4.5: a suspended or delisted instrument is frozen at its last
+    # traded price and explicitly "not sellable". `place_order`'s own
+    # `validate()` (validation.py) already refuses one before ever reaching
+    # here; this is the backstop for the callers that build an order
+    # directly and never go through that validation at all -- `fire_trigger`
+    # and the session-open sweep's queued-order loop, both of which also
+    # check proactively where they fit, with this as the backstop for
+    # whichever one does not (the same split as the archived-portfolio
+    # guard just above).
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    inst.is_suspended = True
+    await db_session.flush()
+
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="1250"
+    )
+    with pytest.raises(OrderNotFillable, match="suspended"):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+    assert order.status == OrderStatus.PENDING
+    fill_row = await db_session.scalar(select(Fill).where(Fill.order_id == order.id))
+    assert fill_row is None
+
+
 async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session)
@@ -482,3 +550,120 @@ async def test_charges_are_stored_as_a_readable_breakdown(db_session) -> None:
         "total",
     }
     assert Decimal(fill.charges["total"]) == fill.charges_total
+
+
+# --- §4.3: a position reaching zero spends its exit plan -----------------
+#
+# The rule lives in `execute_fill`'s sell branch rather than in any one
+# caller, because it is a property of the holding reaching zero and not of
+# what took it there. These two tests are that boundary, exercised at the
+# source: `execute_fill` directly, with no trigger anywhere in sight.
+
+
+async def _plan_on(db_session, holding: Holding) -> ExitPlan:
+    """A plan with all three instructions set, written directly rather than
+
+    through `set_plan`, which commits -- this file drives `execute_fill`
+    inside one transaction and asserts on it before any commit.
+    """
+    plan = ExitPlan(
+        holding_id=holding.id,
+        stop_loss=Decimal("1100.0000"),
+        target=Decimal("1400.0000"),
+        exit_date=date(2026, 12, 25),
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(plan)
+    await db_session.flush()
+    return plan
+
+
+async def test_a_manual_sell_of_the_whole_position_spends_its_exit_plan(db_session) -> None:
+    # The everyday sequence a reviewer drove end to end: sell out by hand and
+    # the plan has to go, exactly as it would if a stop had done the selling.
+    # Nothing about a manual sell makes the position less closed.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="100", price="1300"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=sell,
+        price=Decimal("1300.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("0")
+    # Gone, not blanked: a plan "lives" by row presence (exit_plans.py), so
+    # the absence of the row is the whole claim.
+    assert await get_plan(db_session, holding_id=holding.id) is None
+
+
+async def test_a_manual_partial_sell_keeps_the_plan_for_the_remaining_quantity(
+    db_session,
+) -> None:
+    # §4.3 is explicit that a partial sell keeps the plan: 40 of 100 sold
+    # leaves 60 shares that the trader's stop, target and exit date all still
+    # protect. This is the other side of the `== 0` boundary above, and the
+    # one a too-eager version of that rule breaks -- so every field is
+    # asserted individually rather than just the row's existence.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    sell = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.SELL, qty="40", price="1300"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=sell,
+        price=Decimal("1300.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("60")
+    survived = await get_plan(db_session, holding_id=holding.id)
+    assert survived is not None
+    assert survived.stop_loss == Decimal("1100.0000")
+    assert survived.target == Decimal("1400.0000")
+    assert survived.exit_date == date(2026, 12, 25)
+
+
+async def test_a_buy_leaves_an_exit_plan_alone(db_session) -> None:
+    # The `== 0` guard sits in the sell branch, so a buy cannot reach it --
+    # but §4.3's "buying more of a held stock keeps one plan" is the claim
+    # that makes that placement load-bearing rather than incidental, and a
+    # rule hoisted out of the sell branch to the end of the function would
+    # pass every test above while silently deleting a plan on a buy.
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await _plan_on(db_session, holding)
+    buy = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="50", price="1250"
+    )
+
+    await execute_fill(
+        db_session,
+        clock,
+        order=buy,
+        price=Decimal("1250.0000"),
+        data_quality=DataQuality.LIVE,
+        rates=RATES,
+    )
+
+    assert holding.qty == Decimal("150")
+    assert await get_plan(db_session, holding_id=holding.id) is not None

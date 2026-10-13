@@ -23,6 +23,30 @@ async def create_portfolio(api: ApiHarness, csrf: str, name: str = "Practice") -
     return response.json()
 
 
+async def buy(
+    api: ApiHarness, csrf: str, portfolio_id: int, instrument_id: int, qty: str = "10"
+) -> dict:
+    """Place a filling market buy, so the portfolio ends up with a holding on
+
+    `instrument_id` -- the exit-plan routes need a real holding row, and this
+    is the only way the HTTP API creates one.
+    """
+    response = await api.client.post(
+        "/api/v1/orders",
+        json={
+            "portfolio_id": portfolio_id,
+            "instrument_id": instrument_id,
+            "side": "buy",
+            "type": "market",
+            "qty": qty,
+            "validity": "DAY",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
 async def seed_tradeable_instrument(api: ApiHarness, db_session, redis_client) -> Instrument:
     """Insert a tradeable NSE instrument, publish a live ₹1,250 quote for it,
 
@@ -193,6 +217,8 @@ async def test_mutating_trading_routes_reject_a_session_without_csrf(api: ApiHar
         ("post", "/api/v1/orders/1/cancel", None),
         ("post", "/api/v1/watchlist", {"instrument_id": 1}),
         ("delete", "/api/v1/watchlist/1", None),
+        ("put", "/api/v1/portfolios/1/holdings/1/exit-plan", {"stop_loss": "1200.00"}),
+        ("delete", "/api/v1/portfolios/1/holdings/1/exit-plan", None),
     ]:
         # `.request(...)`, not `getattr(api.client, method)(...)`: httpx's
         # `delete()` convenience method takes no body, and `/watchlist/{id}`
@@ -1499,3 +1525,140 @@ async def test_a_holding_reports_whether_its_instrument_is_suspended(
     assert holdings[0]["is_suspended"] is True
     # Still valued, not blanked: the position is frozen, not unknown.
     assert holdings[0]["market_value"] is not None
+
+
+async def test_exit_plan_round_trips(api: ApiHarness, db_session, redis_client) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await buy(api, csrf, portfolio["id"], inst.id)
+
+    url = f"/api/v1/portfolios/{portfolio['id']}/holdings/{inst.id}/exit-plan"
+    assert (await api.client.get(url)).status_code == 404
+
+    put = await api.client.put(
+        url,
+        json={"stop_loss": "1200.00", "target": "1400.00", "exit_date": None},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert put.status_code == 200, put.text
+    assert put.json()["stop_loss"] == "1200.0000"
+
+    assert (await api.client.get(url)).json()["target"] == "1400.0000"
+    assert (await api.client.delete(url, headers={"X-CSRF-Token": csrf})).status_code == 204
+    assert (await api.client.get(url)).status_code == 404
+
+
+async def test_exit_plan_ownership_is_403_on_every_verb(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """M2a's routes establish the pattern (`get_portfolio`'s `user_id=`
+
+    argument): another user's portfolio must be a 403, never a 404 that
+    would leak whether the portfolio id exists at all.
+    """
+    owner = await signup(api.client, "owner@example.com")
+    owner_csrf = owner["csrf_token"]
+    portfolio = await create_portfolio(api, owner_csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await buy(api, owner_csrf, portfolio["id"], inst.id)
+
+    await api.client.post("/api/v1/auth/logout")
+    intruder = await signup(api.client, "intruder@example.com")
+    csrf = intruder["csrf_token"]
+
+    url = f"/api/v1/portfolios/{portfolio['id']}/holdings/{inst.id}/exit-plan"
+
+    get_resp = await api.client.get(url)
+    assert get_resp.status_code == 403
+    assert get_resp.json()["error"]["code"] == "forbidden"
+
+    put_resp = await api.client.put(
+        url, json={"stop_loss": "1200.00"}, headers={"X-CSRF-Token": csrf}
+    )
+    assert put_resp.status_code == 403
+    assert put_resp.json()["error"]["code"] == "forbidden"
+
+    delete_resp = await api.client.delete(url, headers={"X-CSRF-Token": csrf})
+    assert delete_resp.status_code == 403
+    assert delete_resp.json()["error"]["code"] == "forbidden"
+
+
+async def test_you_cannot_change_an_exit_plan_on_an_archived_portfolio(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """The same guard `POST /orders/preview` carries: an archived portfolio
+
+    keeps its holdings, so without this a plan could still be set or cleared
+    on a portfolio the user can no longer otherwise act on.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await buy(api, csrf, portfolio["id"], inst.id)
+
+    reset = await api.client.post(
+        f"/api/v1/portfolios/{portfolio['id']}/reset", headers={"X-CSRF-Token": csrf}
+    )
+    assert reset.status_code == 201, reset.text
+
+    url = f"/api/v1/portfolios/{portfolio['id']}/holdings/{inst.id}/exit-plan"
+
+    put_resp = await api.client.put(
+        url, json={"stop_loss": "1200.00"}, headers={"X-CSRF-Token": csrf}
+    )
+    assert put_resp.status_code == 422
+    assert put_resp.json()["error"]["code"] == "exit_plan_invalid"
+
+    delete_resp = await api.client.delete(url, headers={"X-CSRF-Token": csrf})
+    assert delete_resp.status_code == 422
+    assert delete_resp.json()["error"]["code"] == "exit_plan_invalid"
+
+
+async def test_exit_plan_404s_when_there_is_no_holding_for_the_instrument(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    # Deliberately no buy: the instrument is real, but nothing is held.
+
+    url = f"/api/v1/portfolios/{portfolio['id']}/holdings/{inst.id}/exit-plan"
+
+    get_resp = await api.client.get(url)
+    assert get_resp.status_code == 404
+    assert get_resp.json()["error"]["code"] == "holding_not_found"
+
+    put_resp = await api.client.put(
+        url, json={"stop_loss": "1200.00"}, headers={"X-CSRF-Token": csrf}
+    )
+    assert put_resp.status_code == 404
+    assert put_resp.json()["error"]["code"] == "holding_not_found"
+
+    delete_resp = await api.client.delete(url, headers={"X-CSRF-Token": csrf})
+    assert delete_resp.status_code == 404
+    assert delete_resp.json()["error"]["code"] == "holding_not_found"
+
+
+async def test_getting_an_unset_exit_plan_404s_not_an_empty_object(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """The frontend must be able to tell "no plan" apart from "a plan with
+
+    every field null" -- an empty `ExitPlanOut` would make the two
+    indistinguishable on the wire.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+    await buy(api, csrf, portfolio["id"], inst.id)
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/holdings/{inst.id}/exit-plan"
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "exit_plan_not_found"

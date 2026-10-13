@@ -3,7 +3,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import ceil
 
 from redis.asyncio import Redis
@@ -24,6 +24,10 @@ from paperbull.market_data.upstox.client import UpstoxClient
 from paperbull.market_data.upstox.feed import FeedConfig, UpstoxFeed
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import IST, Clock, SystemClock
+from paperbull.trading.exit_plans import refresh_watch_set, watched_instruments
+from paperbull.trading.reconcile import reconcile_missed_triggers
+from paperbull.trading.sweeps import fill_crossing_limits
+from paperbull.trading.triggers import TRIGGER_CURSOR_KEY, evaluate_triggers_for
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +92,17 @@ class StreamerConfig:
     # maintenance, short enough that a permanently wedged connection (a revoked
     # token, say) is not retried silently for days.
     max_feed_failures: int = 120
+    # How often the exit-plan watch set is rebuilt from Postgres, independent
+    # of the one-off call `run()` makes at startup. `exit_plans.py`'s own
+    # docstring names several ways the set can drift from Postgres without
+    # the process ever restarting: a Redis eviction or flush, a crash
+    # between the Postgres commit and the `sadd`, and a narrow TOCTOU in
+    # `clear_plan` where a sibling holding's new plan can be wrongly
+    # evicted. A wrongly-evicted instrument is silent -- that holding's
+    # triggers simply never fire -- and a startup-only rebuild leaves that
+    # true for a whole trading day. Five minutes bounds the harm window to
+    # minutes instead, at the cost of one extra Postgres query per cycle.
+    watch_refresh_interval: float = 300.0
 
 
 @dataclass
@@ -135,6 +150,67 @@ class Streamer:
         for quote in quotes:
             self._aggregator.add(quote)
         await self.store.publish(quotes)
+        # Triggers are evaluated on every tick (§4.3), but prices are the
+        # primary product and must keep flowing no matter what happens to
+        # this -- mirrors the "degrade, don't die" choice already made for
+        # poll_loop/flush_loop (streamer.py:220's comment). This is a
+        # second layer on top of evaluate_triggers_for's (and
+        # fill_crossing_limits's) own try/except: it also catches a failure
+        # in opening the session itself (or in anything else hooked here
+        # later), so that failure cannot escape into `_consume_feed`'s
+        # per-tick loop and force a full websocket reconnect over what is
+        # really just a trigger-evaluation or limit-crossing hiccup.
+        if self.sessionmaker is None:
+            # `Streamer.sessionmaker` is required in production
+            # (`build_streamer` always supplies one); this guard exists for
+            # test configurations that construct a `Streamer` with none,
+            # where there is nothing to evaluate triggers (or crossing
+            # limits) against at all.
+            return
+        try:
+            await evaluate_triggers_for(
+                self.sessionmaker, self.clock, self.store.redis, quotes=quotes
+            )
+        except Exception:
+            log.exception("tick-path trigger evaluation failed")
+
+        # §4.2's other reason to care about this tick: a pending limit order
+        # the session's open never resolved, still waiting for a price to
+        # cross it (`fill_crossing_limits`, sweeps.py). `WATCH_KEY` covers
+        # both reasons in one Redis set (exit_plans.py's module docstring),
+        # so the *set* is shared -- but the reads of it are not. There are
+        # two per tick batch, deliberately: `evaluate_triggers_for` above
+        # does its own `watched_instruments` read inside itself
+        # (triggers.py), after writing its cursor from the batch's own
+        # latest timestamp -- which it has to do whether or not any quote in
+        # the batch is watched, so it cannot be handed a pre-filtered batch.
+        # This is the second read, and it gates only `fill_crossing_limits`
+        # below, which has no watch-set check of its own and relies entirely
+        # on this caller to narrow `quotes` before a session is ever opened
+        # -- the same "no database work for an unwatched tick" promise
+        # `evaluate_triggers_for` keeps internally, kept here instead of
+        # inside the callee.
+        #
+        # Task 13's brief asked for one read serving both, and this is the
+        # one place to say plainly that it is not what the code does:
+        # carried, because collapsing them means reshaping
+        # `evaluate_triggers_for` around a batch it must see unfiltered, and
+        # the cost of not doing so is one extra `SMEMBERS` per poll interval
+        # against local Redis.
+        try:
+            watched = await watched_instruments(self.store.redis)
+        except Exception:
+            log.exception("tick-path watch-set read for crossing limits failed")
+            return
+        relevant = [quote for quote in quotes if quote.instrument_id in watched]
+        if not relevant:
+            return
+        try:
+            await fill_crossing_limits(
+                self.sessionmaker, self.clock, quotes=relevant, redis=self.store.redis
+            )
+        except Exception:
+            log.exception("tick-path limit-crossing fill failed")
 
     async def poll_once(self) -> str:
         if self._feed_healthy:
@@ -273,6 +349,36 @@ class Streamer:
                 failures = 0
             done += 1
             await self.sleep(self.config.flush_interval)
+
+    async def watch_refresh_once(self) -> int:
+        """Rebuild the exit-plan watch set from Postgres. See `StreamerConfig.
+
+        watch_refresh_interval` for why this runs on a loop rather than once.
+        """
+        if self.sessionmaker is None:
+            return 0
+        async with self.sessionmaker() as session:
+            return await refresh_watch_set(session, self.store.redis)
+
+    async def watch_refresh_loop(self, *, iterations: int | None = None) -> None:
+        done = 0
+        while iterations is None or done < iterations:
+            try:
+                await self.watch_refresh_once()
+            except Exception:
+                # Degrade, don't die -- and unlike poll_loop/flush_loop,
+                # never die at all: this is trigger-adjacent work (override
+                # #5, "do not let trigger work kill the price stream"), and
+                # a watch set stuck at its last good state is stale, not
+                # wrong -- the tick path still evaluates every instrument it
+                # already knew about, it just will not learn of a *new*
+                # plan until this recovers. That is strictly better than
+                # raising `StreamerUnhealthy` and taking down a process
+                # that may still be publishing prices perfectly well, which
+                # is what reusing `_note_failure`'s ceiling here used to do.
+                log.exception("exit-plan watch-set refresh failed")
+            done += 1
+            await self.sleep(self.config.watch_refresh_interval)
 
     async def feed_loop(self, *, iterations: int | None = None) -> None:
         if self.feed is None:
@@ -449,11 +555,63 @@ class Streamer:
                 )
             )
 
+    async def _reconcile_on_startup(self) -> None:
+        """Replay any trigger that fired while this streamer was down, before
+
+        the tick/poll loops start producing new ones (spec section 4.3's
+        restart-replay requirement). Guarded on `sessionmaker` exactly like
+        `watch_refresh_once`, and wrapped the same way `_record` wraps
+        `evaluate_triggers_for`: a streamer that refuses to start because
+        this failed delivers no prices at all, which is worse than a late
+        trigger -- "degrade, don't die" (see this file's own comment at
+        `poll_loop`, line ~260).
+
+        Deliberately separate from `watch_refresh_loop`: that loop already
+        performs its own "once at startup" rebuild on its first iteration
+        (see the comment in `run()` below), so calling `refresh_watch_set`
+        again here would duplicate it rather than complement it -- this
+        method only owns the reconciliation half of startup.
+
+        Reads `TRIGGER_CURSOR_KEY` for `since` rather than leaving it
+        `None` on every restart: the tick path (`evaluate_triggers_for`)
+        writes that key once per non-empty batch, so a normal restart can
+        floor at the real evaluation gap instead of always re-walking the
+        whole session from its open. The key is passed through raw,
+        untrimmed -- `reconcile_missed_triggers` itself is what floors a
+        stale cursor at today's session start, not this call site, since
+        that is also exactly where the no-cursor-at-all case is already
+        handled, and a stale cursor must get no more trust than a missing
+        one.
+        """
+        if self.sessionmaker is None:
+            return
+        try:
+            raw_cursor = await self.store.redis.get(TRIGGER_CURSOR_KEY)
+            since = datetime.fromisoformat(raw_cursor.decode()) if raw_cursor is not None else None
+            async with self.sessionmaker() as session:
+                sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+                fired = await reconcile_missed_triggers(
+                    session, self.clock, sessions=sessions, redis=self.store.redis, since=since
+                )
+            if fired:
+                log.info("startup reconciliation fired %d missed trigger(s)", fired)
+        except Exception:
+            log.exception("startup trigger reconciliation failed")
+
     async def run(self) -> None:
+        await self._reconcile_on_startup()
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.poll_loop())
                 group.create_task(self.flush_loop())
+                # watch_refresh_loop's body runs once before its first sleep,
+                # exactly like poll_loop/flush_loop -- so starting this task
+                # is both the "once at startup" rebuild (a flushed Redis must
+                # not leave every trigger silently dead from process start)
+                # and the periodic one (see StreamerConfig.watch_refresh_interval).
+                # One mechanism for both, rather than a standalone startup
+                # call plus a separate loop that duplicates it ten lines later.
+                group.create_task(self.watch_refresh_loop())
                 if self.feed is not None:
                     group.create_task(self.feed_loop())
         except* StreamerUnhealthy as group_error:

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -8,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
+from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleMinute
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.live import streamer as streamer_module
 from paperbull.market_data.live.pollers import UpstoxPoller, YahooPoller
 from paperbull.market_data.live.replay import ReplaySource
 from paperbull.market_data.live.store import Quote, TickStore
@@ -20,14 +23,29 @@ from paperbull.market_data.live.streamer import (
     build_streamer,
 )
 from paperbull.market_data.live.ticks import Tick
+from paperbull.market_data.sessions import NseSessions
 from paperbull.market_data.sources.protocols import SourceUnavailable
 from paperbull.market_data.sources.router import SourceRouter
 from paperbull.market_data.throttle import RateLimit, Throttle
 from paperbull.market_data.upstox.feed_decode import FeedMessage
 from paperbull.platform.clock import FakeClock
+from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, Validity
+from paperbull.trading.exit_plans import set_plan, watched_instruments
+from paperbull.trading.models import ExitPlan, Fill, Order
+from paperbull.trading.orders import place_order
+from paperbull.trading.triggers import TRIGGER_CURSOR_KEY
+from paperbull.trading.validation import OrderRequest
+from tests.trading.test_ledger import make_portfolio
+from tests.trading.test_schema import make_holding
+from tests.trading.test_schema import make_instrument as make_trading_instrument
 
 OPEN = datetime(2026, 9, 11, 5, 0, tzinfo=UTC)  # 10:30 IST, inside the session
 CLOSED = datetime(2026, 9, 11, 13, 0, tzinfo=UTC)  # 18:30 IST
+# The clock `set_plan` stamps its rows with and judges an exit date against.
+# Shared, because no plan seeded in this file carries an exit date -- the
+# tick path reads stop-loss and target only -- and several tests build their
+# own `clock` only after the plan exists.
+PLAN_CLOCK = FakeClock(OPEN)
 
 
 # No shared instrument factory exists yet in this test package (there is no
@@ -1127,3 +1145,570 @@ async def test_closed_market_does_not_consume_the_feed_s_failure_budget(
 
     # Three times the ceiling, and it neither raises nor exits.
     await streamer.feed_loop(iterations=6)
+
+
+# --- _record's trigger hook (Task 12) ---------------------------------------
+
+
+async def test_a_tick_for_an_unwatched_instrument_costs_no_database_work(redis_client) -> None:
+    # The hot path: almost every tick is for an instrument nobody has a plan
+    # on. A sessionmaker that counts its own calls -- rather than one that
+    # merely raises -- is what keeps this test honest: production code
+    # swallows-and-logs a failure in `evaluate_triggers_for` (prices must
+    # keep flowing regardless), so a bare raise here would get caught the
+    # same way a real bug's raise would, and the test would pass either way.
+    # Only a side effect recorded *before* any exception can tell a
+    # regression (every tick opens a session) apart from correct behaviour.
+    calls = 0
+
+    def counting_sessionmaker():
+        nonlocal calls
+        calls += 1
+        raise AssertionError("the tick path opened a database session for an unwatched tick")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=counting_sessionmaker)
+
+    await streamer._record([quote(1, "1250", ts=OPEN, source="upstox_ws")])
+
+    assert calls == 0
+
+
+async def test_a_tick_for_a_watched_instrument_evaluates_its_plan(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)  # qty=100
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    await db_session.commit()  # make it visible to db_sessionmaker's connection
+    assert inst.id in await watched_instruments(redis_client)
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])
+
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_a_failing_trigger_evaluation_does_not_stop_the_publish(
+    redis_client, db_session
+) -> None:
+    # `store.publish` must have already happened, and `_record` must not
+    # raise, even though the sessionmaker it hands to evaluate_triggers_for
+    # is broken -- a Postgres blip on the trigger side must never take the
+    # price stream down with it.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    await db_session.commit()
+
+    def broken_sessionmaker():
+        raise RuntimeError("database is down")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=broken_sessionmaker)
+
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])  # must not raise
+
+    stored = await TickStore(redis_client, clock).get(inst.id)
+    assert stored is not None and stored.last_price == Decimal("1199")
+
+
+async def test_a_tick_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    # `Streamer.sessionmaker` is required in production, but a test
+    # configuration can construct one with none -- `_record` must no-op
+    # cleanly rather than call `None()`.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer._record([quote(1, "1250", ts=OPEN, source="upstox_ws")])  # must not raise
+
+
+# --- _record's crossing-limit hook (Task 13) --------------------------------
+#
+# `_record` is the feature's entire production wiring: `place_order` adds a
+# pending limit order's instrument to the watch set, and this hook is the only
+# thing in production that reads the set for that purpose. Until fix round 1
+# nothing tested it -- deleting the whole block (the watch-set read, the
+# `relevant` filter, the call and its guard) left the suite green, so the
+# feature could have shipped inert with every limit order silently never
+# filling intraday.
+
+
+async def test_a_tick_for_a_watched_instrument_fills_its_crossing_limit_order(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    """End to end through the real hook, not a spy: a pending limit order the
+
+    market comes to fills because a tick arrived, with no sweep called by
+    hand anywhere.
+    """
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    clock = FakeClock(OPEN)
+    store = TickStore(redis_client, clock)
+    # A reference price so `place_order` can quote a mid-session order; 1250
+    # is above the 1200 limit below, so the order stays pending.
+    await store.publish([quote(inst.id, "1250", ts=OPEN, source="upstox_ws")])
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+    await db_session.commit()  # make it visible to db_sessionmaker's connection
+    assert inst.id in await watched_instruments(redis_client)  # the premise
+
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    await streamer._record([quote(inst.id, "1199.50", ts=OPEN, source="upstox_ws")])
+
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+
+
+async def test_the_tick_path_hands_the_crossing_limit_fill_only_watched_quotes(
+    redis_client, db_session, db_sessionmaker, monkeypatch
+) -> None:
+    """The filter itself, which the end-to-end test above cannot measure.
+
+    Inverted, it would pass an unwatched instrument's quotes down and drop
+    the watched one's -- so this asserts both halves of what `relevant`
+    selects, from a single batch carrying one of each.
+    """
+    portfolio = await make_portfolio(db_session)
+    watched_inst = await make_trading_instrument(db_session)
+    other = await make_instrument(db_session, symbol="OTHER", isin="INE000000099")
+    clock = FakeClock(OPEN)
+    holding = await make_holding(db_session, portfolio.id, watched_inst.id)
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=None,
+        target=Decimal("9999.00"),  # unreachable, so the trigger pass does nothing
+        exit_date=None,
+    )
+    await db_session.commit()
+    assert await watched_instruments(redis_client) == {watched_inst.id}
+
+    seen: list[list[int]] = []
+
+    async def _spy(sessionmaker, clock_, *, quotes, redis):
+        seen.append([q.instrument_id for q in quotes])
+        return 0
+
+    monkeypatch.setattr(streamer_module, "fill_crossing_limits", _spy)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._record(
+        [
+            quote(other.id, "500", ts=OPEN, source="upstox_ws"),
+            quote(watched_inst.id, "1199", ts=OPEN, source="upstox_ws"),
+        ]
+    )
+    assert seen == [[watched_inst.id]]
+
+    # A batch with nothing watched in it must not reach the sweep at all --
+    # the "no database work for an unwatched tick" promise the comment in
+    # `_record` makes on `fill_crossing_limits`'s behalf.
+    await streamer._record([quote(other.id, "500", ts=OPEN, source="upstox_ws")])
+    assert seen == [[watched_inst.id]]
+
+
+# --- _record's ordering: triggers before crossing limits --------------------
+
+
+async def test_a_stop_sells_before_a_crossing_limit_buy_adds_to_the_position(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    """`_record` evaluates triggers before it fills crossing limits, and that
+
+    order is a guarantee rather than an accident of how the function reads.
+    The session-open twin of it is pinned
+    (`test_a_gapped_stop_sells_before_a_queued_buy_adds_to_the_position`,
+    test_sweeps.py); this path was not, and swapping the two calls in
+    `_record` left 299 tests green.
+
+    One tick at 1,199 resolves both instructions on the same instrument: it
+    is at or below the stop (1,200), and at or below the pending limit buy's
+    price (1,200). The trader's protective instruction has to win -- a stop
+    must sell the position it was set for before an order placed earlier,
+    when that price was not yet reached, adds to it.
+
+    Both halves are asserted because each fails on its own. The holding's
+    final quantity is the outcome the trader sees: triggers first sells the
+    10 held shares and then buys 5, leaving 5 held with no plan; limits
+    first buys 5 into a position of 10 and then stops out all 15, leaving
+    the trader flat -- a different outcome, reached by a rule nobody chose.
+    The `Fill.id` comparison is the ordering itself, pinned the same way its
+    session-open twin is: both fills share one `FakeClock` instant, so
+    `filled_at` would be a tie, while `id` reflects the real INSERT order.
+    """
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    clock = FakeClock(OPEN)
+    store = TickStore(redis_client, clock)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    holding.qty = Decimal("10")  # a position small enough to read the arithmetic off
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    # 1250 is above the 1200 limit below, so `place_order` leaves the buy
+    # pending rather than filling it on placement.
+    await store.publish([quote(inst.id, "1250", ts=OPEN, source="upstox_ws")])
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("5"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=NseSessions(TradingCalendar([])),
+    )
+    assert placed.order.status == OrderStatus.PENDING  # the premise
+    await db_session.commit()  # make both visible to db_sessionmaker's connection
+
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    await streamer._record([quote(inst.id, "1199", ts=OPEN, source="upstox_ws")])
+
+    trigger_order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert trigger_order is not None and trigger_order.status == OrderStatus.FILLED
+    await db_session.refresh(placed.order)
+    assert placed.order.status == OrderStatus.FILLED
+
+    trigger_fill = await db_session.scalar(select(Fill).where(Fill.order_id == trigger_order.id))
+    limit_fill = await db_session.scalar(select(Fill).where(Fill.order_id == placed.order.id))
+    assert trigger_fill is not None and limit_fill is not None
+    assert trigger_fill.id < limit_fill.id
+
+    await db_session.refresh(holding)
+    assert holding.qty == Decimal("5")  # the 10 held were stopped out, then 5 bought
+
+
+# --- watch_refresh_loop (Task 12) -------------------------------------------
+
+
+async def test_watch_refresh_loop_rebuilds_the_watch_set_from_postgres(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # Models every drift mode exit_plans.py's own docstring names (a Redis
+    # flush, a crash between the Postgres commit and the `sadd`, the
+    # clear_plan TOCTOU): a plan exists in Postgres, committed, with
+    # nothing in Redis to say so -- exactly what a startup-only rebuild
+    # leaves broken for the rest of the trading day.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    db_session.add(
+        ExitPlan(
+            holding_id=holding.id,
+            stop_loss=Decimal("1200.00"),
+            target=None,
+            exit_date=None,
+            created_at=OPEN,
+            updated_at=OPEN,
+        )
+    )
+    await db_session.commit()
+    assert await watched_instruments(redis_client) == set()
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer.watch_refresh_loop(iterations=1)
+
+    assert inst.id in await watched_instruments(redis_client)
+
+
+async def test_watch_refresh_loop_runs_once_per_iteration(redis_client, db_sessionmaker) -> None:
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    calls = 0
+    real_once = streamer.watch_refresh_once
+
+    async def counting_once() -> int:
+        nonlocal calls
+        calls += 1
+        return await real_once()
+
+    streamer.watch_refresh_once = counting_once  # type: ignore[method-assign]
+
+    await streamer.watch_refresh_loop(iterations=3)
+
+    assert calls == 3
+
+
+async def test_watch_refresh_loop_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer.watch_refresh_loop(iterations=1)  # must not raise
+
+
+async def test_watch_refresh_loop_survives_a_postgres_blip(redis_client, db_sessionmaker) -> None:
+    # Unlike poll_loop/flush_loop, this loop must never raise
+    # StreamerUnhealthy at all -- it is trigger-adjacent work (override #5),
+    # and prices are the primary product. A permanently broken watch-set
+    # refresh leaves the watch set stale, not wrong, and must not take down
+    # a process that may still be publishing prices perfectly well. Ten
+    # iterations, all failing, well past `max_consecutive_failures` (3) --
+    # if this loop still used `_note_failure`'s ceiling, it would have
+    # raised by the third.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    streamer.config = replace(streamer.config, max_consecutive_failures=3)
+
+    calls = 0
+
+    async def broken_once() -> int:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("database is down")
+
+    streamer.watch_refresh_once = broken_once  # type: ignore[method-assign]
+
+    await streamer.watch_refresh_loop(iterations=10)  # must not raise
+
+    assert calls == 10  # every iteration ran; none were skipped by a raise
+
+
+async def test_run_wires_watch_refresh_loop_into_the_task_group(
+    redis_client, db_sessionmaker
+) -> None:
+    # Pins the wiring itself: deleting `group.create_task(self.watch_refresh_loop())`
+    # from `run()` passes every other test in this file, because nothing
+    # else calls `run()` at all -- `watch_refresh_loop` is otherwise only
+    # ever exercised directly, with its own `iterations` bound. The other
+    # three loops are stubbed to return immediately (rather than given an
+    # `iterations` bound, which `run()` does not accept) so the real
+    # `TaskGroup` completes normally instead of running forever -- `feed`
+    # is left `None` (`make_streamer`'s default), so `feed_loop` is never
+    # even scheduled and needs no stub.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+    called = False
+
+    async def fake_poll_loop(*, iterations: int | None = None) -> None:
+        return None
+
+    async def fake_flush_loop(*, iterations: int | None = None) -> None:
+        return None
+
+    async def fake_watch_refresh_loop(*, iterations: int | None = None) -> None:
+        nonlocal called
+        called = True
+
+    streamer.poll_loop = fake_poll_loop  # type: ignore[method-assign]
+    streamer.flush_loop = fake_flush_loop  # type: ignore[method-assign]
+    streamer.watch_refresh_loop = fake_watch_refresh_loop  # type: ignore[method-assign]
+
+    await streamer.run()
+
+    assert called is True
+
+
+# --- _reconcile_on_startup (Task 14) ----------------------------------------
+
+
+async def test_reconcile_on_startup_fires_a_trigger_missed_while_down(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # The scenario this method exists for: a stop-loss candle printed while
+    # the streamer was down, and restart must not leave it silently unfired.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=OPEN,
+            open=Decimal("1240.00"),
+            high=Decimal("1245.00"),
+            low=Decimal("1190.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    order = await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None)))
+    assert order is not None and order.status == OrderStatus.FILLED
+
+
+async def test_reconcile_on_startup_is_a_no_op_without_a_sessionmaker(redis_client) -> None:
+    # `Streamer.sessionmaker` is required in production, but a test
+    # configuration can construct one with none -- this must no-op cleanly
+    # rather than call `None()`, exactly like `watch_refresh_once` above.
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=None)
+
+    await streamer._reconcile_on_startup()  # must not raise
+
+
+async def test_reconcile_on_startup_survives_a_failure_and_logs(redis_client, caplog) -> None:
+    # Degrade, don't die: a streamer that refuses to start because startup
+    # reconciliation failed delivers no prices at all, which is worse than a
+    # late trigger -- so a blip here must be swallowed and logged, not raised.
+    def broken_sessionmaker():
+        raise RuntimeError("database is down")
+
+    clock = FakeClock(OPEN)
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=broken_sessionmaker)
+
+    with caplog.at_level(logging.ERROR):
+        await streamer._reconcile_on_startup()  # must not raise
+
+    assert any("startup trigger reconciliation failed" in r.message for r in caplog.records)
+
+
+# --- fix round 1: reads TRIGGER_CURSOR_KEY instead of always since=None ----
+
+
+async def test_reconcile_on_startup_reads_the_cursor_and_narrows_the_walk(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # Pairs with test_reconcile_on_startup_fires_a_trigger_missed_while_down
+    # above, which uses this exact candle with *no* cursor in Redis and it
+    # fires. The only difference here is a cursor landing just after the
+    # candle, which must make the walk skip it -- if this method forgot to
+    # read TRIGGER_CURSOR_KEY (or read the wrong key), it would fire just
+    # like that other test does.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1200.00"),
+        target=None,
+        exit_date=None,
+    )
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=OPEN,
+            open=Decimal("1240.00"),
+            high=Decimal("1245.00"),
+            low=Decimal("1190.00"),
+            close=Decimal("1190.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    await redis_client.set(TRIGGER_CURSOR_KEY, (OPEN + timedelta(minutes=1)).isoformat())
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None
+
+
+async def test_reconcile_on_startup_clamps_a_stale_cursor_from_an_earlier_session(
+    redis_client, db_session, db_sessionmaker
+) -> None:
+    # A cursor is only ever as fresh as the last tick evaluated -- a
+    # streamer that crashed and stayed down across a session boundary
+    # restarts with yesterday's cursor still sitting in Redis. That must
+    # not widen today's walk back into a stale candle any more than a
+    # missing cursor would. Clamping itself is reconcile.py's own job and
+    # has its own direct unit tests; this pins that the streamer hands the
+    # raw, unclamped cursor straight through rather than attempting (and
+    # risking getting wrong) any pre-flooring of its own.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_trading_instrument(db_session)
+    holding = await make_holding(db_session, portfolio.id, inst.id)
+    await set_plan(
+        db_session,
+        PLAN_CLOCK,
+        redis_client,
+        holding=holding,
+        stop_loss=Decimal("1050.00"),
+        target=None,
+        exit_date=None,
+    )
+    stale_day = OPEN - timedelta(days=1)  # yesterday, Thursday
+    db_session.add(
+        CandleMinute(
+            instrument_id=inst.id,
+            ts=stale_day,
+            open=Decimal("1100.00"),
+            high=Decimal("1100.00"),
+            low=Decimal("1000.00"),
+            close=Decimal("1050.00"),
+            volume=100,
+            source="upstox_ws",
+        )
+    )
+    await db_session.commit()
+    await redis_client.set(TRIGGER_CURSOR_KEY, stale_day.isoformat())  # stale, from yesterday
+
+    clock = FakeClock(OPEN + timedelta(minutes=5))
+    streamer = make_streamer(redis_client, clock, [], sessionmaker=db_sessionmaker)
+
+    await streamer._reconcile_on_startup()
+
+    assert await db_session.scalar(select(Order).where(Order.trigger_reason.is_not(None))) is None

@@ -8,25 +8,39 @@
   and no order is circuit-locked.
 
 ## Correctness items worth a look before M2b builds on them
-- **`align_to_tick` / `apply_slippage` take `direction` / `side` as bare `str`**
+- ~~**`align_to_tick` / `apply_slippage` take `direction` / `side` as bare `str`**
   and silently treat an unrecognised value as sell/down rather than raising.
   Every caller passes an enum constant today, so the risk is low — but the
   consequence is a *silently mispriced fill*, which is out of proportion to how
   small the guard would be. M2b adds new callers (trigger evaluation), which is
-  when this stops being theoretical.
+  when this stops being theoretical.~~
+  **Closed in M2b** (Task 1): both functions now raise `ValueError` on a value
+  they do not recognise (`trading/pricing.py:49` and `:72`) instead of
+  defaulting to sell/down. Fixed first, deliberately, *before* the trigger
+  callers that would have made a typo there a silently mispriced fill.
 
-- **`fills.execute_fill`'s reservation-release branch is unreachable in M2a.**
+- ~~**`fills.execute_fill`'s reservation-release branch is unreachable in M2a.**
   Within one `place_order` call an order either fills immediately (and never
   reserved) or goes pending and reserves (and never reaches `execute_fill`).
   It is unit-tested directly in `test_fills.py` but has no integration path.
   M2b's session-open fill and trigger paths are its first real callers, so it is
-  deliberately kept rather than deleted — but it has never run in anger.
+  deliberately kept rather than deleted — but it has never run in anger.~~
+  **Closed in M2b** (Tasks 5 and 6): `fill_at_session_open` fills orders that
+  reserved cash at placement, so `fills.py:148-156`'s release now runs on a
+  real integration path, and Task 6's `SESSION_OPEN` action puts it inside the
+  §4.7 property test's cash reconstruction rather than only in a unit test.
 
-- **Invariant 4's "no order fills twice" is currently a schema guarantee**
+- ~~**Invariant 4's "no order fills twice" is currently a schema guarantee**
   (`fills.order_id UNIQUE`) rather than something the property test can stress,
   because no sequence of `place_order` / `cancel_order` can attempt a second
   fill. M2b's trigger engine is the first caller that can, and that is when the
-  property test's fourth invariant starts earning its keep.
+  property test's fourth invariant starts earning its keep.~~
+  **Closed in M2b** (Task 6): `test_invariants.py` gained a `SESSION_OPEN`
+  action that runs `fill_at_session_open` itself, interleaved by Hypothesis, so
+  a sweep run twice over one order — or racing a `CANCEL_OLDEST` about to touch
+  it — is now a generated state. The sweep's own `status == PENDING` predicate
+  is what that stresses; the unique index is no longer the only thing standing
+  between the engine and a double fill.
 
 - **`IST` is the hard-coded day boundary.** `place_order` derives its trading
   date, and `fills` derives the once-per-day DP-charge window, from an IST
@@ -57,18 +71,35 @@
   do. One query either way, so this is cosmetic.
 
 ## Next milestone (M2b)
-- Session-open fills for orders placed while the market was closed.
-- Exit plans, tick-driven stop-loss / target / exit-date triggers, and
-  streamer-restart reconciliation.
-- Scheduling `expire_due_orders` on Celery Beat. The function exists, is tested,
+- ~~Session-open fills for orders placed while the market was closed.~~
+  **Closed in M2b** (Task 5): `trading/sweeps.py`'s `fill_at_session_open`,
+  scheduled on Celery Beat, fills a queued market order at the next session's
+  opening price ± slippage and labels the fill by the open's own data quality,
+  never `live`.
+- ~~Exit plans, tick-driven stop-loss / target / exit-date triggers, and
+  streamer-restart reconciliation.~~
+  **Closed in M2b** (Tasks 7-14): `trading/exit_plans.py` (the plan service and
+  its Redis watch set), `trading/triggers.py` (tick, open and candle
+  evaluation, `fire_trigger`, the exit-date sweep) and
+  `trading/reconcile.py` (replay since the last evaluation, fills marked
+  `reconciled`), wired to the tick stream and the opening bell by the
+  streamer.
+- ~~Scheduling `expire_due_orders` on Celery Beat. The function exists, is tested,
   and holds the portfolio-then-order lock order the rest of the engine uses —
   but nothing calls it yet, so DAY and GTC validity are enforced only when
-  something does.
-- `reset_portfolio` archives a portfolio **without cancelling its pending
+  something does.~~
+  **Closed in M2b** (Task 2): registered in `worker/tasks.py` and
+  `worker/celery_app.py`'s beat schedule, so DAY and GTC validity are now
+  enforced by something that actually runs.
+- ~~`reset_portfolio` archives a portfolio **without cancelling its pending
   orders**, so their reserved cash stays deducted from a read-only portfolio
   until something expires them there. Nothing in M2a can fill those orders, so
   it is inert today, and the ledger still reconciles (the reconstruction counts
-  reservations against pending orders regardless of portfolio status).
+  reservations against pending orders regardless of portfolio status).~~
+  **Closed in M2b** (Task 3): `reset_portfolio` cancels each pending order and
+  releases its reservation before archiving. Fixed *before* Task 5, which is
+  the thing that would otherwise have filled those orders on a portfolio the
+  user can no longer see or act on.
 - ~~**`HoldingOut.last_price` reads only the tick store**, so a token-less
   deployment can book a fill at an end-of-day close and then show
   `market_value: null` for the resulting holding. The fix is a *batched*
