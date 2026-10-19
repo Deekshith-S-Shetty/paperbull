@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
@@ -41,6 +41,33 @@ _UPDATABLE = (
 # delivery data never overwrites delivery data already stored (spec 3.5: good
 # data is never overwritten by failed data).
 _COALESCED = ("delivery_qty", "delivery_pct")
+
+
+async def upsert_daily_candles(session: AsyncSession, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Insert or update `candles_daily` rows, keyed on (instrument_id, trade_date).
+
+    The one upsert both the equity bhavcopy path (`ingest_day`, below) and
+    the index-levels path (`market_data/indices.py`) write `candles_daily`
+    through, so the two can never come to disagree on how a re-run updates
+    a row rather than duplicating it (spec 9.1). Every row must carry the
+    same keys as `_UPDATABLE` plus `_COALESCED` plus the two primary keys --
+    a caller with nothing honest to put in a delivery field (an index has
+    no delivery data at all) passes `None` for it explicitly rather than
+    omitting the key.
+    """
+    for chunk in batched(rows, _BATCH):
+        stmt = insert(CandleDaily).values(list(chunk))
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["instrument_id", "trade_date"],
+            set_={
+                **{name: stmt.excluded[name] for name in _UPDATABLE},
+                **{
+                    name: func.coalesce(stmt.excluded[name], getattr(CandleDaily, name))
+                    for name in _COALESCED
+                },
+            },
+        )
+        await session.execute(stmt)
 
 
 @dataclass(frozen=True)
@@ -173,19 +200,7 @@ async def ingest_day(
             QuarantinedRow.source == source, QuarantinedRow.trade_date == day
         )
     )
-    for chunk in batched(candles, _BATCH):
-        stmt = insert(CandleDaily).values(list(chunk))
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["instrument_id", "trade_date"],
-            set_={
-                **{name: stmt.excluded[name] for name in _UPDATABLE},
-                **{
-                    name: func.coalesce(stmt.excluded[name], getattr(CandleDaily, name))
-                    for name in _COALESCED
-                },
-            },
-        )
-        await session.execute(stmt)
+    await upsert_daily_candles(session, candles)
     for chunk in batched(quarantine, _BATCH):
         await session.execute(insert(QuarantinedRow).values(list(chunk)))
     await instruments.mark_traded([ids[row.isin] for row in valid], day)
