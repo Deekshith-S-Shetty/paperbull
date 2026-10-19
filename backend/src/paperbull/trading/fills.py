@@ -24,6 +24,7 @@ from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import IST, Clock
 from paperbull.trading import exit_plans, ledger
 from paperbull.trading import holdings as holdings_module
@@ -124,6 +125,18 @@ async def execute_fill(
         raise OrderNotFillable(
             f"{instrument.symbol} is suspended from trading and cannot be filled."
         )
+
+    # `validate()` (validation.py) refuses an order on an NSE_INDEX
+    # instrument before it is ever constructed, but that is the only
+    # gate: `fire_trigger` (triggers.py) builds its `Order` directly and
+    # never calls `validate()`, so this is the backstop for that path --
+    # the same shape, right beside, as the suspended-instrument check just
+    # above. Not reachable today (no code path can produce a holding on an
+    # index without a prior validated buy, and that buy is now refused by
+    # `validate()`), but kept here anyway: `fire_trigger` is why it exists,
+    # so it should not be deleted later as redundant with `validate()`.
+    if instrument is not None and instrument.asset_class == AssetClass.NSE_INDEX:
+        raise OrderNotFillable(f"{instrument.symbol} cannot be filled: it is an index.")
 
     now = clock.now()
     today = now.astimezone(IST).date()

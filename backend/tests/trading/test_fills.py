@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
+from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import ledger
@@ -514,6 +515,33 @@ async def test_filling_a_suspended_instrument_is_refused(db_session) -> None:
             clock,
             order=order,
             price=Decimal("1250.0000"),
+            data_quality=DataQuality.LIVE,
+            rates=RATES,
+        )
+
+
+async def test_filling_an_index_is_refused(db_session) -> None:
+    # Task 1's review (carried item C1): `validate()` refuses an order on
+    # an NSE_INDEX instrument before it is ever constructed, but
+    # `fire_trigger` (triggers.py) builds its `Order` directly and never
+    # calls `validate()` at all -- so this is the backstop for that path,
+    # driven directly here rather than through `fire_trigger` end to end
+    # (which would require manufacturing a holding on an index, something
+    # no real code path can produce once `validate()` refuses the buy that
+    # would have created it).
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session, asset_class=AssetClass.NSE_INDEX)
+
+    order = await pending_order(
+        db_session, portfolio.id, inst.id, side=OrderSide.BUY, qty="1", price="24850"
+    )
+    with pytest.raises(OrderNotFillable, match="index"):
+        await execute_fill(
+            db_session,
+            clock,
+            order=order,
+            price=Decimal("24850.0000"),
             data_quality=DataQuality.LIVE,
             rates=RATES,
         )
