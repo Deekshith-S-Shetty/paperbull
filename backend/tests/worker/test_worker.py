@@ -1,16 +1,32 @@
-from datetime import UTC, date, datetime
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.indices import NIFTY50_YAHOO, ensure_index_instrument
 from paperbull.market_data.jobs import JobDeps
+from paperbull.market_data.nse.http import NseHttp
+from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus
+from paperbull.trading.enums import PortfolioStatus
+from paperbull.trading.models import PortfolioSnapshot
 from paperbull.worker.celery_app import BEAT_SCHEDULE, celery_app
 from paperbull.worker.runtime import run_scheduled
 from paperbull.worker.tasks import JOBS
+from tests.trading.test_ledger import make_portfolio
+
+DAY = date(2026, 9, 28)  # a Monday -- a trading day, and `test_ledger.NOW`'s own date
+AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 15:30 close
+# 18:30 IST on a Saturday: the scheduler can still fire on a non-trading day,
+# and that is exactly the case this file's "does nothing" test exercises.
+SATURDAY_EVENING = datetime(2026, 10, 3, 13, 0, tzinfo=UTC)
 
 
 def test_every_job_has_a_registered_task_and_schedule() -> None:
@@ -74,6 +90,196 @@ def test_exit_date_triggers_is_registered_and_scheduled_for_15_20_ist() -> None:
     schedule = BEAT_SCHEDULE["exit-date-triggers"]["schedule"]
     assert schedule.hour == {15}
     assert schedule.minute == {20}
+
+
+def test_the_snapshot_job_runs_after_the_bhavcopy() -> None:
+    """18:45 IST, after the ~18:30 bhavcopy lands (spec section 3.2).
+
+    Asserted as IST because `timezone="Asia/Kolkata"` governs crontab
+    interpretation -- an M2b crontab was written as if it were UTC and
+    fired 5 1/2 hours early, and no test could see it.
+    """
+    assert "snapshot_portfolios" in JOBS
+    assert celery_app.conf.timezone == "Asia/Kolkata"
+    entry = BEAT_SCHEDULE["snapshot-portfolios"]["schedule"]
+    assert (entry.hour, entry.minute) == ({18}, {45})
+
+
+def test_the_index_levels_job_is_scheduled_before_the_snapshot_job() -> None:
+    # 18:35 IST -- ten minutes ahead of "snapshot-portfolios" (18:45), so
+    # the benchmark's level for today is on file before the snapshot job
+    # that will compare against it runs.
+    assert "index_levels_ingest" in JOBS
+    assert celery_app.conf.timezone == "Asia/Kolkata"
+    entry = BEAT_SCHEDULE["index-levels"]["schedule"]
+    assert (entry.hour, entry.minute) == ({18}, {35})
+
+
+def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
+    """C6: do not trust `crontab(...)`'s own arguments -- ask the schedule
+
+    what instant it next fires at and check that, the same way M2b's own
+    `crontab(minute=50, hour=9)` would have passed an argument-reading test
+    while actually firing at 09:50 IST, not the 15:20 IST its comment
+    claimed. `celery_app.now()` is tz-aware in `Asia/Kolkata` (the app's
+    configured timezone, not UTC), so `remaining_estimate` below measures
+    forward from a real IST "now" exactly as Celery Beat's own scheduler
+    loop does.
+    """
+    now = celery_app.now()
+    assert now.tzinfo is not None
+    assert str(now.tzinfo) == "Asia/Kolkata"
+
+    def next_fire(entry_key: str, hour: int, minute: int) -> datetime:
+        schedule = BEAT_SCHEDULE[entry_key]["schedule"]
+        computed = now + schedule.remaining_estimate(now)
+        # `remaining_estimate` (celery/schedules.py) samples `now()` a
+        # second time internally, a few microseconds after the `now`
+        # captured above, and that gap lands the returned instant a hair
+        # *before* the true target second rather than exactly on it --
+        # observed directly: 18:34:59.998xxx, not 18:35:00.000000, for a
+        # minute=35 entry. A one-second tolerance absorbs that sampling
+        # gap without hiding a real scheduling error: an entry wrong by a
+        # whole minute, let alone the 5 1/2 hours a UTC/IST mix-up would
+        # cause, still fails this by a wide margin.
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target < now:
+            target += timedelta(days=1)
+        assert abs((computed - target).total_seconds()) < 1, (entry_key, computed, target)
+        return computed
+
+    next_index = next_fire("index-levels", 18, 35)
+    next_snapshot = next_fire("snapshot-portfolios", 18, 45)
+
+    # The index job's next real occurrence is strictly before the
+    # snapshot job's next real occurrence, on the same evening -- not just
+    # a smaller `hour`/`minute` pair read off the crontab objects.
+    assert next_index.date() == next_snapshot.date()
+    assert next_index < next_snapshot
+
+
+@pytest.fixture
+async def job_deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
+    """`http`/`assets` are real `NseHttp` instances, never called by either
+
+    job under test here -- `_snapshot_portfolios` and `_index_levels_ingest`
+    touch neither, so this only needs to satisfy `JobDeps`'s required
+    fields, the same way `tests/market_data/test_jobs.py`'s own `deps`
+    fixture does. `clock` starts after DAY's close; tests that need a
+    different instant call `job_deps.clock.set(...)`.
+    """
+    async with (
+        NseHttp(tmp_path / "nse", min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0) as assets,
+    ):
+        yield JobDeps(http=http, clock=FakeClock(AFTER_CLOSE), assets=assets)
+
+
+async def test_snapshot_portfolios_snapshots_every_active_portfolio(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    active_one = await make_portfolio(db_session, "snap-one@example.com")
+    active_two = await make_portfolio(db_session, "snap-two@example.com")
+    archived = await make_portfolio(db_session, "snap-archived@example.com")
+    archived.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+
+    detail = await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
+
+    assert detail == "snapshots=2/2"
+    rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
+    assert {row.portfolio_id for row in rows} == {active_one.id, active_two.id}
+    for row in rows:
+        assert row.snapshot_date == DAY
+
+
+async def test_snapshot_portfolios_is_idempotent_on_a_second_run(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    # write_snapshot upserts on (portfolio_id, snapshot_date) -- a retried
+    # run (spec 9.1) must replace the day's row, not duplicate it. Run
+    # straight from the same job function twice in a row, not through
+    # `run_job`, so this pins that contract regardless of the job_runs
+    # table's own re-run guard.
+    portfolio = await make_portfolio(db_session, "snap-idempotent@example.com")
+
+    first = await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
+    second = await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
+
+    assert first == "snapshots=1/1"
+    assert second == "snapshots=1/1"
+    count = await db_session.scalar(
+        select(func.count())
+        .select_from(PortfolioSnapshot)
+        .where(PortfolioSnapshot.portfolio_id == portfolio.id)
+    )
+    assert count == 1
+
+
+async def test_snapshot_portfolios_does_nothing_on_a_non_trading_day(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    # A holiday or weekend the scheduler fired on anyway (carried item C4):
+    # there is no session to value anything at, and the right behaviour is
+    # to do nothing, the same way `fill_at_session_open` refuses before its
+    # own loop for the identical case.
+    await make_portfolio(db_session, "snap-weekend@example.com")
+    job_deps.clock.set(SATURDAY_EVENING)
+
+    detail = await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
+
+    assert detail == "skipped=no trading session today"
+    count = await db_session.scalar(select(func.count()).select_from(PortfolioSnapshot))
+    assert count == 0
+
+
+_Row = tuple[str, float, float, float, float, int]
+
+
+def _fake_yahoo_download(day: date, close: float) -> Callable[..., dict[str, list[_Row]]]:
+    def download(tickers: list[str], **kwargs: object) -> dict[str, list[_Row]]:
+        return {tickers[0]: [(day.isoformat(), close, close, close, close, 0)]}
+
+    return download
+
+
+async def test_index_levels_ingest_writes_todays_level(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    index = await ensure_index_instrument(db_session)
+    yahoo = YFinanceAdapter(download=_fake_yahoo_download(DAY, 24850.15), clock=job_deps.clock)
+    deps = JobDeps(http=job_deps.http, clock=job_deps.clock, assets=job_deps.assets, yahoo=yahoo)
+
+    detail = await JOBS["index_levels_ingest"](db_session, deps, DAY)
+
+    assert detail == "index_levels=1"
+    stored = await db_session.scalar(
+        select(CandleDaily.close).where(
+            CandleDaily.instrument_id == index.id, CandleDaily.trade_date == DAY
+        )
+    )
+    assert stored is not None
+
+
+async def test_index_levels_ingest_fetches_the_yahoo_symbol_not_the_nse_one(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    # Pins the wiring between the job and `ingest_index_levels`: the symbol
+    # requested from the adapter must be `NIFTY50_YAHOO` ("^NSEI"), the one
+    # Yahoo actually serves, not the NSE display name ("NIFTY 50").
+    seen: list[str] = []
+
+    def download(tickers: list[str], **kwargs: object) -> dict[str, list[_Row]]:
+        seen.append(tickers[0])
+        return {}
+
+    yahoo = YFinanceAdapter(download=download, clock=job_deps.clock)
+    deps = JobDeps(http=job_deps.http, clock=job_deps.clock, assets=job_deps.assets, yahoo=yahoo)
+
+    detail = await JOBS["index_levels_ingest"](db_session, deps, DAY)
+
+    assert seen == [NIFTY50_YAHOO]
+    assert detail == "index_levels=0"
 
 
 async def test_run_scheduled_records_job_for_ist_date(
