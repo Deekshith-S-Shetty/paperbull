@@ -1,8 +1,10 @@
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+from sqlalchemy import func, select
+
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.indices import ensure_index_instrument
+from paperbull.market_data.indices import NIFTY50_SYMBOL, ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.trading.benchmark import benchmark_series
 
@@ -85,6 +87,20 @@ async def test_no_index_instrument_at_all_is_an_empty_series_not_an_error(db_ses
     # that is `ensure_index_instrument`'s job, reserved for the ingestion
     # write path.
     assert await benchmark_series(db_session, start=DAY1, end=DAY3) == []
+    # The row's absence, not just the empty return: the comment above is a
+    # claim about side effects, and `== []` is true whether or not the call
+    # created an instrument on its way to finding no candles. Asserted in
+    # *this* session, because the route's own session is never committed
+    # (`api/deps.py`) -- so a real write inside a GET would roll back and
+    # leave an HTTP-level assertion passing too. Found vacuous by review
+    # mutation: swapping the lookup for `ensure_index_instrument` passed
+    # both this test and an HTTP round trip before this line existed.
+    assert (
+        await db_session.scalar(
+            select(func.count()).select_from(Instrument).where(Instrument.symbol == NIFTY50_SYMBOL)
+        )
+        == 0
+    )
 
 
 async def test_the_benchmark_never_reads_another_instruments_candles(db_session) -> None:
