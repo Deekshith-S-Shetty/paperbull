@@ -12,6 +12,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -134,6 +135,37 @@ class ExitPlan(Base):
     exit_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PortfolioSnapshot(Base):
+    __tablename__ = "portfolio_snapshots"
+
+    # UNIQUE (not just an index): a re-run of the snapshot job must replace
+    # the day's row rather than duplicate it (§9.1 idempotent re-runs).
+    # Named and declared here to match the migration -- M2b's exit_plans
+    # declared neither its unique constraint nor its partial index in
+    # metadata, harmless only because the suite runs real migrations rather
+    # than building the schema from `Base.metadata` directly.
+    __table_args__ = (
+        UniqueConstraint(
+            "portfolio_id", "snapshot_date", name="uq_portfolio_snapshots_portfolio_date"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    snapshot_date: Mapped[date] = mapped_column(Date)
+    total_value: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    # The engine never stores cash: the real balance is always the sum of
+    # `cash_ledger`. This column is only a record of what that derivation
+    # returned the evening this snapshot was taken -- never a source the
+    # engine reads back. Do not let a future caller treat it as one.
+    cash: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    invested: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    realised_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    unrealised_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 4))
 
 
 class WatchlistEntry(Base):
