@@ -24,6 +24,9 @@ export type PlacedOrder = components["schemas"]["PlaceOrderOut"];
 export type OrderPreview = components["schemas"]["OrderPreviewOut"];
 export type WatchlistItem = components["schemas"]["WatchlistItemOut"];
 export type OrderIn = components["schemas"]["OrderIn"];
+export type PortfolioSnapshots = components["schemas"]["PortfolioSnapshotsOut"];
+export type SnapshotPoint = components["schemas"]["SnapshotPointOut"];
+export type BenchmarkPoint = components["schemas"]["BenchmarkPointOut"];
 // The generated OrderOut types `status` as a plain string; these unions are the
 // values the backend's enums actually emit, and narrowing them here keeps every
 // screen's switch statements exhaustive.

@@ -10,6 +10,7 @@ import type {
   OrderStatus,
   PlacedOrder,
   Portfolio,
+  PortfolioSnapshots,
   WatchlistItem,
 } from "./types";
 
@@ -21,6 +22,9 @@ export const tradingApi = {
   resetPortfolio: (id: number) =>
     apiFetch<Portfolio>(`/portfolios/${id}/reset`, { method: "POST" }),
   holdings: (id: number) => apiFetch<Holding[]>(`/portfolios/${id}/holdings`),
+  // `from`/`to` are left to the server's own defaults (today, and a year
+  // before it) -- the same convention `candles` uses.
+  snapshots: (id: number) => apiFetch<PortfolioSnapshots>(`/portfolios/${id}/snapshots`),
   orders: (id: number, status?: OrderStatus) =>
     apiFetch<Order[]>(`/portfolios/${id}/orders${status ? `?status=${status}` : ""}`),
   fills: (id: number) => apiFetch<Fill[]>(`/portfolios/${id}/fills`),
