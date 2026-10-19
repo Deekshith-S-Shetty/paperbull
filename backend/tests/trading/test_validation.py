@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.sessions import AssetClass
 from paperbull.trading.enums import OrderSide, OrderType, Validity
 from paperbull.trading.errors import OrderRejected
 from paperbull.trading.validation import OrderContext, OrderRequest, cash_required, validate
@@ -89,6 +90,21 @@ def test_an_unknown_asset_class_is_rejected_rather_than_assumed_equity() -> None
 def test_a_suspended_instrument_is_rejected() -> None:
     with pytest.raises(OrderRejected, match="suspended"):
         validate(buy(), context(instrument=instrument(is_suspended=True)))
+
+
+def test_an_order_on_an_index_is_refused() -> None:
+    # An index has no real ISIN and no meaningful series -- "NO-ISIN-IDX"
+    # and "IDX" are honest placeholders, not real identifiers: the hyphens
+    # alone make the ISIN unable to collide with a real one (a real ISIN is
+    # only ever letters and digits), and "IDX" is not an NSE series code.
+    index = instrument(
+        symbol="NIFTY 50",
+        isin="NO-ISIN-IDX",
+        series="IDX",
+        asset_class=AssetClass.NSE_INDEX,
+    )
+    with pytest.raises(OrderRejected, match="cannot be traded"):
+        validate(buy(), context(instrument=index))
 
 
 def test_selling_more_than_held_is_rejected() -> None:

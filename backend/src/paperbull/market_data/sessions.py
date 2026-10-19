@@ -50,6 +50,7 @@ class UnknownAssetClass(DomainError):
 
 class AssetClass:
     NSE_EQUITY = "nse_equity"
+    NSE_INDEX = "nse_index"
 
 
 class MarketSessions(Protocol):
@@ -97,6 +98,11 @@ class NseSessions:
 
 
 async def sessions_for(asset_class: str, session: AsyncSession) -> MarketSessions:
-    if asset_class == AssetClass.NSE_EQUITY:
+    if asset_class in (AssetClass.NSE_EQUITY, AssetClass.NSE_INDEX):
+        # An index's levels are published across the same hours as the cash
+        # market that prices it, so it shares NseSessions rather than
+        # declaring a second set of bounds. A third asset class (crypto,
+        # 24/7) gets its own branch here returning its own MarketSessions
+        # implementation -- not a special case bolted onto this one.
         return NseSessions(await load_calendar(session))
     raise UnknownAssetClass(asset_class)

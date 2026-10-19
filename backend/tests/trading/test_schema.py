@@ -3,6 +3,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.sessions import AssetClass
 from paperbull.trading.enums import (
     DataQuality,
     OrderSide,
@@ -16,7 +17,12 @@ from paperbull.trading.models import ExitPlan, Fill, Holding, Order
 from .test_ledger import NOW, make_portfolio
 
 
-async def make_instrument(db_session, symbol: str = "RELIANCE", isin: str = "INE002A01018"):
+async def make_instrument(
+    db_session,
+    symbol: str = "RELIANCE",
+    isin: str = "INE002A01018",
+    asset_class: str = AssetClass.NSE_EQUITY,
+):
     from paperbull.market_data.instruments.models import Instrument
 
     inst = Instrument(
@@ -28,7 +34,7 @@ async def make_instrument(db_session, symbol: str = "RELIANCE", isin: str = "INE
         created_at=NOW,
         updated_at=NOW,
         tick_size_paise=5,
-        asset_class="nse_equity",
+        asset_class=asset_class,
     )
     db_session.add(inst)
     await db_session.flush()

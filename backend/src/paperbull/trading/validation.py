@@ -84,6 +84,18 @@ def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
     """
     instrument = ctx.instrument
 
+    if instrument.asset_class == AssetClass.NSE_INDEX:
+        # An index publishes levels, not a tradable unit -- there is no
+        # quantity rule to look up and never will be, so this is checked
+        # before (and separately from) the _QUANTITY_RULES lookup below.
+        # That lookup's own message ("...yet.") is for an asset class that
+        # might one day gain trading support (crypto); an index never will,
+        # so it gets its own permanent refusal instead of borrowing that
+        # wording. Section 4.5 puts facts about an instrument where the
+        # engine reads them -- the same place the "not sellable" rule for a
+        # suspended instrument lives, a few lines below.
+        raise OrderRejected(f"{instrument.symbol} cannot be traded: it is an index.")
+
     quantity_rule = _QUANTITY_RULES.get(instrument.asset_class)
     if quantity_rule is None:
         raise OrderRejected(f"PaperBull cannot trade {instrument.asset_class} yet.")
