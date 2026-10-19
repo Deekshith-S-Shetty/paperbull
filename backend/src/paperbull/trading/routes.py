@@ -13,7 +13,7 @@ carries its own `status_code` and `code`, and one handler in `api/errors.py`
 turns any of them into the right response.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
 
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.service import SessionContext
 from paperbull.api.deps import Authed, ClockDep, DbSession, RedisDep, TickStoreDep, require_csrf
-from paperbull.market_data.errors import InstrumentNotFound
+from paperbull.market_data.errors import InstrumentNotFound, InvalidDateRange
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.last_known import last_known_quotes
@@ -35,6 +35,7 @@ from paperbull.trading import exit_plans, ledger, watchlist
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
+from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series
 from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.errors import (
     ExitPlanInvalid,
@@ -43,7 +44,7 @@ from paperbull.trading.errors import (
     OrderNotFound,
     OrderRejected,
 )
-from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio, PortfolioSnapshot
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
@@ -60,10 +61,22 @@ _PAISE = Decimal("0.01")  # NUMERIC(_, 2): starting_capital, cash, reserved_amou
 # charges, charges_total, market_value, unrealised_pnl
 _PRICE = Decimal("0.0001")  # NUMERIC(14, 4): limit_price, avg_cost, fill price, last_price
 _QTY = Decimal("0.00000001")  # NUMERIC(18, 8): order qty, fill qty, holding qty
+# portfolio_snapshots' five money columns are NUMERIC(18, 4) -- a coarser
+# scale than every other money figure on this file's wire (_PAISE), because
+# `snapshots.py` needs that extra precision to keep its four figures adding
+# up exactly (see that module's docstring). Quantizing here matches the
+# stored scale, not a second rounding of an already-rounded figure -- the
+# brief for this route is explicit that these values are served, never
+# recomputed.
+_SNAPSHOT_MONEY = Decimal("0.0001")
 
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(_PAISE, rounding=ROUND_HALF_UP)
+
+
+def _snapshot_money(value: Decimal) -> Decimal:
+    return value.quantize(_SNAPSHOT_MONEY, rounding=ROUND_HALF_UP)
 
 
 def _price(value: Decimal) -> Decimal:
@@ -173,6 +186,26 @@ class FillOut(BaseModel):
     charges_total: Decimal
     data_quality: str
     filled_at: datetime
+
+
+class SnapshotPointOut(BaseModel):
+    date: date
+    total_value: Decimal
+    cash: Decimal
+    invested: Decimal
+    realised_pnl: Decimal
+    unrealised_pnl: Decimal
+
+
+class BenchmarkPointOut(BaseModel):
+    date: date
+    close: Decimal
+    indexed: Decimal
+
+
+class PortfolioSnapshotsOut(BaseModel):
+    points: list[SnapshotPointOut]
+    benchmark: list[BenchmarkPointOut]
 
 
 class WatchlistItemOut(BaseModel):
@@ -303,6 +336,32 @@ def _fill_out(fill: Fill) -> FillOut:
         charges_total=_money(fill.charges_total),
         data_quality=fill.data_quality,
         filled_at=fill.filled_at,
+    )
+
+
+def _snapshot_point_out(snap: PortfolioSnapshot) -> SnapshotPointOut:
+    # Every figure quantised to the column's own stored scale and nothing
+    # else -- no recomputation. In particular `cash` here is `snap.cash`,
+    # the derived balance *as it stood that evening* (`snapshots.py`'s own
+    # docstring); it is never re-derived from today's `cash_ledger`.
+    return SnapshotPointOut(
+        date=snap.snapshot_date,
+        total_value=_snapshot_money(snap.total_value),
+        cash=_snapshot_money(snap.cash),
+        invested=_snapshot_money(snap.invested),
+        realised_pnl=_snapshot_money(snap.realised_pnl),
+        unrealised_pnl=_snapshot_money(snap.unrealised_pnl),
+    )
+
+
+def _benchmark_point_out(point: BenchmarkPoint) -> BenchmarkPointOut:
+    return BenchmarkPointOut(
+        date=point.date,
+        close=_price(point.close),
+        # Already quantised by `benchmark_series`; re-quantising here is a
+        # no-op that only guards consistency with every other figure this
+        # route serves, not a second rounding of a different value.
+        indexed=point.indexed.quantize(_PRICE, rounding=ROUND_HALF_UP),
     )
 
 
@@ -491,6 +550,46 @@ async def get_fills(portfolio_id: int, db: DbSession, ctx: Authed) -> list[FillO
         .order_by(Fill.filled_at.desc(), Fill.id.desc())
     )
     return [_fill_out(fill) for fill in rows]
+
+
+@router.get("/portfolios/{portfolio_id}/snapshots")
+async def get_snapshots(
+    portfolio_id: int,
+    db: DbSession,
+    clock: ClockDep,
+    ctx: Authed,
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+) -> PortfolioSnapshotsOut:
+    """A portfolio's daily equity curve, and the Nifty 50 beside it (spec §4.5, §8).
+
+    `from`/`to` default the way `GET /instruments/{id}/candles` does: `to`
+    to today (IST) and `from` to a year before it. The benchmark is indexed
+    independently of the portfolio's own history -- to the first index
+    level actually found inside this same `[from, to]` window, not to the
+    portfolio's first snapshot date -- so the two series can start on
+    different days and each still begins its own line at 100.
+    """
+    portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
+    end = end or clock.now().astimezone(IST).date()
+    start = start or end - timedelta(days=365)
+    if start > end:
+        raise InvalidDateRange("'from' must be on or before 'to'")
+
+    rows = await db.scalars(
+        select(PortfolioSnapshot)
+        .where(
+            PortfolioSnapshot.portfolio_id == portfolio.id,
+            PortfolioSnapshot.snapshot_date >= start,
+            PortfolioSnapshot.snapshot_date <= end,
+        )
+        .order_by(PortfolioSnapshot.snapshot_date)
+    )
+    benchmark = await benchmark_series(db, start=start, end=end)
+    return PortfolioSnapshotsOut(
+        points=[_snapshot_point_out(row) for row in rows],
+        benchmark=[_benchmark_point_out(point) for point in benchmark],
+    )
 
 
 @router.post("/orders", status_code=201)

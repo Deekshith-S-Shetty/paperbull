@@ -1,12 +1,18 @@
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import delete
 
+from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
-from paperbull.platform.clock import IST
+from paperbull.market_data.sessions import NseSessions
+from paperbull.platform.clock import IST, FakeClock
+from paperbull.trading import ledger
+from paperbull.trading.enums import LedgerType
+from paperbull.trading.snapshots import write_snapshot
 
 from .conftest import PASSWORD, ApiHarness, signup
 
@@ -169,6 +175,7 @@ async def test_every_trading_route_needs_a_session(api: ApiHarness) -> None:
         ("get", "/api/v1/portfolios/1/holdings"),
         ("get", "/api/v1/portfolios/1/orders"),
         ("get", "/api/v1/portfolios/1/fills"),
+        ("get", "/api/v1/portfolios/1/snapshots"),
         ("post", "/api/v1/orders"),
         ("post", "/api/v1/orders/preview"),
         ("post", "/api/v1/orders/1/cancel"),
@@ -481,6 +488,7 @@ async def test_ownership_enforced_on_every_portfolio_scoped_route(api: ApiHarnes
         ("get", f"/api/v1/portfolios/{portfolio['id']}/holdings", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/orders", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/fills", None, {}),
+        ("get", f"/api/v1/portfolios/{portfolio['id']}/snapshots", None, {}),
         ("post", f"/api/v1/portfolios/{portfolio['id']}/reset", None, {"X-CSRF-Token": csrf}),
         (
             "post",
@@ -1662,3 +1670,222 @@ async def test_getting_an_unset_exit_plan_404s_not_an_empty_object(
     )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "exit_plan_not_found"
+
+
+DAY = date(2026, 9, 28)  # a Monday
+AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 15:30 close
+
+
+def _sessions() -> NseSessions:
+    return NseSessions(TradingCalendar([]))
+
+
+def _after_close(day: date) -> datetime:
+    """17:30 IST on `day`, well after the 15:30 close -- `write_snapshot` refuses
+
+    to run before it.
+    """
+    return datetime(day.year, day.month, day.day, 12, 0, tzinfo=UTC)
+
+
+async def _put_index_candle(db_session, instrument_id: int, day: date, close: str) -> None:
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument_id,
+            trade_date=day,
+            open=Decimal(close),
+            high=Decimal(close),
+            low=Decimal(close),
+            close=Decimal(close),
+            prev_close=Decimal(close),
+            volume=0,
+            turnover=Decimal("0.00"),
+            source="test",
+        )
+    )
+    await db_session.flush()
+
+
+async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
+    api: ApiHarness, db_session
+) -> None:
+    """The route's whole contract in one round trip: a portfolio's own
+
+    history, raw, and the Nifty 50 beside it, indexed server-side -- the
+    client receives `indexed` already finished (Global Constraints forbid
+    computing it in TypeScript).
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio["id"],
+        day=DAY,
+        sessions=_sessions(),
+    )
+    assert snap is not None
+
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, DAY, "24850.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(DAY), "to": str(DAY)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["points"] == [
+        {
+            "date": str(DAY),
+            "total_value": "1000000.0000",
+            "cash": "1000000.0000",
+            "invested": "0.0000",
+            "realised_pnl": "0.0000",
+            "unrealised_pnl": "0.0000",
+        }
+    ]
+    # A single day's own close indexed to itself starts the benchmark at 100.
+    assert body["benchmark"] == [{"date": str(DAY), "close": "24850.0000", "indexed": "100.0000"}]
+
+
+async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
+    api: ApiHarness, db_session
+) -> None:
+    """A day the index has no stored level for must be *absent* from the
+
+    response, never a zero and never the previous day's level repeated --
+    candles exist on both sides of the gap, which is what proves this is a
+    deliberate omission rather than the fixture simply never reaching that
+    far.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    day1, gap_day, day3 = DAY, DAY + timedelta(days=1), DAY + timedelta(days=2)
+
+    for day in (day1, day3):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, day1, "24850.0000")
+    # gap_day deliberately gets no index candle.
+    await _put_index_candle(db_session, index.id, day3, "25000.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(day1), "to": str(day3)},
+    )
+    assert response.status_code == 200, response.text
+    benchmark_dates = [p["date"] for p in response.json()["benchmark"]]
+    assert benchmark_dates == [str(day1), str(day3)]
+    assert str(gap_day) not in benchmark_dates
+
+
+async def test_you_cannot_read_someone_elses_snapshots(api: ApiHarness) -> None:
+    """`get_portfolio` -- the same ownership check every other portfolio
+
+    route makes -- raises `NotYourPortfolio` (403) for someone else's
+    portfolio, reserving 404 for a portfolio id that does not exist at all
+    (see `test_you_cannot_read_someone_elses_portfolio` and
+    `test_exit_plan_ownership_is_403_on_every_verb` above for the
+    established pattern).
+    """
+    owner = await signup(api.client, "owner@example.com")
+    mine = await create_portfolio(api, owner["csrf_token"])
+    await api.client.post("/api/v1/auth/logout")
+    await signup(api.client, "intruder@example.com")
+
+    response = await api.client.get(f"/api/v1/portfolios/{mine['id']}/snapshots")
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+async def test_a_nonexistent_portfolios_snapshots_are_a_404(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    response = await api.client.get("/api/v1/portfolios/999999/snapshots")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "portfolio_not_found"
+
+
+async def test_an_invalid_snapshot_range_is_rejected(api: ApiHarness) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": "2026-10-01", "to": "2026-09-01"},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_range"
+
+
+async def test_a_snapshots_cash_is_what_was_stored_not_a_later_ledger_balance(
+    api: ApiHarness, db_session
+) -> None:
+    """`cash` on a stored snapshot is a record of what the derivation
+
+    returned that evening -- never re-derived from today's `cash_ledger`
+    (project constraint, and `snapshots.py`'s own docstring: "cash is read,
+    never read back"). A ledger entry posted *after* the snapshot was
+    written must not change what this route reports for that day.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio["id"],
+        day=DAY,
+        sessions=_sessions(),
+    )
+    assert snap is not None
+    assert snap.cash == Decimal("1000000.0000")
+
+    # Cash moves after the snapshot was taken -- a dividend credit, say.
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio["id"],
+        amount=Decimal("500.00"),
+        kind=LedgerType.DIVIDEND,
+        clock=FakeClock(AFTER_CLOSE),
+    )
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(DAY), "to": str(DAY)},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["points"][0]["cash"] == "1000000.0000"
+
+
+async def test_you_cannot_add_an_index_to_the_watchlist(api: ApiHarness, db_session) -> None:
+    """Global Constraint: an index must not appear on the watchlist. Pinned
+
+    at the route so a caller gets an error it can act on, not a silent
+    no-op -- `watchlist.add`'s own refusal is pinned directly in
+    `tests/trading/test_watchlist.py`.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    index = await ensure_index_instrument(db_session)
+    await db_session.commit()
+
+    response = await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": index.id},
+        headers={"X-CSRF-Token": signed_up["csrf_token"]},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "instrument_not_watchable"
+    assert (await api.client.get("/api/v1/watchlist")).json() == []

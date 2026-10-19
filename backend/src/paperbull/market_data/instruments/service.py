@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.nse.parsers import BhavRow, EquityListing
+from paperbull.market_data.sessions import AssetClass
 from paperbull.market_data.surveillance import SurveillanceFlag
 from paperbull.market_data.upstox.instruments import UpstoxUniverse
 from paperbull.platform.clock import Clock
@@ -170,7 +171,15 @@ class InstrumentsService:
         prefix = Instrument.symbol.ilike(f"{pattern}%", escape="\\")
         rows = await self._db.scalars(
             select(Instrument)
-            .where(or_(prefix, Instrument.name.ilike(f"%{pattern}%", escape="\\")))
+            .where(
+                # An index is not tradeable and must not surface here --
+                # excluded at the query itself, not fetched and filtered
+                # afterwards, so the next search surface that copies this
+                # query inherits the restriction rather than needing to
+                # remember it.
+                Instrument.asset_class != AssetClass.NSE_INDEX,
+                or_(prefix, Instrument.name.ilike(f"%{pattern}%", escape="\\")),
+            )
             .order_by(
                 (func.upper(Instrument.symbol) == text.upper()).desc(),
                 prefix.desc(),

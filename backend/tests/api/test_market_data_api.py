@@ -3,6 +3,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from paperbull.market_data.demo_seed import seed_demo
+from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.platform.clock import IST
 from tests.api.conftest import ApiHarness, signup
@@ -43,6 +44,22 @@ async def test_search(api: ApiHarness) -> None:
             "asset_class": "nse_equity",
         }
     ]
+
+
+async def test_search_excludes_the_index(api: ApiHarness) -> None:
+    """Global Constraint: an index must not appear in instrument search --
+
+    over HTTP, where a frontend autocomplete would actually meet it.
+    """
+    await _seeded(api)
+    async with api.app.state.sessionmaker() as s:
+        index = await ensure_index_instrument(s)
+        await s.commit()
+        assert index.symbol == "NIFTY 50"
+
+    resp = await api.client.get("/api/v1/instruments", params={"search": "nifty"})
+    assert resp.status_code == 200
+    assert resp.json() == []
 
 
 async def test_search_requires_query(api: ApiHarness) -> None:

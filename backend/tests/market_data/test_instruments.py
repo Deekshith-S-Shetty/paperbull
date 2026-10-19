@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.parsers import BhavRow, EquityListing, parse_equity_list, parse_udiff
@@ -120,6 +121,23 @@ async def test_search_ranks_exact_then_prefix_then_name(
     assert [i.symbol for i in await svc.search("limited", 10)] == ["3IINFOLTD", "INFY", "RELIANCE"]
     assert await svc.search("%", 10) == []
     assert await svc.count() == 4
+
+
+async def test_search_excludes_the_index(svc: InstrumentsService, db_session: AsyncSession) -> None:
+    # Global Constraint: an index must not appear in instrument search. The
+    # index instrument below genuinely matches both queries exercised -- by
+    # name and by its "NIFTY 50" symbol -- so removing the exclusion would
+    # make this fail rather than pass by the fixture simply having no index
+    # in it (the vacuity this milestone has already hit twice).
+    await svc.sync_equity_master(listings(), TODAY)
+    index = await ensure_index_instrument(db_session)
+    await db_session.commit()
+
+    assert index.symbol == "NIFTY 50"
+    assert await svc.search("nifty", 10) == []
+    assert await svc.search("50", 10) == []
+    # The equity instruments it shares a connection with are unaffected.
+    assert [i.symbol for i in await svc.search("infy", 10)] == ["INFY"]
 
 
 def test_instrument_flags() -> None:

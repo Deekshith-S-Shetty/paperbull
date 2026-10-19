@@ -394,6 +394,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portfolios/{portfolio_id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Snapshots
+         * @description A portfolio's daily equity curve, and the Nifty 50 beside it (spec §4.5, §8).
+         *
+         *     `from`/`to` default the way `GET /instruments/{id}/candles` does: `to`
+         *     to today (IST) and `from` to a year before it. The benchmark is indexed
+         *     independently of the portfolio's own history -- to the first index
+         *     level actually found inside this same `[from, to]` window, not to the
+         *     portfolio's first snapshot date -- so the two series can start on
+         *     different days and each still begins its own line at 100.
+         */
+        get: operations["get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quotes": {
         parameters: {
             query?: never;
@@ -472,6 +499,18 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
             user: components["schemas"]["UserOut"];
+        };
+        /** BenchmarkPointOut */
+        BenchmarkPointOut: {
+            /** Close */
+            close: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Indexed */
+            indexed: string;
         };
         /** CandleOut */
         CandleOut: {
@@ -854,6 +893,13 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** PortfolioSnapshotsOut */
+        PortfolioSnapshotsOut: {
+            /** Benchmark */
+            benchmark: components["schemas"]["BenchmarkPointOut"][];
+            /** Points */
+            points: components["schemas"]["SnapshotPointOut"][];
+        };
         /** QuoteOut */
         QuoteOut: {
             /** Change Pct */
@@ -881,6 +927,24 @@ export interface components {
             feed: components["schemas"]["FeedOut"];
             /** Quotes */
             quotes: components["schemas"]["QuoteOut"][];
+        };
+        /** SnapshotPointOut */
+        SnapshotPointOut: {
+            /** Cash */
+            cash: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Invested */
+            invested: string;
+            /** Realised Pnl */
+            realised_pnl: string;
+            /** Total Value */
+            total_value: string;
+            /** Unrealised Pnl */
+            unrealised_pnl: string;
         };
         /** SystemStatusOut */
         SystemStatusOut: {
@@ -1627,6 +1691,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PortfolioOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get: {
+        parameters: {
+            query?: {
+                from?: string | null;
+                to?: string | null;
+            };
+            header?: never;
+            path: {
+                portfolio_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortfolioSnapshotsOut"];
                 };
             };
             /** @description Validation Error */

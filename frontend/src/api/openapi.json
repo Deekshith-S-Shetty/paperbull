@@ -18,6 +18,32 @@
         "title": "AuthOut",
         "type": "object"
       },
+      "BenchmarkPointOut": {
+        "properties": {
+          "close": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Close",
+            "type": "string"
+          },
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "indexed": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Indexed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "close",
+          "indexed"
+        ],
+        "title": "BenchmarkPointOut",
+        "type": "object"
+      },
       "CandleOut": {
         "properties": {
           "close": {
@@ -1168,6 +1194,30 @@
         "title": "PortfolioOut",
         "type": "object"
       },
+      "PortfolioSnapshotsOut": {
+        "properties": {
+          "benchmark": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkPointOut"
+            },
+            "title": "Benchmark",
+            "type": "array"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotPointOut"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "points",
+          "benchmark"
+        ],
+        "title": "PortfolioSnapshotsOut",
+        "type": "object"
+      },
       "QuoteOut": {
         "properties": {
           "change_pct": {
@@ -1259,6 +1309,50 @@
           "feed"
         ],
         "title": "QuotesOut",
+        "type": "object"
+      },
+      "SnapshotPointOut": {
+        "properties": {
+          "cash": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Cash",
+            "type": "string"
+          },
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "invested": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Invested",
+            "type": "string"
+          },
+          "realised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Realised Pnl",
+            "type": "string"
+          },
+          "total_value": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Total Value",
+            "type": "string"
+          },
+          "unrealised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Unrealised Pnl",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "total_value",
+          "cash",
+          "invested",
+          "realised_pnl",
+          "unrealised_pnl"
+        ],
+        "title": "SnapshotPointOut",
         "type": "object"
       },
       "SystemStatusOut": {
@@ -2400,6 +2494,83 @@
           }
         },
         "summary": "Reset Portfolio",
+        "tags": [
+          "trading"
+        ]
+      }
+    },
+    "/api/v1/portfolios/{portfolio_id}/snapshots": {
+      "get": {
+        "description": "A portfolio's daily equity curve, and the Nifty 50 beside it (spec \u00a74.5, \u00a78).\n\n`from`/`to` default the way `GET /instruments/{id}/candles` does: `to`\nto today (IST) and `from` to a year before it. The benchmark is indexed\nindependently of the portfolio's own history -- to the first index\nlevel actually found inside this same `[from, to]` window, not to the\nportfolio's first snapshot date -- so the two series can start on\ndifferent days and each still begins its own line at 100.",
+        "operationId": "get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "portfolio_id",
+            "required": true,
+            "schema": {
+              "title": "Portfolio Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioSnapshotsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Snapshots",
         "tags": [
           "trading"
         ]
