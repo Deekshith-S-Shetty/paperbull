@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -16,7 +18,12 @@ from paperbull.market_data.live_routes import MAX_QUOTE_IDS
 from paperbull.market_data.ws import OrderRelay, TickRelay
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import DataQuality, OrderSide, OrderStatus, OrderType, Validity
-from paperbull.trading.events import publish_fill, publish_order_update, publish_trigger_fired
+from paperbull.trading.events import (
+    ORDER_CHANNEL,
+    publish_fill,
+    publish_order_update,
+    publish_trigger_fired,
+)
 from paperbull.trading.models import Fill, Order
 from tests.api.conftest import PASSWORD, ApiHarness, sync_signup
 from tests.api.test_live_api import NOW, quote
@@ -328,3 +335,90 @@ async def test_the_relay_forwards_trigger_fired_events_too(
         assert message["type"] == "trigger_fired"
         assert message["order"]["id"] == 99
         assert message["fill"]["order_id"] == 99
+
+
+def _receive_text_or_none(socket: Any, timeout: float = 5.0) -> str | None:
+    """Read one frame off a real TestClient websocket without risking a hang.
+
+    `socket.receive_text()` has no timeout parameter in this Starlette
+    version, so a caller who wants "wait, but not forever" cannot ask it
+    directly. A `concurrent.futures.ThreadPoolExecutor` looks like the
+    answer but is not safe here: its `atexit` handler joins every worker at
+    interpreter shutdown, so if the underlying `receive_text()` call never
+    returns -- exactly what happens when the order pump is missing from
+    `TickRelay.run`'s task list, since nothing ever closes the socket or
+    sends the frame being waited for -- the *whole test process* hangs even
+    after pytest has given up on this one test and moved on. A plain
+    `daemon=True` thread carries no such handler: if it never finishes, it
+    is simply abandoned when the process exits, and `thread.join(timeout=)`
+    lets this function return `None` on schedule either way.
+    """
+    box: list[str] = []
+
+    def _read() -> None:
+        # A disconnect here just means "no frame" -- not a test error.
+        with contextlib.suppress(Exception):
+            box.append(socket.receive_text())
+
+    thread = threading.Thread(target=_read, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return box[0] if box else None
+
+
+async def test_deleting_the_order_pump_from_run_fails_this_test_not_the_suite(
+    ws_client: TestClient, redis_client: Redis
+) -> None:
+    """Proves the order relay is actually wired into `TickRelay.run`, not just
+
+    correct in isolation -- M2b shipped a tick hook once whose entire
+    production wiring could be deleted with a green suite, and plain
+    `receive_text()` here would repeat that mistake in a worse form: with no
+    `pytest-timeout` installed, a test that blocks forever on a frame that
+    will now never arrive hangs the whole run rather than reporting a
+    failure. Reading through `_receive_text_or_none`'s bounded daemon
+    thread means that if `order_relay.pump(...)` is ever dropped from
+    `run`'s task list, this test fails outright within its timeout instead.
+    """
+    user_id = _signup_user_id(ws_client, "wiring@example.com")
+
+    with ws_client.websocket_connect("/api/v1/ws") as socket:
+        assert json.loads(socket.receive_text())["type"] == "feed"
+
+        await publish_order_update(redis_client, user_id=user_id, order=_order(id=55))
+
+        text = _receive_text_or_none(socket)
+        assert text is not None, "no order_update arrived -- is the order pump wired into run()?"
+        message = json.loads(text)
+        assert message["type"] == "order_update"
+        assert message["order"]["id"] == 55
+
+
+async def test_a_malformed_order_channel_payload_does_not_kill_the_connection(
+    ws_client: TestClient, redis_client: Redis
+) -> None:
+    """A non-JSON frame on `ORDER_CHANNEL` must be dropped, not crash the pump.
+
+    `OrderRelay.pump` sits in `TickRelay.run`'s task list alongside the tick
+    pump and heartbeat, so an uncaught `JSONDecodeError` there ends that
+    task, which ends `run` (`asyncio.wait(..., FIRST_COMPLETED)`), which
+    tears down -- and closes -- the *whole* connection, not just order
+    events. Publishing directly (bypassing `publish_order_update`, which
+    can only ever emit valid JSON) is the only way to get a malformed frame
+    onto the real channel. The bounded read below is what proves the pump
+    is still looping afterwards, rather than merely having failed to crash
+    on this one message before silently wedging.
+    """
+    user_id = _signup_user_id(ws_client, "resilient@example.com")
+
+    with ws_client.websocket_connect("/api/v1/ws") as socket:
+        assert json.loads(socket.receive_text())["type"] == "feed"
+
+        await redis_client.publish(ORDER_CHANNEL, "not valid json {{{")
+        await publish_order_update(redis_client, user_id=user_id, order=_order(id=66))
+
+        text = _receive_text_or_none(socket)
+        assert text is not None, "connection died (or wedged) after a malformed payload"
+        message = json.loads(text)
+        assert message["type"] == "order_update"
+        assert message["order"]["id"] == 66

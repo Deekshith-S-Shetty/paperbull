@@ -238,8 +238,21 @@ class OrderRelay:
         so an `is` comparison here would never match anyone, delivering
         nothing while looking like a filter. `==` compares the values, which
         is the only comparison that can ever be true.
+
+        A malformed payload is dropped, not raised: `pump` below has no
+        per-message try/except, so letting `JSONDecodeError` escape here
+        would end this task, and because it sits in `TickRelay.run`'s task
+        list alongside the tick pump and heartbeat, one bad frame on
+        `ORDER_CHANNEL` would tear down the *whole* connection for every
+        reason, not just this one. Today's only writer (`trading/events.py`)
+        always emits well-formed JSON, but a Redis channel is not a type
+        contract, so this guards against whatever lands on it regardless.
         """
-        payload = json.loads(raw)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            log.warning("ignoring malformed order-channel payload")
+            return None
         if not isinstance(payload, dict):
             return None
         if payload.get("user_id") != str(self.user_id):
