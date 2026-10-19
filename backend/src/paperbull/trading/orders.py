@@ -278,6 +278,16 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, red
     # Loaded as a full entity, not the id-only column select this line used
     # before: the same lock, but now `locked_portfolio.user_id` is available
     # below for `publish_order_update` without a second round trip.
+    # No `populate_existing` here, unlike the order re-read immediately
+    # below -- deliberately, not an oversight. This call reads exactly one
+    # field off the locked row, `user_id`, which is immutable (set at
+    # portfolio creation and never reassigned anywhere in this codebase), so
+    # a stale object already in this session's identity map would report the
+    # same owner regardless. `populate_existing` matters for `fresh` below
+    # because `status` and `reserved_amount` genuinely can have changed since
+    # this session last saw the order -- there is no equivalent staleness to
+    # guard against here, and adding the flag anyway would only force a
+    # column refresh this call never uses.
     locked_portfolio = await session.scalar(
         select(Portfolio).where(Portfolio.id == order.portfolio_id).with_for_update()
     )

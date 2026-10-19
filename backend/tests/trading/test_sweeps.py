@@ -1,7 +1,9 @@
+import json
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from redis.exceptions import RedisError
 from sqlalchemy import select
 
@@ -20,6 +22,7 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
+from paperbull.trading.events import ORDER_CHANNEL
 from paperbull.trading.exit_plans import get_plan, set_plan, watched_instruments
 from paperbull.trading.models import Fill, Order
 from paperbull.trading.opening import crosses as real_crosses
@@ -2458,3 +2461,283 @@ async def test_a_tick_at_exactly_the_limit_crosses_it(
     # At the tick, which here happens to equal each order's own limit.
     assert prices[bid.id] == Decimal("1200.0000")
     assert prices[ask.id] == Decimal("1300.0000")
+
+
+# --- Task 8b: publishing fills from the two sweep paths --------------------
+#
+# Task 8 published `order_update` / `fill` / `trigger_fired` events from
+# every fill path that owns a single commit (`place_order`, `cancel_order`,
+# `fire_trigger` -- see test_events.py). The two sweeps above do not: each
+# commits once per *portfolio*, batching N fills under one commit, so a
+# publish inside `execute_fill` itself would fire before that commit lands.
+# These pin the sweeps' own post-commit publish -- one `publish_fill` per
+# fill, never per `touched` instrument (collapsing same-instrument fills
+# into one event is exactly the bug this design avoids), addressed to each
+# fill's own portfolio owner, and never ahead of the commit that made it
+# true.
+
+
+async def _subscribed(redis_client):
+    pubsub = redis_client.pubsub()
+    await pubsub.subscribe(ORDER_CHANNEL)
+    return pubsub
+
+
+async def _next_fill_event(pubsub, *, wait_seconds: float = 2.0) -> dict | None:
+    """The next real message, skipping pub/sub's own subscribe-confirmation
+
+    frame -- the same shape test_events.py's `_next` already uses for this
+    channel.
+    """
+    message = None
+    while message is None or message["type"] != "message":
+        message = await pubsub.get_message(timeout=wait_seconds)
+        if message is None:
+            return None
+    data = message["data"]
+    return json.loads(data.decode() if isinstance(data, bytes) else data)
+
+
+async def test_the_session_open_sweep_publishes_one_fill_event_per_fill(
+    db_session, redis_client
+) -> None:
+    """Two queued market buys on the *same* instrument in one portfolio,
+
+    both resolved by the same opening price. `touched` (the sweep's own
+    watch-set bookkeeping) collapses the two into a single instrument id --
+    publishing from that set instead of from the fills themselves would
+    silently drop one of these two events. A fixture with one fill per
+    instrument could not catch this: the bug and the correct behaviour look
+    identical when there is only one fill to collapse.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    async def _queue(qty: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.MARKET,
+                qty=Decimal(qty),
+                limit_price=None,
+                validity=Validity.GTC,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    first = await _queue("5")
+    second = await _queue("3")
+
+    await _seed_open(db_session, inst)
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    pubsub = await _subscribed(redis_client)
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
+    assert filled == 2
+
+    one = await _next_fill_event(pubsub)
+    two = await _next_fill_event(pubsub)
+    # Nothing queued behind the pair above -- these two are the whole of
+    # this sweep call's channel traffic, not a subset of more that a
+    # looser assertion below would miss.
+    nothing_else = await _next_fill_event(pubsub, wait_seconds=0.2)
+    await pubsub.aclose()
+
+    assert one is not None and two is not None
+    assert nothing_else is None
+    assert one["type"] == "fill" and two["type"] == "fill"
+    assert {one["order"]["id"], two["order"]["id"]} == {first.id, second.id}
+    assert one["user_id"] == str(portfolio.user_id)
+    assert two["user_id"] == str(portfolio.user_id)
+    assert {one["fill"]["qty"], two["fill"]["qty"]} == {"5.00000000", "3.00000000"}
+
+
+async def test_the_crossing_limit_sweep_publishes_one_fill_event_per_fill(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The tick-path twin of the identical session-open test above: two
+
+    crossing limit buys on the *same* instrument in one portfolio, both
+    resolved by the same tick. Same reasoning, same shape of fixture -- see
+    that test's docstring for why one fill per instrument would not do.
+    """
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    async def _place(qty: str, limit: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.LIMIT,
+                qty=Decimal(qty),
+                limit_price=Decimal(limit),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    first = await _place("5", "1200.0000")
+    second = await _place("3", "1199.0000")
+
+    pubsub = await _subscribed(redis_client)
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1198.50", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 2
+
+    one = await _next_fill_event(pubsub)
+    two = await _next_fill_event(pubsub)
+    nothing_else = await _next_fill_event(pubsub, wait_seconds=0.2)
+    await pubsub.aclose()
+
+    assert one is not None and two is not None
+    assert nothing_else is None
+    assert {one["order"]["id"], two["order"]["id"]} == {first.id, second.id}
+    assert one["user_id"] == str(portfolio.user_id)
+    assert two["user_id"] == str(portfolio.user_id)
+
+
+async def test_the_crossing_limit_sweep_addresses_each_portfolios_fill_to_its_own_owner(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """Two portfolios, two different owners, one tick that crosses both
+
+    limits. Each event must carry its *own* fill's owner -- not merely one
+    of the two users active in this sweep call, which a swapped `user_id`
+    would also satisfy. Checked by pairing each event back to its own
+    order id rather than comparing the two received `user_id`s as an
+    unordered set, which a swap would pass trivially.
+    """
+    clock = FakeClock(NOON_TS)
+    first_portfolio = await make_portfolio(db_session, email="first@example.com")
+    second_portfolio = await make_portfolio(db_session, email="second@example.com")
+    assert first_portfolio.user_id != second_portfolio.user_id
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    async def _place(portfolio, limit: str) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.LIMIT,
+                qty=Decimal("5"),
+                limit_price=Decimal(limit),
+                validity=Validity.DAY,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    first_order = await _place(first_portfolio, "1200.0000")
+    second_order = await _place(second_portfolio, "1210.0000")
+
+    pubsub = await _subscribed(redis_client)
+    filled = await fill_crossing_limits(
+        db_sessionmaker,
+        clock,
+        quotes=[quote(inst.id, "1190.00", ts=NOON_TS, source="upstox_ws")],
+        redis=redis_client,
+    )
+    assert filled == 2
+
+    one = await _next_fill_event(pubsub)
+    two = await _next_fill_event(pubsub)
+    await pubsub.aclose()
+    assert one is not None and two is not None
+    by_order = {one["order"]["id"]: one, two["order"]["id"]: two}
+
+    assert by_order[first_order.id]["user_id"] == str(first_portfolio.user_id)
+    assert by_order[second_order.id]["user_id"] == str(second_portfolio.user_id)
+    # Spelled out rather than implied by the two lines above: each owner is
+    # specifically not the *other* portfolio's.
+    assert by_order[first_order.id]["user_id"] != str(second_portfolio.user_id)
+    assert by_order[second_order.id]["user_id"] != str(first_portfolio.user_id)
+
+
+async def test_a_failed_commit_leaves_no_fill_event_on_the_channel(
+    db_session, redis_client, monkeypatch
+) -> None:
+    """Pins the post-commit ordering directly, not just by inspection:
+
+    `publish_fill` must run only once `session.commit()` has actually
+    landed (events.py's own Redis-after-Postgres rule) -- an event
+    announcing a fill that then fails to commit is a lie the client cannot
+    retract. Simulated by making the per-portfolio commit itself raise
+    after a real fill was flushed: under the correct ordering the publish
+    is never reached and nothing lands on the channel; publishing before
+    the commit (the mutation §5 of the brief calls for) would have put the
+    event on the channel before this raise ever happened.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    await _seed_open(db_session, inst)
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    real_commit = db_session.commit
+
+    async def _failing_commit() -> None:
+        raise RuntimeError("the commit never lands")
+
+    monkeypatch.setattr(db_session, "commit", _failing_commit)
+    pubsub = await _subscribed(redis_client)
+
+    with pytest.raises(RuntimeError, match="the commit never lands"):
+        await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
+
+    # Restored before this test's own cleanup touches the session again.
+    monkeypatch.setattr(db_session, "commit", real_commit)
+    nothing = await _next_fill_event(pubsub, wait_seconds=0.2)
+    await pubsub.aclose()
+    assert nothing is None
+    await db_session.rollback()

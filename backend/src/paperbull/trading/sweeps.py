@@ -48,6 +48,7 @@ from paperbull.market_data.live.store import Quote
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
 from paperbull.platform.errors import DomainError
+from paperbull.trading import events
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.enums import (
     DataQuality,
@@ -58,7 +59,7 @@ from paperbull.trading.enums import (
 )
 from paperbull.trading.exit_plans import settle_watch_entry
 from paperbull.trading.fills import execute_fill
-from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
 from paperbull.trading.opening import crosses, fills_at_open, opening_price
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
 from paperbull.trading.triggers import TriggerDecision, evaluate_open, fire_trigger
@@ -243,9 +244,28 @@ async def fill_at_session_open(
         # so there is no committing earlier (see the per-portfolio commit
         # shape this mirrors from `expire_due_orders`).
         touched: set[int] = set()
-        await session.execute(
-            select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+        # One (Order, Fill) pair per fill, alongside `touched` rather than
+        # instead of it: `touched` is a deduplicated set of instrument ids
+        # (all `settle_watch_entry` needs), but an event is owed per *fill*
+        # -- two fills on the same instrument in this portfolio's batch are
+        # two events, never collapsed into one.
+        publishable: list[tuple[Order, Fill]] = []
+        # Widened from `select(Portfolio.id)` to the full entity so
+        # `owner_id` below is available for `publish_fill` -- the owner is
+        # the one field Task 9's ownership filter uses (events.py), and
+        # nothing upstream of this lock has it in hand. Only the row set a
+        # lock covers is load-bearing for the global portfolio -> holding ->
+        # order lock order; the columns it returns are not, so widening them
+        # carries none of that deadlock risk. No `populate_existing`: unlike
+        # the order lock just below, this read is `user_id` only, and
+        # `user_id` is immutable (set at creation, never reassigned anywhere
+        # in this codebase) -- the same reasoning `cancel_order` and
+        # `fire_trigger` already rely on for their own `user_id`-only reads
+        # of a locked portfolio (orders.py, triggers.py).
+        locked_portfolio = await session.scalar(
+            select(Portfolio).where(Portfolio.id == portfolio_id).with_for_update()
         )
+        owner_id = locked_portfolio.user_id if locked_portfolio is not None else None
         orders = list(
             await session.scalars(
                 select(Order)
@@ -296,7 +316,7 @@ async def fill_at_session_open(
                 continue
 
             try:
-                await execute_fill(
+                fill = await execute_fill(
                     session,
                     clock,
                     order=order,
@@ -340,7 +360,22 @@ async def fill_at_session_open(
                 continue
             filled += 1
             touched.add(order.instrument_id)
+            publishable.append((order, fill))
         await session.commit()
+        # Every fill in this portfolio's batch, published before the
+        # settle-watch-entry sub-loop below even starts -- never interleaved
+        # with it. That loop's own `SQLAlchemyError -> rollback()` guard
+        # expires every object in this session's identity map, `order` and
+        # `fill` included, not just the row involved in whatever statement
+        # failed; a publish step still holding either across that boundary
+        # would be exactly the identity-map hazard M2b spent three fix
+        # rounds on. `publish_fill` never raises -- it swallows its own
+        # `RedisError` with a warning (events.py) -- so nothing here needs a
+        # guard of its own, and in particular no `rollback()`.
+        for touched_order, touched_fill in publishable:
+            await events.publish_fill(
+                redis, user_id=owner_id, order=touched_order, fill=touched_fill
+            )
         # After the commit, never before: a sell this loop filled may have
         # taken its holding to zero, in which case `execute_fill` deleted
         # that holding's exit plan (fills.py), and the watch set may only be
@@ -505,9 +540,17 @@ async def fill_crossing_limits(
             # its commit below -- see fill_at_session_open's identical
             # comment on `touched` for why.
             touched: set[int] = set()
-            await session.execute(
-                select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+            # One (Order, Fill) pair per fill -- see fill_at_session_open's
+            # identical `publishable` list for why this is kept separate
+            # from `touched` rather than reusing it.
+            publishable: list[tuple[Order, Fill]] = []
+            # Widened to the full entity, and left without `populate_existing`,
+            # for the identical reason as fill_at_session_open's own lock
+            # just above: only `owner_id` (immutable) is read from this row.
+            locked_portfolio = await session.scalar(
+                select(Portfolio).where(Portfolio.id == portfolio_id).with_for_update()
             )
+            owner_id = locked_portfolio.user_id if locked_portfolio is not None else None
             orders = list(
                 await session.scalars(
                     select(Order)
@@ -541,7 +584,7 @@ async def fill_crossing_limits(
 
                 quality = DataQuality.LIVE if quote.mode == "live" else DataQuality.DELAYED
                 try:
-                    await execute_fill(
+                    fill = await execute_fill(
                         session, clock, order=order, price=ltp, data_quality=quality, rates=rates
                     )
                 except DomainError:
@@ -588,7 +631,16 @@ async def fill_crossing_limits(
                     continue
                 filled += 1
                 touched.add(order.instrument_id)
+                publishable.append((order, fill))
             await session.commit()
+            # Every fill in this portfolio's batch, published before the
+            # settle-watch-entry sub-loop below even starts -- see
+            # fill_at_session_open's identical comment for why this must not
+            # be interleaved with that loop's own rollback guard.
+            for touched_order, touched_fill in publishable:
+                await events.publish_fill(
+                    redis, user_id=owner_id, order=touched_order, fill=touched_fill
+                )
             # After the commit, never before -- same reasoning as
             # fill_at_session_open's identical post-commit loop: a fill that
             # closed a holding has already spent its exit plan (fills.py),
