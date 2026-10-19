@@ -103,6 +103,11 @@ def test_the_snapshot_job_runs_after_the_bhavcopy() -> None:
     assert celery_app.conf.timezone == "Asia/Kolkata"
     entry = BEAT_SCHEDULE["snapshot-portfolios"]["schedule"]
     assert (entry.hour, entry.minute) == ({18}, {45})
+    # The entry's *task*, not just its time: without this, swapping the two
+    # new entries' task strings leaves both schedules valid and both jobs
+    # running at the wrong hour, with the whole suite green. Found by
+    # mutation during this task's review.
+    assert BEAT_SCHEDULE["snapshot-portfolios"]["task"] == "paperbull.snapshot_portfolios"
 
 
 def test_the_index_levels_job_is_scheduled_before_the_snapshot_job() -> None:
@@ -113,6 +118,10 @@ def test_the_index_levels_job_is_scheduled_before_the_snapshot_job() -> None:
     assert celery_app.conf.timezone == "Asia/Kolkata"
     entry = BEAT_SCHEDULE["index-levels"]["schedule"]
     assert (entry.hour, entry.minute) == ({18}, {35})
+    # Binds this entry to its own job, so the ordering these two tests
+    # assert between them cannot be satisfied by two schedules pointing at
+    # each other's work. See the companion assertion above.
+    assert BEAT_SCHEDULE["index-levels"]["task"] == "paperbull.index_levels_ingest"
 
 
 def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
