@@ -34,6 +34,17 @@ stated here rather than left to be inferred:
   NUMERIC(18,8) for the fractional asset class the seam in
   `market_data/sessions.py` anticipates.
 
+  Which way the trade cuts, so nobody has to re-derive it: this form buys
+  exact additivity at the cost of *accuracy on this one column*, because a
+  difference of two already-quantised figures inherits both their rounding
+  errors. At qty 1e-8, avg_cost 4,000 and close 6,000 it stores 0.0001
+  against a true 0.00002, where the independent product would store
+  0.0000 -- so its worst case here is a full stored unit against half a
+  unit. Additivity wins anyway, because this table feeds a chart and a
+  reader who sums the parts must not get a different number from the
+  whole; a column wrong by 0.0001 on a 1e-8 position is not a figure
+  anybody acts on.
+
 * **`cash` is read, never read back.** It is the derived `cash_ledger` sum as
   it stood that evening, recorded for the series; the engine's balance is
   always `ledger.balance`. See `PortfolioSnapshot.cash`'s comment.

@@ -84,19 +84,32 @@ async def snapshot_count(db_session, portfolio_id: int) -> int:
     return int(total or 0)
 
 
-async def buy_then_sell(db_session, portfolio_id: int, instrument_id: int) -> None:
-    """100 shares bought at 1,250 and sold at 1,300: the golden fill pair.
+async def buy_then_sell(
+    db_session,
+    portfolio_id: int,
+    instrument_id: int,
+    *,
+    qty: str = "100",
+    buy: str = "1250",
+    sell: str = "1300",
+) -> None:
+    """Buy then sell the whole position, leaving the holding at quantity zero.
 
-    Leaves the holding at quantity zero with `realised_pnl` 4,849.80 (the
-    ₹5,000 gross gain less the sell's ₹150.20 of charges) -- the figures
+    The defaults are the golden fill pair -- 100 shares bought at 1,250 and
+    sold at 1,300, leaving `realised_pnl` 4,849.80 (the ₹5,000 gross gain
+    less the sell's ₹150.20 of charges) -- the figures
     `test_a_sell_realises_pnl_net_of_its_charges` already pins in
     `test_fills.py`, reused here so this file asserts no charge arithmetic
     of its own.
+
+    The prices are parameters because the **sign** of the realised figure
+    decides which way a `WHERE qty > 0` aggregate goes wrong, and a profit
+    pins only one of the two directions.
     """
     clock = FakeClock(NOW)
-    for side, price in ((OrderSide.BUY, "1250"), (OrderSide.SELL, "1300")):
+    for side, price in ((OrderSide.BUY, buy), (OrderSide.SELL, sell)):
         order = await pending_order(
-            db_session, portfolio_id, instrument_id, side=side, qty="100", price=price
+            db_session, portfolio_id, instrument_id, side=side, qty=qty, price=price
         )
         await execute_fill(
             db_session,
@@ -249,6 +262,45 @@ async def test_realised_pnl_includes_positions_closed_to_zero(db_session) -> Non
     # open positions -- the closed row contributes nothing to either.
     assert snap.invested == Decimal("12000.0000")
     assert snap.unrealised_pnl == Decimal("500.0000")
+
+
+async def test_a_closing_loss_is_not_reported_as_no_realised_pnl(db_session) -> None:
+    """The flattering direction of the same trap, which a profit cannot pin.
+
+    `test_realised_pnl_includes_positions_closed_to_zero` above closes its
+    position at a *gain*, so a `WHERE qty > 0` aggregate makes realised P&L
+    **shrink** -- a wrong number, but one whose owner would notice and
+    report it. Close the position at a **loss** and the identical filter
+    makes realised P&L *rise*, here from -530.37 to 0.0000: the portfolio
+    is reported as having realised nothing when it in fact lost money.
+
+    That is the direction worth a dedicated test. A paper-trading platform
+    exists to say what would really have happened, so a defect that
+    flatters the simulation is worse than one that understates it -- nobody
+    files a bug against a result that looks good.
+    """
+    portfolio = await make_portfolio(db_session)
+    lost = await make_instrument(db_session)
+    # 10 shares bought at 1,500 and sold at 1,450: a 500 gross loss, plus
+    # the sell's charges, all of it on the one closed holding -- so the
+    # filtered aggregate has nothing left to report at all.
+    await buy_then_sell(db_session, portfolio.id, lost.id, qty="10", buy="1500", sell="1450")
+
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio.id,
+        day=DAY,
+        sessions=sessions(),
+    )
+
+    assert snap is not None
+    assert snap.realised_pnl < Decimal("0")
+    assert snap.realised_pnl == Decimal("-530.3700")
+    # No open position anywhere, so these two are genuinely zero rather
+    # than zero because something was filtered out.
+    assert snap.invested == Decimal("0.0000")
+    assert snap.unrealised_pnl == Decimal("0.0000")
 
 
 async def test_a_day_with_no_close_writes_no_snapshot(db_session, caplog) -> None:
