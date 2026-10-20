@@ -15,13 +15,21 @@ const BENCHMARK_COLOR = "#94a3b8";
 type ValuePoint = { time: string; value: number };
 type GapPoint = { time: string };
 
-// Reads straight off the server's string -- `Number()` for the chart's sake
-// (every numeric series needs numbers), never arithmetic that combines,
-// scales or reshapes it. The Global Constraint this component must not
-// violate is about computing money that gets stored or sent; parsing a
-// string to plot it is the same move `formatMoney` itself makes.
-export function toPortfolioSeries(points: SnapshotPoint[]): ValuePoint[] {
-  return points.map((p) => ({ time: p.date, value: Number(p.total_value) }));
+// Plots `indexed` (base 100), not `total_value` (raw rupees) -- Task 10b.
+// The two series now share one price scale, so what the line needs to draw
+// is the portfolio's own shape against its own first point, the same
+// treatment the benchmark already gets. Reads straight off the server's
+// string with `Number()` for the chart's sake, never arithmetic that
+// combines, scales or reshapes it -- the server already finished that
+// division (Global Constraints forbid doing it here). `indexed` is `null`
+// only when the window's first total_value is zero, making every ratio in
+// the series undefined (see `index_portfolio_series`); that comes through
+// as a whitespace point, not a fabricated zero, matching how a benchmark
+// gap is already drawn below.
+export function toPortfolioSeries(points: SnapshotPoint[]): (ValuePoint | GapPoint)[] {
+  return points.map((p) =>
+    p.indexed === null ? { time: p.date } : { time: p.date, value: Number(p.indexed) },
+  );
 }
 
 // The server omits a day with no index level rather than send a zero or
@@ -71,7 +79,13 @@ export function EquityCurve({ portfolioId }: { portfolioId: number }) {
       layout: { background: { color: "#ffffff" }, textColor: "#334155" },
       grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#f1f5f9" } },
       rightPriceScale: { borderVisible: false },
-      leftPriceScale: { visible: true, borderVisible: false },
+      // Task 10b: no second axis. Both series are now base-100 figures on
+      // the same scale (see `toPortfolioSeries`/`toBenchmarkSeries`), so a
+      // left axis would sit empty -- two independent scales is exactly the
+      // dual-axis treatment this task replaces, because it invites a reader
+      // to compare two lines whose scales have nothing to do with each
+      // other.
+      leftPriceScale: { visible: false },
       timeScale: { borderVisible: false },
     });
     portfolioRef.current = chart.addSeries(LineSeries, {
@@ -83,7 +97,7 @@ export function EquityCurve({ portfolioId }: { portfolioId: number }) {
     benchmarkRef.current = chart.addSeries(LineSeries, {
       color: BENCHMARK_COLOR,
       lineWidth: 2,
-      priceScaleId: "left",
+      priceScaleId: "right",
       title: "Nifty 50",
     });
     chartRef.current = chart;

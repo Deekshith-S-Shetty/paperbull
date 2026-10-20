@@ -16,6 +16,7 @@ never the previous day's level carried forward and presented as that day's
 -- see `benchmark_series`.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -38,6 +39,60 @@ class BenchmarkPoint:
     date: date
     close: Decimal
     indexed: Decimal
+
+
+def _indexed(value: Decimal, first: Decimal) -> Decimal:
+    """`value` as a fraction of `first`, scaled to start at 100.
+
+    The one formula both series on the chart share: `benchmark_series`'s own
+    close prices below, and -- via `index_portfolio_series` -- a portfolio's
+    `total_value` history (`trading/routes.py`). Factored out rather than
+    written twice so the two curves can never round a tie two different
+    ways; a caller owns deciding what `first` means and whether it is safe
+    to divide by, this only does the arithmetic once that is settled.
+    """
+    return (value / first * 100).quantize(_LEVEL, rounding=ROUND_HALF_UP)
+
+
+def index_portfolio_series(values: Sequence[Decimal]) -> list[Decimal | None]:
+    """Index a portfolio's own money series to its own first point, base 100.
+
+    Task 10 found two series on the chart that could not be compared: the
+    portfolio's raw rupee figures and the benchmark's base-100 `indexed`.
+    This gives the portfolio the same treatment, with the same formula,
+    `Decimal` arithmetic, rounding and scale as `benchmark_series` (see
+    `_indexed`) -- deliberately, since the two are about to sit on one axis
+    and a reader comparing them must never be shown a difference that is
+    really just two rounding conventions disagreeing.
+
+    `values` is whatever window the caller already has in hand -- the
+    snapshot route passes the portfolio's `total_value` figures for its
+    `[from, to]` window, in date order -- so the first element here is that
+    *window's* first point, not necessarily the portfolio's lifetime-first
+    snapshot. This is deliberately symmetric with how `benchmark_series`
+    indexes to the first index level found inside its own window rather
+    than to any fixed calendar date: Task 7 established that the two series
+    may legitimately start on different dates, with no alignment imposed
+    between them, and each series indexing to its *own* first point here --
+    rather than, say, the earlier of the two series' start dates -- keeps
+    that same independence. The chart is then free to show two lines that
+    both start at 100 on different days; that is not a bug in the picture,
+    it is the picture of two histories that began at different times.
+
+    A first point of zero would make every ratio undefined -- including the
+    first one, since 0/0 is not 1 either -- so every point comes back `None`
+    rather than raising `ZeroDivisionError` or, worse, reporting a 0.0000
+    that would read as a real collapse. Unreachable today: a portfolio is
+    always created or reset to the ₹10L starting figure, never to zero. But
+    nothing upstream enforces that as an invariant of `total_value`, so this
+    guards it anyway rather than leaving a division nobody checked.
+    """
+    if not values:
+        return []
+    first = values[0]
+    if first == 0:
+        return [None for _ in values]
+    return [_indexed(value, first) for value in values]
 
 
 async def benchmark_series(
@@ -85,10 +140,6 @@ async def benchmark_series(
 
     first_close = rows[0].close
     return [
-        BenchmarkPoint(
-            date=trade_date,
-            close=close,
-            indexed=(close / first_close * 100).quantize(_LEVEL, rounding=ROUND_HALF_UP),
-        )
+        BenchmarkPoint(date=trade_date, close=close, indexed=_indexed(close, first_close))
         for trade_date, close in rows
     ]

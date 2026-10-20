@@ -35,7 +35,7 @@ from paperbull.trading import exit_plans, ledger, watchlist
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
-from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series
+from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series, index_portfolio_series
 from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.errors import (
     ExitPlanInvalid,
@@ -195,6 +195,15 @@ class SnapshotPointOut(BaseModel):
     invested: Decimal
     realised_pnl: Decimal
     unrealised_pnl: Decimal
+    # Task 10b: `total_value` indexed to this window's own first point, base
+    # 100 -- the same treatment `BenchmarkPointOut.indexed` already gets, so
+    # the two curves can share one axis instead of two incomparable scales.
+    # `None` only when that first point is a `total_value` of zero, which
+    # makes every ratio in the series undefined (see
+    # `index_portfolio_series`) -- not reachable today, since a portfolio is
+    # always created or reset at the ₹10L starting figure, but a None here
+    # is an honest absence rather than a fabricated 0.0000.
+    indexed: Decimal | None
 
 
 class BenchmarkPointOut(BaseModel):
@@ -339,8 +348,8 @@ def _fill_out(fill: Fill) -> FillOut:
     )
 
 
-def _snapshot_point_out(snap: PortfolioSnapshot) -> SnapshotPointOut:
-    # Every figure quantised to the column's own stored scale and nothing
+def _snapshot_point_out(snap: PortfolioSnapshot, indexed: Decimal | None) -> SnapshotPointOut:
+    # Every stored figure quantised to the column's own scale and nothing
     # else -- no recomputation. In particular `cash` here is `snap.cash`,
     # the derived balance *as it stood that evening* (`snapshots.py`'s own
     # docstring); it is never re-derived from today's `cash_ledger`.
@@ -351,6 +360,11 @@ def _snapshot_point_out(snap: PortfolioSnapshot) -> SnapshotPointOut:
         invested=_snapshot_money(snap.invested),
         realised_pnl=_snapshot_money(snap.realised_pnl),
         unrealised_pnl=_snapshot_money(snap.unrealised_pnl),
+        # Already quantised by `index_portfolio_series`; re-quantising here
+        # is a no-op that only guards consistency with every other figure
+        # this route serves, not a second rounding of a different value --
+        # same idiom as `_benchmark_point_out` below.
+        indexed=indexed.quantize(_PRICE, rounding=ROUND_HALF_UP) if indexed is not None else None,
     )
 
 
@@ -569,6 +583,15 @@ async def get_snapshots(
     level actually found inside this same `[from, to]` window, not to the
     portfolio's first snapshot date -- so the two series can start on
     different days and each still begins its own line at 100.
+
+    Each point's own `indexed` figure (Task 10b) gets the identical
+    treatment, independently: `total_value` against *this window's own
+    first snapshot*, not the portfolio's lifetime-first one and not the
+    benchmark's. The two series are deliberately never forced into
+    alignment -- Task 7 established that for the benchmark, and indexing
+    the portfolio to its own first point the same way keeps that symmetry,
+    rather than quietly picking a shared calendar anchor the brief never
+    asked for.
     """
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
     end = end or clock.now().astimezone(IST).date()
@@ -576,18 +599,24 @@ async def get_snapshots(
     if start > end:
         raise InvalidDateRange("'from' must be on or before 'to'")
 
-    rows = await db.scalars(
-        select(PortfolioSnapshot)
-        .where(
-            PortfolioSnapshot.portfolio_id == portfolio.id,
-            PortfolioSnapshot.snapshot_date >= start,
-            PortfolioSnapshot.snapshot_date <= end,
+    rows = (
+        await db.scalars(
+            select(PortfolioSnapshot)
+            .where(
+                PortfolioSnapshot.portfolio_id == portfolio.id,
+                PortfolioSnapshot.snapshot_date >= start,
+                PortfolioSnapshot.snapshot_date <= end,
+            )
+            .order_by(PortfolioSnapshot.snapshot_date)
         )
-        .order_by(PortfolioSnapshot.snapshot_date)
-    )
+    ).all()
+    indexed = index_portfolio_series([row.total_value for row in rows])
     benchmark = await benchmark_series(db, start=start, end=end)
     return PortfolioSnapshotsOut(
-        points=[_snapshot_point_out(row) for row in rows],
+        points=[
+            _snapshot_point_out(row, point_indexed)
+            for row, point_indexed in zip(rows, indexed, strict=True)
+        ],
         benchmark=[_benchmark_point_out(point) for point in benchmark],
     )
 

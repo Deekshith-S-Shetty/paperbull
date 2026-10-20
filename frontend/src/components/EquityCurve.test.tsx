@@ -5,17 +5,19 @@ import { renderWithProviders } from "../test/renderApp";
 import { EquityCurve } from "./EquityCurve";
 
 // Mirrors PriceChart.test.tsx's mock of lightweight-charts, but EquityCurve
-// mounts two LineSeries rather than a Candlestick+Histogram pair. The two are
-// told apart by the `priceScaleId` each is created with -- "right" for the
-// portfolio's own rupee figures, "left" for the benchmark's index levels --
-// not by call order, so a mutant that swaps which series gets which data is
-// caught regardless of which `addSeries` call it lands on.
+// mounts two LineSeries rather than a Candlestick+Histogram pair. Task 10b
+// puts both series on the *same* price scale -- that is the whole point, so
+// a chart reader can compare them directly -- so the two can no longer be
+// told apart by `priceScaleId` (identical for both now). Distinguished by
+// `title` instead ("Portfolio" vs "Nifty 50"), not by call order, so a
+// mutant that swaps which series gets which data is still caught regardless
+// of which `addSeries` call it lands on.
 const chart = vi.hoisted(() => {
   const portfolio = { setData: vi.fn() };
   const benchmark = { setData: vi.fn() };
   const api = {
-    addSeries: vi.fn((_kind: string, options?: { priceScaleId?: string }) =>
-      options?.priceScaleId === "left" ? benchmark : portfolio,
+    addSeries: vi.fn((_kind: string, options?: { title?: string }) =>
+      options?.title === "Nifty 50" ? benchmark : portfolio,
     ),
     timeScale: vi.fn(() => ({ fitContent: vi.fn() })),
     remove: vi.fn(),
@@ -36,14 +38,14 @@ afterEach(() => {
 const ROUTE = "GET /api/v1/portfolios/1/snapshots";
 
 describe("EquityCurve", () => {
-  it("draws the portfolio and the benchmark as two series", async () => {
+  it("draws the portfolio and the benchmark as two series on one base-100 axis", async () => {
     mockFetch({
       [ROUTE]: () => ({
         status: 200,
         body: {
           points: [
-            { date: "2026-10-12", cash: "500000.00", invested: "500000.00", total_value: "1000000.00", realised_pnl: "0.00", unrealised_pnl: "0.00" },
-            { date: "2026-10-13", cash: "480000.00", invested: "520000.00", total_value: "1010000.00", realised_pnl: "0.00", unrealised_pnl: "10000.00" },
+            { date: "2026-10-12", cash: "500000.00", invested: "500000.00", total_value: "1000000.00", realised_pnl: "0.00", unrealised_pnl: "0.00", indexed: "100.0000" },
+            { date: "2026-10-13", cash: "480000.00", invested: "520000.00", total_value: "1010000.00", realised_pnl: "0.00", unrealised_pnl: "10000.00", indexed: "101.0000" },
           ],
           benchmark: [
             { date: "2026-10-12", close: "25000.00", indexed: "100.0000" },
@@ -58,29 +60,37 @@ describe("EquityCurve", () => {
     // The effect that feeds the chart also fires once on mount, before the
     // request settles, with nothing yet to show -- waited past rather than
     // merely "has been called", which that first empty call would already
-    // satisfy.
+    // satisfy. Values are the server's `indexed` figures, not `total_value`
+    // -- the whole point of Task 10b.
     await waitFor(() =>
       expect(chart.portfolio.setData).toHaveBeenCalledWith([
-        { time: "2026-10-12", value: 1000000 },
-        { time: "2026-10-13", value: 1010000 },
+        { time: "2026-10-12", value: 100 },
+        { time: "2026-10-13", value: 101 },
       ]),
     );
     expect(chart.benchmark.setData).toHaveBeenCalledWith([
       { time: "2026-10-12", value: 100 },
       { time: "2026-10-13", value: 100.5 },
     ]);
+    // One shared axis, not two independent ones: a reader comparing the
+    // lines must be comparing like with like, not two arbitrary scales.
+    const priceScaleIds = chart.api.addSeries.mock.calls.map(
+      ([, options]) => (options as { priceScaleId?: string } | undefined)?.priceScaleId,
+    );
+    expect(priceScaleIds).toHaveLength(2);
+    expect(priceScaleIds[0]).toBe(priceScaleIds[1]);
   });
 
   it("renders money from the server's strings without arithmetic", async () => {
     // Global Constraints: no money arithmetic in TypeScript. The server
-    // sends `indexed` already computed; this asserts the component does
-    // not divide, multiply or percentage anything itself.
+    // sends `indexed` already computed for both series; this asserts the
+    // component does not divide, multiply or percentage anything itself.
     mockFetch({
       [ROUTE]: () => ({
         status: 200,
         body: {
           points: [
-            { date: "2026-10-12", cash: "150000.00", invested: "900000.00", total_value: "1050000.00", realised_pnl: "0.00", unrealised_pnl: "0.00" },
+            { date: "2026-10-12", cash: "150000.00", invested: "900000.00", total_value: "1050000.00", realised_pnl: "0.00", unrealised_pnl: "0.00", indexed: "105.5555" },
           ],
           benchmark: [{ date: "2026-10-12", close: "25000.1234", indexed: "104.3210" }],
         },
@@ -90,15 +100,20 @@ describe("EquityCurve", () => {
     renderWithProviders(<EquityCurve portfolioId={1} />);
 
     // formatMoney's own grouping and ₹ sign -- not toLocaleString, not a new
-    // formatter -- applied to the server's string exactly as sent.
+    // formatter -- applied to the server's `total_value` string exactly as
+    // sent (the readout stays rupees even though the chart line does not).
     expect(await screen.findByText("₹10,50,000.00")).toBeInTheDocument();
     // The indexed figure is not money: it is shown exactly as the server
     // rounded it (ROUND_HALF_UP, server-side), with no further rounding,
     // scaling or percentage math performed here.
     expect(screen.getByText("104.3210")).toBeInTheDocument();
-    // And the number actually handed to the chart is the server's figure
-    // parsed, not reshaped -- Number(), not a ratio against anything else.
-    expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 1050000 }]);
+    // And the number actually handed to the chart is the server's own
+    // `indexed` figure parsed, not reshaped -- Number(), not a ratio
+    // derived from `total_value` here. Deliberately a value distinct from
+    // both `total_value` and the benchmark's own indexed figure, so neither
+    // a "forgot to switch off total_value" nor a "copied the benchmark's
+    // value" mistake could pass this by coincidence.
+    expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 105.5555 }]);
     expect(chart.benchmark.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 104.321 }]);
   });
 
@@ -112,11 +127,11 @@ describe("EquityCurve", () => {
         status: 200,
         body: {
           points: [
-            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-15", cash: "0", invested: "0", total_value: "1003000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-16", cash: "0", invested: "0", total_value: "1004000.00", realised_pnl: "0", unrealised_pnl: "0" },
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
+            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.1000" },
+            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.2000" },
+            { date: "2026-10-15", cash: "0", invested: "0", total_value: "1003000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.3000" },
+            { date: "2026-10-16", cash: "0", invested: "0", total_value: "1004000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.4000" },
           ],
           benchmark: [
             { date: "2026-10-12", close: "25000.00", indexed: "100.0000" },
@@ -148,7 +163,7 @@ describe("EquityCurve", () => {
         status: 200,
         body: {
           points: [
-            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0" },
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
           ],
           benchmark: [],
         },
@@ -158,7 +173,7 @@ describe("EquityCurve", () => {
     renderWithProviders(<EquityCurve portfolioId={1} />);
 
     await waitFor(() =>
-      expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 1000000 }]),
+      expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 100 }]),
     );
     expect(chart.benchmark.setData).toHaveBeenCalledWith([]);
     // No "no snapshots yet" message either -- there is a curve, just no
@@ -176,9 +191,9 @@ describe("EquityCurve", () => {
         status: 200,
         body: {
           points: [
-            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0" },
-            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0" },
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
+            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.1000" },
+            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.2000" },
           ],
           benchmark: [{ date: "2026-10-14", close: "25000.00", indexed: "100.0000" }],
         },
@@ -190,11 +205,65 @@ describe("EquityCurve", () => {
     await waitFor(() =>
       expect(chart.benchmark.setData).toHaveBeenCalledWith([{ time: "2026-10-14", value: 100 }]),
     );
+    // The portfolio's own line starts at 100 on 2026-10-12 -- its own first
+    // point in the window -- while the benchmark starts at 100 on
+    // 2026-10-14. Two lines legitimately starting at 100 on different days
+    // (§3): each series indexes to its own first point, not to the other's,
+    // and not to a shared calendar anchor.
     expect(chart.portfolio.setData).toHaveBeenCalledWith([
-      { time: "2026-10-12", value: 1000000 },
-      { time: "2026-10-13", value: 1001000 },
-      { time: "2026-10-14", value: 1002000 },
+      { time: "2026-10-12", value: 100 },
+      { time: "2026-10-13", value: 100.1 },
+      { time: "2026-10-14", value: 100.2 },
     ]);
+  });
+
+  it("indexes a single point to exactly 100, not an error state", async () => {
+    // §3: one snapshot is a real point at 100, distinguishable from the
+    // no-snapshots-yet empty state (which has no points at all) only
+    // because this one actually renders a curve.
+    mockFetch({
+      [ROUTE]: () => ({
+        status: 200,
+        body: {
+          points: [
+            { date: "2026-10-12", cash: "1000000.00", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
+          ],
+          benchmark: [],
+        },
+      }),
+    });
+
+    renderWithProviders(<EquityCurve portfolioId={1} />);
+
+    await waitFor(() =>
+      expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 100 }]),
+    );
+    expect(screen.queryByText(/first snapshot/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("equity-curve")).toBeVisible();
+  });
+
+  it("treats a null indexed figure as a gap, never a fabricated zero", async () => {
+    // The server sends `indexed: null` only when a window's first
+    // total_value is zero -- unreachable today, but guarded rather than
+    // left to crash or to lie with a 0.0000 that would read as a real
+    // collapse. A whitespace point, exactly like a benchmark gap.
+    mockFetch({
+      [ROUTE]: () => ({
+        status: 200,
+        body: {
+          points: [
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "0.0000", realised_pnl: "0", unrealised_pnl: "0", indexed: null },
+          ],
+          benchmark: [],
+        },
+      }),
+    });
+
+    renderWithProviders(<EquityCurve portfolioId={1} />);
+
+    await waitFor(() =>
+      expect(chart.portfolio.setData).toHaveBeenCalledWith([{ time: "2026-10-12" }]),
+    );
   });
 
   it("says so plainly when there are no snapshots yet", async () => {

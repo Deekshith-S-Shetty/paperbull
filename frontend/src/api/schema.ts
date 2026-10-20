@@ -411,6 +411,15 @@ export interface paths {
          *     level actually found inside this same `[from, to]` window, not to the
          *     portfolio's first snapshot date -- so the two series can start on
          *     different days and each still begins its own line at 100.
+         *
+         *     Each point's own `indexed` figure (Task 10b) gets the identical
+         *     treatment, independently: `total_value` against *this window's own
+         *     first snapshot*, not the portfolio's lifetime-first one and not the
+         *     benchmark's. The two series are deliberately never forced into
+         *     alignment -- Task 7 established that for the benchmark, and indexing
+         *     the portfolio to its own first point the same way keeps that symmetry,
+         *     rather than quietly picking a shared calendar anchor the brief never
+         *     asked for.
          */
         get: operations["get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get"];
         put?: never;
@@ -937,6 +946,8 @@ export interface components {
              * Format: date
              */
             date: string;
+            /** Indexed */
+            indexed: string | null;
             /** Invested */
             invested: string;
             /** Realised Pnl */

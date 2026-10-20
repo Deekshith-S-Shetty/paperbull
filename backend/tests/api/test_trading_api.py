@@ -1745,6 +1745,10 @@ async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
             "invested": "0.0000",
             "realised_pnl": "0.0000",
             "unrealised_pnl": "0.0000",
+            # A single point indexes to itself: not an error state, and
+            # distinguishable from the no-snapshots-yet case (an empty
+            # `points` list) only because it is a real point.
+            "indexed": "100.0000",
         }
     ]
     # A single day's own close indexed to itself starts the benchmark at 100.
@@ -1789,6 +1793,67 @@ async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
     benchmark_dates = [p["date"] for p in response.json()["benchmark"]]
     assert benchmark_dates == [str(day1), str(day3)]
     assert str(gap_day) not in benchmark_dates
+
+
+async def test_a_portfolios_own_points_are_indexed_to_their_own_first_point(
+    api: ApiHarness, db_session
+) -> None:
+    """Task 10b: the portfolio's own curve gets the same base-100 treatment
+
+    as the benchmark, so the two can share one axis. Indexed to the
+    *window's* own first point, not its last -- a day-two total_value 1%
+    above day one must read back as 101.0000, which a server that indexed
+    to the window's last point instead would report as exactly 100.0000
+    for every point (since every point would equal "itself").
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    day1, day2 = DAY, DAY + timedelta(days=1)
+
+    for day in (day1, day2):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    # Day two's total_value moves 1% above day one's ₹10,00,000 -- a
+    # dividend credit, exactly as the cash test below uses to move a
+    # figure between two otherwise-identical snapshots.
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio["id"],
+        amount=Decimal("10000.00"),
+        kind=LedgerType.DIVIDEND,
+        clock=FakeClock(_after_close(day2)),
+    )
+    snap2 = await write_snapshot(
+        db_session,
+        FakeClock(_after_close(day2)),
+        portfolio_id=portfolio["id"],
+        day=day2,
+        sessions=_sessions(),
+    )
+    assert snap2 is not None
+    assert snap2.total_value == Decimal("1010000.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(day1), "to": str(day2)},
+    )
+    assert response.status_code == 200, response.text
+    points = response.json()["points"]
+    assert [p["indexed"] for p in points] == ["100.0000", "101.0000"]
+    # The four served figures still add up with `indexed` in the response --
+    # adding a field must not disturb the invariant Task 5 built.
+    for point in points:
+        assert Decimal(point["total_value"]) == (
+            Decimal(point["cash"]) + Decimal(point["invested"]) + Decimal(point["unrealised_pnl"])
+        )
 
 
 async def test_you_cannot_read_someone_elses_snapshots(api: ApiHarness) -> None:

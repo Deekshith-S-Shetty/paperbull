@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.indices import NIFTY50_SYMBOL, ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.trading.benchmark import benchmark_series
+from paperbull.trading.benchmark import benchmark_series, index_portfolio_series
 
 DAY1 = date(2026, 9, 28)  # a Monday
 DAY2 = date(2026, 9, 29)  # left with no candle in the gap test below
@@ -126,3 +126,51 @@ async def test_the_benchmark_never_reads_another_instruments_candles(db_session)
 
     points = await benchmark_series(db_session, start=DAY1, end=DAY3)
     assert [p.date for p in points] == [DAY1]
+
+
+# Task 10b: the portfolio's own `total_value` series, indexed to its own
+# first point exactly the way `benchmark_series` indexes the Nifty 50 --
+# same formula, same `Decimal` arithmetic, same explicit `ROUND_HALF_UP`,
+# same quantisation scale -- so the two lines a chart puts on one base-100
+# axis never disagree about how a tie rounds. A pure function: no session,
+# no candles, just the figures the snapshot route already has in hand.
+
+
+def test_a_portfolio_series_is_indexed_to_its_own_first_point() -> None:
+    values = [Decimal("1000000.0000"), Decimal("1010000.0000"), Decimal("995000.0000")]
+    assert index_portfolio_series(values) == [
+        Decimal("100.0000"),
+        Decimal("101.0000"),
+        Decimal("99.5000"),
+    ]
+
+
+def test_a_single_point_indexes_to_exactly_100() -> None:
+    # Not an error state and not mistaken for one: one point in, one point
+    # out, at exactly 100 -- distinguishable on the chart from "no
+    # snapshots yet" (an empty list) only because it is a real point.
+    assert index_portfolio_series([Decimal("1234567.8900")]) == [Decimal("100.0000")]
+
+
+def test_an_empty_series_indexes_to_an_empty_list() -> None:
+    assert index_portfolio_series([]) == []
+
+
+def test_a_zero_first_point_cannot_be_indexed_and_is_never_a_fabricated_zero() -> None:
+    # Not reachable today -- a portfolio always starts at the ₹10L reset
+    # figure -- but dividing by a zero first point is undefined for every
+    # point in the series, not just the first (0/0 is not 1 either), and an
+    # undefined figure must come back as an absence, never a zero that
+    # reads as a real value nobody can tell from a genuine one.
+    assert index_portfolio_series([Decimal("0.0000"), Decimal("500.0000")]) == [None, None]
+
+
+def test_indexing_rounds_half_up_not_half_even() -> None:
+    # 4,000,010 / 4,000,000 * 100 = 100.00025 exactly: a genuine tie at the
+    # 5th decimal, with an *even* digit (2) sitting before it. ROUND_HALF_UP
+    # always breaks a tie away from zero (-> ...3); ROUND_HALF_EVEN leaves an
+    # already-even digit alone (-> ...2). The two modes disagree here, which
+    # is what makes this value -- not an arbitrary one -- able to catch the
+    # mutation.
+    values = [Decimal("4000000.0000"), Decimal("4000010.0000")]
+    assert index_portfolio_series(values) == [Decimal("100.0000"), Decimal("100.0003")]
