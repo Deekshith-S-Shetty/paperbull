@@ -537,6 +537,10 @@ async def get_orders(
     status: Annotated[
         Literal["pending", "filled", "cancelled", "rejected", "expired"] | None, Query()
     ] = None,
+    # Values match `TriggerReason` (enums.py) exactly -- a hand-placed order
+    # carries no trigger reason at all, so this filter only ever narrows to
+    # orders the engine itself placed, never to "no filter".
+    trigger_reason: Annotated[Literal["stop_loss", "target", "exit_date"] | None, Query()] = None,
 ) -> list[OrderOut]:
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
     statement = (
@@ -550,6 +554,10 @@ async def get_orders(
     )
     if status is not None:
         statement = statement.where(Order.status == status)
+    if trigger_reason is not None:
+        # A second `.where()` ANDs onto the first -- a caller who sets both
+        # gets the intersection, not either filter alone.
+        statement = statement.where(Order.trigger_reason == trigger_reason)
     rows = await db.execute(statement)
     return [_order_out_with_symbol(order, symbol) for order, symbol in rows]
 

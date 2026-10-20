@@ -11,7 +11,15 @@ from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import IST, FakeClock
 from paperbull.trading import ledger
-from paperbull.trading.enums import LedgerType
+from paperbull.trading.enums import (
+    LedgerType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TriggerReason,
+    Validity,
+)
+from paperbull.trading.models import Order
 from paperbull.trading.snapshots import write_snapshot
 
 from .conftest import PASSWORD, ApiHarness, signup
@@ -487,6 +495,12 @@ async def test_ownership_enforced_on_every_portfolio_scoped_route(api: ApiHarnes
         ("get", f"/api/v1/portfolios/{portfolio['id']}", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/holdings", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/orders", None, {}),
+        (
+            "get",
+            f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=stop_loss",
+            None,
+            {},
+        ),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/fills", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/snapshots", None, {}),
         ("post", f"/api/v1/portfolios/{portfolio['id']}/reset", None, {"X-CSRF-Token": csrf}),
@@ -570,6 +584,154 @@ async def test_the_status_filter_on_orders_actually_filters(
         await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?status=filled")
     ).json()
     assert [o["id"] for o in only_filled] == [filled["order"]["id"]]
+
+
+async def _seed_trigger_order(
+    db_session,
+    clock: FakeClock,
+    *,
+    portfolio_id: int,
+    instrument_id: int,
+    trigger_reason: str,
+    status: str = OrderStatus.FILLED,
+) -> Order:
+    """Insert an order the way `fire_trigger` would have produced one --
+
+    directly, rather than wiring up a full exit plan, a tick and a real
+    `fire_trigger` round trip. `test_triggers.py` and `test_sweeps.py`
+    already cover that machinery; what a route test needs is only a row
+    with `trigger_reason` set to filter on, the same way
+    `test_a_snapshots_cash_is_what_was_stored_not_a_later_ledger_balance`
+    above writes a snapshot directly rather than waiting for the sweep that
+    would otherwise produce one.
+    """
+    order = Order(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        side=OrderSide.SELL,
+        type=OrderType.MARKET,
+        qty=Decimal("1"),
+        limit_price=None,
+        validity=Validity.DAY,
+        status=status,
+        trigger_reason=trigger_reason,
+        placed_at=clock.now(),
+    )
+    db_session.add(order)
+    await db_session.commit()
+    return order
+
+
+async def test_the_trigger_reason_filter_on_orders_actually_filters(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    # A hand-placed order: no trigger reason at all. Must never show up
+    # under any trigger_reason filter.
+    manual = await buy(api, csrf, portfolio["id"], inst.id)
+
+    stop_loss_order = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+    )
+    target_order = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.TARGET,
+    )
+
+    only_stop_loss = (
+        await api.client.get(
+            f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=stop_loss"
+        )
+    ).json()
+    assert [o["id"] for o in only_stop_loss] == [stop_loss_order.id]
+
+    only_target = (
+        await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=target")
+    ).json()
+    assert [o["id"] for o in only_target] == [target_order.id]
+
+    unfiltered = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders")).json()
+    assert {o["id"] for o in unfiltered} == {
+        manual["order"]["id"],
+        stop_loss_order.id,
+        target_order.id,
+    }
+
+
+async def test_an_unknown_trigger_reason_on_orders_is_a_422_not_an_empty_list(
+    api: ApiHarness,
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=not_a_real_reason"
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+async def test_the_status_and_trigger_reason_filters_on_orders_compose(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Status and trigger reason are independent filters -- a caller who
+
+    sets both must get their intersection, not either one alone. Three rows
+    are seeded so that each filter, applied on its own, would match a
+    *different* row than the other -- an implementation that ORs the two
+    conditions together instead of ANDing them would return more than one
+    row for the query below; only the AND reading returns exactly one.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    # Matches both filters -- the one row the AND query must return.
+    both = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+        status=OrderStatus.FILLED,
+    )
+    # Matches `status=filled` but not `trigger_reason=stop_loss`. An OR
+    # would wrongly include this row.
+    await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.TARGET,
+        status=OrderStatus.FILLED,
+    )
+    # Matches `trigger_reason=stop_loss` but not `status=filled`. An OR
+    # would wrongly include this row too.
+    await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+        status=OrderStatus.PENDING,
+    )
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/orders?status=filled&trigger_reason=stop_loss"
+    )
+    assert response.status_code == 200
+    assert [o["id"] for o in response.json()] == [both.id]
 
 
 async def test_orders_and_fills_break_ties_by_id_not_arbitrarily(

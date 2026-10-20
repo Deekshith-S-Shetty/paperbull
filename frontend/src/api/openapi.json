@@ -2435,6 +2435,27 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "in": "query",
+            "name": "trigger_reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "stop_loss",
+                    "target",
+                    "exit_date"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trigger Reason"
+            }
           }
         ],
         "responses": {

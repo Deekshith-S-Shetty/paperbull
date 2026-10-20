@@ -1655,6 +1655,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: ("pending" | "filled" | "cancelled" | "rejected" | "expired") | null;
+                trigger_reason?: ("stop_loss" | "target" | "exit_date") | null;
             };
             header?: never;
             path: {

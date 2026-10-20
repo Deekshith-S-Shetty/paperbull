@@ -88,6 +88,48 @@ describe("OrdersPage", () => {
     );
   });
 
+  it("filters by trigger reason when a tab is chosen", async () => {
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "GET /api/v1/portfolios/7/orders?trigger_reason=stop_loss": () => ({
+        status: 200,
+        body: [],
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /stop-loss/i }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/portfolios/7/orders?trigger_reason=stop_loss",
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("composes the status and trigger reason filters rather than replacing one with the other", async () => {
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "GET /api/v1/portfolios/7/orders?status=filled": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/7/orders?status=filled&trigger_reason=stop_loss": () => ({
+        status: 200,
+        body: [],
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /filled/i }));
+    await userEvent.click(screen.getByRole("button", { name: /stop-loss/i }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/portfolios/7/orders?status=filled&trigger_reason=stop_loss",
+        expect.anything(),
+      ),
+    );
+  });
+
   it("cancels a pending order and refetches", async () => {
     // Annotated explicitly: inferred from the literal alone, `reserved_amount`
     // would widen to non-nullable `string`, and the reassignment below (which

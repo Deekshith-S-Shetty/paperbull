@@ -31,6 +31,12 @@ export type BenchmarkPoint = components["schemas"]["BenchmarkPointOut"];
 // values the backend's enums actually emit, and narrowing them here keeps every
 // screen's switch statements exhaustive.
 export type OrderStatus = "pending" | "filled" | "cancelled" | "rejected" | "expired";
+// `OrderOut` carries no `trigger_reason` field (a hand-placed order has
+// none at all), so this union cannot be narrowed from the generated schema
+// the way `OrderStatus` is -- it mirrors the three values the trigger
+// engine's own `TriggerReason` enum (backend `trading/enums.py`) can set,
+// which is exactly what `?trigger_reason=` on `GET .../orders` accepts.
+export type TriggerReason = "stop_loss" | "target" | "exit_date";
 export type OrderSide = OrderIn["side"];
 export type OrderType = OrderIn["type"];
 export type Validity = NonNullable<OrderIn["validity"]>;
