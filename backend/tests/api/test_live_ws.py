@@ -1,7 +1,5 @@
 import asyncio
-import contextlib
 import json
-import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -337,48 +335,23 @@ async def test_the_relay_forwards_trigger_fired_events_too(
         assert message["fill"]["order_id"] == 99
 
 
-def _receive_text_or_none(socket: Any, timeout: float = 5.0) -> str | None:
-    """Read one frame off a real TestClient websocket without risking a hang.
-
-    `socket.receive_text()` has no timeout parameter in this Starlette
-    version, so a caller who wants "wait, but not forever" cannot ask it
-    directly. A `concurrent.futures.ThreadPoolExecutor` looks like the
-    answer but is not safe here: its `atexit` handler joins every worker at
-    interpreter shutdown, so if the underlying `receive_text()` call never
-    returns -- exactly what happens when the order pump is missing from
-    `TickRelay.run`'s task list, since nothing ever closes the socket or
-    sends the frame being waited for -- the *whole test process* hangs even
-    after pytest has given up on this one test and moved on. A plain
-    `daemon=True` thread carries no such handler: if it never finishes, it
-    is simply abandoned when the process exits, and `thread.join(timeout=)`
-    lets this function return `None` on schedule either way.
-    """
-    box: list[str] = []
-
-    def _read() -> None:
-        # A disconnect here just means "no frame" -- not a test error.
-        with contextlib.suppress(Exception):
-            box.append(socket.receive_text())
-
-    thread = threading.Thread(target=_read, daemon=True)
-    thread.start()
-    thread.join(timeout=timeout)
-    return box[0] if box else None
-
-
+@pytest.mark.timeout(5)
 async def test_deleting_the_order_pump_from_run_fails_this_test_not_the_suite(
     ws_client: TestClient, redis_client: Redis
 ) -> None:
     """Proves the order relay is actually wired into `TickRelay.run`, not just
 
     correct in isolation -- M2b shipped a tick hook once whose entire
-    production wiring could be deleted with a green suite, and plain
-    `receive_text()` here would repeat that mistake in a worse form: with no
-    `pytest-timeout` installed, a test that blocks forever on a frame that
-    will now never arrive hangs the whole run rather than reporting a
-    failure. Reading through `_receive_text_or_none`'s bounded daemon
-    thread means that if `order_relay.pump(...)` is ever dropped from
-    `run`'s task list, this test fails outright within its timeout instead.
+    production wiring could be deleted with a green suite. Measured directly
+    against that exact regression (`order_relay.pump(...)` dropped from
+    `run`'s task list, so the frame below never arrives): `pytest-timeout`'s
+    default `signal` method raises cleanly out of Starlette TestClient's
+    blocking `receive_text()` here, the socket's `with` block still closes
+    it on the way out, and the rest of the suite keeps running -- so the
+    suite-wide ceiling in pyproject.toml is enough and no hand-rolled daemon
+    thread is needed. The explicit per-test timeout below is tighter than
+    that ceiling so this fails in seconds, not minutes; the test's own name
+    is the diagnosis, so pytest-timeout's generic message is enough.
     """
     user_id = _signup_user_id(ws_client, "wiring@example.com")
 
@@ -387,13 +360,12 @@ async def test_deleting_the_order_pump_from_run_fails_this_test_not_the_suite(
 
         await publish_order_update(redis_client, user_id=user_id, order=_order(id=55))
 
-        text = _receive_text_or_none(socket)
-        assert text is not None, "no order_update arrived -- is the order pump wired into run()?"
-        message = json.loads(text)
+        message = json.loads(socket.receive_text())
         assert message["type"] == "order_update"
         assert message["order"]["id"] == 55
 
 
+@pytest.mark.timeout(5)
 async def test_a_malformed_order_channel_payload_does_not_kill_the_connection(
     ws_client: TestClient, redis_client: Redis
 ) -> None:
@@ -405,9 +377,12 @@ async def test_a_malformed_order_channel_payload_does_not_kill_the_connection(
     tears down -- and closes -- the *whole* connection, not just order
     events. Publishing directly (bypassing `publish_order_update`, which
     can only ever emit valid JSON) is the only way to get a malformed frame
-    onto the real channel. The bounded read below is what proves the pump
-    is still looping afterwards, rather than merely having failed to crash
-    on this one message before silently wedging.
+    onto the real channel. The read below is what proves the pump is still
+    looping afterwards, rather than merely having failed to crash on this
+    one message before silently wedging; a reintroduced crash wedges this
+    exact connection, and the explicit per-test timeout (tighter than the
+    suite-wide ceiling in pyproject.toml) is what turns that into a fast
+    failure rather than a multi-second wait.
     """
     user_id = _signup_user_id(ws_client, "resilient@example.com")
 
@@ -417,8 +392,6 @@ async def test_a_malformed_order_channel_payload_does_not_kill_the_connection(
         await redis_client.publish(ORDER_CHANNEL, "not valid json {{{")
         await publish_order_update(redis_client, user_id=user_id, order=_order(id=66))
 
-        text = _receive_text_or_none(socket)
-        assert text is not None, "connection died (or wedged) after a malformed payload"
-        message = json.loads(text)
+        message = json.loads(socket.receive_text())
         assert message["type"] == "order_update"
         assert message["order"]["id"] == 66
