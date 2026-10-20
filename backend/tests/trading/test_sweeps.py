@@ -2741,3 +2741,138 @@ async def test_a_failed_commit_leaves_no_fill_event_on_the_channel(
     await pubsub.aclose()
     assert nothing is None
     await db_session.rollback()
+
+
+# --- Task 8c: closing two gaps the Task 8b review found --------------------
+#
+# Both gaps are test-coverage gaps, not behavioural ones -- the review
+# verified the underlying property holds in both cases before flagging that
+# nothing in the suite pinned it down as a regression guard (Findings 1 and
+# 2, task-8b-review.md).
+
+
+async def test_running_fill_at_session_open_twice_does_not_republish_the_first_runs_fill(
+    db_session, redis_client
+) -> None:
+    """§9.1 requires a job to be idempotent on re-run. `fill_at_session_open`
+    already is -- a second pass finds nothing `PENDING` and returns 0 -- but
+    nothing before this checked that at the *channel* level.
+    `test_filling_a_crossing_limit_twice_fills_once` (and the "again" calls
+    inside the two oversell tests above) pin "fills once" at the
+    return-count level only; a `filled == 0` second run says the fill loop
+    did no work, not that the sweep stayed quiet on Redis -- a bug that
+    published unconditionally, independent of what was filled, would pass
+    every one of those return-count checks while still re-announcing a fill
+    the client has already seen. Checked here directly on the channel.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.MARKET,
+            qty=Decimal("10"),
+            limit_price=None,
+            validity=Validity.GTC,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    await _seed_open(db_session, inst)
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    pubsub = await _subscribed(redis_client)
+    first_run = await fill_at_session_open(
+        db_session, clock, sessions=sessions(), redis=redis_client
+    )
+    assert first_run == 1
+    first_event = await _next_fill_event(pubsub)
+    assert first_event is not None
+    assert first_event["order"]["id"] == placed.order.id
+
+    # The order is now FILLED, not PENDING -- the second run's own survey
+    # finds nothing due, so the publish loop below it never iterates.
+    second_run = await fill_at_session_open(
+        db_session, clock, sessions=sessions(), redis=redis_client
+    )
+    assert second_run == 0
+    nothing = await _next_fill_event(pubsub, wait_seconds=0.2)
+    await pubsub.aclose()
+    assert nothing is None
+
+
+async def test_the_session_open_sweep_addresses_each_portfolios_fill_to_its_own_owner(
+    db_session, redis_client
+) -> None:
+    """The session-open twin of
+    `test_the_crossing_limit_sweep_addresses_each_portfolios_fill_to_its_own_owner`
+    above -- mirrored rather than reinvented, so the two can be compared at
+    a glance. `fill_at_session_open`'s `owner_id`/`publishable` plumbing is
+    a structural copy of `fill_crossing_limits`'s, which is exactly why the
+    Task 8b review flagged this asymmetry: only the crossing-limit sweep had
+    this pinned, and the session-open sweep's own correctness here was an
+    inference from code symmetry, not something any test confirmed. Two
+    portfolios, two different owners, both queued overnight and both
+    resolved by the same opening price. Checked the same way: by pairing
+    each event back to its own order id, with the explicit not-equal-to-
+    the-other assertion a swapped `user_id` would otherwise pass.
+    """
+    clock = FakeClock(CLOSED_PREVIOUS_EVENING)
+    first_portfolio = await make_portfolio(db_session, email="first@example.com")
+    second_portfolio = await make_portfolio(db_session, email="second@example.com")
+    assert first_portfolio.user_id != second_portfolio.user_id
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_prior_close(db_session, inst)
+
+    async def _queue(portfolio) -> Order:
+        placed = await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=inst.id,
+                side=OrderSide.BUY,
+                type=OrderType.MARKET,
+                qty=Decimal("10"),
+                limit_price=None,
+                validity=Validity.GTC,
+            ),
+            sessions=sessions(),
+        )
+        assert placed.order.status == OrderStatus.PENDING
+        return placed.order
+
+    first_order = await _queue(first_portfolio)
+    second_order = await _queue(second_portfolio)
+
+    await _seed_open(db_session, inst)
+    clock.set(OPEN_TS + timedelta(minutes=2))
+
+    pubsub = await _subscribed(redis_client)
+    filled = await fill_at_session_open(db_session, clock, sessions=sessions(), redis=redis_client)
+    assert filled == 2
+
+    one = await _next_fill_event(pubsub)
+    two = await _next_fill_event(pubsub)
+    await pubsub.aclose()
+    assert one is not None and two is not None
+    by_order = {one["order"]["id"]: one, two["order"]["id"]: two}
+
+    assert by_order[first_order.id]["user_id"] == str(first_portfolio.user_id)
+    assert by_order[second_order.id]["user_id"] == str(second_portfolio.user_id)
+    # Spelled out rather than implied by the two lines above: each owner is
+    # specifically not the *other* portfolio's.
+    assert by_order[first_order.id]["user_id"] != str(second_portfolio.user_id)
+    assert by_order[second_order.id]["user_id"] != str(first_portfolio.user_id)
