@@ -1164,4 +1164,125 @@ describe("OrderTicket", () => {
     await waitFor(() => expect(putBodies(fetchMock)).toHaveLength(1));
     expect(putBodies(fetchMock)[0]).toMatchObject({ stop_loss: "1150", target: "1500.00" });
   });
+
+  // --- Task 14: three findings carried from M2b's fix-wave re-review
+  //     (docs/superpowers/notes/2026-10-07-m2b-deferred.md). All three were
+  //     measured by mutation there; these four tests pin them. ------------
+
+  it("F1: sends no exit-plan PUT with a stale typed value once an existing plan is discovered while the keep/replace prompt is unanswered", async () => {
+    // `showPlanInputs` is the PUT gate in `place.onSuccess`; the render's
+    // own if/else chain checks `askKeepOrReplace` as an earlier branch, so
+    // mutating `showPlanInputs` to drop `!askKeepOrReplace` changes nothing
+    // about what is *shown* -- the prompt still displays, the inputs still
+    // hide -- but it widens what `place.onSuccess` is willing to *send*.
+    // This reconstructs the one path that leaves a non-blank value sitting
+    // in `stopLoss` while `askKeepOrReplace` flips true: no existing plan at
+    // mount (plain inputs shown, side buy so `showExitPlan` holds without a
+    // holding), the user types a stop-loss, and only then does a refetch of
+    // the exit-plan discover a plan that now exists (e.g. created from
+    // another tab in the same session). The typed value is not cleared by
+    // that discovery -- only `setPlan`'s and `place`'s own onSuccess clear
+    // it, and neither has run -- so if the gate no longer excludes
+    // `askKeepOrReplace`, clicking Place here would silently overwrite the
+    // plan the user was never asked about.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let exitPlanCalls = 0;
+    const fetchMock = routes({
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => {
+        exitPlanCalls += 1;
+        return exitPlanCalls === 1
+          ? { status: 404, body: { error: { code: "not_found", message: "No exit plan." } } }
+          : { status: 200, body: existingPlan };
+      },
+      "POST /api/v1/orders": () => ({
+        status: 201,
+        body: { order: { id: 70, status: "filled" }, fill: { price: "1250.6500" }, warnings: [] },
+      }),
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PortfolioProvider>
+          <OrderTicket instrumentId={7} symbol="RELIANCE" />
+        </PortfolioProvider>
+      </QueryClientProvider>,
+    );
+
+    await userEvent.type(screen.getByLabelText(/quantity/i), "100");
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    await userEvent.type(await screen.findByLabelText(/stop-loss/i), "1200");
+
+    // The discovery: a plan now exists, and `planDecision` is still null,
+    // so the prompt takes over the display -- but `stopLoss` keeps its
+    // typed value, since nothing here clears it.
+    void queryClient.refetchQueries({ queryKey: ["exit-plan", 7, 7] });
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/stop-loss/i)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /^Place/ }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/filled/i));
+
+    expect(putBodies(fetchMock)).toHaveLength(0);
+  });
+
+  it("F2: treats a buy of at least the held quantity as attachable, not as closing the position, once the preview says it fills now", async () => {
+    // `sellClosesPosition`'s `side === "sell"` clause is otherwise
+    // unmeasured: dropping it would make this exact order -- a buy of 20
+    // against a real holding of 10 that fills now -- read as a sell that
+    // closes the whole position, hiding the inputs behind "This order
+    // sells your whole position" when nothing is being sold at all.
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.type(screen.getByLabelText(/quantity/i), "20");
+    // Waited for explicitly: `positionExists` (via the holding) makes the
+    // section attachable even before the preview answers, so asserting
+    // immediately after typing would pass on an earlier render where
+    // `fills_now` has not resolved to `true` yet -- before the one
+    // `sellClosesPosition` clause this test exists to pin has even had a
+    // chance to fire.
+    await waitFor(() => expect(screen.getByText("₹1,25,838.84")).toBeInTheDocument());
+    expect(screen.getByLabelText(/stop-loss/i)).toBeInTheDocument();
+    expect(screen.queryByText(/sells your whole position/i)).not.toBeInTheDocument();
+  });
+
+  it("F3: the keep/replace prompt does not assert the partial-sell retention rule before any quantity has been typed", async () => {
+    // The gate is right to show the prompt here -- a holder with a live
+    // plan who is about to sell can overwrite it with a full-replace PUT no
+    // matter what they type -- but no quantity has been typed yet, so
+    // whether this will turn out to be a partial sell is not known, and the
+    // §4.3 retention sentence must not claim it anyway.
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.queryByText(/keeps it for the shares you do not sell/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/^keep it, or replace it with what you set below\?$/i)).toBeInTheDocument();
+  });
+
+  it("F3: the keep/replace prompt does not assert the partial-sell retention rule on a whole-position sell that will not fill now", async () => {
+    // The market-closed path, which is most of a day: the typed quantity
+    // matches the whole holding, but `fills_now` is false, so
+    // `sellClosesPosition` (which requires `fillsNow === true`) does not
+    // fire -- this stays "attachable", not "closing", and the prompt must
+    // not claim a retention rule for shares "you do not sell" when the
+    // order, once it does fill, may leave none.
+    routes({
+      "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [held("10.00000000")] }),
+      "GET /api/v1/portfolios/7/holdings/7/exit-plan": () => ({ status: 200, body: existingPlan }),
+      "POST /api/v1/orders/preview": () => ({
+        status: 200,
+        body: { ...preview, market_open: false, fills_now: false, data_quality: "delayed" },
+      }),
+    });
+    renderWithPortfolio(<OrderTicket instrumentId={7} symbol="RELIANCE" />);
+    await userEvent.click(screen.getByRole("button", { name: "Sell" }));
+    await userEvent.type(screen.getByLabelText(/quantity/i), "10");
+    expect(await screen.findByText(/already has an exit plan/i)).toBeInTheDocument();
+    expect(screen.queryByText(/keeps it for the shares you do not sell/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/^keep it, or replace it with what you set below\?$/i)).toBeInTheDocument();
+  });
 });

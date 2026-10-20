@@ -182,8 +182,9 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
   // | buy that fills now | yes | yes | keep/replace, pre-filled (§4.3) |
   // | buy left pending, holds nothing | none -- and none can be created | impossible | nothing, and it says a plan attaches once the shares are held |
   // | buy left pending, already holds | the existing one | either | inputs, or keep/replace: the holding is there now |
-  // | sell of part of the position | yes | either | inputs, or keep/replace: §4.3 keeps it for the remainder |
-  // | sell of the whole position | none | spent by the fill | nothing, and it says the plan goes with the position |
+  // | sell of part of the position, fills now | yes | either | inputs, or keep/replace: §4.3 keeps it for the remainder |
+  // | sell of the whole position, fills now | none | spent by the fill | nothing, and it says the plan goes with the position |
+  // | sell left pending -- any quantity, or none typed yet (fills_now is false or not yet known) | unchanged for now | either | inputs, or keep/replace: a generic prompt, since whether this is partial is not yet known |
   //
   // `fills_now` is the server's verdict, never re-derived here, and it is
   // simply unknown until a quantity has been typed and the preview has
@@ -627,7 +628,14 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
                 {planData?.exit_date ? <li>Exit date {planData.exit_date}</li> : null}
               </ul>
               <p>
-                {side === "sell"
+                {/* §4.3's retention rule only actually applies once this is
+                    known to be a partial sell that fills now -- `fillsNow`
+                    unresolved (no quantity typed yet) or `false` (left
+                    pending, the market-closed path most of a day takes)
+                    means the typed quantity's relationship to the holding is
+                    not yet settled, so asserting the rule here would be a
+                    claim the engine has not actually made good on. */}
+                {side === "sell" && fillsNow === true
                   ? "Selling part of your position keeps it for the shares you do not sell (section 4.3). Keep it, or replace it with what you set below?"
                   : "Keep it, or replace it with what you set below?"}
               </p>
@@ -667,7 +675,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
             // exactly the kind of silent-looking surprise this prompt
             // exists to prevent.
             <p className="text-sm text-slate-600">Keeping the existing exit plan.</p>
-          ) : (
+          ) : showPlanInputs ? (
             <>
               <div>
                 <label htmlFor="exit-stop-loss" className="block text-sm font-medium text-slate-700">
@@ -719,7 +727,7 @@ export function OrderTicket({ instrumentId, symbol }: { instrumentId: number; sy
                 </p>
               )}
             </>
-          )}
+          ) : null}
         </div>
       )}
 
