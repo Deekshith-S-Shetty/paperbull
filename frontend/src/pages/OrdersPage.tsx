@@ -5,6 +5,7 @@ import type { OrderStatus } from "../api/types";
 import { OrdersTable } from "../components/OrdersTable";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 import { PENDING_ORDER_NOTICE } from "../lib/orderCopy";
+import { useLiveOrders } from "../lib/useLiveOrders";
 
 // Labels match the backend's own status values, which are also the words a
 // trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
@@ -24,6 +25,12 @@ export function OrdersPage() {
   const { selectedId, isPending: portfoliosPending, isError: portfoliosError } = usePortfolio();
   const [status, setStatus] = useState<OrderStatus | undefined>(undefined);
   const queryClient = useQueryClient();
+
+  // Keeps this screen live: an order_update, fill or trigger_fired frame for
+  // the selected portfolio invalidates the queries below so the refetch
+  // picks up the change, without reloading or merging the frame's own
+  // payload into the cache.
+  useLiveOrders(selectedId);
 
   const orders = useQuery({
     queryKey: ["orders", selectedId, status ?? "all"],

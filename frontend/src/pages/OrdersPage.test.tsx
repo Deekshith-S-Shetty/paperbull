@@ -1,9 +1,10 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Order } from "../api/types";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
+import { mockWebSocket } from "../test/socketMock";
 import { OrdersPage } from "./OrdersPage";
 
 const portfolio = {
@@ -31,6 +32,14 @@ const order = {
   placed_at: "2026-09-28T05:00:00Z",
   expires_at: "2026-09-28T10:00:00Z",
 };
+
+// OrdersPage now calls useLiveOrders, which opens a WebSocket once a
+// portfolio is selected -- see DashboardPage.test.tsx's own comment on why
+// src/test/setup.ts's default throwing WebSocket makes this mandatory here,
+// not merely tidy.
+beforeEach(() => {
+  mockWebSocket();
+});
 
 afterEach(() => vi.unstubAllGlobals());
 

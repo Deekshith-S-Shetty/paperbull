@@ -147,6 +147,9 @@ describe("app shell", () => {
   });
 
   it("serves the real orders screen at /orders, not a placeholder", async () => {
+    // OrdersPage now calls useLiveOrders, which opens a WebSocket once a
+    // portfolio is selected -- same reasoning as the /portfolio case above.
+    mockWebSocket();
     shellRoutes();
     renderApp("/orders");
     // The status tabs: ComingSoonPage would render the "Orders" heading too,
