@@ -97,17 +97,25 @@ export function useLiveOrders(portfolioId: number | null): void {
           void queryClient.invalidateQueries({ queryKey: ["holdings", portfolioId] });
         }
 
-        // `fire_trigger` (triggers.py) always sells the holding's full
-        // quantity -- there is no partial-fill path for a trigger -- which
-        // always drives the holding to zero. fills.py's sell branch deletes
-        // the holding's exit plan the moment its quantity reaches zero
-        // ("a position reaching zero spends its plan"), unconditionally,
-        // not only when a trigger caused it. So a trigger-caused fill always
-        // deletes the plan too, which a plain fill (a partial sell, or one
-        // that leaves the position open) is not guaranteed to do. That is
-        // the one thing `trigger_fired` changes beyond what `fill` already
-        // covers, so it is the one extra invalidation here.
-        if (frame.type === "trigger_fired") {
+        // fills.py's sell branch deletes a holding's exit plan the moment
+        // its quantity reaches zero ("a position reaching zero spends its
+        // plan"), unconditionally -- not only when a trigger caused it. So
+        // the plan may be gone after *either* event: `fire_trigger`
+        // (triggers.py) always sells the full quantity and so always zeroes
+        // the position, while a plain `fill` zeroes it whenever it happens
+        // to be a full manual exit.
+        //
+        // Both therefore invalidate the plan. An earlier version keyed this
+        // on `trigger_fired` alone, reasoning that a plain fill is "not
+        // guaranteed" to spend the plan -- which is true, and is exactly
+        // why it must be covered: not guaranteed means *sometimes*, and in
+        // the sometimes case `OrderTicket`'s cached plan outlives the plan
+        // itself, so the ticket offers to keep or replace something the
+        // server has already deleted. Over-invalidating costs one refetch
+        // of a single key; under-invalidating shows a plan that does not
+        // exist, which is the class of defect M2b's fix wave spent a round
+        // closing.
+        if (frame.type === "fill" || frame.type === "trigger_fired") {
           void queryClient.invalidateQueries({
             queryKey: ["exit-plan", portfolioId, frame.order.instrument_id],
           });

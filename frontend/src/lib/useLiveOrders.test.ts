@@ -66,6 +66,31 @@ describe("useLiveOrders", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["holdings", 7] });
   });
 
+  it("also invalidates the exit plan on a plain fill, because a full manual exit spends it too", () => {
+    // fills.py deletes the plan whenever a holding reaches zero,
+    // *whatever* caused the sell -- so a manual full exit arrives as a
+    // plain `fill` and still spends the plan. Keying the plan
+    // invalidation on `trigger_fired` alone left `OrderTicket`'s cached
+    // plan outliving the plan itself, so the ticket would offer to keep
+    // or replace something the server had already deleted. Found by the
+    // review of this task, by following its own reasoning one step
+    // further than it did.
+    mockWebSocket();
+    const { invalidate } = renderLiveOrders(7);
+    const socket = FakeSocket.instances[0];
+    socket.open();
+    const frame = fill(7);
+    socket.emit(frame);
+
+    // Read from the frame rather than written as a literal: the `fill`
+    // fixture's instrument is 7 and so is the portfolio, so a hardcoded
+    // `["exit-plan", 7, 7]` reads as a typo and invites someone to
+    // "correct" one of them.
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ["exit-plan", 7, frame.order.instrument_id],
+    });
+  });
+
   it("also invalidates the fired holding's exit plan on trigger_fired, since fire_trigger always sells to zero and spends the plan", () => {
     mockWebSocket();
     const { invalidate } = renderLiveOrders(7);
