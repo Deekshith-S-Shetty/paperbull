@@ -6,6 +6,29 @@ import { renderWithPortfolio } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
 import { PortfolioPage } from "./PortfolioPage";
 
+// Mirrors EquityCurve.test.tsx's own mock of lightweight-charts, and
+// DashboardPage.test.tsx's copy of it: this page test does not re-prove how
+// the chart draws, only that the Portfolio screen actually mounts
+// <EquityCurve/> -- the curve this screen never had before Task 11.
+// Distinguished by `title`, not call order, for the same reason as both.
+const chart = vi.hoisted(() => {
+  const portfolioSeries = { setData: vi.fn() };
+  const benchmarkSeries = { setData: vi.fn() };
+  const api = {
+    addSeries: vi.fn((_kind: string, options?: { title?: string }) =>
+      options?.title === "Nifty 50" ? benchmarkSeries : portfolioSeries,
+    ),
+    timeScale: vi.fn(() => ({ fitContent: vi.fn() })),
+    remove: vi.fn(),
+  };
+  return { api, portfolioSeries, benchmarkSeries };
+});
+
+vi.mock("lightweight-charts", () => ({
+  createChart: vi.fn(() => chart.api),
+  LineSeries: "LineSeries",
+}));
+
 const portfolio = {
   id: 7,
   name: "Practice",
@@ -56,12 +79,19 @@ const fill = {
   filled_at: "2026-09-30T04:05:00Z",
 };
 
+// One snapshot, indexed to exactly 100 -- enough for EquityCurve to draw a
+// real point rather than show its "no snapshots yet" message, without this
+// file re-deriving the indexing behaviour that EquityCurve.test.tsx already
+// owns.
+const snapshots = { points: [{ date: "2026-10-12", cash: "987340.86", invested: "13000.00", total_value: "1000340.86", realised_pnl: "0.00", unrealised_pnl: "493.50", indexed: "100.0000" }], benchmark: [] };
+
 function routes(overrides: Record<string, () => { status: number; body?: unknown }> = {}) {
   return mockFetch({
     "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
     "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
     "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
     "GET /api/v1/portfolios/7/fills": () => ({ status: 200, body: [fill] }),
+    "GET /api/v1/portfolios/7/snapshots": () => ({ status: 200, body: snapshots }),
     ...overrides,
   });
 }
@@ -163,6 +193,19 @@ describe("PortfolioPage", () => {
     expect(tile("Realised")).toHaveTextContent("+₹15.00");
   });
 
+  it("mounts the equity curve, which this screen never had before", async () => {
+    mockWebSocket();
+    routes();
+    renderWithPortfolio(<PortfolioPage />);
+    expect(await screen.findByRole("heading", { name: "Equity curve" })).toBeInTheDocument();
+    // The chart actually drew the server's indexed figure -- not just a
+    // heading sitting over nothing. A page that forgot to mount
+    // <EquityCurve/> would never call this, no matter what text is nearby.
+    await waitFor(() =>
+      expect(chart.portfolioSeries.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 100 }]),
+    );
+  });
+
   it("asks before resetting and says what reset does", async () => {
     mockWebSocket();
     routes();
@@ -184,9 +227,11 @@ describe("PortfolioPage", () => {
       "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
       "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
       "GET /api/v1/portfolios/7/fills": () => ({ status: 200, body: [fill] }),
+      "GET /api/v1/portfolios/7/snapshots": () => ({ status: 200, body: snapshots }),
       "GET /api/v1/portfolios/8": () => ({ status: 200, body: fresh }),
       "GET /api/v1/portfolios/8/holdings": () => ({ status: 200, body: [] }),
       "GET /api/v1/portfolios/8/fills": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/8/snapshots": () => ({ status: 200, body: { points: [], benchmark: [] } }),
       "GET /api/v1/portfolios/20": () => ({ status: 200, body: other }),
       "GET /api/v1/portfolios/20/holdings": () => ({ status: 200, body: [] }),
       "GET /api/v1/portfolios/20/fills": () => ({ status: 200, body: [] }),
@@ -278,6 +323,7 @@ describe("PortfolioPage", () => {
         "GET /api/v1/portfolios/7": () => ({ status: 200, body: portfolio }),
         "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
         "GET /api/v1/portfolios/7/fills": () => ({ status: 200, body: [fill] }),
+        "GET /api/v1/portfolios/7/snapshots": () => ({ status: 200, body: snapshots }),
       },
       "GET /api/v1/portfolios/7/holdings",
       50,

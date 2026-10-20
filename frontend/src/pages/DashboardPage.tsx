@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { tradingApi } from "../api/trading";
+import { EquityCurve } from "../components/EquityCurve";
 import { HoldingsTable } from "../components/HoldingsTable";
 import { MarketMood } from "../components/MarketMood";
 import { OrdersTable } from "../components/OrdersTable";
@@ -182,12 +183,10 @@ export function DashboardPage() {
         <p className="text-slate-500">Loading…</p>
       )}
 
-      {/* Stated rather than drawn: an equity curve needs portfolio_snapshots,
-          which the next milestone adds. An empty chart would read as broken. */}
-      <p className="text-sm text-slate-600">
-        The equity curve and the comparison against Nifty 50 arrive with the next milestone, once
-        daily portfolio snapshots are recorded.
-      </p>
+      <div className="space-y-2">
+        <h2 className="text-lg font-semibold">Equity curve</h2>
+        <EquityCurve portfolioId={selectedId} />
+      </div>
 
       <div className="space-y-2">
         <div className="flex items-baseline justify-between">

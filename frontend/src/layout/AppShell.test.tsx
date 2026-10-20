@@ -6,6 +6,19 @@ import { mockFetch } from "../test/fetchMock";
 import { renderApp } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
 
+// The Dashboard and Portfolio screens both mount <EquityCurve/> now (Task
+// 11), which calls the real lightweight-charts under jsdom -- a jsdom with no
+// canvas or matchMedia, which the real module needs. Same mock shape as
+// StockPage.test.tsx, which hit this first for PriceChart.
+vi.mock("lightweight-charts", () => ({
+  createChart: vi.fn(() => ({
+    addSeries: vi.fn(() => ({ setData: vi.fn() })),
+    timeScale: () => ({ fitContent: vi.fn() }),
+    remove: vi.fn(),
+  })),
+  LineSeries: "LineSeries",
+}));
+
 const me = () => ({
   status: 200,
   body: { user: { id: "u1", email: "a@example.com" }, csrf_token: "csrf-123" },
@@ -45,6 +58,10 @@ const dashboard: Record<string, Handler> = {
   "GET /api/v1/portfolios/1": () => ({ status: 200, body: portfolio }),
   "GET /api/v1/portfolios/1/holdings": () => ({ status: 200, body: [] }),
   "GET /api/v1/portfolios/1/orders": () => ({ status: 200, body: [] }),
+  // Both Dashboard and Portfolio now mount <EquityCurve/>, which fetches this
+  // too -- same "leaving a portfolio-scoped query unmocked throws and adds an
+  // extra alert" reasoning the comment above already gives for the other three.
+  "GET /api/v1/portfolios/1/snapshots": () => ({ status: 200, body: { points: [], benchmark: [] } }),
 };
 
 function shellRoutes(overrides: Record<string, Handler> = {}) {
