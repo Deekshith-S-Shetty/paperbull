@@ -2157,6 +2157,65 @@ async def test_filling_a_crossing_limit_twice_fills_once(
     assert placed.order.status == OrderStatus.FILLED
 
 
+async def test_running_fill_crossing_limits_twice_does_not_republish_the_first_runs_fill(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The crossing-limit twin of
+    `test_running_fill_at_session_open_twice_does_not_republish_the_first_runs_fill`.
+
+    `test_filling_a_crossing_limit_twice_fills_once` above already pins
+    "fills once" for this sweep -- but at the **return-count** level only,
+    which is exactly the gap that test's own session-open counterpart was
+    written to close. `second == 0` says the fill loop did no work; it does
+    not say the sweep stayed quiet on Redis, and a publish that fired
+    independent of what filled would satisfy it while re-announcing a fill
+    the client has already seen.
+
+    Task 8c closed that for `fill_at_session_open` because that is the sweep
+    the review reproduced it on, and flagged this one. Written here so the
+    two sweeps are symmetric: the asymmetry it would otherwise leave is the
+    same shape as the ownership asymmetry Task 8c was created to fix.
+    """
+    clock = FakeClock(NOON_TS)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await _seed_price(store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1200.0000"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+    assert placed.order.status == OrderStatus.PENDING
+
+    quotes = [quote(inst.id, "1199.50", ts=NOON_TS, source="upstox_ws")]
+    pubsub = await _subscribed(redis_client)
+    first = await fill_crossing_limits(db_sessionmaker, clock, quotes=quotes, redis=redis_client)
+    assert first == 1
+    first_event = await _next_fill_event(pubsub)
+    assert first_event is not None
+    assert first_event["order"]["id"] == placed.order.id
+
+    # The order is FILLED now, so the second run's survey finds nothing
+    # PENDING and its publish loop never iterates.
+    second = await fill_crossing_limits(db_sessionmaker, clock, quotes=quotes, redis=redis_client)
+    assert second == 0
+    nothing = await _next_fill_event(pubsub, wait_seconds=0.2)
+    await pubsub.aclose()
+    assert nothing is None
+
+
 async def test_a_suspended_instruments_crossing_limit_stays_pending(
     db_session, db_sessionmaker, redis_client
 ) -> None:
