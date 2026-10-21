@@ -114,8 +114,49 @@
   `data_quality` field itself had already landed in one of M2a's own fix
   rounds; what this milestone closed was the batched fallback and the
   holdings screen that renders it.
-- `portfolio_snapshots` and the Nifty 50 benchmark comparison.
-- `order_update` / `fill` / `trigger_fired` WebSocket events.
+- ~~`portfolio_snapshots` and the Nifty 50 benchmark comparison.~~
+  **Closed in M2d** (Tasks 3-7, 10, 10b and 11): `portfolio_snapshots`
+  (migration `0017`) is written each evening by `trading/snapshots.py`'s
+  `write_snapshot`, scheduled at 18:45 IST after the bhavcopy lands, valuing
+  every holding at that day's own `candles_daily.close` and writing **no row
+  at all** when a close is missing rather than one off a stale price. The
+  Nifty 50 exists as an instrument with `asset_class = nse_index`
+  (`market_data/indices.py`), its levels ingested from Yahoo's `^NSEI` at
+  18:35 IST into the same `candles_daily` upsert the bhavcopy uses.
+  `GET /portfolios/{id}/snapshots` serves both series with each already
+  indexed to base 100 **server-side** in `Decimal`
+  (`trading/benchmark.py`), and `components/EquityCurve.tsx` draws them on
+  one shared price scale on both Dashboard and Portfolio, a missing index
+  level rendering as a gap rather than a zero or a carried-forward value.
+- ~~`order_update` / `fill` / `trigger_fired` WebSocket events.~~
+  **Closed in M2d** (Tasks 8, 8b, 8c, 9, 9b and 12): `trading/events.py`
+  publishes all three event types to a Redis channel stamped with the owning
+  user, every publish wrapped so a Redis fault can never fail a committed
+  order; `market_data/ws.py`'s `OrderRelay` relays them over the existing
+  `/ws` to that user's own sockets only, with no instrument subscription
+  required; and `lib/useLiveOrders.ts` makes the Orders screen live by
+  treating a frame as a signal to refetch rather than as data to merge.
+
+## Still open, and no longer theoretical
+
+Two of the correctness items above were written as "low risk today, real
+once a second asset class exists". **M2d added that second asset class** —
+`AssetClass.NSE_INDEX` (Task 1), the first this project has ever had beyond
+`nse_equity` — so neither is theoretical any more:
+
+- **`IST` is the hard-coded day boundary** (above). Still open.
+- **The charge path has no asset-class dimension** (above). Still open.
+
+The index happens not to exercise either gap, and that is luck rather than
+design: an index is never traded (four guard sites refuse it — `validate`,
+`execute_fill`, instrument search and the watchlist) and so never charged,
+and its levels are published across the same hours as the cash market that
+prices it, which is why `sessions_for` hands it `NseSessions` unchanged.
+What makes both live is the **third** asset class: a *tradeable* 24/7 one,
+whose day boundary is not IST midnight and whose fee schedule is not STT
+plus a depository charge. Build the day-boundary hook and the composite
+`(asset_class, effective_from)` key before that instrument's first fill, not
+after.
 
 ## Spec §4 requirements not built and not otherwise listed
 

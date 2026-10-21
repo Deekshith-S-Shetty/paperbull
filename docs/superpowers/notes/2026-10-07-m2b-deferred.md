@@ -285,6 +285,30 @@ mode nothing else in the process catches.
   for that reason, which is why the generated fires could not break
   invariant 1.
 
+  ~~Carried.~~ **Closed in M2d** (Task 15), and it reproduced the premise
+  before building on it rather than trusting this note: on the shipped file
+  at `5e74ab4`, deleting the buy-side `_refuse_if_it_overdraws` call left
+  `test_invariants.py` green (2 passed in 4.12s) and so did deleting the
+  sell-side call (2 passed in 3.96s), with each mutation confirmed live
+  against `test_fills.py` so neither was a no-op edit. The gap was real and
+  is now shut: `test_invariants.py` gained `SET_PLAN` and `FIRE_TRIGGER`
+  actions reaching `fire_trigger`, which builds its own order and never
+  consults `validate()`, so the backstop is finally load-bearing on a
+  generated path. Each deletion now **fails** the property suite
+  (`assert Decimal('-173319.78') >= 0` buy-side,
+  `assert Decimal('-0.32') >= 0` sell-side), as a *failing explicit
+  example*, meaning on every run rather than most of them. Both guards are
+  reached by the generated sequences too — three 400-example runs gave
+  54/48/34 buy-side and 240/21/15 sell-side refusals — and
+  `test_the_strategy_reaches_both_cash_guards` asserts that rather than
+  leaving it to the search.
+
+  Two things M2d learned doing it, carried in its own note: the suite is
+  `@given` over action tuples and **not** a `RuleBasedStateMachine` (whose
+  rules are synchronous, which these async actions cannot be), and a
+  `target()` metric aimed at minimising cash destroys sell-side coverage
+  outright — it converges on holding nothing, so every sell becomes a no-op.
+
 - **`opening.py`'s `crosses` has zero coverage on all three of its
   defensive branches** — `:160` (unknown order type), `:168` (a limit order
   with a null limit price) and `:173` (unknown side) — because the test that
@@ -527,6 +551,22 @@ because the product does not behave the way its own screens promise.
   migration after this one inherits the same blind spot, and a downgrade that
   cannot be re-upgraded is only discovered by someone who needs it to work.
 
+  ~~Open.~~ **Closed in M2d** (Task 2), and the recommendation's timing was
+  taken literally: the harness landed *before* `0017`.
+  `backend/tests/alembic/test_migrations.py` runs
+  `upgrade(rev)` → `downgrade(-1)` → `upgrade(rev)` parametrised over every
+  revision on disk — read from `ScriptDirectory.walk_revisions` at collection
+  time, so a new migration is covered the day its file lands rather than only
+  the newest. Each case gets its own throwaway `CREATE DATABASE` on the
+  session container, because a downgrade against the shared `pb` database
+  would corrupt the suite the harness lives in. `_seed_minimal_rows` seeds
+  `0016`'s dangling-FK row so the round trip runs **with rows present**,
+  which is the only way the original defect reproduces. Three limits of the
+  harness are recorded in M2d's own note rather than left to be rediscovered:
+  it is quadratic in revision count, it cannot see a missing `drop_index`
+  when the column goes with it, and its isolation has never been exercised
+  under parallel test running.
+
 ## Found by the fix wave's re-review, carried deliberately
 
 Three findings from the last gate before the merge. All three were measured
@@ -535,7 +575,7 @@ carried rather than fixed because the fix wave is one pass: adding
 unreviewed changes at the final gate is how a correct file acquires a
 defect. Recorded precisely enough to act on without re-deriving them.
 
-- **F1 — `showPlanInputs` is read only by the PUT gate; the render
+- ~~**F1 — `showPlanInputs` is read only by the PUT gate; the render
   re-derives the same condition.** They are clause-for-clause equivalent
   today (`planKnown` already implies `!isError`), so there is no live bug.
   But dropping `!askKeepOrReplace` from the gate widens it past the render
@@ -544,17 +584,59 @@ defect. Recorded precisely enough to act on without re-deriving them.
   the gate would send for a holding that did not exist. The one-line fix is
   to make the render consume the boolean it already computes:
   `) : showPlanInputs ? (…) : null`. Worth doing in M2d, in a pass that can
-  be reviewed.
+  be reviewed.~~
+  **Closed in M2d** (Task 14) — **but the remedy prescribed above was
+  wrong, and that matters more than the closure.** The one-line render
+  change cannot make its own mutation catchable. The exit-plan section's
+  if/else chain tests `askKeepOrReplace` in an *earlier* branch, so by the
+  time the final `showPlanInputs ? … : null` ternary is reached
+  `askKeepOrReplace` is already false *by the chain's own structure*,
+  whatever `showPlanInputs`'s definition happens to say. Task 14 measured
+  this directly: it applied the prescribed render fix, left the mutation in
+  place, added no test, and the suite stayed green.
 
-- **F2 — the `side === "sell"` clause in `sellClosesPosition` is
+  **What actually pinned it is a test on the PUT-send path**
+  (`place.onSuccess`), which reads `showPlanInputs` directly and always
+  did — the render was the only duplicated copy, so the render was never
+  where the mutation bit. The test drives a buy with no existing plan, types
+  a stop-loss, then has a **background refetch of the exit-plan query
+  discover a plan mid-edit** (a plan appearing in another tab, or any stale
+  read), which flips `askKeepOrReplace` true and swaps the display to the
+  keep/replace prompt while the typed stop-loss survives in state. Place is
+  then clicked without answering Keep or Replace. With the gate correct, no
+  PUT fires; with `!askKeepOrReplace` dropped, a PUT fires carrying the
+  stale `stop_loss: "1200"` and silently overwrites a plan the user was
+  never asked about. Mutation evidence both ways: 44/44 green before, and
+  exactly one failure (the new pin) with 47 others green after.
+
+  The render fix was applied anyway, as hygiene — one source of truth rather
+  than two expressions that happen to agree — but **do not record it as the
+  thing that closed this.** If you inherit only "the one-line render fix
+  closed F1", you will believe a duplicated-condition gap is closable by
+  de-duplicating the condition, and skip the test that is the only thing
+  which can see the regression.
+
+- ~~**F2 — the `side === "sell"` clause in `sellClosesPosition` is
   unmeasured.** Dropping it makes a **buy** of 20 shares against a holding
   of 10 announce "This order sells your whole position" and hide the
   exit-plan inputs — measured with a probe, and no test fails. There is no
   live defect (the clause is present and correct); the gap is that nothing
   covers **buy + a real holding + `fills_now`**, so the clause is free to
-  disappear. One test closes it.
+  disappear. One test closes it.~~
+  **Closed in M2d** (Task 14): one test — buy of 20 against a real holding
+  of 10, preview resolved to `fills_now: true` — asserting the stop-loss
+  input is present and "sells your whole position" is absent. Worth the
+  extra line that the first attempt at this test **passed under the
+  mutation**, and not because the mutation was malformed: `positionExists`
+  is true from the holding alone, independent of `fills_now`, so the section
+  is already "attachable" on the render that appears the instant a quantity
+  is typed, before the debounced preview has resolved. The first assertion
+  was satisfied by that earlier render and never reached the clause. Fixed
+  by waiting for the preview's settled total before asserting. **A test
+  against a debounced preview must wait for the settled figure, or it is
+  asserting on the pre-preview render.**
 
-- **F3 — the keep/replace prompt's copy over-claims in two states.** It
+- ~~**F3 — the keep/replace prompt's copy over-claims in two states.** It
   asserts §4.3's partial-sell sentence before any quantity has been typed,
   and on a whole-position sell that will not fill now (the market-closed
   path, which is most of a day). The *gate* is right — the prompt belongs in
@@ -564,7 +646,16 @@ defect. Recorded precisely enough to act on without re-deriving them.
   omission: its sell rows do not carry the `fills_now` condition the code
   checks. This is the only one of the three a user can see, and it is the
   same class as the "nothing fills a pending order" copy this wave removed:
-  the product asserting something its engine does not do.
+  the product asserting something its engine does not do.~~
+  **Closed in M2d** (Task 14): the sentence's gate went from
+  `side === "sell"` to `side === "sell" && fillsNow === true`, so the §4.3
+  retention claim appears only in the one state where it is true. The
+  comment table above it was corrected too — its two sell rows split into
+  `fills now` variants, plus a third row for a sell left pending — so the
+  table no longer omits the condition the code checks. No mutation applies
+  to copy, so both new tests were confirmed by reverting to the old wording
+  and watching them fail with the old sentence found in the DOM, rather than
+  by inspection.
 
 Also recorded from the same review: **`put_exit_plan` reads the holding
 unlocked**, so there is a microsecond TOCTOU between resolving the holding
@@ -572,10 +663,34 @@ and `set_plan`'s new zero-quantity guard. Strictly better than before the
 guard existed (which had no check at all), and not worth a lock on a route
 whose write is idempotent.
 
-The **fills-now e2e branch has never been exercised in a browser.** Both
+~~The **fills-now e2e branch has never been exercised in a browser.** Both
 Playwright runs in this milestone landed after midnight IST and took the
 market-closed path; the reviewer measured which branch it got rather than
 assuming (a probe printed `willFill=false` at 01:10 IST). The Vitest suite
 covers the filled branch, so this is a gap in the browser leg only — but it
 means the one assertion that depends on a real fill has only ever run
-against a pending order.
+against a pending order.~~
+**Closed in M2d** (Task 16): the branch ran in a browser for the first time
+on 2026-10-21 at 10:14 IST, a Wednesday inside the 09:15-15:30 session, and
+`trading.spec.ts` now prints its own condition
+(`[trading.spec] branch=fills-now`) so no future run has to be taken on
+trust. Twenty-one consecutive passes across three repeats.
+
+**It failed the first time it ran, which is the whole argument for measuring
+a branch instead of assuming it.** The failure was
+`expect(1000000).toBeLessThan(1000000)` on the Cash tile after a fill — and
+the server was right all along: the ledger summed to ₹9,98,738.23
+(initial 10,00,000.00, buy −1,260.27, charges −1.50) and Playwright's own
+failure snapshot shows the tile reading ₹9,98,738.23 by the time it was
+captured. What failed was the assertion's shape: `await
+cash(page).innerText()` is a one-shot read with no retry, unlike
+`expect(locator).toHaveText()`, so it caught the *stale paint*. Nothing
+invalidates the `["portfolio", id]` query that tile reads when an order
+fills — not `OrderTicket`'s own `place.onSuccess` (it invalidates
+`["portfolios"]`, the list, plus `["holdings"]` and `["orders"]`) and not
+`useLiveOrders` (orders, fills, holdings, exit-plan; never the portfolio) —
+so the screen mounts, paints the cached pre-trade figure, and corrects it
+only when the mount-time background refetch lands. The assertion is now
+`toHaveText` plus `expect.poll`. The staleness itself is carried in M2d's
+note, where it sharpens that milestone's own carried item about cash
+freshness on the Dashboard and Portfolio screens.

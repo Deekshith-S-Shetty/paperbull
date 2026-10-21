@@ -287,8 +287,9 @@ the portfolio loads, independently of holdings, because it never depends on
 them; the other four tiles wait on holdings and say "Loading..." or
 "Unavailable" rather than a confident number while they do. A holding with no
 known price is left out of the total and named in a note below it, rather
-than silently treated as worth nothing. The equity curve and the "vs Nifty
-50" comparison are not drawn here yet -- see *Deferred*, below.
+than silently treated as worth nothing. The equity curve against the Nifty 50
+is drawn here and on the Portfolio screen -- see *Snapshots, the benchmark and
+live events*, below.
 
 **Stock page** -- a chart, the live price badge, and the order ticket side by
 side. Watch/unwatch is a toggle next to the symbol.
@@ -310,25 +311,27 @@ says so before you commit: the submit button itself reads "Place pending
 order" rather than "Place order", and a bordered notice above it states
 plainly that nothing fills a pending order.
 
-**That notice is now out of date, and is the one thing in this README that
-describes the UI rather than the engine.** M2b's session-open sweep and tick
-path do fill pending orders (see *Paper trading*, above), so the ticket, the
-Orders screen and the Dashboard all still tell the user something untrue.
-The copy was left in place rather than edited during M2b's documentation
-pass, because three Vitest tests pin the phrase and the matching `POST
-/orders` docstring feeds the generated API types -- so correcting it is a UI
-change that wants reviewing as one. Tracked in
-`docs/superpowers/notes/2026-10-07-m2b-deferred.md`.
+The page-level version of that sentence used to claim nothing fills a pending
+order, which went stale the moment M2b built the sweeps that do (see *Paper
+trading*, above) -- and it had been copied onto five surfaces, so it went
+stale on all five at once. It now lives in one place,
+`frontend/src/lib/orderCopy.ts`, and every clause in it is something the
+engine actually does. The ticket's own notice stays separate on purpose: it
+is addressed to one order whose type and market-open state it already knows,
+so it can say something more specific than a page-level paragraph can.
 
 Setting an exit plan has the same shape of gap: a plan is keyed on a holding,
 and a pending order has no holding yet, so a stop set alongside a buy placed
 while the market is closed is refused rather than stored. The ticket reports
 the refusal instead of appearing to have saved it.
 
-**Orders** -- every order for the selected portfolio, filterable by status,
-each pending row cancellable. The same (now stale) "nothing fills a pending
-order yet" notice appears here too. Cancelling releases the order's reserved
-cash back to the portfolio exactly.
+**Orders** -- every order for the selected portfolio, filterable by status
+**and by trigger reason** (stop-loss, target, exit date), the two filters
+composing into their intersection; an unrecognised value for either is a 422
+rather than a silently ignored parameter. Each pending row is cancellable,
+and cancelling releases the order's reserved cash back to the portfolio
+exactly. The shared pending-order notice appears here too. This screen is
+live: see *Snapshots, the benchmark and live events*, below.
 
 **Portfolio** -- the same summary tiles as the Dashboard, the full holdings
 table, every fill (not trade: see *Deferred*), and portfolio reset. Resetting
@@ -347,3 +350,86 @@ live tick says so -- "At last close" wherever the API tells the browser which
 producer the price came from, "Delayed" where it only publishes the mode. A
 position whose instrument is suspended carries a "Suspended" chip, on the
 holdings row and on the stock page, because the engine will refuse to sell it.
+
+## Snapshots, the benchmark and live events (M2d)
+
+**A daily snapshot per portfolio.** Every evening at 18:45 IST, after the
+~18:30 bhavcopy has landed, `snapshot_portfolios` writes one row per active
+portfolio into `portfolio_snapshots`: total value, cash, invested, realised
+and unrealised P&L. Holdings are valued at **that day's own official close**
+and nothing else -- no live tick, no last-known price, no previous day. If a
+single open holding has no close for the day, **no row is written at all**
+and the missing instrument is named in the log.
+
+That refusal is the point, not a limitation. A gap in an equity curve is
+honest; a point drawn from yesterday's price is a number nobody can later
+tell apart from a real one, and the only screen that could have explained it
+is not the one reading history. (The holdings screen *does* value a suspended
+position at its last traded price -- it has a badge to say so. A historical
+series has no badge.)
+
+Re-running the job replaces the day's row rather than duplicating it, so a
+retry after a failed bhavcopy is safe. The snapshot's `cash` is the derived
+`cash_ledger` sum as it stood that evening, recorded for the series and never
+read back -- cash remains, everywhere, a sum rather than a column.
+
+**The Nifty 50 as a benchmark.** The index exists as an instrument with
+`asset_class = nse_index`, its daily levels fetched once a day from Yahoo's
+`^NSEI` at 18:35 IST -- ten minutes ahead of the snapshot job, so the
+benchmark's level for a day is on file before the snapshot that will be
+compared against it. The NSE cash bhavcopy is equity-only and never carries
+an index, which is why it comes from a different source.
+
+**An index is not tradeable, and that is enforced rather than assumed.** Four
+guard sites refuse it -- order validation, `execute_fill` (the backstop for
+trigger fires, which build their own orders and never call validation),
+instrument search, and the watchlist -- and each has a test. It is also
+excluded from the live-polling keymap *structurally* rather than by
+convention: that path builds a Yahoo symbol from the instrument's own symbol,
+and `NIFTY 50` contains a space, which the symbol pattern rejects outright.
+
+**The equity curve.** `GET /portfolios/{id}/snapshots` returns the
+portfolio's own history and the index beside it. The two live on utterly
+different scales -- a four-figure index level against a six-figure portfolio
+value -- so each series is **indexed to base 100 against its own first point
+inside the requested window**, and both lines share one price scale. That
+normalisation is money-shaped arithmetic and it is computed on the server, in
+`Decimal` with explicit `ROUND_HALF_UP`, exactly like every other figure
+PaperBull sends: nothing about money is calculated in the browser, benchmark
+normalisation included.
+
+The two series are deliberately never forced into alignment. They may
+legitimately begin on different days, and each starting its own line at 100
+on its own first day is the honest picture of two histories that started at
+different times. A day inside the index's range with no stored level is drawn
+as a **break in the line** -- never a zero, which would read as a crash that
+never happened, and never the previous day's level carried forward and
+presented as that day's.
+
+**Orders, fills and triggers arrive live.** Placing a pending order, filling
+one (on placement, at the session open, or when a tick crosses its limit),
+cancelling one, and every stop-loss, target and exit-date trigger now
+publishes an `order_update`, `fill` or `trigger_fired` event that reaches the
+browser over the existing `/ws` socket, so the Orders screen updates itself
+without a refresh. The one status transition that does **not** push an event
+is a DAY or GTC order reaching its expiry: that sweep is batched across
+portfolios and was left unwired, so an order going `expired` is seen on the
+next refetch rather than pushed. Recorded in
+`docs/superpowers/notes/2026-10-17-m2d-deferred.md`.
+
+Three things about the mechanism are deliberate:
+
+- **A socket receives only events for portfolios its own authenticated user
+  owns.** Ownership is a separate filter from the instrument subscriptions
+  that gate ticks; conflating the two would leak one user's trading to
+  another. An order event therefore needs no subscription at all -- a user
+  watching nothing still gets their own fills.
+- **A frame is a signal, not data.** The browser reads only which portfolio
+  and instrument an event concerns and then refetches through the ordinary
+  API. It never merges a frame's figures into its cache, which keeps the
+  money arithmetic on the server and keeps the screens reading one
+  server-owned source.
+- **A Redis fault can never fail an order.** Publishing happens after the
+  order is committed and every failure is swallowed with a warning, so a
+  broken event bus costs you live updates and never reports a booked order
+  as failed.
