@@ -207,13 +207,24 @@ these sections completely.
 
 ### From the schedules (Task 6)
 
-9. **No Celery task wrapper is bound to the job it runs.** Re-verified: 16
-   wrappers in `worker/tasks.py`, each `@celery_app.task(name="paperbull.X")`
-   around `return _run("X")`, and the only test that touches them
+9. **No Celery task wrapper is bound to the job it runs.** Re-verified, and
+   the count corrected: **15** wrappers in `worker/tasks.py` (`:184-254`),
+   one per `JOBS` entry (`:160-176`) — an earlier revision of this item said
+   16, which moved it away from the "~15" the carried source had right. Each
+   is `@celery_app.task(name="paperbull.X")` around `return _run("X")`, and
+   the only test that touches them
    (`test_every_job_has_a_registered_task_and_schedule`) asserts that every
    `JOBS` name has a registered task and a beat entry — **not** that a given
    task dispatches the job it is named for. Pointing any wrapper at the
-   wrong job name still passes the whole suite. The two *beat entries* M2d
+   wrong job name still passes the whole suite.
+
+   Worth naming because it changes the severity: `expire-orders` runs
+   **intraday, every ten minutes from 09:00 through 15:5x**
+   (`celery_app.py:71-74`, `crontab(minute="*/10", hour="9-15")`), not once
+   after the close. So a mis-bound wrapper on that job does not quietly skip
+   one nightly sweep — it leaves reserved cash sitting against orders that
+   can no longer fill for the whole session, which a trader sees directly as
+   buying power that never comes back. The two *beat entries* M2d
    added are now pinned to their tasks (`d14f72d`,
    `BEAT_SCHEDULE["snapshot-portfolios"]["task"] == "paperbull.snapshot_portfolios"`
    and its `index-levels` twin), and that closed the mutation that was found

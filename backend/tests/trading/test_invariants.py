@@ -109,19 +109,21 @@ The three actions below are the ones that reach it, one per guard:
   past the buffer is what makes the reservation insufficient and the
   difference come out of cash.
 
-Both guards' refusals are counted in `ACTION_COUNTS`, and
-`test_the_strategy_reaches_both_cash_guards` asserts the run actually reached
-each one. That assertion is the point: a property suite that never attempts
-an overdraw proves nothing about the code that refuses one, however many
-examples it explores, and without it this file could silently drift back to
-the state M2b measured.
+Each route is also pinned as an `@example`, and that is what makes this a
+regression test rather than a lottery: deleting either guard produces a
+falsifying example on *every* run. Generation reaches the same two states on
+its own, but only sometimes -- the sell-side basin is bimodal, and with the
+pinned examples neutered, generation alone reached it on three of five fixed
+seeds (the measurements are above the decorators). So the pinned examples carry
+the guarantee and generation carries the breadth.
 
-Each route is also pinned as an `@example`, so deleting either guard produces
-a falsifying example on *every* run rather than on most of them. The generated
-sequences reach both states on their own -- the counts are on the decorators --
-but a regression test that usually fires is not a regression test, and the
-generated sell-side count varies by more than an order of magnitude between
-runs. The explicit examples pin the floor; generation supplies the breadth.
+Refusals are tallied twice over: `ACTION_COUNTS` for a run's volume, and
+`GUARD_REACH` split into `pinned_*` and `generated_*`, which is the split that
+matters. `test_the_two_pinned_routes_still_reach_both_cash_guards` asserts the
+`pinned_*` half only, and says in its own docstring what that does and does not
+guarantee. It deliberately does not assert the generated half: a single
+combined counter is what let the first version of this file claim the search
+still reached both guards on runs where it had reached neither.
 
 The setup below commits rather than flushes, which it did not before. It has
 to: `fire_trigger`'s own callers absorb a refused fill by rolling back
@@ -222,20 +224,33 @@ QUEUE_MARKET_BUY = "queue_market_buy"
 SET_PLAN = "set_plan"
 FIRE_TRIGGER = "fire_trigger"
 
-# What a whole run generated, for `test_the_strategy_reaches_both_cash_guards`
+# What a whole run generated, for the two tallies
 # below -- a module-level tally because reaching a guard is a property of the
 # run, not of any one example. Hypothesis reports the sequence that failed; it
 # cannot report that nothing interesting was ever attempted, which is exactly
 # the failure mode M2b's measurement found and this tally closes.
 ACTION_COUNTS: Counter[str] = Counter()
 
+# The same reach figures, split by where they came from -- `pinned_*` for the
+# two `@example` routes below, `generated_*` for everything Hypothesis drew
+# itself. The split is the whole point, and `ACTION_COUNTS` not having it was a
+# real defect in the first version of this file: one counter fed by both meant
+# the pinned examples guaranteed at least one refusal per side forever, so
+# the pinned-route assertion could report "reached both" on a
+# run where the search reached neither. Review measured exactly that -- at 200
+# examples, generation alone reached zero sell-side refusals on two of five
+# fixed seeds and zero *buy*-side on a third, and those runs reported a count
+# of 1, which is the pinned example and nothing else.
+GUARD_REACH: Counter[str] = Counter()
+
 # The flat depository charge, duplicated here from the `charge_rates` seed
 # (alembic/versions/0013_charge_rates.py) for one purpose only: steering
 # Hypothesis's search towards the positions it dwarfs (`_sell_headroom`).
 # Nothing asserted on reads it, so this copy drifting from the seeded rate
 # costs search quality and not correctness -- and
-# `test_the_strategy_reaches_both_cash_guards` is what notices if it ever
-# drifts far enough to matter.
+# `test_the_two_pinned_routes_still_reach_both_cash_guards` is what notices if
+# it ever drifts far enough to matter, because the pinned sell route lands one
+# paisa inside the window this charge defines.
 _DP_CHARGE = Decimal("15.34")
 
 # The tail of `_refuse_if_it_overdraws`'s own message (fills.py). Matched
@@ -834,34 +849,54 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
     return cash.quantize(_PAISE)
 
 
-@pytest.mark.timeout(300)
-@settings(
-    deadline=None,
-    max_examples=200,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(sequence=actions, gap_up=gaps)
-# Both guards' routes, pinned. Hypothesis runs explicit examples before it
-# generates anything, so these two make reaching `_refuse_if_it_overdraws`
-# deterministic: delete either call and this test produces a falsifying example
-# on every run rather than on most of them. The generated sequences reach the
-# same two states on their own -- measured at 400 examples, three runs: 34, 7
-# and 23 sell-side refusals, 23, 20 and 21 buy-side -- but "on most runs" is
-# not a regression test, and the sell-side spread shows why. Explicit examples
-# pin the floor; generation supplies the breadth, and only generation can find
-# the third route neither of these describes.
+# Both guards' routes, pinned, and held as constants rather than written into
+# the decorators directly so that the test body can recognise them and keep
+# their refusals out of the generated tally (see `GUARD_REACH`).
 #
-# Both are padded to `min_size` with leading actions that are no-ops on an
-# untouched portfolio (nothing held to sell or plan, nothing pending to
+# Hypothesis runs explicit examples before it generates anything, so these two
+# make reaching `_refuse_if_it_overdraws` deterministic: delete either call and
+# this test produces a falsifying example on *every* run. That is not a
+# convenience, it is the only thing making this file a regression test.
+#
+# Generation alone is bimodal -- it either finds the sell-side basin or it never
+# does. Review measured that over five fixed seeds with these examples neutered,
+# and the `generated_*` tallies this file now keeps reproduce those figures
+# exactly at `--hypothesis-seed=1..5`, which is as close to a cross-check as the
+# two measurements can get:
+#
+#     max_examples=200, generation only            max_examples=400 (review)
+#     seed  buy  sell  states a sale would         seed  buy  sell
+#                      have overdrawn
+#     1       9   127   1283                       2      45     0
+#     2      29     0    123                       4      48   146
+#     3      71   152   1084                       5       3   650
+#     4      21     0      0
+#     5       0   120    916
+#
+# Three of five seeds reach zero on one side at 200 -- and it is not always the
+# sell side, seed 5 reaches zero buys -- while seed 2 is still zero sell-side at
+# 400, so raising the budget doubles the cost and buys no reliability. The third
+# column is why not even a weaker assertion will do: on seed 4 the search never
+# so much as *reaches* a position a sale would overdraw, so there is no
+# precondition to assert either. Generated reach is therefore reported and never
+# asserted; see `test_the_two_pinned_routes_still_reach_both_cash_guards`.
+#
+# Every figure above is generation only. The counts this file prints are split
+# into `pinned_*` and `generated_*` so that the two can never again be added up
+# and read as one number, which is exactly how the first version of this file
+# came to claim coverage it did not have.
+#
+# Both routes are padded to `min_size` with leading actions that are no-ops on
+# an untouched portfolio (nothing held to sell or plan, nothing pending to
 # cancel), so the route itself reads as the tail of each list.
-@example(
-    # The sell guard. Two pending limit buys at the 1.00 limit reserve
-    # 996,125.53 and then 3,858.73, taking derived cash from ten lakh to 15.74
-    # with nothing held; a market buy of what is left takes seven shares at
-    # 2.05 for 14.35, leaving 1.38; a stop at or above 2.00 then fires, and
-    # selling those seven shares raises 13.65 against charges of 15.35. The
-    # engine is asked to settle at -0.32 and refuses.
-    sequence=[
+_SELL_GUARD_ROUTE = {
+    # Two pending limit buys at the 1.00 limit reserve 996,125.53 and then
+    # 3,858.73, taking derived cash from ten lakh to 15.74 with nothing held; a
+    # market buy of what is left takes seven shares at 2.05 for 14.35, leaving
+    # 1.38; a stop at or above 2.00 then fires, and selling those seven shares
+    # raises 13.65 against charges of 15.35. The engine is asked to settle at
+    # -0.32 and refuses.
+    "sequence": [
         (MARKET_SELL, 5, PENNY),
         (CANCEL_OLDEST, 1, BIG),
         (SET_PLAN, 50, BIG),
@@ -877,15 +912,15 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
     ],
     # Irrelevant to this route -- it never runs the sweep -- so it takes the
     # shipped direction rather than inventing a gap this example does not use.
-    gap_up={BIG: False, PENNY: False},
-)
-@example(
-    # The buy guard. A market buy queued before the bell reserves 950,847.49
-    # against a 2.10 worst case, a pending limit buy squeezes what is left, and
-    # the session opens 20% higher: the sweep prices the queued order at 2.50
-    # and needs 1,126,336 for an order that reserved 950,847. The difference
-    # has to come out of cash that is no longer there, and the engine refuses.
-    sequence=[
+    "gap_up": {BIG: False, PENNY: False},
+}
+_BUY_GUARD_ROUTE = {
+    # A market buy queued before the bell reserves 950,847.49 against a 2.10
+    # worst case, a pending limit buy squeezes what is left, and the session
+    # opens 20% higher: the sweep prices the queued order at 2.50 and needs
+    # 1,126,336 for an order that reserved 950,847. The difference has to come
+    # out of cash that is no longer there, and the engine refuses.
+    "sequence": [
         (MARKET_SELL, 5, PENNY),
         (CANCEL_OLDEST, 1, BIG),
         (SET_PLAN, 50, BIG),
@@ -899,8 +934,20 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
         (LIMIT_BUY_PENDING, 95, PENNY),
         (SESSION_OPEN, 0, BIG),
     ],
-    gap_up={BIG: True, PENNY: True},
+    "gap_up": {BIG: True, PENNY: True},
+}
+_PINNED_ROUTES = (_SELL_GUARD_ROUTE, _BUY_GUARD_ROUTE)
+
+
+@pytest.mark.timeout(300)
+@settings(
+    deadline=None,
+    max_examples=200,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
+@given(sequence=actions, gap_up=gaps)
+@example(**_SELL_GUARD_ROUTE)
+@example(**_BUY_GUARD_ROUTE)
 async def test_invariants_hold_for_any_sequence_of_orders(
     db_session,
     redis_client,
@@ -916,6 +963,27 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # `Order.id` rather than `placed_at` (see `_cancel_oldest_pending`), so a
     # queued order's earlier `placed_at` changes nothing about "oldest".
     pre_open_clock = FakeClock(PRE_OPEN)
+
+    # Which tally this example's refusals belong to. Recognised by value rather
+    # than by asking Hypothesis, which exposes no "is this an explicit example"
+    # hook: the two routes are module constants used both here and by the
+    # `@example` decorators, so there is one definition and no copy to drift. A
+    # generated sequence that happened to equal a pinned one would be
+    # misattributed, which needs twelve exact action tuples and both gap
+    # directions to coincide -- and would cost one example's attribution, not a
+    # wrong assertion.
+    bucket = (
+        "pinned"
+        if any(
+            sequence == route["sequence"] and gap_up == route["gap_up"] for route in _PINNED_ROUTES
+        )
+        else "generated"
+    )
+    refusals_before = (
+        ACTION_COUNTS["overdraw_refused_buy"],
+        ACTION_COUNTS["overdraw_refused_sell"],
+        ACTION_COUNTS["states_a_sale_would_overdraw"],
+    )
 
     # A fresh portfolio and two fresh instruments per example, with genuinely
     # unique keys: hashing the action sequence would collide across examples
@@ -933,7 +1001,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
         isin=f"INE{unique}B",
     )
     # Held as plain ints, not read off the ORM objects inside the loop below: a
-    # refused trigger fire rolls back (see `_fire_live_trigger`), a rollback
+    # refused trigger fire rolls back (see `_fire_live_triggers`), a rollback
     # expires every object in the identity map, and an expired attribute read
     # outside an await cannot lazy-load -- it raises `MissingGreenlet`. The one
     # ORM object the loop still needs is `user_portfolio`, which that rollback
@@ -1106,6 +1174,24 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     finally:
         sweep_log.removeHandler(refusals)
 
+    # Attribute this example's refusals to the tally it belongs to, as the delta
+    # against what the totals held before it ran. A delta rather than separate
+    # counters threaded through `_fire_one` and `_GuardRefusals.drain`: those
+    # two are the only places a refusal is observed, and neither needs to know
+    # which kind of example it is inside.
+    GUARD_REACH[f"{bucket}_examples"] += 1
+    for key, before in zip(
+        ("buy_refusals", "sell_refusals", "sale_would_overdraw_states"),
+        refusals_before,
+        strict=True,
+    ):
+        total_key = {
+            "buy_refusals": "overdraw_refused_buy",
+            "sell_refusals": "overdraw_refused_sell",
+            "sale_would_overdraw_states": "states_a_sale_would_overdraw",
+        }[key]
+        GUARD_REACH[f"{bucket}_{key}"] += ACTION_COUNTS[total_key] - before
+
     # Hypothesis's own hill-climbing, pointed at the state both guards live in,
     # rather than a generation or minimisation loop of our own.
     #
@@ -1167,59 +1253,85 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # Retire this example's portfolio now that its invariants have been
     # checked. Hypothesis runs every example against one `db_session`, which
     # truncates per *test*, so each example's committed rows outlive it -- and
-    # SESSION_OPEN's sweep is market-wide. Two things follow, and archiving
-    # fixes both. It was costing time quadratically: at 200 examples the sweeps
-    # spent their work re-attempting (and re-refusing) every earlier example's
-    # leftover pending orders, 3m26s of a 3m30s run. And it was costing
-    # reproducibility, which matters more: a falsifying example whose outcome
-    # depended on what examples 1..n-1 had left behind would not reproduce on
-    # its own, and reproducing the minimal case is the whole value Hypothesis
-    # adds over a loop. §4.5 already defines an archived portfolio as one
-    # nothing may fill into, and every sweep filters on `status == ACTIVE`, so
-    # this uses the engine's own notion of "done with" rather than inventing a
-    # test-only one.
+    # SESSION_OPEN's sweep is market-wide, so without this every sweep
+    # re-attempts (and re-refuses) every earlier example's leftover pending
+    # orders. The cost is quadratic and not marginal: 18.88s archived against
+    # 318.94s not, measured at 200 examples, and un-archived the test does not
+    # merely crawl -- it fails outright on `MissingGreenlet`, because a refused
+    # fill in an earlier example's portfolio rolls back a transaction this one
+    # is holding ORM objects from.
+    #
+    # It is **not** needed for reproducibility, which is what an earlier
+    # version of this comment claimed. Review checked that claim and it does
+    # not hold: every example already builds its own portfolio and its own two
+    # instruments under a fresh uuid, and every assertion below is scoped to
+    # `user_portfolio.id`, so no example's outcome depends on what the ones
+    # before it left behind. (What looked like a leakage failure was the 300s
+    # timeout firing mid-shrink.)
+    #
+    # §4.5 already defines an archived portfolio as one nothing may fill into,
+    # and every sweep filters on `status == ACTIVE`, so this uses the engine's
+    # own notion of "done with" rather than inventing a test-only one.
     user_portfolio.status = PortfolioStatus.ARCHIVED
     await db_session.commit()
 
 
-def test_the_strategy_reaches_both_cash_guards() -> None:
-    """The run above actually attempted an overdraw -- on both sides of the book.
+def test_the_two_pinned_routes_still_reach_both_cash_guards() -> None:
+    """The pinned routes still land on `_refuse_if_it_overdraws`, both sides.
 
-    This is the test that makes §4.7's first invariant mean something here, and
-    it is deliberately an assertion rather than a note in a report. M2b's
-    whole-branch review measured that deleting either `_refuse_if_it_overdraws`
-    call left `test_invariants.py` green: invariant 1 was asserted after every
-    generated action and could not fail, because nothing the strategy generated
-    ever asked the engine to overdraw. A green property suite says nothing
-    about the code that refuses an overdraw unless an overdraw was refused, and
-    no number of examples fixes that on its own.
+    **What this guarantees, exactly.** The two `@example` routes above each
+    reached the guard they were written for in this run. Nothing more. It says
+    that the window each route aims at is still where the route thinks it is --
+    cash in [2.06, 15.44) holding a few shares of a 2.00 scrip for the sell
+    side, a reservation the open outruns for the buy side -- so a change to the
+    charge rates, the slippage model, the 0.5% reservation buffer or the tick
+    size that moved either window would fail here, naming the side, rather than
+    leaving the file green and inert. That is the same failure M2b measured, and
+    closing it is what this test is for.
 
-    So these two counters are the suite's own evidence that it still reaches
-    the guards. If a future change to the charge rates, the slippage model, the
-    reservation buffer or these weights quietly moves the window the sell-side
-    case lives in -- cash in [2.06, 15.44) with a freshly-bought cheap position
-    -- this fails here, naming which side went unreached, instead of the whole
-    file going silently inert again.
+    **What it does not guarantee, and cannot.** It says nothing about whether
+    *generated* sequences reach the guards. An earlier version claimed to, by
+    asserting on a single counter that explicit and generated examples both fed
+    -- which the pinned examples hold above zero forever, so the assertion was
+    true by construction and the message ("the generated sequences never
+    attempted...") was false. Review measured the reality: with the pinned
+    examples neutered, generation alone reached zero sell-side refusals on two
+    of five fixed seeds at 200 examples and zero *buy*-side on a third, and seed
+    2 was still zero sell-side at 400. The basin is bimodal -- the search either
+    finds it or it never does -- so asserting generated reach would make this
+    suite flake on roughly half of all seeds, and raising `max_examples` buys
+    cost rather than reliability.
+
+    So the generated tallies are **printed, not asserted**, and the figures
+    above the decorators record what they were measured to be. A reader who
+    wants to know whether the search still finds the basin on their seed can
+    read the printout; a reader who wants to know whether the guards are tested
+    at all has this assertion.
 
     Reads what `test_invariants_hold_for_any_sequence_of_orders` tallied, so it
     is skipped rather than failed when that test did not run in this session
     (`-k`, a single-test rerun, `--lf`): the counters are a property of a whole
     run, and an empty tally means "not measured", not "not reached".
     """
-    if not ACTION_COUNTS:
+    if not GUARD_REACH:
         pytest.skip("the §4.7 property test did not run in this session")
-    # Printed unconditionally: when this passes, the counts are the number the
-    # run is reporting, and when it fails they are the diagnosis.
-    print(f"\n§4.7 property run reached: {dict(sorted(ACTION_COUNTS.items()))}")
+    # Printed unconditionally: when this passes, these are the figures the run
+    # is reporting, and when it fails they are the diagnosis. Split by origin,
+    # because one combined number is what made the previous version of this
+    # assertion unable to see what it claimed to check.
+    print(f"\n§4.7 guard reach, by origin: {dict(sorted(GUARD_REACH.items()))}")
+    print(f"§4.7 run volume: {dict(sorted(ACTION_COUNTS.items()))}")
     unreached = [
         side
-        for side, key in (("buy", "overdraw_refused_buy"), ("sell", "overdraw_refused_sell"))
-        if not ACTION_COUNTS[key]
+        for side, key in (("buy", "pinned_buy_refusals"), ("sell", "pinned_sell_refusals"))
+        if not GUARD_REACH[key]
     ]
     assert not unreached, (
-        f"the generated sequences never attempted an overdraw on the {', '.join(unreached)} "
-        f"side, so `_refuse_if_it_overdraws` went untested there. Counts: "
-        f"{dict(sorted(ACTION_COUNTS.items()))}"
+        f"the pinned {' and '.join(unreached)}-guard route(s) no longer reach "
+        f"`_refuse_if_it_overdraws`, so nothing in this file tests that guard any more. "
+        f"The route's arithmetic is written out above its `@example`; a charge rate, the "
+        f"slippage model, the reservation buffer or the tick size has most likely moved the "
+        f"window out from under it. Reach by origin: {dict(sorted(GUARD_REACH.items()))}"
     )
 
 

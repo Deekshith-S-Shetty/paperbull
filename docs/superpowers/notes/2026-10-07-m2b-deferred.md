@@ -297,17 +297,39 @@ mode nothing else in the process catches.
   generated path. Each deletion now **fails** the property suite
   (`assert Decimal('-173319.78') >= 0` buy-side,
   `assert Decimal('-0.32') >= 0` sell-side), as a *failing explicit
-  example*, meaning on every run rather than most of them. Both guards are
-  reached by the generated sequences too — three 400-example runs gave
-  54/48/34 buy-side and 240/21/15 sell-side refusals — and
-  `test_the_strategy_reaches_both_cash_guards` asserts that rather than
-  leaving it to the search.
+  example*, meaning on every run rather than most of them.
 
-  Two things M2d learned doing it, carried in its own note: the suite is
+  **Correction to the first version of this entry, which claimed "both
+  guards are reached by the generated sequences too" and cited three
+  400-example runs at 54/48/34 buy-side and 240/21/15 sell-side.** Those
+  figures came from a single counter that explicit and generated examples
+  both fed, so they included the pinned routes and could not show the
+  generated floor at all. Measured properly — pinned examples neutered, five
+  fixed seeds at 200 examples — generation alone gives buy/sell refusals of
+  9/127, 29/**0**, 71/152, 21/**0** and **0**/120: **three of five seeds
+  reach zero on one side, and it is not always the same side.** Seed 2 is
+  still zero sell-side at 400 examples, so the sell-side basin is bimodal
+  rather than merely sparse and a bigger budget buys cost without
+  reliability. On seed 4 the search does not even reach a *position* a sale
+  would overdraw, so there is no weaker precondition to assert instead.
+
+  So what is guaranteed is narrower than this entry first said, and the test
+  now says so itself: `test_invariants.py` tallies `pinned_*` and
+  `generated_*` reach separately,
+  `test_the_two_pinned_routes_still_reach_both_cash_guards` asserts the
+  pinned half only — which catches a charge rate, slippage model, reservation
+  buffer or tick size moving the window out from under either route — and the
+  generated half is printed, never asserted, because asserting it would flake
+  on roughly half of all seeds.
+
+  Three things M2d learned doing it, carried in its own note: the suite is
   `@given` over action tuples and **not** a `RuleBasedStateMachine` (whose
-  rules are synchronous, which these async actions cannot be), and a
-  `target()` metric aimed at minimising cash destroys sell-side coverage
-  outright — it converges on holding nothing, so every sell becomes a no-op.
+  rules are synchronous, which these async actions cannot be); a `target()`
+  metric aimed at minimising cash destroys sell-side coverage outright — it
+  converges on holding nothing, so every sell becomes a no-op; and a reach
+  counter shared between explicit and generated examples is worse than no
+  counter, because it reads as evidence of a search that may have found
+  nothing.
 
 - **`opening.py`'s `crosses` has zero coverage on all three of its
   defensive branches** — `:160` (unknown order type), `:168` (a limit order
