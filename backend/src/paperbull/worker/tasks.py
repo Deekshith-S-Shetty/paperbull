@@ -74,7 +74,9 @@ async def _index_levels_ingest(session: AsyncSession, deps: JobDeps, day: date) 
     """
     assert deps.yahoo is not None  # run_scheduled always supplies one
     today = deps.clock.now().astimezone(IST).date()
-    written = await ingest_index_levels(session, deps.yahoo, start=today, end=today)
+    written = await ingest_index_levels(
+        session, deps.yahoo, start=today, end=today, clock=deps.clock
+    )
     return f"index_levels={written}"
 
 
