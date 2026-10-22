@@ -522,6 +522,128 @@ these sections completely.
 
 ---
 
+## Added by the fix wave (the whole-branch review's carried findings)
+
+The whole-branch review returned three blockers and five carried items.
+The blockers (F1 base dates, F2 the lost evening, F3 the index bypassing
+§3.5 validation into a 500) and three of the carried (F8 the accidental
+keymap exclusion, F5 the rounding mode, F6 holiday status) were **fixed**
+in that wave and are not recorded here. The three below were not, and each
+was **re-verified against the code at `580030b`** rather than copied from
+the review's summary — which is all that survived of it; the report itself
+was lost with the worktree it wrote to.
+
+28. **⏳ We built a second copy of data the project already ingests
+    officially, and both render on the same Dashboard.** `resolve before
+    M3.`
+
+    Verified: `market_series_daily` already holds the **official NSE**
+    Nifty 50 under `keys.NIFTY_50` (`market_data/series/keys.py:10`,
+    reached through `keys.TRACKED_INDICES["Nifty 50"]`), written by
+    `sync_market_series` from NSE's own index-close file on the
+    `market-series-1900` schedule with a `market-series-retry-2130`
+    retry. M2d added a **second**, Yahoo-sourced copy of the same index
+    in `candles_daily` (`market_data/indices.py`, `^NSEI`, 18:35).
+
+    Both are on screen at once: `DashboardPage.tsx` renders
+    `<MarketMood />`, whose `MOOD_LABELS` (`live_routes.py:26`) puts the
+    NSE figure in a "Nifty 50" tile, directly above `<EquityCurve />`,
+    which draws the Yahoo figure. **A reader comparing the tile's
+    percentage against the chart's line is comparing two sources**, which
+    will differ: different vendors, different revision behaviour, and
+    different schedules (19:00/21:30 against 18:35).
+
+    **The question to settle, stated plainly: which source is
+    authoritative for the benchmark, and what happens to the other?** The
+    cases are not symmetric. NSE is the official source and already has a
+    retry; Yahoo was chosen because the bhavcopy is equity-only, and that
+    premise is true of the *bhavcopy* but was never true of the project —
+    the series table was simply never looked for. Reading the benchmark
+    from `market_series_daily` would also delete the index instrument row,
+    its placeholder ISIN/series, the asset-class exclusions it needs
+    (item 30 below), and the e2e SQL seed (item 25).
+
+    This is a defect in the milestone's **plan**, not in any task's
+    implementation: the pre-flight checked `nse_bhavcopy.py` and
+    `sources/` and concluded that no ingested source carried the index,
+    without ever looking for a series table. Every task downstream built
+    correctly on a false premise.
+
+    The ⏳ is the expiry condition: **this is tolerable only while nothing
+    reconciles the two.** The moment anything compares them — a test, a
+    status check, a user reading the tile against the chart and filing a
+    bug — the divergence becomes a defect report against code that is
+    working as designed.
+
+29. **The §4.7 property suite reaches none of M2d's writers — mitigated,
+    not open.** Both halves, because the first without the second reads as
+    worse than it is.
+
+    The gap: `tests/trading/test_properties.py` covers the cash guards and
+    their callers, and reaches neither `write_snapshot`
+    (`trading/snapshots.py`) nor `ingest_index_levels`
+    (`market_data/indices.py`) — the two writers this milestone added. No
+    Hypothesis-driven invariant runs against a snapshot row.
+
+    The mitigation, and why it is a real one: the four-figure identity
+    `total_value == cash + invested + unrealised_pnl` is **structurally**
+    guaranteed, not merely tested. `write_snapshot` computes
+    `unrealised_pnl` as `market_value - invested` from two
+    already-quantised figures and `total_value` as `_money(cash +
+    market_value)` from the same two, so the identity holds by
+    construction for every input, including ones no generator would
+    produce. The reviewer verified that algebraically and empirically
+    (1001233.6500 = 987478.6500 + 12506.5000 + 1248.5000 with its own
+    figures), and `snapshots.py`'s module docstring carries the worked
+    example of the alternative — rounding a third independent product —
+    that would leave the parts disagreeing with the whole by 0.0001.
+
+    So the thing a property test would most want to assert cannot fail.
+    What property tests would still add is coverage of the *refusals*
+    (missing close, pre-close instant, zero-quantity holdings) across
+    generated inputs rather than the chosen ones they have today. Worth
+    doing; not worth blocking a merge for.
+
+30. **The index's remaining non-live surfaces.** F8's fifth surface, which
+    the fix wave left open after closing the four that mattered.
+
+    What the wave **closed**: `KeyMap.yahoo_symbols()`
+    (`market_data/live/keymap.py`) now excludes by `asset_class` rather
+    than by the space in "NIFTY 50" happening to fail
+    `yahoo_symbol()`'s regex. That was the one with teeth — measured,
+    `yahoo_symbol("NIFTY50", "IDX")` returns `"NIFTY50.NS"`, so a rename
+    would have put the index into the rate-limited polling loop against a
+    ticker that does not exist, breaching the standing constraint not to
+    trigger upstream rate limiting. `upstox_keys()` was never affected:
+    `InstrumentsService.apply_upstox` already filters
+    `asset_class != NSE_INDEX` (`instruments/service.py:180`), so the
+    index has no `upstox_key` to map.
+
+    What is **still open**, all cosmetic or monitoring-only now that
+    neither poller can reach the index:
+
+    - `GET /quotes` (`live_routes.py:141`) registers interest in any id
+      that names a real instrument, with no asset-class filter, so a
+      client that asks for the index's id adds it to the shared
+      `pb:interest` set. Harmless since the fix — the streamer key-maps
+      the set each poll and both key maps now skip it — but it is a
+      member that can never produce a quote.
+    - `status.py`'s `instruments` count is `COUNT(*)` over every
+      instrument row (`InstrumentsService.count`), so it reads one higher
+      than the tradeable universe.
+    - `status.py`'s `candles_on_latest_date` counts every
+      `candles_daily` row on the latest date, the index's included. The
+      sharper version of this, **not in the review's finding**:
+      `latest_candle_date` is `MAX(trade_date)` across the same table,
+      and `index-levels` (18:35) runs *before* `eod-ingest`'s retries. So
+      on an evening the bhavcopy fails entirely, `/system/status` can
+      report today as the latest candle date with a count of 1 — which
+      reads like a successful ingest of one instrument rather than a
+      failed ingest plus an index level. Closing it means scoping both
+      figures to `asset_class = 'nse_equity'`.
+
+---
+
 ## Still open from M2b's note
 
 Not re-litigated here; read `2026-10-07-m2b-deferred.md` directly. M2d
