@@ -171,6 +171,26 @@ async def test_an_equity_still_reaches_the_yahoo_keymap() -> None:
     assert keymap.yahoo_symbols() == {"RELIANCE.NS": 7}
 
 
+async def test_an_equity_with_an_unusable_symbol_is_still_skipped() -> None:
+    # The regex guard, which the asset-class exclusion above *replaces as
+    # the index's exclusion* but does not make redundant: an equity whose
+    # symbol `yahoo_symbol()` cannot build a ticker from is skipped rather
+    # than turned into a nonsense key the poller would then request.
+    #
+    # Covered here because the index no longer reaches that branch: before
+    # the fix wave, "NIFTY 50" was what exercised it, and the asset-class
+    # check now short-circuits ahead of it. Without this test, deleting
+    # `yahoo_symbols()`'s try/except would pass the whole suite.
+    keymap = KeyMap(
+        {
+            7: InstrumentKey(7, "RELIANCE", "EQ", None, AssetClass.NSE_EQUITY),
+            8: InstrumentKey(8, "BAD SYMBOL", "EQ", None, AssetClass.NSE_EQUITY),
+        }
+    )
+
+    assert keymap.yahoo_symbols() == {"RELIANCE.NS": 7}
+
+
 async def test_an_order_on_the_loaded_index_instrument_is_refused(db_session) -> None:
     # Carried item C2 (Task 1's review): changing validate()'s refusal from
     # `asset_class == AssetClass.NSE_INDEX` to `asset_class is ...` passed
