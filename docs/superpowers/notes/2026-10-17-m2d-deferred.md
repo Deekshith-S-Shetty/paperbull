@@ -653,3 +653,82 @@ Task 16 exercised in a browser for the first time. Everything still unstruck
 there is still open — including `opening.py`'s three uncovered defensive
 branches in `crosses`, the `run_scheduled`/Redis wiring gap, and
 `put_exit_plan`'s unlocked holding read.
+
+## Found by the fix wave's re-review, after the note above was written
+
+Two live defects whose only durable record was a per-wave report in a
+git-ignored directory. They are here because this milestone **already lost one
+25KB review report** to a reaped worktree: a finding that exists in one
+scratch file is a finding that does not exist.
+
+31. **A portfolio holding a suspended or delisted instrument makes the
+    nightly snapshot job fail every evening, forever — and the alarm it
+    raises carries no information.** The fix wave made a run that writes no
+    snapshot record `failed` rather than terminal `succeeded`, so a late
+    bhavcopy retries instead of silently losing the evening (F2). But
+    snapshots deliberately refuse to value a holding at a stale price, and
+    §4.5 explicitly anticipates frozen holdings — "Suspended/delisted
+    holdings: frozen, valued at last traded price, not sellable, badge
+    explains" — which M2c already ships for the holdings screen. So the
+    documented state produces a permanent failure.
+
+    Probed end to end: three failing ticks every evening (18:45, 21:30,
+    23:30), repeating the next day, with every *other* portfolio still
+    getting its row because the raise is after the loop. Only the red light
+    is global.
+
+    **Worse than it first appears:** `/system/status` redacts a failed job's
+    detail outside dev (`api/system_routes.py:14-29`) to the head before the
+    first colon, so production shows `"RuntimeError"` rather than
+    `snapshots=1/2`. The operator sees a red light with no cause.
+
+    **The sharpest statement of the harm is that it re-creates F2's own
+    failure mode one layer up**: once any user holds a delisted stock, the
+    job is permanently red, so a genuinely late bhavcopy — the case F2 exists
+    to catch — becomes invisible. The retry works and the alarm does not.
+
+    Three candidate answers were considered and all three rejected, which is
+    worth recording so they are not re-proposed:
+    - *No snapshot* (today) — correct about the data, wrong about the alert.
+    - *Value at last traded price* — §4.5 governs a screen where the price is
+      **labelled**; stored unlabelled in a historical series it becomes the
+      one number nobody can ever distinguish from a real one, against the
+      standing rule that a delayed or synthetic price is never stored as
+      live. A labelled variant needs a per-row staleness column
+      `portfolio_snapshots` does not have — schema work, a milestone not a
+      fix.
+    - *Snapshot excluding the holding* — the worst, and for a subtler reason
+      than understating a total: it keeps the four-figure identity
+      **arithmetically** true while making it **false in meaning**, so the
+      row is internally consistent, passes every invariant and every property
+      test, and is wrong. A wrong number that satisfies all its own checks is
+      the hardest kind to ever find.
+
+    **Recommended fix — narrow the retryable condition, keep the data
+    behaviour.** In the equity master or traded recently → the close is
+    expected and has not arrived → `failed`, retryable, F2 untouched. Not
+    traded for N sessions, or `in_equity_master` false → never coming → skip,
+    log, count, record `succeeded` with a detail like
+    `snapshots=1/2 unpriceable=1`. **Both columns already exist and are
+    already maintained** (`instruments/service.py:118-119` clears
+    `in_equity_master`; `:161-163` advances `last_traded_on`) — a condition
+    and a detail string, not new plumbing. Resolve before M3; until then, red
+    on this job tells the owner nothing.
+
+32. **`_index_levels_ingest` has the same shape of defect F2 just fixed.**
+    One beat entry (18:35), its only caller passes `start=today, end=today`,
+    and it records `index_levels=0` as terminal `succeeded` — so a day the
+    Nifty level does not arrive is a permanent hole in the benchmark, with no
+    later tick on that date and no backfill path anywhere in `src/` or
+    `scripts/`.
+
+    Deliberately not fixed, for two reasons worth keeping. The blast radius
+    is a comparison *backdrop* rather than the user's money record: it can
+    only ever degrade the picture, never produce a wrong figure, because
+    `benchmark_series` omits the missing day, the chart draws a whitespace
+    break, and the shared-base logic skips dates the index lacks — all
+    pinned by tests. And **fixing it may be work thrown away**: item 28
+    records that the project already ingests the *official NSE* Nifty 50 at
+    19:00 with a 21:30 retry, so if that source wins item 28's decision this
+    entire Yahoo path disappears along with the defect. Resolve as part of
+    item 28, not before it.
