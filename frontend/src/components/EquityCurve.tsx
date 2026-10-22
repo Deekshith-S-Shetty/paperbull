@@ -16,16 +16,15 @@ type ValuePoint = { time: string; value: number };
 type GapPoint = { time: string };
 
 // Plots `indexed` (base 100), not `total_value` (raw rupees) -- Task 10b.
-// The two series now share one price scale, so what the line needs to draw
-// is the portfolio's own shape against its own first point, the same
-// treatment the benchmark already gets. Reads straight off the server's
-// string with `Number()` for the chart's sake, never arithmetic that
-// combines, scales or reshapes it -- the server already finished that
-// division (Global Constraints forbid doing it here). `indexed` is `null`
-// only when the window's first total_value is zero, making every ratio in
-// the series undefined (see `index_portfolio_series`); that comes through
-// as a whitespace point, not a fabricated zero, matching how a benchmark
-// gap is already drawn below.
+// The two series share one price scale *and* one base date, which the
+// server picks and names in `base_date` (see `baseLabel` below). Reads
+// straight off the server's string with `Number()` for the chart's sake,
+// never arithmetic that combines, scales or reshapes it -- the server
+// already finished that division (Global Constraints forbid doing it
+// here). `indexed` is `null` only when the portfolio's value on the base
+// date is zero, making every ratio in the series undefined (see
+// `_on_base`); that comes through as a whitespace point, not a fabricated
+// zero, matching how a benchmark gap is already drawn below.
 export function toPortfolioSeries(points: SnapshotPoint[]): (ValuePoint | GapPoint)[] {
   return points.map((p) =>
     p.indexed === null ? { time: p.date } : { time: p.date, value: Number(p.indexed) },
@@ -39,9 +38,9 @@ export function toPortfolioSeries(points: SnapshotPoint[]): (ValuePoint | GapPoi
 // whitespace point, which is how lightweight-charts is told to break the
 // line rather than draw a straight segment across the missing day as if it
 // were an ordinary move. Dates outside that range are left alone entirely:
-// the index starting later (or stopping early) than the portfolio is the
-// two series beginning independently (spec §4.5), not a hole inside either
-// one, so no padding is invented before the benchmark's first real value.
+// the index's history reaching further back than the portfolio's is real
+// and drawn as-is, not a hole inside either series, so no padding is
+// invented before the benchmark's first real value.
 export function toBenchmarkSeries(
   benchmark: BenchmarkPoint[],
   portfolioDates: string[],
@@ -124,6 +123,13 @@ export function EquityCurve({ portfolioId }: { portfolioId: number }) {
   const latestPortfolio = points.length > 0 ? points[points.length - 1] : null;
   const latestBenchmark = benchmark.length > 0 ? benchmark[benchmark.length - 1] : null;
 
+  // Both `indexed` series read exactly 100 on this one date, and saying so
+  // is the whole reason the server sends it: 100 is not a universal figure,
+  // and a reader who assumes it is reads a gap between the two lines as
+  // larger than it is. Pure formatting of a date string the server chose --
+  // no arithmetic on a money figure, which this side must never do.
+  const baseLabel = snapshots.data?.base_date ?? null;
+
   let message: { text: string; isError: boolean } | null = null;
   if (snapshots.isError) {
     message = { text: snapshots.error.message, isError: true };
@@ -156,6 +162,11 @@ export function EquityCurve({ portfolioId }: { portfolioId: number }) {
             <span className="flex items-center gap-1.5 text-slate-500">
               <span aria-hidden className="inline-block h-2 w-2 rounded-full" style={{ background: BENCHMARK_COLOR }} />
               Nifty 50 (indexed) <strong>{latestBenchmark.indexed}</strong>
+            </span>
+          )}
+          {baseLabel && (
+            <span className="text-slate-500" data-testid="equity-curve-base">
+              Indexed to {baseLabel} = 100
             </span>
           )}
         </div>

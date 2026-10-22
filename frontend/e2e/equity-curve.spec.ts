@@ -22,10 +22,12 @@ import { login } from "./helpers";
 const FIRST_DAY = "2026-09-10";
 const LAST_DAY = "2026-09-11";
 
-// Chosen so the two lines cannot be confused for each other: the portfolio
-// ends at 102.0000 of its own first point and the benchmark at 101.0000 of
-// its own, so an assertion on one figure can never be satisfied by the other
-// series having been drawn twice.
+// Both series are seeded on the same two days, so the shared base date the
+// server picks is FIRST_DAY for both (`index_on_shared_base`,
+// `trading/benchmark.py`). Chosen so the two lines cannot be confused for
+// each other: the portfolio ends at 102.0000 of that base and the benchmark
+// at 101.0000, so an assertion on one figure can never be satisfied by the
+// other series having been drawn twice.
 const FIRST_VALUE = "1000000.0000";
 const LAST_VALUE = "1020000.0000"; // 102.0000 indexed
 const FIRST_LEVEL = "25000.0000";
@@ -117,6 +119,10 @@ test("the Dashboard draws the portfolio's equity curve against the Nifty 50", as
   await expect(page.getByText(`Portfolio ${EXPECTED_PORTFOLIO}`)).toBeVisible();
   await expect(page.getByText(`Nifty 50 (indexed) ${EXPECTED_BENCHMARK}`)).toBeVisible();
   await expect(page.getByTestId("equity-curve")).toBeVisible();
+  // And the base both of those figures are relative to, over the wire and
+  // into the DOM: without it a reader has no way to know that 100 means
+  // FIRST_DAY on both lines rather than "wherever each line begins".
+  await expect(page.getByTestId("equity-curve-base")).toHaveText(`Indexed to ${FIRST_DAY} = 100`);
 
   // The same curve is on the Portfolio screen, reading the same route.
   await page.getByRole("link", { name: /^Portfolio$/ }).click();

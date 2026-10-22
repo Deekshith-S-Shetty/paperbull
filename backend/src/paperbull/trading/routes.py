@@ -35,7 +35,7 @@ from paperbull.trading import exit_plans, ledger, watchlist
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
-from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series, index_portfolio_series
+from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series, index_on_shared_base
 from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.errors import (
     ExitPlanInvalid,
@@ -195,14 +195,14 @@ class SnapshotPointOut(BaseModel):
     invested: Decimal
     realised_pnl: Decimal
     unrealised_pnl: Decimal
-    # Task 10b: `total_value` indexed to this window's own first point, base
-    # 100 -- the same treatment `BenchmarkPointOut.indexed` already gets, so
-    # the two curves can share one axis instead of two incomparable scales.
-    # `None` only when that first point is a `total_value` of zero, which
-    # makes every ratio in the series undefined (see
-    # `index_portfolio_series`) -- not reachable today, since a portfolio is
-    # always created or reset at the ₹10L starting figure, but a None here
-    # is an honest absence rather than a fabricated 0.0000.
+    # Task 10b: `total_value` indexed to `PortfolioSnapshotsOut.base_date`,
+    # base 100 -- the same figure, on the same base, that
+    # `BenchmarkPointOut.indexed` carries, so the two curves share one axis
+    # and one meaning for 100. `None` only when the value on the base date
+    # is zero, which makes every ratio in the series undefined (see
+    # `_on_base`) -- not reachable today, since a portfolio is always
+    # created or reset at the ₹10L starting figure, but a None here is an
+    # honest absence rather than a fabricated 0.0000.
     indexed: Decimal | None
 
 
@@ -213,6 +213,12 @@ class BenchmarkPointOut(BaseModel):
 
 
 class PortfolioSnapshotsOut(BaseModel):
+    # The one date both `indexed` series read exactly 100 (M2d fix wave, F1).
+    # Sent so the client can label the axis with the base rather than imply
+    # that 100 is universal -- which it is not, and which is how a
+    # twenty-point gap once stood for a one-point truth. `None` only when
+    # there are no snapshots in the window, so there is nothing to index.
+    base_date: date | None
     points: list[SnapshotPointOut]
     benchmark: list[BenchmarkPointOut]
 
@@ -360,10 +366,14 @@ def _snapshot_point_out(snap: PortfolioSnapshot, indexed: Decimal | None) -> Sna
         invested=_snapshot_money(snap.invested),
         realised_pnl=_snapshot_money(snap.realised_pnl),
         unrealised_pnl=_snapshot_money(snap.unrealised_pnl),
-        # Already quantised by `index_portfolio_series`; re-quantising here
-        # is a no-op that only guards consistency with every other figure
-        # this route serves, not a second rounding of a different value --
-        # same idiom as `_benchmark_point_out` below.
+        # Already quantised by `_indexed`; re-quantising here is a no-op
+        # that only guards consistency with every other figure this route
+        # serves, not a second rounding of a different value -- same idiom
+        # as `_benchmark_point_out` below. Being a no-op, it cannot pin a
+        # rounding mode either: mutating this call's mode passes the whole
+        # suite because the value already carries this scale. The mode that
+        # matters is pinned in `tests/trading/test_benchmark.py`, on
+        # `_indexed` itself.
         indexed=indexed.quantize(_PRICE, rounding=ROUND_HALF_UP) if indexed is not None else None,
     )
 
@@ -586,20 +596,20 @@ async def get_snapshots(
     """A portfolio's daily equity curve, and the Nifty 50 beside it (spec §4.5, §8).
 
     `from`/`to` default the way `GET /instruments/{id}/candles` does: `to`
-    to today (IST) and `from` to a year before it. The benchmark is indexed
-    independently of the portfolio's own history -- to the first index
-    level actually found inside this same `[from, to]` window, not to the
-    portfolio's first snapshot date -- so the two series can start on
-    different days and each still begins its own line at 100.
+    to today (IST) and `from` to a year before it.
 
-    Each point's own `indexed` figure (Task 10b) gets the identical
-    treatment, independently: `total_value` against *this window's own
-    first snapshot*, not the portfolio's lifetime-first one and not the
-    benchmark's. The two series are deliberately never forced into
-    alignment -- Task 7 established that for the benchmark, and indexing
-    the portfolio to its own first point the same way keeps that symmetry,
-    rather than quietly picking a shared calendar anchor the brief never
-    asked for.
+    Both `indexed` series share one base: `base_date`, the earliest date in
+    this window for which the portfolio and the index both have a figure
+    (`index_on_shared_base`, `trading/benchmark.py`). 100 therefore means
+    the same instant on both lines, and `base_date` is sent so the client
+    can say which instant that is. Neither series is trimmed to the shared
+    window -- the index's own earlier history is real and worth drawing,
+    and a point before the base honestly reads below or above 100.
+
+    When the two series share no date at all, the benchmark comes back
+    empty rather than indexed to a base the portfolio has no part in; see
+    `index_on_shared_base` for why that is the honest answer rather than a
+    degraded one.
     """
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
     end = end or clock.now().astimezone(IST).date()
@@ -618,14 +628,17 @@ async def get_snapshots(
             .order_by(PortfolioSnapshot.snapshot_date)
         )
     ).all()
-    indexed = index_portfolio_series([row.total_value for row in rows])
-    benchmark = await benchmark_series(db, start=start, end=end)
+    chart = index_on_shared_base(
+        portfolio=[(row.snapshot_date, row.total_value) for row in rows],
+        benchmark=await benchmark_series(db, start=start, end=end),
+    )
     return PortfolioSnapshotsOut(
+        base_date=chart.base_date,
         points=[
             _snapshot_point_out(row, point_indexed)
-            for row, point_indexed in zip(rows, indexed, strict=True)
+            for row, point_indexed in zip(rows, chart.portfolio, strict=True)
         ],
-        benchmark=[_benchmark_point_out(point) for point in benchmark],
+        benchmark=[_benchmark_point_out(point) for point in chart.benchmark],
     )
 
 

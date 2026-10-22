@@ -1913,8 +1913,11 @@ async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
             "indexed": "100.0000",
         }
     ]
-    # A single day's own close indexed to itself starts the benchmark at 100.
+    # A single shared day is the base, and both series read 100 on it.
     assert body["benchmark"] == [{"date": str(DAY), "close": "24850.0000", "indexed": "100.0000"}]
+    # Named on the wire so the client can label the axis with the base
+    # instead of implying that 100 is a universal figure.
+    assert body["base_date"] == str(DAY)
 
 
 async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
@@ -1957,16 +1960,19 @@ async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
     assert str(gap_day) not in benchmark_dates
 
 
-async def test_a_portfolios_own_points_are_indexed_to_their_own_first_point(
+async def test_a_portfolio_with_no_benchmark_to_share_is_indexed_to_its_own_first_point(
     api: ApiHarness, db_session
 ) -> None:
     """Task 10b: the portfolio's own curve gets the same base-100 treatment
 
-    as the benchmark, so the two can share one axis. Indexed to the
-    *window's* own first point, not its last -- a day-two total_value 1%
-    above day one must read back as 101.0000, which a server that indexed
-    to the window's last point instead would report as exactly 100.0000
-    for every point (since every point would equal "itself").
+    as the benchmark, so the two can share one axis. Nothing has ingested
+    an index level here, so there is no shared base and no comparison to
+    draw -- the portfolio still gets its curve, indexed to the *window's*
+    own first point, with `base_date` naming it. Not its last point: a
+    day-two total_value 1% above day one must read back as 101.0000, which
+    a server that indexed to the window's last point instead would report
+    as exactly 100.0000 for every point (since every point would equal
+    "itself").
     """
     signed_up = await signup(api.client, "a@example.com")
     portfolio = await create_portfolio(api, signed_up["csrf_token"])
@@ -2008,14 +2014,71 @@ async def test_a_portfolios_own_points_are_indexed_to_their_own_first_point(
         params={"from": str(day1), "to": str(day2)},
     )
     assert response.status_code == 200, response.text
-    points = response.json()["points"]
+    body = response.json()
+    points = body["points"]
     assert [p["indexed"] for p in points] == ["100.0000", "101.0000"]
+    assert (body["base_date"], body["benchmark"]) == (str(day1), [])
     # The four served figures still add up with `indexed` in the response --
     # adding a field must not disturb the invariant Task 5 built.
     for point in points:
         assert Decimal(point["total_value"]) == (
             Decimal(point["cash"]) + Decimal(point["invested"]) + Decimal(point["unrealised_pnl"])
         )
+
+
+async def test_the_two_series_share_one_base_date_over_the_round_trip(
+    api: ApiHarness, db_session
+) -> None:
+    """The M2d whole-branch review's F1, end to end.
+
+    The default path §4.5's reset guarantees: a fresh portfolio against a
+    backfilled index. Measured on the pre-fix code, this exact shape sent
+    portfolio `100.0000 -> 100.0000` against benchmark `120.0000 ->
+    121.2000` on the same two dates -- a twenty-point visual gap for a
+    one-point truth, on one shared axis, unlabelled. Both series must read
+    exactly 100 on one named base date, and the end-of-window gap must be
+    the real one point.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    early, day1, day2 = DAY - timedelta(days=7), DAY, DAY + timedelta(days=1)
+
+    # The portfolio's history starts on day1 and is flat across both days.
+    for day in (day1, day2):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    # The index is backfilled from a week earlier, and gains 1.0% over the
+    # two days the portfolio exists for.
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, early, "20000.0000")
+    await _put_index_candle(db_session, index.id, day1, "24000.0000")
+    await _put_index_candle(db_session, index.id, day2, "24240.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(early), "to": str(day2)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["base_date"] == str(day1)
+    benchmark = {p["date"]: p["indexed"] for p in body["benchmark"]}
+    portfolio_series = {p["date"]: p["indexed"] for p in body["points"]}
+    # 100 means the same day on both lines.
+    assert benchmark[str(day1)] == portfolio_series[str(day1)] == "100.0000"
+    # And the gap the reader sees at the end of the window is one point.
+    assert (benchmark[str(day2)], portfolio_series[str(day2)]) == ("101.0000", "100.0000")
+    # The index's own earlier history is kept, not trimmed away, and reads
+    # below 100 because that is where the market actually was.
+    assert benchmark[str(early)] == "83.3333"
 
 
 async def test_you_cannot_read_someone_elses_snapshots(api: ApiHarness) -> None:

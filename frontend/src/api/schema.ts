@@ -406,20 +406,20 @@ export interface paths {
          * @description A portfolio's daily equity curve, and the Nifty 50 beside it (spec §4.5, §8).
          *
          *     `from`/`to` default the way `GET /instruments/{id}/candles` does: `to`
-         *     to today (IST) and `from` to a year before it. The benchmark is indexed
-         *     independently of the portfolio's own history -- to the first index
-         *     level actually found inside this same `[from, to]` window, not to the
-         *     portfolio's first snapshot date -- so the two series can start on
-         *     different days and each still begins its own line at 100.
+         *     to today (IST) and `from` to a year before it.
          *
-         *     Each point's own `indexed` figure (Task 10b) gets the identical
-         *     treatment, independently: `total_value` against *this window's own
-         *     first snapshot*, not the portfolio's lifetime-first one and not the
-         *     benchmark's. The two series are deliberately never forced into
-         *     alignment -- Task 7 established that for the benchmark, and indexing
-         *     the portfolio to its own first point the same way keeps that symmetry,
-         *     rather than quietly picking a shared calendar anchor the brief never
-         *     asked for.
+         *     Both `indexed` series share one base: `base_date`, the earliest date in
+         *     this window for which the portfolio and the index both have a figure
+         *     (`index_on_shared_base`, `trading/benchmark.py`). 100 therefore means
+         *     the same instant on both lines, and `base_date` is sent so the client
+         *     can say which instant that is. Neither series is trimmed to the shared
+         *     window -- the index's own earlier history is real and worth drawing,
+         *     and a point before the base honestly reads below or above 100.
+         *
+         *     When the two series share no date at all, the benchmark comes back
+         *     empty rather than indexed to a base the portfolio has no part in; see
+         *     `index_on_shared_base` for why that is the honest answer rather than a
+         *     degraded one.
          */
         get: operations["get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get"];
         put?: never;
@@ -904,6 +904,8 @@ export interface components {
         };
         /** PortfolioSnapshotsOut */
         PortfolioSnapshotsOut: {
+            /** Base Date */
+            base_date: string | null;
             /** Benchmark */
             benchmark: components["schemas"]["BenchmarkPointOut"][];
             /** Points */

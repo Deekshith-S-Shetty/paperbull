@@ -181,19 +181,25 @@ describe("EquityCurve", () => {
     expect(screen.queryByText(/first snapshot/i)).not.toBeInTheDocument();
   });
 
-  it("lets the benchmark start on its own first day, later than the portfolio's", async () => {
-    // The index is indexed to the first level found in the window, not to
-    // the portfolio's first snapshot date -- the two series are not forced
-    // into alignment. No whitespace padding before the benchmark's own
-    // first value: that gap is "not started yet", not a hole inside it.
+  it("lets the benchmark start later than the portfolio, with no invented padding", async () => {
+    // The index was ingested only from 2026-10-14, so that is the base the
+    // server picked (`base_date`) and the only day it has a level for. No
+    // whitespace padding before the benchmark's own first value: that gap
+    // is "not started yet", not a hole inside it.
+    //
+    // The portfolio's figures are rebased to that same day, which is what
+    // makes the two lines comparable -- the portfolio sat 0.2% *below* the
+    // base on 2026-10-12, so its line reads 99.8004 there and 100 on the
+    // base, where the benchmark also reads 100.
     mockFetch({
       [ROUTE]: () => ({
         status: 200,
         body: {
+          base_date: "2026-10-14",
           points: [
-            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
-            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.1000" },
-            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.2000" },
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "99.8004" },
+            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1001000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "99.9002" },
+            { date: "2026-10-14", cash: "0", invested: "0", total_value: "1002000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
           ],
           benchmark: [{ date: "2026-10-14", close: "25000.00", indexed: "100.0000" }],
         },
@@ -205,16 +211,55 @@ describe("EquityCurve", () => {
     await waitFor(() =>
       expect(chart.benchmark.setData).toHaveBeenCalledWith([{ time: "2026-10-14", value: 100 }]),
     );
-    // The portfolio's own line starts at 100 on 2026-10-12 -- its own first
-    // point in the window -- while the benchmark starts at 100 on
-    // 2026-10-14. Two lines legitimately starting at 100 on different days
-    // (§3): each series indexes to its own first point, not to the other's,
-    // and not to a shared calendar anchor.
     expect(chart.portfolio.setData).toHaveBeenCalledWith([
-      { time: "2026-10-12", value: 100 },
-      { time: "2026-10-13", value: 100.1 },
-      { time: "2026-10-14", value: 100.2 },
+      { time: "2026-10-12", value: 99.8004 },
+      { time: "2026-10-13", value: 99.9002 },
+      { time: "2026-10-14", value: 100 },
     ]);
+  });
+
+  it("names the base date, so 100 is never read as a universal figure", async () => {
+    // The M2d fix wave's F1: both `indexed` series read exactly 100 on one
+    // date the server chooses, and the chart has to say which, or a reader
+    // assumes 100 means "the start of each line" and reads the gap between
+    // them as larger than it is. Formatting only -- this side does no
+    // arithmetic on a served figure.
+    mockFetch({
+      [ROUTE]: () => ({
+        status: 200,
+        body: {
+          base_date: "2026-10-13",
+          points: [
+            { date: "2026-10-12", cash: "0", invested: "0", total_value: "1000000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "99.0099" },
+            { date: "2026-10-13", cash: "0", invested: "0", total_value: "1010000.00", realised_pnl: "0", unrealised_pnl: "0", indexed: "100.0000" },
+          ],
+          benchmark: [
+            { date: "2026-10-12", close: "24875.00", indexed: "99.5000" },
+            { date: "2026-10-13", close: "25000.00", indexed: "100.0000" },
+          ],
+        },
+      }),
+    });
+
+    renderWithProviders(<EquityCurve portfolioId={1} />);
+
+    expect(await screen.findByTestId("equity-curve-base")).toHaveTextContent(
+      "Indexed to 2026-10-13 = 100",
+    );
+  });
+
+  it("says nothing about a base date when the server names none", async () => {
+    // No snapshots in the window: nothing is indexed, so there is no base
+    // to label and the label must not appear with an empty or invented
+    // date beside it.
+    mockFetch({
+      [ROUTE]: () => ({ status: 200, body: { base_date: null, points: [], benchmark: [] } }),
+    });
+
+    renderWithProviders(<EquityCurve portfolioId={1} />);
+
+    await screen.findByText(/first snapshot/i);
+    expect(screen.queryByTestId("equity-curve-base")).not.toBeInTheDocument();
   });
 
   it("indexes a single point to exactly 100, not an error state", async () => {

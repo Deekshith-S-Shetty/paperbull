@@ -1196,6 +1196,18 @@
       },
       "PortfolioSnapshotsOut": {
         "properties": {
+          "base_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Date"
+          },
           "benchmark": {
             "items": {
               "$ref": "#/components/schemas/BenchmarkPointOut"
@@ -1212,6 +1224,7 @@
           }
         },
         "required": [
+          "base_date",
           "points",
           "benchmark"
         ],
@@ -2535,7 +2548,7 @@
     },
     "/api/v1/portfolios/{portfolio_id}/snapshots": {
       "get": {
-        "description": "A portfolio's daily equity curve, and the Nifty 50 beside it (spec \u00a74.5, \u00a78).\n\n`from`/`to` default the way `GET /instruments/{id}/candles` does: `to`\nto today (IST) and `from` to a year before it. The benchmark is indexed\nindependently of the portfolio's own history -- to the first index\nlevel actually found inside this same `[from, to]` window, not to the\nportfolio's first snapshot date -- so the two series can start on\ndifferent days and each still begins its own line at 100.\n\nEach point's own `indexed` figure (Task 10b) gets the identical\ntreatment, independently: `total_value` against *this window's own\nfirst snapshot*, not the portfolio's lifetime-first one and not the\nbenchmark's. The two series are deliberately never forced into\nalignment -- Task 7 established that for the benchmark, and indexing\nthe portfolio to its own first point the same way keeps that symmetry,\nrather than quietly picking a shared calendar anchor the brief never\nasked for.",
+        "description": "A portfolio's daily equity curve, and the Nifty 50 beside it (spec \u00a74.5, \u00a78).\n\n`from`/`to` default the way `GET /instruments/{id}/candles` does: `to`\nto today (IST) and `from` to a year before it.\n\nBoth `indexed` series share one base: `base_date`, the earliest date in\nthis window for which the portfolio and the index both have a figure\n(`index_on_shared_base`, `trading/benchmark.py`). 100 therefore means\nthe same instant on both lines, and `base_date` is sent so the client\ncan say which instant that is. Neither series is trimmed to the shared\nwindow -- the index's own earlier history is real and worth drawing,\nand a point before the base honestly reads below or above 100.\n\nWhen the two series share no date at all, the benchmark comes back\nempty rather than indexed to a base the portfolio has no part in; see\n`index_on_shared_base` for why that is the honest answer rather than a\ndegraded one.",
         "operationId": "get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get",
         "parameters": [
           {
