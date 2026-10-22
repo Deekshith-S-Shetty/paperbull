@@ -121,6 +121,30 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.snapshot_portfolios",
         "schedule": crontab(minute=45, hour=18),
     },
+    # Retries on the *same* trading date, which is what makes
+    # `_snapshot_portfolios`'s non-terminal failure worth anything (M2d
+    # whole-branch review, F2). A bhavcopy landing after 18:45 is routine --
+    # "eod-ingest-retries" above runs every half hour to 22:30 and
+    # "eod-ingest-2300" once more after that, precisely because it does --
+    # and until this wave a snapshot run that found no close recorded
+    # `succeeded`, which is terminal, so that evening was lost forever. It
+    # now records `failed` instead; a non-terminal status with no later tick
+    # to claim it would simply have lost the evening in red rather than in
+    # green, so these are half of that fix, not a flourish.
+    #
+    # 21:30 sits after four bhavcopy retries, 23:30 after the 23:00 one --
+    # the last chance before the IST date rolls and `run_scheduled` would
+    # start recording tomorrow instead. Both no-op in the ordinary case:
+    # SUCCEEDED and SKIPPED are terminal, so a tick after a good 18:45 run
+    # returns `ran=False` without touching a portfolio.
+    "snapshot-portfolios-retry-2130": {
+        "task": "paperbull.snapshot_portfolios",
+        "schedule": crontab(minute=30, hour=21),
+    },
+    "snapshot-portfolios-retry-2330": {
+        "task": "paperbull.snapshot_portfolios",
+        "schedule": crontab(minute=30, hour=23),
+    },
 }
 
 

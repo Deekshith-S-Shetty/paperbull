@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -14,19 +15,40 @@ from paperbull.market_data.nse.http import NseHttp
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.models import JobRun
-from paperbull.platform.jobs.runner import JobStatus
+from paperbull.platform.jobs.runner import JobStatus, SkipJob
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import PortfolioSnapshot
 from paperbull.worker.celery_app import BEAT_SCHEDULE, celery_app
 from paperbull.worker.runtime import run_scheduled
 from paperbull.worker.tasks import JOBS
 from tests.trading.test_ledger import make_portfolio
+from tests.trading.test_schema import make_holding, make_instrument
 
 DAY = date(2026, 9, 28)  # a Monday -- a trading day, and `test_ledger.NOW`'s own date
 AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 15:30 close
 # 18:30 IST on a Saturday: the scheduler can still fire on a non-trading day,
 # and that is exactly the case this file's "does nothing" test exercises.
 SATURDAY_EVENING = datetime(2026, 10, 3, 13, 0, tzinfo=UTC)
+
+
+async def put_candle(db_session: AsyncSession, instrument_id: int, day: date, close: str) -> None:
+    """A daily close, the way the bhavcopy would have written one."""
+    level = Decimal(close)
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument_id,
+            trade_date=day,
+            open=level,
+            high=level,
+            low=level,
+            close=level,
+            prev_close=level,
+            volume=1,
+            turnover=level,
+            source="test",
+        )
+    )
+    await db_session.flush()
 
 
 def test_every_job_has_a_registered_task_and_schedule() -> None:
@@ -108,6 +130,35 @@ def test_the_snapshot_job_runs_after_the_bhavcopy() -> None:
     # running at the wrong hour, with the whole suite green. Found by
     # mutation during this task's review.
     assert BEAT_SCHEDULE["snapshot-portfolios"]["task"] == "paperbull.snapshot_portfolios"
+
+
+def test_the_snapshot_job_has_ticks_left_to_retry_a_late_bhavcopy_on() -> None:
+    """M2d whole-branch review, F2: the other half of the fix.
+
+    `_snapshot_portfolios` now records `failed` rather than `succeeded`
+    when a portfolio got no snapshot, so the status is not terminal. That
+    only buys anything if a later tick exists on the *same* trading date:
+    `run_scheduled` derives `trading_date` from the IST clock, so
+    tomorrow's 18:45 tick claims tomorrow's row and would never retry
+    today's. With the single 18:45 entry this job had, the evening was
+    lost either way -- in red instead of in green.
+
+    Both retries land after bhavcopy ticks that could supply the missing
+    closes ("eod-ingest-retries" runs to 22:30, "eod-ingest-2300" after
+    it), and before midnight IST, past which `trading_date` would roll.
+    """
+    retries = {
+        key: entry
+        for key, entry in BEAT_SCHEDULE.items()
+        if entry["task"] == "paperbull.snapshot_portfolios"
+    }
+    assert len(retries) >= 2, "a non-terminal failure needs a tick left to retry on"
+    hours = sorted(next(iter(entry["schedule"].hour)) for entry in retries.values())
+    assert hours[0] == 18  # the first run, right after the 18:30 bhavcopy
+    assert hours[-1] <= 23  # still the same IST trading date
+    # Strictly after the bhavcopy's own last retry, or there is nothing new
+    # to find: "eod-ingest-2300" is the last chance at today's closes.
+    assert max(hours) >= max(BEAT_SCHEDULE["eod-ingest-2300"]["schedule"].hour)
 
 
 def test_the_index_levels_job_is_scheduled_before_the_snapshot_job() -> None:
@@ -225,21 +276,141 @@ async def test_snapshot_portfolios_is_idempotent_on_a_second_run(
     assert count == 1
 
 
-async def test_snapshot_portfolios_does_nothing_on_a_non_trading_day(
+async def test_snapshot_portfolios_records_a_holiday_as_skipped_not_succeeded(
     db_session: AsyncSession, job_deps: JobDeps
 ) -> None:
-    # A holiday or weekend the scheduler fired on anyway (carried item C4):
-    # there is no session to value anything at, and the right behaviour is
-    # to do nothing, the same way `fill_at_session_open` refuses before its
-    # own loop for the identical case.
+    # F6. A holiday or weekend the scheduler fired on anyway (carried item
+    # C4): there is no session to value anything at, and the right
+    # behaviour is to do nothing *and say so as `skipped`*. `SkipJob` is
+    # the idiom `eod_ingest` and `delivery_backfill` already use for this
+    # exact case (`market_data/jobs.py`), and it is terminal, correctly:
+    # today will not become a trading day on a later tick.
+    #
+    # Returning a "skipped=..." string instead -- which is what this job
+    # did -- recorded the run as SUCCEEDED, so the one status that means
+    # "nothing to do here, ever" was indistinguishable on /system/status
+    # from a run that valued every portfolio.
     await make_portfolio(db_session, "snap-weekend@example.com")
     job_deps.clock.set(SATURDAY_EVENING)
 
-    detail = await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
+    with pytest.raises(SkipJob, match="not a trading session"):
+        await JOBS["snapshot_portfolios"](db_session, job_deps, DAY)
 
-    assert detail == "skipped=no trading session today"
     count = await db_session.scalar(select(func.count()).select_from(PortfolioSnapshot))
     assert count == 0
+
+
+async def test_a_holiday_run_is_recorded_as_skipped_through_the_runner(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    # The status itself, not just the exception: `run_job` is what turns a
+    # `SkipJob` into SKIPPED, so this is the assertion that would catch the
+    # job returning a string again.
+    await make_portfolio(db_session, "snap-holiday-status@example.com")
+    await db_session.commit()
+    clock = FakeClock(SATURDAY_EVENING)
+
+    outcome = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert outcome.status is JobStatus.SKIPPED
+    assert "not a trading session" in outcome.detail
+
+
+async def test_a_late_bhavcopy_fails_the_run_and_the_next_tick_recovers_the_evening(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    """M2d whole-branch review, F2 -- the measured scenario, end to end.
+
+    An open holding with no close for today is exactly what a bhavcopy
+    landing after 18:45 looks like: routine, and the whole reason the
+    schedule waits until 18:45 at all. Measured on the pre-fix code,
+    `snapshots=0/1` recorded **succeeded**, so the retry tick found a
+    terminal status and returned `ran=False` -- that trading day had no
+    snapshot, ever, and a permanent hole in the equity curve reported
+    green.
+
+    Run through `run_scheduled` rather than the job function alone,
+    because the defect was in the recorded *status* and its terminality,
+    neither of which the job function can show on its own.
+    """
+    portfolio = await make_portfolio(db_session, "snap-late-bhavcopy@example.com")
+    instrument = await make_instrument(db_session)
+    await make_holding(db_session, portfolio.id, instrument.id)
+    await db_session.commit()
+    clock = FakeClock(AFTER_CLOSE)
+
+    first = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert first.status is JobStatus.FAILED
+    assert "snapshots=0/1" in first.detail
+    assert await db_session.scalar(select(func.count()).select_from(PortfolioSnapshot)) == 0
+
+    # The bhavcopy lands late.
+    await put_candle(db_session, instrument.id, DAY, "1300.0000")
+    await db_session.commit()
+
+    # The retry tick -- the same trading date, which is the only tick that
+    # could ever recover this evening.
+    second = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert second.ran is True, "FAILED must not be terminal, or the evening is lost"
+    assert second.status is JobStatus.SUCCEEDED
+    assert second.detail == "snapshots=1/1"
+    assert second.attempts == 2
+    rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
+    assert [(row.portfolio_id, row.snapshot_date) for row in rows] == [(portfolio.id, DAY)]
+
+
+async def test_no_active_portfolios_is_a_success_not_a_retryable_failure(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    # The case the fix must *not* collapse into the one above: nothing to
+    # do is not the same as something left undone. An archived-only
+    # installation would otherwise fail and retry every evening forever.
+    portfolio = await make_portfolio(db_session, "snap-archived-only@example.com")
+    portfolio.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+
+    outcome = await run_scheduled(
+        "snapshot_portfolios",
+        JOBS["snapshot_portfolios"],
+        settings=settings,
+        clock=FakeClock(AFTER_CLOSE),
+    )
+
+    assert outcome.status is JobStatus.SUCCEEDED
+    assert outcome.detail == "snapshots=0/0"
+
+
+async def test_one_portfolios_missing_close_does_not_cost_the_others_their_row(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    # The raise happens after the loop, never inside it, so every portfolio
+    # that *could* be valued still was -- and its commit survives the
+    # exception that `run_job` rolls the session back on.
+    priced = await make_portfolio(db_session, "snap-priced@example.com")
+    unpriced = await make_portfolio(db_session, "snap-unpriced@example.com")
+    held = await make_instrument(db_session)
+    await make_holding(db_session, unpriced.id, held.id)
+    await db_session.commit()
+
+    outcome = await run_scheduled(
+        "snapshot_portfolios",
+        JOBS["snapshot_portfolios"],
+        settings=settings,
+        clock=FakeClock(AFTER_CLOSE),
+    )
+
+    assert outcome.status is JobStatus.FAILED
+    assert "snapshots=1/2" in outcome.detail
+    rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
+    assert [row.portfolio_id for row in rows] == [priced.id]
 
 
 _Row = tuple[str, float, float, float, float, int]

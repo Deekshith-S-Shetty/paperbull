@@ -23,6 +23,7 @@ from paperbull.market_data.jobs import (
 )
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST
+from paperbull.platform.jobs.runner import SkipJob
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
@@ -97,11 +98,37 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
     `fill_at_session_open` derives its own rather than trust a caller's
     date, is what keeps that day from ever being anything but real.
 
-    A holiday or weekend the scheduler fired on anyway has no session
-    bounds for today. `write_snapshot` would catch that per portfolio and
-    log it that many times over; checking once here, before the loop even
-    starts, is the same choice `fill_at_session_open` makes for the
-    identical case.
+    **A holiday records `skipped`, not `succeeded`** -- `SkipJob`, the same
+    idiom `eod_ingest` and `delivery_backfill` use for the identical case
+    (`market_data/jobs.py`). Terminal, correctly: today will not become a
+    trading day on a later tick. (The sweeps' own wrappers above still
+    report a holiday as a success through `fill_at_session_open`'s `0`;
+    that is M2b/M2c's to change, not this job's.)
+
+    **A missing close is a *failure*, not a success.** This is the M2d
+    whole-branch review's F2. A bhavcopy landing after 18:45 -- routine,
+    and the whole reason the schedule waits until 18:45 at all -- leaves
+    every open holding without a close for today, so `write_snapshot`
+    honestly refuses and `snapshots=0/N` comes back. Recording that as
+    `succeeded` made the status terminal, so the retry tick found nothing
+    to do (`ran=False`) and that trading day had **no snapshot, ever**: a
+    permanent hole in the equity curve, reported green. Raising instead
+    follows the idiom the codebase already documents at
+    `market_data/jobs.py:160` -- a plain exception records `failed`, which
+    is not terminal, "so the next Beat tick retries instead of giving up
+    forever".
+
+    The two cases are distinguished rather than collapsed, because only one
+    of them is retryable: **no active portfolios** is a legitimate
+    nothing-to-do and stays `snapshots=0/0 succeeded`; a portfolio that
+    exists and did not get its row is the retryable one. Every earlier
+    portfolio's commit survives the raise, and `write_snapshot` upserts on
+    (portfolio_id, snapshot_date), so a retry fills only the gaps (§9.1).
+    Raising needs a tick left to retry on, which is why
+    `snapshot-portfolios` carries two retry entries in `celery_app.py`
+    rather than the single 18:45 one it had: with one tick per trading
+    date, a non-terminal status has nothing to retry on and the evening is
+    lost just the same, red instead of green.
 
     Commits once per *portfolio*, never once for the whole run -- the same
     shape `fill_at_session_open` and `expire_due_orders` use, and for the
@@ -114,7 +141,7 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
     sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
     today = deps.clock.now().astimezone(IST).date()
     if sessions.session_bounds(today) is None:
-        return "skipped=no trading session today"
+        raise SkipJob(f"{today} is not a trading session")
 
     portfolio_ids = list(
         await session.scalars(
@@ -145,7 +172,17 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
         if snapshot is not None:
             written += 1
         await session.commit()
-    return f"snapshots={written}/{len(portfolio_ids)}"
+
+    detail = f"snapshots={written}/{len(portfolio_ids)}"
+    if written < len(portfolio_ids):
+        # Not `SkipJob`: that is terminal, and this day's snapshot is still
+        # owed. `write_snapshot` logged which portfolio and which
+        # instrument for each one.
+        raise RuntimeError(
+            f"{detail} -- a portfolio got no snapshot for {today}; "
+            "retrying on the next tick rather than recording the evening as done"
+        )
+    return detail
 
 
 async def _exit_date_triggers(session: AsyncSession, deps: JobDeps, day: date) -> str:
