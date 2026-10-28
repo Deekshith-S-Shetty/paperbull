@@ -785,3 +785,30 @@ scratch file is a finding that does not exist.
     19:00 with a 21:30 retry, so if that source wins item 28's decision this
     entire Yahoo path disappears along with the defect. Resolve as part of
     item 28, not before it.
+
+33. **§4.5's "suspended" state has no writer — nothing in the codebase ever
+    sets `Instrument.is_suspended`.** Verified: twelve readers across
+    `src/`, and the only two assignments are response-serialisation kwargs
+    (`market_data/routes.py:51`, `trading/routes.py:482`) copying the column
+    into an output model. No ingest path, no sync job, no admin route sets
+    it. So the state is reachable today only by hand-editing the database.
+
+    §4.5 specifies it plainly — "Suspended/delisted holdings: frozen, valued
+    at last traded price, not sellable, badge explains" — and the behaviour
+    around it is **fully built**: `validate()` refuses an order, `execute_fill`
+    refuses a fill, the two sweeps skip the holding, M2c's holdings screen
+    renders the badge, and item 31's whole trade-off discussion turns on this
+    flag. All of it correct, all of it guarding a condition production cannot
+    currently produce.
+
+    Found by the implementer of the owner's two pre-merge fixes while working
+    out what actually signals "this close is never coming" — which is the
+    useful framing: the *reason* item 31's narrowing could not key on
+    suspension is that suspension is not a signal anything emits. It keys on
+    `last_traded_on` instead, which is maintained.
+
+    Not a defect in any milestone's work — no milestone owned populating it —
+    but it is the kind of gap that looks closed from every direction: the
+    guards exist, the tests pass against hand-built fixtures, and the screen
+    renders. The missing piece is a writer, most plausibly in the equity
+    master sync that already clears `in_equity_master`.
