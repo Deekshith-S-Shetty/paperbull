@@ -18,8 +18,8 @@
 //   - stop-loss and target triggers are evaluated on every tick and against
 //     the opening price (`evaluate_triggers_for`, `evaluate_open`)
 // It deliberately claims nothing about the equity curve, portfolio snapshots
-// or the Nifty benchmark: those really do arrive in the next milestone, and
-// the dashboard says so separately.
+// or the Nifty benchmark: those are drawn directly on the Dashboard and
+// Portfolio screens (EquityCurve, Task 11), not described in copy here.
 export const PENDING_ORDER_NOTICE =
   "An order that cannot fill immediately is accepted and left pending. A pending market " +
   "order fills at the next session's open, and a pending limit order fills as soon as a " +

@@ -26,7 +26,7 @@ from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import Clock
-from paperbull.trading import exit_plans, ledger
+from paperbull.trading import events, exit_plans, ledger
 from paperbull.trading import fills as fills_module
 from paperbull.trading.enums import OrderSide, OrderStatus, OrderType, PortfolioStatus, Validity
 from paperbull.trading.errors import OrderNotCancellable, OrderRejected
@@ -189,6 +189,16 @@ async def place_order(
                 order.id,
                 exc_info=True,
             )
+        # Strictly after the commit above, never before (exit_plans.py's
+        # Redis-after-Postgres discipline): both calls below only announce
+        # what is already durable, and `publish_order_update` /
+        # `publish_fill` swallow their own `RedisError` (events.py), for the
+        # identical reason the watch-set guards around this block do not
+        # propagate theirs -- the order and its fill are already committed,
+        # so raising here could only turn a successful request into a
+        # reported failure.
+        await events.publish_order_update(store.redis, user_id=portfolio.user_id, order=order)
+        await events.publish_fill(store.redis, user_id=portfolio.user_id, order=order, fill=fill)
         return PlacedOrder(order=order, warnings=quote.warnings, fill=fill)
 
     if request.side == OrderSide.BUY:
@@ -248,6 +258,12 @@ async def place_order(
                 order.id,
                 exc_info=True,
             )
+    # Strictly after the commit above, never before -- same discipline as
+    # the fills_now branch's identical call. `publish_order_update` swallows
+    # its own `RedisError` (events.py), so a Redis fault here cannot turn
+    # this already-committed, already-reserved pending order into a reported
+    # failure.
+    await events.publish_order_update(store.redis, user_id=portfolio.user_id, order=order)
     return PlacedOrder(order=order, warnings=quote.warnings, fill=None)
 
 
@@ -259,8 +275,21 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, red
     # whatever another transaction just committed, which is what makes
     # "pending only" airtight and the release idempotent against a concurrent
     # cancel or expiry.
-    await session.execute(
-        select(Portfolio.id).where(Portfolio.id == order.portfolio_id).with_for_update()
+    # Loaded as a full entity, not the id-only column select this line used
+    # before: the same lock, but now `locked_portfolio.user_id` is available
+    # below for `publish_order_update` without a second round trip.
+    # No `populate_existing` here, unlike the order re-read immediately
+    # below -- deliberately, not an oversight. This call reads exactly one
+    # field off the locked row, `user_id`, which is immutable (set at
+    # portfolio creation and never reassigned anywhere in this codebase), so
+    # a stale object already in this session's identity map would report the
+    # same owner regardless. `populate_existing` matters for `fresh` below
+    # because `status` and `reserved_amount` genuinely can have changed since
+    # this session last saw the order -- there is no equivalent staleness to
+    # guard against here, and adding the flag anyway would only force a
+    # column refresh this call never uses.
+    locked_portfolio = await session.scalar(
+        select(Portfolio).where(Portfolio.id == order.portfolio_id).with_for_update()
     )
     fresh = await session.scalar(
         select(Order)
@@ -307,6 +336,19 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, red
             fresh.id,
             exc_info=True,
         )
+    # Strictly after the commit above, never before -- same discipline as
+    # `place_order`'s identical calls. One call site covers both of this
+    # function's callers (the cancel route and `reset_portfolio`'s bulk
+    # cancel loop), which is exactly the chokepoint `fire_trigger` already
+    # relies on for its own four callers. `order.portfolio_id`'s FK is
+    # ON DELETE CASCADE, so a `None` here would mean this order no longer
+    # exists either -- `locked_portfolio` is never actually `None` on a
+    # `fresh` that was just loaded above, but the `None` fallback is kept
+    # rather than asserted, since a missing owner is exactly
+    # `publish_order_update`'s own no-op case for a MODEL portfolio.
+    await events.publish_order_update(
+        redis, user_id=locked_portfolio.user_id if locked_portfolio else None, order=fresh
+    )
     return fresh
 
 

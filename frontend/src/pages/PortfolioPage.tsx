@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { tradingApi } from "../api/trading";
+import { EquityCurve } from "../components/EquityCurve";
 import { HoldingsTable } from "../components/HoldingsTable";
 import { priceQualityLabel } from "../lib/dataQuality";
 import { formatMoney, formatPrice, formatQty, formatSignedMoney } from "../lib/money";
@@ -249,6 +250,11 @@ export function PortfolioPage() {
             </table>
           </div>
         )}
+      </div>
+
+      <div className="space-y-2">
+        <h2 className="text-lg font-semibold">Equity curve</h2>
+        <EquityCurve portfolioId={selectedId} />
       </div>
 
       {reset.error && (

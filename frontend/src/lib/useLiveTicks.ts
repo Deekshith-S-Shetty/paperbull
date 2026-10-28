@@ -61,7 +61,13 @@ export function useLiveTicks(instrumentIds: number[]) {
               source: payload.source,
             },
           }));
-        } else if (payload.type === "feed") {
+          // `data_status` is spec §8's name for this event (the fifth of
+          // `tick`, `order_update`, `fill`, `trigger_fired`, `data_status`).
+          // The wire sent `feed` for four milestones; the spec is the
+          // authority and this is the matching name. `GET /market/feed` and
+          // the `feed` field on `/quotes` are unrelated identifiers and keep
+          // their own names, which is why the state below is still `feed`.
+        } else if (payload.type === "data_status") {
           setFeed(payload as FeedStatus);
         }
       };

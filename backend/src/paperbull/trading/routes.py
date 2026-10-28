@@ -13,7 +13,7 @@ carries its own `status_code` and `code`, and one handler in `api/errors.py`
 turns any of them into the right response.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
 
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.service import SessionContext
 from paperbull.api.deps import Authed, ClockDep, DbSession, RedisDep, TickStoreDep, require_csrf
-from paperbull.market_data.errors import InstrumentNotFound
+from paperbull.market_data.errors import InstrumentNotFound, InvalidDateRange
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.last_known import last_known_quotes
@@ -35,6 +35,7 @@ from paperbull.trading import exit_plans, ledger, watchlist
 from paperbull.trading import holdings as holdings_module
 from paperbull.trading import orders as orders_module
 from paperbull.trading import portfolios as portfolios_module
+from paperbull.trading.benchmark import BenchmarkPoint, benchmark_series, index_on_shared_base
 from paperbull.trading.enums import DataQuality, PortfolioStatus
 from paperbull.trading.errors import (
     ExitPlanInvalid,
@@ -43,7 +44,7 @@ from paperbull.trading.errors import (
     OrderNotFound,
     OrderRejected,
 )
-from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, Portfolio, PortfolioSnapshot
 from paperbull.trading.quoting import quote_order
 from paperbull.trading.validation import OrderRequest
 
@@ -60,10 +61,22 @@ _PAISE = Decimal("0.01")  # NUMERIC(_, 2): starting_capital, cash, reserved_amou
 # charges, charges_total, market_value, unrealised_pnl
 _PRICE = Decimal("0.0001")  # NUMERIC(14, 4): limit_price, avg_cost, fill price, last_price
 _QTY = Decimal("0.00000001")  # NUMERIC(18, 8): order qty, fill qty, holding qty
+# portfolio_snapshots' five money columns are NUMERIC(18, 4) -- a coarser
+# scale than every other money figure on this file's wire (_PAISE), because
+# `snapshots.py` needs that extra precision to keep its four figures adding
+# up exactly (see that module's docstring). Quantizing here matches the
+# stored scale, not a second rounding of an already-rounded figure -- the
+# brief for this route is explicit that these values are served, never
+# recomputed.
+_SNAPSHOT_MONEY = Decimal("0.0001")
 
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(_PAISE, rounding=ROUND_HALF_UP)
+
+
+def _snapshot_money(value: Decimal) -> Decimal:
+    return value.quantize(_SNAPSHOT_MONEY, rounding=ROUND_HALF_UP)
 
 
 def _price(value: Decimal) -> Decimal:
@@ -173,6 +186,41 @@ class FillOut(BaseModel):
     charges_total: Decimal
     data_quality: str
     filled_at: datetime
+
+
+class SnapshotPointOut(BaseModel):
+    date: date
+    total_value: Decimal
+    cash: Decimal
+    invested: Decimal
+    realised_pnl: Decimal
+    unrealised_pnl: Decimal
+    # Task 10b: `total_value` indexed to `PortfolioSnapshotsOut.base_date`,
+    # base 100 -- the same figure, on the same base, that
+    # `BenchmarkPointOut.indexed` carries, so the two curves share one axis
+    # and one meaning for 100. `None` only when the value on the base date
+    # is zero, which makes every ratio in the series undefined (see
+    # `_on_base`) -- not reachable today, since a portfolio is always
+    # created or reset at the ₹10L starting figure, but a None here is an
+    # honest absence rather than a fabricated 0.0000.
+    indexed: Decimal | None
+
+
+class BenchmarkPointOut(BaseModel):
+    date: date
+    close: Decimal
+    indexed: Decimal
+
+
+class PortfolioSnapshotsOut(BaseModel):
+    # The one date both `indexed` series read exactly 100 (M2d fix wave, F1).
+    # Sent so the client can label the axis with the base rather than imply
+    # that 100 is universal -- which it is not, and which is how a
+    # twenty-point gap once stood for a one-point truth. `None` only when
+    # there are no snapshots in the window, so there is nothing to index.
+    base_date: date | None
+    points: list[SnapshotPointOut]
+    benchmark: list[BenchmarkPointOut]
 
 
 class WatchlistItemOut(BaseModel):
@@ -303,6 +351,41 @@ def _fill_out(fill: Fill) -> FillOut:
         charges_total=_money(fill.charges_total),
         data_quality=fill.data_quality,
         filled_at=fill.filled_at,
+    )
+
+
+def _snapshot_point_out(snap: PortfolioSnapshot, indexed: Decimal | None) -> SnapshotPointOut:
+    # Every stored figure quantised to the column's own scale and nothing
+    # else -- no recomputation. In particular `cash` here is `snap.cash`,
+    # the derived balance *as it stood that evening* (`snapshots.py`'s own
+    # docstring); it is never re-derived from today's `cash_ledger`.
+    return SnapshotPointOut(
+        date=snap.snapshot_date,
+        total_value=_snapshot_money(snap.total_value),
+        cash=_snapshot_money(snap.cash),
+        invested=_snapshot_money(snap.invested),
+        realised_pnl=_snapshot_money(snap.realised_pnl),
+        unrealised_pnl=_snapshot_money(snap.unrealised_pnl),
+        # Already quantised by `_indexed`; re-quantising here is a no-op
+        # that only guards consistency with every other figure this route
+        # serves, not a second rounding of a different value -- same idiom
+        # as `_benchmark_point_out` below. Being a no-op, it cannot pin a
+        # rounding mode either: mutating this call's mode passes the whole
+        # suite because the value already carries this scale. The mode that
+        # matters is pinned in `tests/trading/test_benchmark.py`, on
+        # `_indexed` itself.
+        indexed=indexed.quantize(_PRICE, rounding=ROUND_HALF_UP) if indexed is not None else None,
+    )
+
+
+def _benchmark_point_out(point: BenchmarkPoint) -> BenchmarkPointOut:
+    return BenchmarkPointOut(
+        date=point.date,
+        close=_price(point.close),
+        # Already quantised by `benchmark_series`; re-quantising here is a
+        # no-op that only guards consistency with every other figure this
+        # route serves, not a second rounding of a different value.
+        indexed=point.indexed.quantize(_PRICE, rounding=ROUND_HALF_UP),
     )
 
 
@@ -464,6 +547,10 @@ async def get_orders(
     status: Annotated[
         Literal["pending", "filled", "cancelled", "rejected", "expired"] | None, Query()
     ] = None,
+    # Values match `TriggerReason` (enums.py) exactly -- a hand-placed order
+    # carries no trigger reason at all, so this filter only ever narrows to
+    # orders the engine itself placed, never to "no filter".
+    trigger_reason: Annotated[Literal["stop_loss", "target", "exit_date"] | None, Query()] = None,
 ) -> list[OrderOut]:
     portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
     statement = (
@@ -477,6 +564,10 @@ async def get_orders(
     )
     if status is not None:
         statement = statement.where(Order.status == status)
+    if trigger_reason is not None:
+        # A second `.where()` ANDs onto the first -- a caller who sets both
+        # gets the intersection, not either filter alone.
+        statement = statement.where(Order.trigger_reason == trigger_reason)
     rows = await db.execute(statement)
     return [_order_out_with_symbol(order, symbol) for order, symbol in rows]
 
@@ -491,6 +582,64 @@ async def get_fills(portfolio_id: int, db: DbSession, ctx: Authed) -> list[FillO
         .order_by(Fill.filled_at.desc(), Fill.id.desc())
     )
     return [_fill_out(fill) for fill in rows]
+
+
+@router.get("/portfolios/{portfolio_id}/snapshots")
+async def get_snapshots(
+    portfolio_id: int,
+    db: DbSession,
+    clock: ClockDep,
+    ctx: Authed,
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+) -> PortfolioSnapshotsOut:
+    """A portfolio's daily equity curve, and the Nifty 50 beside it (spec §4.5, §8).
+
+    `from`/`to` default the way `GET /instruments/{id}/candles` does: `to`
+    to today (IST) and `from` to a year before it.
+
+    Both `indexed` series share one base: `base_date`, the earliest date in
+    this window for which the portfolio and the index both have a figure
+    (`index_on_shared_base`, `trading/benchmark.py`). 100 therefore means
+    the same instant on both lines, and `base_date` is sent so the client
+    can say which instant that is. Neither series is trimmed to the shared
+    window -- the index's own earlier history is real and worth drawing,
+    and a point before the base honestly reads below or above 100.
+
+    When the two series share no date at all, the benchmark comes back
+    empty rather than indexed to a base the portfolio has no part in; see
+    `index_on_shared_base` for why that is the honest answer rather than a
+    degraded one.
+    """
+    portfolio = await portfolios_module.get_portfolio(db, portfolio_id, user_id=ctx.user.id)
+    end = end or clock.now().astimezone(IST).date()
+    start = start or end - timedelta(days=365)
+    if start > end:
+        raise InvalidDateRange("'from' must be on or before 'to'")
+
+    rows = (
+        await db.scalars(
+            select(PortfolioSnapshot)
+            .where(
+                PortfolioSnapshot.portfolio_id == portfolio.id,
+                PortfolioSnapshot.snapshot_date >= start,
+                PortfolioSnapshot.snapshot_date <= end,
+            )
+            .order_by(PortfolioSnapshot.snapshot_date)
+        )
+    ).all()
+    chart = index_on_shared_base(
+        portfolio=[(row.snapshot_date, row.total_value) for row in rows],
+        benchmark=await benchmark_series(db, start=start, end=end),
+    )
+    return PortfolioSnapshotsOut(
+        base_date=chart.base_date,
+        points=[
+            _snapshot_point_out(row, point_indexed)
+            for row, point_indexed in zip(rows, chart.portfolio, strict=True)
+        ],
+        benchmark=[_benchmark_point_out(point) for point in chart.benchmark],
+    )
 
 
 @router.post("/orders", status_code=201)

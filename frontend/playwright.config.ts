@@ -13,8 +13,15 @@ import { defineConfig, devices } from "@playwright/test";
 //    databases seed the same demo instruments in the same order. A dev
 //    streamer and an e2e run sharing db 0 would stomp on each other's feed
 //    status and prices on every poll cycle.
+// Exported because `equity-curve.spec.ts` seeds rows this project has no API
+// to create (portfolio snapshots are written by a nightly job, index levels
+// by an ingest that needs a network source), and it must reach the same
+// database the API below is pointed at. One spelling of the name, so a spec
+// can never seed one database while the server reads another -- and in
+// particular can never reach the `paperbull` database the dev stack uses.
+export const E2E_PSQL_URL = "postgresql://paperbull:paperbull@localhost:5432/paperbull_e2e";
 const E2E_PG_ADMIN_URL = "postgresql://paperbull:paperbull@localhost:5432/postgres";
-const E2E_DATABASE_URL = "postgresql+asyncpg://paperbull:paperbull@localhost:5432/paperbull_e2e";
+const E2E_DATABASE_URL = E2E_PSQL_URL.replace("postgresql://", "postgresql+asyncpg://");
 const E2E_REDIS_URL = "redis://localhost:6379/2";
 // Redirected for the same reason as the cache above, even though nothing in
 // `backend/src` enqueues a task today (no `.delay()`, `apply_async` or

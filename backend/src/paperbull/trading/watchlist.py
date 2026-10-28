@@ -13,12 +13,25 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import Clock
+from paperbull.trading.errors import InstrumentNotWatchable
 from paperbull.trading.models import WatchlistEntry
 
 
 async def add(session: AsyncSession, clock: Clock, *, user_id: UUID, instrument_id: int) -> None:
-    """Idempotent: watching something already watched is not an error."""
+    """Idempotent: watching something already watched is not an error.
+
+    An index is refused outright (`InstrumentNotWatchable`) -- the same
+    backstop shape as `fills.py`'s own index guard: checked here, in the one
+    function every caller of this feature goes through, not only in whatever
+    route happens to call it today. A nonexistent `instrument_id` is left to
+    the foreign key below to refuse, as it already did before this guard
+    existed -- `instrument` is simply `None` and the check does not apply.
+    """
+    instrument = await session.get(Instrument, instrument_id)
+    if instrument is not None and instrument.asset_class == AssetClass.NSE_INDEX:
+        raise InstrumentNotWatchable(f"{instrument.symbol} cannot be watched: it is an index.")
     await session.execute(
         insert(WatchlistEntry)
         .values(user_id=user_id, instrument_id=instrument_id, added_at=clock.now())

@@ -31,7 +31,7 @@ describe("LivePrice", () => {
     await waitFor(() => expect(screen.getByTestId("live-price")).toHaveTextContent("₹1,300.00"));
   });
 
-  it("takes the badge from the tick itself when the feed frame disagrees", async () => {
+  it("takes the badge from the tick itself when the data_status frame disagrees", async () => {
     mockFetch({
       "GET /api/v1/quotes?instrument_ids=7": () => ({
         status: 200,
@@ -44,9 +44,9 @@ describe("LivePrice", () => {
 
     const socket = FakeSocket.instances[0];
     act(() => socket.open());
-    // The feed frame says live — it is only re-sent at connect and every 30s,
+    // The data_status frame says live — only re-sent at connect and every 30s,
     // so it lags a mid-session degrade to yfinance by up to half a minute.
-    act(() => socket.emit({ type: "feed", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+    act(() => socket.emit({ type: "data_status", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
     // The tick that is actually on screen says otherwise, and it wins.
     act(() => socket.emit({ type: "tick", instrument_id: 7, price: "1300.00", change_pct: "2.04", ts: "2026-09-11T09:46:00Z", mode: "delayed", source: "yfinance" }));
 
@@ -80,7 +80,7 @@ describe("LivePrice", () => {
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Live"));
 
     // Everything then stops producing. No further tick will ever arrive.
-    act(() => socket.emit({ type: "feed", state: "stale", source: "upstox_ws", mode: null, delayed: true, detail: "no update for 200s", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+    act(() => socket.emit({ type: "data_status", state: "stale", source: "upstox_ws", mode: null, delayed: true, detail: "no update for 200s", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
 
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Stale"));
     expect(screen.getByRole("status")).not.toHaveTextContent("Live");
@@ -103,7 +103,7 @@ describe("LivePrice", () => {
     act(() => socket.open());
     // The final tick of the session, at 15:29 IST.
     act(() => socket.emit({ type: "tick", instrument_id: 7, price: "1300.00", change_pct: "2.04", ts: "2026-09-11T09:59:00Z", mode: "live", source: "upstox_ws" }));
-    act(() => socket.emit({ type: "feed", state: "off", source: "", mode: null, delayed: true, detail: "market closed", market_open: false, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+    act(() => socket.emit({ type: "data_status", state: "off", source: "", mode: null, delayed: true, detail: "market closed", market_open: false, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
 
     // The tick knows nothing about the session, so it must not assert one.
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Market closed"));
@@ -174,7 +174,7 @@ describe("LivePrice", () => {
     // fallback close is actually on screen.
     const socket = FakeSocket.instances[0];
     act(() => socket.open());
-    act(() => socket.emit({ type: "feed", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+    act(() => socket.emit({ type: "data_status", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
 
     expect(await screen.findByTestId("live-price")).toHaveTextContent("₹1,274.00");
     expect(screen.getByText(/Close on 2026-09-10/)).toBeInTheDocument();

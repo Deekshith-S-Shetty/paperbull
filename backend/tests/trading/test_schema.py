@@ -1,8 +1,11 @@
+from datetime import date
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.sessions import AssetClass
 from paperbull.trading.enums import (
     DataQuality,
     OrderSide,
@@ -11,12 +14,19 @@ from paperbull.trading.enums import (
     TriggerReason,
     Validity,
 )
-from paperbull.trading.models import ExitPlan, Fill, Holding, Order
+from paperbull.trading.models import ExitPlan, Fill, Holding, Order, PortfolioSnapshot
 
 from .test_ledger import NOW, make_portfolio
 
+DAY = date(2026, 9, 28)
 
-async def make_instrument(db_session, symbol: str = "RELIANCE", isin: str = "INE002A01018"):
+
+async def make_instrument(
+    db_session,
+    symbol: str = "RELIANCE",
+    isin: str = "INE002A01018",
+    asset_class: str = AssetClass.NSE_EQUITY,
+):
     from paperbull.market_data.instruments.models import Instrument
 
     inst = Instrument(
@@ -28,7 +38,7 @@ async def make_instrument(db_session, symbol: str = "RELIANCE", isin: str = "INE
         created_at=NOW,
         updated_at=NOW,
         tick_size_paise=5,
-        asset_class="nse_equity",
+        asset_class=asset_class,
     )
     db_session.add(inst)
     await db_session.flush()
@@ -292,6 +302,49 @@ async def test_deleting_an_exit_plan_nulls_the_order_but_keeps_it(db_session) ->
     kept = await db_session.get(Order, order_id)
     assert kept is not None
     assert kept.exit_plan_id is None
+
+
+def snapshot_row(portfolio_id: int, day: date) -> dict[str, object]:
+    return {
+        "portfolio_id": portfolio_id,
+        "snapshot_date": day,
+        "total_value": Decimal("1000000.0000"),
+        "cash": Decimal("500000.0000"),
+        "invested": Decimal("500000.0000"),
+        "realised_pnl": Decimal("0.0000"),
+        "unrealised_pnl": Decimal("0.0000"),
+    }
+
+
+async def test_a_portfolio_has_one_snapshot_per_day(db_session) -> None:
+    # §9.1: a re-run of the snapshot job must replace the day's row rather
+    # than duplicate it. The UNIQUE constraint on (portfolio_id,
+    # snapshot_date) is what makes a second same-day row impossible rather
+    # than merely unlikely.
+    portfolio = await make_portfolio(db_session)
+    await db_session.execute(insert(PortfolioSnapshot).values(**snapshot_row(portfolio.id, DAY)))
+    await db_session.commit()
+    with pytest.raises(IntegrityError):
+        await db_session.execute(
+            insert(PortfolioSnapshot).values(**snapshot_row(portfolio.id, DAY))
+        )
+        await db_session.flush()
+
+
+async def test_deleting_a_portfolio_takes_its_snapshots_with_it(db_session) -> None:
+    # A deleted portfolio's snapshots describe nothing -- ON DELETE CASCADE
+    # is what keeps an orphaned snapshot from ever existing to be read.
+    portfolio = await make_portfolio(db_session)
+    await db_session.execute(insert(PortfolioSnapshot).values(**snapshot_row(portfolio.id, DAY)))
+    await db_session.commit()
+
+    await db_session.delete(portfolio)
+    await db_session.commit()
+
+    remaining = await db_session.execute(
+        select(PortfolioSnapshot).where(PortfolioSnapshot.portfolio_id == portfolio.id)
+    )
+    assert remaining.first() is None
 
 
 async def test_deleting_a_holding_takes_its_exit_plan_with_it(db_session) -> None:

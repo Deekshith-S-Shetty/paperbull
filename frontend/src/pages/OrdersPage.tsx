@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { tradingApi } from "../api/trading";
-import type { OrderStatus } from "../api/types";
+import type { OrderStatus, TriggerReason } from "../api/types";
 import { OrdersTable } from "../components/OrdersTable";
 import { NO_PORTFOLIO, usePortfolio } from "../portfolio/PortfolioContext";
 import { PENDING_ORDER_NOTICE } from "../lib/orderCopy";
+import { useLiveOrders } from "../lib/useLiveOrders";
 
 // Labels match the backend's own status values, which are also the words a
 // trader expects to read. "Cancelled" sits next to a per-row "Cancel" action,
@@ -20,20 +21,40 @@ const TABS: { label: string; value: OrderStatus | undefined }[] = [
   { label: "Expired", value: "expired" },
 ];
 
+// Labelled "All reasons" rather than bare "All" so it reads unambiguously
+// next to the status tabs' own "All" -- the two rows sit one above the
+// other, not side by side, but the words alone should not collide either.
+// Values match `TriggerReason` (backend `trading/enums.py`) exactly. A
+// hand-placed order carries none of these, so this filter only ever narrows
+// to orders the engine itself placed -- it cannot select "manual" orders.
+const TRIGGER_TABS: { label: string; value: TriggerReason | undefined }[] = [
+  { label: "All reasons", value: undefined },
+  { label: "Stop-loss", value: "stop_loss" },
+  { label: "Target", value: "target" },
+  { label: "Exit date", value: "exit_date" },
+];
+
 export function OrdersPage() {
   const { selectedId, isPending: portfoliosPending, isError: portfoliosError } = usePortfolio();
   const [status, setStatus] = useState<OrderStatus | undefined>(undefined);
+  const [triggerReason, setTriggerReason] = useState<TriggerReason | undefined>(undefined);
   const queryClient = useQueryClient();
 
+  // Keeps this screen live: an order_update, fill or trigger_fired frame for
+  // the selected portfolio invalidates the queries below so the refetch
+  // picks up the change, without reloading or merging the frame's own
+  // payload into the cache.
+  useLiveOrders(selectedId);
+
   const orders = useQuery({
-    queryKey: ["orders", selectedId, status ?? "all"],
+    queryKey: ["orders", selectedId, status ?? "all", triggerReason ?? "all"],
     // `enabled` keeps this from running while selectedId is null, but that
     // gate is invisible to the type checker -- narrow for real rather than
     // asserting it away, so a future bug here fails loudly instead of
     // silently calling the API with a bad id.
     queryFn: () => {
       if (selectedId === null) throw new Error("orders query ran without a selected portfolio");
-      return tradingApi.orders(selectedId, status);
+      return tradingApi.orders(selectedId, status, triggerReason);
     },
     enabled: selectedId !== null,
   });
@@ -82,6 +103,22 @@ export function OrdersPage() {
             aria-pressed={status === tab.value}
             className={`rounded-md px-3 py-1 text-sm ${
               status === tab.value ? "bg-emerald-50 font-semibold text-emerald-700" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      {/* A second, independent row -- each wraps on its own at phone width
+          rather than the two filters fighting over one row's space. */}
+      <div className="flex flex-wrap gap-1">
+        {TRIGGER_TABS.map((tab) => (
+          <button
+            key={tab.label}
+            onClick={() => setTriggerReason(tab.value)}
+            aria-pressed={triggerReason === tab.value}
+            className={`rounded-md px-3 py-1 text-sm ${
+              triggerReason === tab.value ? "bg-emerald-50 font-semibold text-emerald-700" : "text-slate-600 hover:bg-slate-100"
             }`}
           >
             {tab.label}

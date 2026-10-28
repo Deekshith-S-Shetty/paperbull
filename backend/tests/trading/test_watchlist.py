@@ -1,8 +1,10 @@
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import watchlist
+from paperbull.trading.errors import InstrumentNotWatchable
 
 from .test_ledger import NOW, make_portfolio
 from .test_schema import make_instrument
@@ -64,3 +66,15 @@ async def test_watching_an_instrument_that_does_not_exist_is_refused_by_the_data
     # rather than at a later flush.
     with pytest.raises(IntegrityError):
         await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=999_999)
+
+
+async def test_an_index_cannot_be_watched(db_session) -> None:
+    # Global Constraint: an index must not appear on the watchlist. Raised
+    # from `add` itself, not only from whatever route calls it -- every
+    # caller of this feature gets refused the same way.
+    user_id = await make_user(db_session, "a@example.com")
+    index = await ensure_index_instrument(db_session)
+
+    with pytest.raises(InstrumentNotWatchable):
+        await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=index.id)
+    assert await watchlist.list_for(db_session, user_id) == []

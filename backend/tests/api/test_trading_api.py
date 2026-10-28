@@ -1,12 +1,26 @@
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import delete
 
+from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
-from paperbull.platform.clock import IST
+from paperbull.market_data.sessions import NseSessions
+from paperbull.platform.clock import IST, FakeClock
+from paperbull.trading import ledger
+from paperbull.trading.enums import (
+    LedgerType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TriggerReason,
+    Validity,
+)
+from paperbull.trading.models import Order
+from paperbull.trading.snapshots import write_snapshot
 
 from .conftest import PASSWORD, ApiHarness, signup
 
@@ -169,6 +183,7 @@ async def test_every_trading_route_needs_a_session(api: ApiHarness) -> None:
         ("get", "/api/v1/portfolios/1/holdings"),
         ("get", "/api/v1/portfolios/1/orders"),
         ("get", "/api/v1/portfolios/1/fills"),
+        ("get", "/api/v1/portfolios/1/snapshots"),
         ("post", "/api/v1/orders"),
         ("post", "/api/v1/orders/preview"),
         ("post", "/api/v1/orders/1/cancel"),
@@ -480,7 +495,14 @@ async def test_ownership_enforced_on_every_portfolio_scoped_route(api: ApiHarnes
         ("get", f"/api/v1/portfolios/{portfolio['id']}", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/holdings", None, {}),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/orders", None, {}),
+        (
+            "get",
+            f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=stop_loss",
+            None,
+            {},
+        ),
         ("get", f"/api/v1/portfolios/{portfolio['id']}/fills", None, {}),
+        ("get", f"/api/v1/portfolios/{portfolio['id']}/snapshots", None, {}),
         ("post", f"/api/v1/portfolios/{portfolio['id']}/reset", None, {"X-CSRF-Token": csrf}),
         (
             "post",
@@ -562,6 +584,154 @@ async def test_the_status_filter_on_orders_actually_filters(
         await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?status=filled")
     ).json()
     assert [o["id"] for o in only_filled] == [filled["order"]["id"]]
+
+
+async def _seed_trigger_order(
+    db_session,
+    clock: FakeClock,
+    *,
+    portfolio_id: int,
+    instrument_id: int,
+    trigger_reason: str,
+    status: str = OrderStatus.FILLED,
+) -> Order:
+    """Insert an order the way `fire_trigger` would have produced one --
+
+    directly, rather than wiring up a full exit plan, a tick and a real
+    `fire_trigger` round trip. `test_triggers.py` and `test_sweeps.py`
+    already cover that machinery; what a route test needs is only a row
+    with `trigger_reason` set to filter on, the same way
+    `test_a_snapshots_cash_is_what_was_stored_not_a_later_ledger_balance`
+    above writes a snapshot directly rather than waiting for the sweep that
+    would otherwise produce one.
+    """
+    order = Order(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        side=OrderSide.SELL,
+        type=OrderType.MARKET,
+        qty=Decimal("1"),
+        limit_price=None,
+        validity=Validity.DAY,
+        status=status,
+        trigger_reason=trigger_reason,
+        placed_at=clock.now(),
+    )
+    db_session.add(order)
+    await db_session.commit()
+    return order
+
+
+async def test_the_trigger_reason_filter_on_orders_actually_filters(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    csrf = signed_up["csrf_token"]
+    portfolio = await create_portfolio(api, csrf)
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    # A hand-placed order: no trigger reason at all. Must never show up
+    # under any trigger_reason filter.
+    manual = await buy(api, csrf, portfolio["id"], inst.id)
+
+    stop_loss_order = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+    )
+    target_order = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.TARGET,
+    )
+
+    only_stop_loss = (
+        await api.client.get(
+            f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=stop_loss"
+        )
+    ).json()
+    assert [o["id"] for o in only_stop_loss] == [stop_loss_order.id]
+
+    only_target = (
+        await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=target")
+    ).json()
+    assert [o["id"] for o in only_target] == [target_order.id]
+
+    unfiltered = (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}/orders")).json()
+    assert {o["id"] for o in unfiltered} == {
+        manual["order"]["id"],
+        stop_loss_order.id,
+        target_order.id,
+    }
+
+
+async def test_an_unknown_trigger_reason_on_orders_is_a_422_not_an_empty_list(
+    api: ApiHarness,
+) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/orders?trigger_reason=not_a_real_reason"
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+async def test_the_status_and_trigger_reason_filters_on_orders_compose(
+    api: ApiHarness, db_session, redis_client
+) -> None:
+    """Status and trigger reason are independent filters -- a caller who
+
+    sets both must get their intersection, not either one alone. Three rows
+    are seeded so that each filter, applied on its own, would match a
+    *different* row than the other -- an implementation that ORs the two
+    conditions together instead of ANDing them would return more than one
+    row for the query below; only the AND reading returns exactly one.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    inst = await seed_tradeable_instrument(api, db_session, redis_client)
+
+    # Matches both filters -- the one row the AND query must return.
+    both = await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+        status=OrderStatus.FILLED,
+    )
+    # Matches `status=filled` but not `trigger_reason=stop_loss`. An OR
+    # would wrongly include this row.
+    await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.TARGET,
+        status=OrderStatus.FILLED,
+    )
+    # Matches `trigger_reason=stop_loss` but not `status=filled`. An OR
+    # would wrongly include this row too.
+    await _seed_trigger_order(
+        db_session,
+        api.clock,
+        portfolio_id=portfolio["id"],
+        instrument_id=inst.id,
+        trigger_reason=TriggerReason.STOP_LOSS,
+        status=OrderStatus.PENDING,
+    )
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/orders?status=filled&trigger_reason=stop_loss"
+    )
+    assert response.status_code == 200
+    assert [o["id"] for o in response.json()] == [both.id]
 
 
 async def test_orders_and_fills_break_ties_by_id_not_arbitrarily(
@@ -1662,3 +1832,350 @@ async def test_getting_an_unset_exit_plan_404s_not_an_empty_object(
     )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "exit_plan_not_found"
+
+
+DAY = date(2026, 9, 28)  # a Monday
+AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 15:30 close
+
+
+def _sessions() -> NseSessions:
+    return NseSessions(TradingCalendar([]))
+
+
+def _after_close(day: date) -> datetime:
+    """17:30 IST on `day`, well after the 15:30 close -- `write_snapshot` refuses
+
+    to run before it.
+    """
+    return datetime(day.year, day.month, day.day, 12, 0, tzinfo=UTC)
+
+
+async def _put_index_candle(db_session, instrument_id: int, day: date, close: str) -> None:
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument_id,
+            trade_date=day,
+            open=Decimal(close),
+            high=Decimal(close),
+            low=Decimal(close),
+            close=Decimal(close),
+            prev_close=Decimal(close),
+            volume=0,
+            turnover=Decimal("0.00"),
+            source="test",
+        )
+    )
+    await db_session.flush()
+
+
+async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
+    api: ApiHarness, db_session
+) -> None:
+    """The route's whole contract in one round trip: a portfolio's own
+
+    history, raw, and the Nifty 50 beside it, indexed server-side -- the
+    client receives `indexed` already finished (Global Constraints forbid
+    computing it in TypeScript).
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio["id"],
+        day=DAY,
+        sessions=_sessions(),
+    )
+    assert snap is not None
+
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, DAY, "24850.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(DAY), "to": str(DAY)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["points"] == [
+        {
+            "date": str(DAY),
+            "total_value": "1000000.0000",
+            "cash": "1000000.0000",
+            "invested": "0.0000",
+            "realised_pnl": "0.0000",
+            "unrealised_pnl": "0.0000",
+            # A single point indexes to itself: not an error state, and
+            # distinguishable from the no-snapshots-yet case (an empty
+            # `points` list) only because it is a real point.
+            "indexed": "100.0000",
+        }
+    ]
+    # A single shared day is the base, and both series read 100 on it.
+    assert body["benchmark"] == [{"date": str(DAY), "close": "24850.0000", "indexed": "100.0000"}]
+    # Named on the wire so the client can label the axis with the base
+    # instead of implying that 100 is a universal figure.
+    assert body["base_date"] == str(DAY)
+
+
+async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
+    api: ApiHarness, db_session
+) -> None:
+    """A day the index has no stored level for must be *absent* from the
+
+    response, never a zero and never the previous day's level repeated --
+    candles exist on both sides of the gap, which is what proves this is a
+    deliberate omission rather than the fixture simply never reaching that
+    far.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    day1, gap_day, day3 = DAY, DAY + timedelta(days=1), DAY + timedelta(days=2)
+
+    for day in (day1, day3):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, day1, "24850.0000")
+    # gap_day deliberately gets no index candle.
+    await _put_index_candle(db_session, index.id, day3, "25000.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(day1), "to": str(day3)},
+    )
+    assert response.status_code == 200, response.text
+    benchmark_dates = [p["date"] for p in response.json()["benchmark"]]
+    assert benchmark_dates == [str(day1), str(day3)]
+    assert str(gap_day) not in benchmark_dates
+
+
+async def test_a_portfolio_with_no_benchmark_to_share_is_indexed_to_its_own_first_point(
+    api: ApiHarness, db_session
+) -> None:
+    """Task 10b: the portfolio's own curve gets the same base-100 treatment
+
+    as the benchmark, so the two can share one axis. Nothing has ingested
+    an index level here, so there is no shared base and no comparison to
+    draw -- the portfolio still gets its curve, indexed to the *window's*
+    own first point, with `base_date` naming it. Not its last point: a
+    day-two total_value 1% above day one must read back as 101.0000, which
+    a server that indexed to the window's last point instead would report
+    as exactly 100.0000 for every point (since every point would equal
+    "itself").
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    day1, day2 = DAY, DAY + timedelta(days=1)
+
+    for day in (day1, day2):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    # Day two's total_value moves 1% above day one's ₹10,00,000 -- a
+    # dividend credit, exactly as the cash test below uses to move a
+    # figure between two otherwise-identical snapshots.
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio["id"],
+        amount=Decimal("10000.00"),
+        kind=LedgerType.DIVIDEND,
+        clock=FakeClock(_after_close(day2)),
+    )
+    snap2 = await write_snapshot(
+        db_session,
+        FakeClock(_after_close(day2)),
+        portfolio_id=portfolio["id"],
+        day=day2,
+        sessions=_sessions(),
+    )
+    assert snap2 is not None
+    assert snap2.total_value == Decimal("1010000.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(day1), "to": str(day2)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    points = body["points"]
+    assert [p["indexed"] for p in points] == ["100.0000", "101.0000"]
+    assert (body["base_date"], body["benchmark"]) == (str(day1), [])
+    # The four served figures still add up with `indexed` in the response --
+    # adding a field must not disturb the invariant Task 5 built.
+    for point in points:
+        assert Decimal(point["total_value"]) == (
+            Decimal(point["cash"]) + Decimal(point["invested"]) + Decimal(point["unrealised_pnl"])
+        )
+
+
+async def test_the_two_series_share_one_base_date_over_the_round_trip(
+    api: ApiHarness, db_session
+) -> None:
+    """The M2d whole-branch review's F1, end to end.
+
+    The default path §4.5's reset guarantees: a fresh portfolio against a
+    backfilled index. Measured on the pre-fix code, this exact shape sent
+    portfolio `100.0000 -> 100.0000` against benchmark `120.0000 ->
+    121.2000` on the same two dates -- a twenty-point visual gap for a
+    one-point truth, on one shared axis, unlabelled. Both series must read
+    exactly 100 on one named base date, and the end-of-window gap must be
+    the real one point.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    early, day1, day2 = DAY - timedelta(days=7), DAY, DAY + timedelta(days=1)
+
+    # The portfolio's history starts on day1 and is flat across both days.
+    for day in (day1, day2):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    # The index is backfilled from a week earlier, and gains 1.0% over the
+    # two days the portfolio exists for.
+    index = await ensure_index_instrument(db_session)
+    await _put_index_candle(db_session, index.id, early, "20000.0000")
+    await _put_index_candle(db_session, index.id, day1, "24000.0000")
+    await _put_index_candle(db_session, index.id, day2, "24240.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(early), "to": str(day2)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["base_date"] == str(day1)
+    benchmark = {p["date"]: p["indexed"] for p in body["benchmark"]}
+    portfolio_series = {p["date"]: p["indexed"] for p in body["points"]}
+    # 100 means the same day on both lines.
+    assert benchmark[str(day1)] == portfolio_series[str(day1)] == "100.0000"
+    # And the gap the reader sees at the end of the window is one point.
+    assert (benchmark[str(day2)], portfolio_series[str(day2)]) == ("101.0000", "100.0000")
+    # The index's own earlier history is kept, not trimmed away, and reads
+    # below 100 because that is where the market actually was.
+    assert benchmark[str(early)] == "83.3333"
+
+
+async def test_you_cannot_read_someone_elses_snapshots(api: ApiHarness) -> None:
+    """`get_portfolio` -- the same ownership check every other portfolio
+
+    route makes -- raises `NotYourPortfolio` (403) for someone else's
+    portfolio, reserving 404 for a portfolio id that does not exist at all
+    (see `test_you_cannot_read_someone_elses_portfolio` and
+    `test_exit_plan_ownership_is_403_on_every_verb` above for the
+    established pattern).
+    """
+    owner = await signup(api.client, "owner@example.com")
+    mine = await create_portfolio(api, owner["csrf_token"])
+    await api.client.post("/api/v1/auth/logout")
+    await signup(api.client, "intruder@example.com")
+
+    response = await api.client.get(f"/api/v1/portfolios/{mine['id']}/snapshots")
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+async def test_a_nonexistent_portfolios_snapshots_are_a_404(api: ApiHarness) -> None:
+    await signup(api.client, "a@example.com")
+    response = await api.client.get("/api/v1/portfolios/999999/snapshots")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "portfolio_not_found"
+
+
+async def test_an_invalid_snapshot_range_is_rejected(api: ApiHarness) -> None:
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": "2026-10-01", "to": "2026-09-01"},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_range"
+
+
+async def test_a_snapshots_cash_is_what_was_stored_not_a_later_ledger_balance(
+    api: ApiHarness, db_session
+) -> None:
+    """`cash` on a stored snapshot is a record of what the derivation
+
+    returned that evening -- never re-derived from today's `cash_ledger`
+    (project constraint, and `snapshots.py`'s own docstring: "cash is read,
+    never read back"). A ledger entry posted *after* the snapshot was
+    written must not change what this route reports for that day.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio["id"],
+        day=DAY,
+        sessions=_sessions(),
+    )
+    assert snap is not None
+    assert snap.cash == Decimal("1000000.0000")
+
+    # Cash moves after the snapshot was taken -- a dividend credit, say.
+    await ledger.append(
+        db_session,
+        portfolio_id=portfolio["id"],
+        amount=Decimal("500.00"),
+        kind=LedgerType.DIVIDEND,
+        clock=FakeClock(AFTER_CLOSE),
+    )
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(DAY), "to": str(DAY)},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["points"][0]["cash"] == "1000000.0000"
+
+
+async def test_you_cannot_add_an_index_to_the_watchlist(api: ApiHarness, db_session) -> None:
+    """Global Constraint: an index must not appear on the watchlist. Pinned
+
+    at the route so a caller gets an error it can act on, not a silent
+    no-op -- `watchlist.add`'s own refusal is pinned directly in
+    `tests/trading/test_watchlist.py`.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    index = await ensure_index_instrument(db_session)
+    await db_session.commit()
+
+    response = await api.client.post(
+        "/api/v1/watchlist",
+        json={"instrument_id": index.id},
+        headers={"X-CSRF-Token": signed_up["csrf_token"]},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "instrument_not_watchable"
+    assert (await api.client.get("/api/v1/watchlist")).json() == []

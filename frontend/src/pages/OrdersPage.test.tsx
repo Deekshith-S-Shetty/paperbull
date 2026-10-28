@@ -1,9 +1,10 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Order } from "../api/types";
 import { mockFetch } from "../test/fetchMock";
 import { renderWithPortfolio } from "../test/renderApp";
+import { mockWebSocket } from "../test/socketMock";
 import { OrdersPage } from "./OrdersPage";
 
 const portfolio = {
@@ -31,6 +32,14 @@ const order = {
   placed_at: "2026-09-28T05:00:00Z",
   expires_at: "2026-09-28T10:00:00Z",
 };
+
+// OrdersPage now calls useLiveOrders, which opens a WebSocket once a
+// portfolio is selected -- see DashboardPage.test.tsx's own comment on why
+// src/test/setup.ts's default throwing WebSocket makes this mandatory here,
+// not merely tidy.
+beforeEach(() => {
+  mockWebSocket();
+});
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -74,6 +83,48 @@ describe("OrdersPage", () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/v1/portfolios/7/orders?status=filled",
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("filters by trigger reason when a tab is chosen", async () => {
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "GET /api/v1/portfolios/7/orders?trigger_reason=stop_loss": () => ({
+        status: 200,
+        body: [],
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /stop-loss/i }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/portfolios/7/orders?trigger_reason=stop_loss",
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("composes the status and trigger reason filters rather than replacing one with the other", async () => {
+    const fetchMock = mockFetch({
+      "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
+      "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [order] }),
+      "GET /api/v1/portfolios/7/orders?status=filled": () => ({ status: 200, body: [] }),
+      "GET /api/v1/portfolios/7/orders?status=filled&trigger_reason=stop_loss": () => ({
+        status: 200,
+        body: [],
+      }),
+    });
+    renderWithPortfolio(<OrdersPage />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "RELIANCE" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /filled/i }));
+    await userEvent.click(screen.getByRole("button", { name: /stop-loss/i }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/portfolios/7/orders?status=filled&trigger_reason=stop_loss",
         expect.anything(),
       ),
     );

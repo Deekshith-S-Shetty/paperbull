@@ -5,6 +5,29 @@ import { renderWithPortfolio } from "../test/renderApp";
 import { mockWebSocket } from "../test/socketMock";
 import { DashboardPage } from "./DashboardPage";
 
+// Mirrors EquityCurve.test.tsx's own mock of lightweight-charts: this page
+// test is not re-proving how the chart draws (that lives there), only that
+// the Dashboard actually mounts <EquityCurve/> where the placeholder used to
+// sit. Distinguished by `title`, not call order, for the same reason as that
+// file.
+const chart = vi.hoisted(() => {
+  const portfolioSeries = { setData: vi.fn() };
+  const benchmarkSeries = { setData: vi.fn() };
+  const api = {
+    addSeries: vi.fn((_kind: string, options?: { title?: string }) =>
+      options?.title === "Nifty 50" ? benchmarkSeries : portfolioSeries,
+    ),
+    timeScale: vi.fn(() => ({ fitContent: vi.fn() })),
+    remove: vi.fn(),
+  };
+  return { api, portfolioSeries, benchmarkSeries };
+});
+
+vi.mock("lightweight-charts", () => ({
+  createChart: vi.fn(() => chart.api),
+  LineSeries: "LineSeries",
+}));
+
 const portfolio = {
   id: 7,
   name: "Practice",
@@ -29,6 +52,12 @@ const holding = {
   opened_at: "2026-09-30T04:05:00Z",
 };
 
+// One snapshot, indexed to exactly 100 -- enough for EquityCurve to draw a
+// real point rather than show its "no snapshots yet" message, without this
+// file re-deriving the indexing behaviour that EquityCurve.test.tsx already
+// owns.
+const snapshots = { points: [{ date: "2026-10-12", cash: "987340.86", invested: "13000.00", total_value: "1000340.86", realised_pnl: "0.00", unrealised_pnl: "493.50", indexed: "100.0000" }], benchmark: [] };
+
 function routes(overrides: Record<string, () => { status: number; body?: unknown }> = {}) {
   return mockFetch({
     "GET /api/v1/portfolios": () => ({ status: 200, body: [portfolio] }),
@@ -36,6 +65,7 @@ function routes(overrides: Record<string, () => { status: number; body?: unknown
     "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
     "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
     "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
+    "GET /api/v1/portfolios/7/snapshots": () => ({ status: 200, body: snapshots }),
     ...overrides,
   });
 }
@@ -89,17 +119,30 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/once paper trading is available/i)).not.toBeInTheDocument();
   });
 
-  it("says the equity curve is still to come rather than drawing an empty one", async () => {
+  it("mounts the equity curve where the placeholder used to sit", async () => {
     routes();
     renderWithPortfolio(<DashboardPage />);
-    await waitFor(() => expect(screen.getByText(/equity curve/i)).toBeInTheDocument());
+    expect(await screen.findByRole("heading", { name: "Equity curve" })).toBeInTheDocument();
+    // The chart actually drew the server's indexed figure -- not just a
+    // heading sitting over nothing. A page that forgot to mount
+    // <EquityCurve/> would never call this, no matter what text is nearby.
+    await waitFor(() =>
+      expect(chart.portfolioSeries.setData).toHaveBeenCalledWith([{ time: "2026-10-12", value: 100 }]),
+    );
+  });
+
+  it("no longer says the equity curve arrives with the next milestone", async () => {
+    routes();
+    renderWithPortfolio(<DashboardPage />);
+    await waitFor(() => expect(chart.portfolioSeries.setData).toHaveBeenCalled());
+    expect(screen.queryByText(/next milestone/i)).not.toBeInTheDocument();
   });
 
   it("says plainly when a pending order will fill, and no longer that nothing fills one", async () => {
-    // The equity-curve notice just above this one is still correct -- those
-    // really do arrive with the next milestone -- so only the pending-order
-    // sentence changes. Asserting the absence of the old claim is what keeps
-    // the two apart.
+    // The equity curve above has already landed (Task 11, tested separately
+    // above and in EquityCurve.test.tsx), so only the pending-order sentence
+    // is this test's concern. Asserting the absence of the old claim is what
+    // keeps the two apart.
     routes();
     renderWithPortfolio(<DashboardPage />);
     await waitFor(() =>
@@ -196,6 +239,7 @@ describe("DashboardPage", () => {
         "GET /api/v1/portfolios/7/holdings": () => ({ status: 200, body: [holding] }),
         "GET /api/v1/portfolios/7/orders": () => ({ status: 200, body: [] }),
         "GET /api/v1/market/mood": () => ({ status: 200, body: { as_of: null, points: [] } }),
+        "GET /api/v1/portfolios/7/snapshots": () => ({ status: 200, body: snapshots }),
       },
       "GET /api/v1/portfolios/7/holdings",
       50,

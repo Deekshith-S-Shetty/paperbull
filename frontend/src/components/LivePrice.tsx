@@ -90,7 +90,7 @@ export function LivePrice({
   const feedStatus = feed ?? seed.data?.feed ?? null;
   // The other half of the same rule: when we DO have a real quote (tick or
   // seeded), its own `mode`/`source` describe its provenance better than the
-  // `feed` frame does. The feed frame only arrives at connect and every 30s,
+  // `data_status` frame does. That frame only arrives at connect and every 30s,
   // so a streamer that degrades from the websocket to yfinance mid-session
   // would otherwise leave the browser showing 🟢 Live over a quote whose own
   // payload already said `delayed` — for up to half a minute, or indefinitely

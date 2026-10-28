@@ -10,6 +10,8 @@ import type {
   OrderStatus,
   PlacedOrder,
   Portfolio,
+  PortfolioSnapshots,
+  TriggerReason,
   WatchlistItem,
 } from "./types";
 
@@ -21,8 +23,18 @@ export const tradingApi = {
   resetPortfolio: (id: number) =>
     apiFetch<Portfolio>(`/portfolios/${id}/reset`, { method: "POST" }),
   holdings: (id: number) => apiFetch<Holding[]>(`/portfolios/${id}/holdings`),
-  orders: (id: number, status?: OrderStatus) =>
-    apiFetch<Order[]>(`/portfolios/${id}/orders${status ? `?status=${status}` : ""}`),
+  // `from`/`to` are left to the server's own defaults (today, and a year
+  // before it) -- the same convention `candles` uses.
+  snapshots: (id: number) => apiFetch<PortfolioSnapshots>(`/portfolios/${id}/snapshots`),
+  // Both filters are independent query params -- passing both narrows to
+  // their intersection, since the route ANDs them together server-side.
+  orders: (id: number, status?: OrderStatus, triggerReason?: TriggerReason) => {
+    const params = [
+      status ? `status=${status}` : null,
+      triggerReason ? `trigger_reason=${triggerReason}` : null,
+    ].filter((p): p is string => p !== null);
+    return apiFetch<Order[]>(`/portfolios/${id}/orders${params.length ? `?${params.join("&")}` : ""}`);
+  },
   fills: (id: number) => apiFetch<Fill[]>(`/portfolios/${id}/fills`),
   placeOrder: (body: OrderIn) => apiFetch<PlacedOrder>("/orders", { method: "POST", body }),
   previewOrder: (body: OrderIn) =>

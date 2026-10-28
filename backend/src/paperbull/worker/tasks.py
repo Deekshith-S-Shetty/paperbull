@@ -1,9 +1,13 @@
 import asyncio
+import logging
 from datetime import date
 
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
+from paperbull.market_data.indices import ingest_index_levels
 from paperbull.market_data.jobs import (
     JobDeps,
     MarketJob,
@@ -18,10 +22,17 @@ from paperbull.market_data.jobs import (
     sync_market_series,
 )
 from paperbull.market_data.sessions import AssetClass, sessions_for
+from paperbull.platform.clock import IST
+from paperbull.platform.jobs.runner import SkipJob
+from paperbull.trading.enums import PortfolioStatus
+from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
+from paperbull.trading.snapshots import unpriceable_holdings, write_snapshot
 from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
+
+log = logging.getLogger("paperbull.worker.tasks")
 
 
 async def _purge_sessions(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -44,6 +55,179 @@ async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -
     assert deps.redis is not None  # run_scheduled always supplies one
     filled = await fill_at_session_open(session, deps.clock, sessions=sessions, redis=deps.redis)
     return f"filled {filled} orders"
+
+
+async def _index_levels_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """The Nifty 50's daily level, fetched once from Yahoo (market_data/indices.py).
+
+    Scheduled at 18:35 IST (`index-levels`, celery_app.py), ten minutes
+    ahead of `_snapshot_portfolios` below, because the benchmark needs
+    today's level for the same day the snapshot covers. That ordering is
+    the whole connection between the two: this function never touches a
+    portfolio, `_snapshot_portfolios` never calls this one or inspects its
+    result, and a day this job fails or finds nothing published yet still
+    lets every portfolio get its snapshot (carried item C5).
+
+    "Today" is read from the clock, like `_snapshot_portfolios` and the
+    sweeps above, rather than trusted from the `day` argument -- there is
+    only one symbol, so there is nothing to iterate or commit per-row the
+    way the portfolio loop below must.
+    """
+    assert deps.yahoo is not None  # run_scheduled always supplies one
+    today = deps.clock.now().astimezone(IST).date()
+    written = await ingest_index_levels(
+        session, deps.yahoo, start=today, end=today, clock=deps.clock
+    )
+    return f"index_levels={written}"
+
+
+async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """Value every active portfolio at today's close (spec §4.5, §7).
+
+    Scheduled at 18:45 IST (`snapshot-portfolios`, celery_app.py), after the
+    ~18:30 bhavcopy lands and after `_index_levels_ingest` above --
+    `write_snapshot` (trading/snapshots.py) itself already refuses to write
+    before the session's close instant (carried item C1), so this schedule
+    is a margin, not the enforcement.
+
+    Always today, never the `day` argument: `write_snapshot` reads cash and
+    realised P&L as of *now*, so a snapshot requested for an earlier day
+    would value holdings at that day's close but the ledger as it stands
+    today -- a hybrid row that looks entirely plausible and is wrong
+    (carried item C4). Deriving "today" from the clock here, the same way
+    `fill_at_session_open` derives its own rather than trust a caller's
+    date, is what keeps that day from ever being anything but real.
+
+    **A holiday records `skipped`, not `succeeded`** -- `SkipJob`, the same
+    idiom `eod_ingest` and `delivery_backfill` use for the identical case
+    (`market_data/jobs.py`). Terminal, correctly: today will not become a
+    trading day on a later tick. (The sweeps' own wrappers above still
+    report a holiday as a success through `fill_at_session_open`'s `0`;
+    that is M2b/M2c's to change, not this job's.)
+
+    **A missing close is a *failure*, not a success.** This is the M2d
+    whole-branch review's F2. A bhavcopy landing after 18:45 -- routine,
+    and the whole reason the schedule waits until 18:45 at all -- leaves
+    every open holding without a close for today, so `write_snapshot`
+    honestly refuses and `snapshots=0/N` comes back. Recording that as
+    `succeeded` made the status terminal, so the retry tick found nothing
+    to do (`ran=False`) and that trading day had **no snapshot, ever**: a
+    permanent hole in the equity curve, reported green. Raising instead
+    follows the idiom the codebase already documents at
+    `market_data/jobs.py:160` -- a plain exception records `failed`, which
+    is not terminal, "so the next Beat tick retries instead of giving up
+    forever".
+
+    **But only a close that is actually coming makes it retryable.** This is
+    the fix wave's own F2 one layer up (deferred note item 31): §4.5
+    anticipates frozen holdings ("Suspended/delisted holdings: frozen,
+    valued at last traded price, not sellable"), snapshots correctly refuse
+    to value one at a stale price, and so a single portfolio holding a
+    delisted instrument made this job fail **every evening forever** --
+    three red ticks a night, repeating the next day. The retry then worked
+    and the alarm did not: with the light permanently red, a genuinely late
+    bhavcopy -- the case F2 exists to catch -- became invisible. So a
+    missing close whose instrument has stopped trading
+    (`trading/snapshots.py: unpriceable_instruments`, keyed on
+    `last_traded_on` and `in_equity_master`) is skipped, logged and counted
+    into the detail (`snapshots=1/2 unpriceable=1`) and the run is recorded
+    `succeeded`; a missing close that is merely late still raises.
+
+    **What is stored does not change.** That portfolio still gets no
+    snapshot row, because a series carries no staleness label and a point
+    drawn from a stale price is indistinguishable from a real one forever
+    after. The only thing this decides is whether the evening is still owed.
+
+    Three cases are distinguished rather than collapsed, because only one of
+    them is retryable: **not a trading day** is terminal `skipped`;
+    **nothing to do** (no active portfolios, or every refusal unpriceable)
+    is `succeeded`; **a close that has not arrived yet** is the retryable
+    one. Every earlier portfolio's commit survives the raise, and
+    `write_snapshot` upserts on (portfolio_id, snapshot_date), so a retry
+    fills only the gaps (§9.1). Raising needs a tick left to retry on, which
+    is why `snapshot-portfolios` carries two retry entries in
+    `celery_app.py` rather than the single 18:45 one it had: with one tick
+    per trading date, a non-terminal status has nothing to retry on and the
+    evening is lost just the same, red instead of green.
+
+    Commits once per *portfolio*, never once for the whole run -- the same
+    shape `fill_at_session_open` and `expire_due_orders` use, and for the
+    same reason: one portfolio's failure must not cost every other
+    portfolio its row. `write_snapshot` takes the portfolio row lock
+    itself, and nothing in this loop takes any lock of its own around that
+    call, so the global lock order (portfolio -> holding -> order, carried
+    item C3) is never inverted here.
+    """
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+    today = deps.clock.now().astimezone(IST).date()
+    if sessions.session_bounds(today) is None:
+        raise SkipJob(f"{today} is not a trading session")
+
+    portfolio_ids = list(
+        await session.scalars(
+            select(Portfolio.id).where(Portfolio.status == PortfolioStatus.ACTIVE)
+        )
+    )
+    written = 0
+    unpriceable = 0
+    for portfolio_id in portfolio_ids:
+        try:
+            snapshot = await write_snapshot(
+                session, deps.clock, portfolio_id=portfolio_id, day=today, sessions=sessions
+            )
+            if snapshot is None:
+                # Only asked of a portfolio that got no row, and only to
+                # decide whether the evening is still owed -- it never
+                # changes what was (not) stored above.
+                frozen = await unpriceable_holdings(
+                    session, portfolio_id=portfolio_id, day=today, sessions=sessions
+                )
+            else:
+                frozen = []
+        except SQLAlchemyError:
+            # A database fault on one portfolio must not cost every other
+            # portfolio its snapshot. Safe to roll back here: every earlier
+            # portfolio in this loop already committed above, so this only
+            # ever discards the failing portfolio's own, never-committed
+            # work -- the same reasoning `expire_due_orders` and
+            # `fill_at_session_open` rely on for their own per-row guards.
+            await session.rollback()
+            log.warning(
+                "snapshot_portfolios: portfolio %s's snapshot failed; "
+                "skipping it rather than stopping the whole run",
+                portfolio_id,
+                exc_info=True,
+            )
+            # Deliberately not counted as unpriceable: a database fault is
+            # exactly the kind of thing a retry fixes, so this portfolio
+            # stays owed and keeps the run red.
+            continue
+        if snapshot is not None:
+            written += 1
+        elif frozen:
+            unpriceable += 1
+            log.info(
+                "snapshot_portfolios: portfolio %s gets no snapshot for %s -- "
+                "instruments %s have stopped trading, so their closes are never "
+                "coming and there is nothing to retry",
+                portfolio_id,
+                today,
+                frozen,
+            )
+        await session.commit()
+
+    detail = f"snapshots={written}/{len(portfolio_ids)}"
+    if unpriceable:
+        detail = f"{detail} unpriceable={unpriceable}"
+    if written + unpriceable < len(portfolio_ids):
+        # Not `SkipJob`: that is terminal, and this day's snapshot is still
+        # owed. `write_snapshot` logged which portfolio and which
+        # instrument for each one.
+        raise RuntimeError(
+            f"{detail} -- a portfolio got no snapshot for {today}; "
+            "retrying on the next tick rather than recording the evening as done"
+        )
+    return detail
 
 
 async def _exit_date_triggers(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -70,6 +254,8 @@ JOBS: dict[str, MarketJob] = {
     "global_cues_sync": sync_global_cues,
     "expire_orders": _expire_orders,
     "session_open_fills": _session_open_fills,
+    "index_levels_ingest": _index_levels_ingest,
+    "snapshot_portfolios": _snapshot_portfolios,
     "exit_date_triggers": _exit_date_triggers,
 }
 
@@ -137,6 +323,16 @@ def expire_orders_task() -> str:
 @celery_app.task(name="paperbull.session_open_fills")
 def session_open_fills_task() -> str:
     return _run("session_open_fills")
+
+
+@celery_app.task(name="paperbull.index_levels_ingest")
+def index_levels_ingest_task() -> str:
+    return _run("index_levels_ingest")
+
+
+@celery_app.task(name="paperbull.snapshot_portfolios")
+def snapshot_portfolios_task() -> str:
+    return _run("snapshot_portfolios")
 
 
 @celery_app.task(name="paperbull.exit_date_triggers")

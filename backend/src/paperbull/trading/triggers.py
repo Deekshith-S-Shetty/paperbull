@@ -43,6 +43,7 @@ from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import Quote
 from paperbull.platform.clock import IST, Clock
+from paperbull.trading import events
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.enums import (
     DataQuality,
@@ -318,7 +319,7 @@ async def fire_trigger(
 
     rates = await rates_for(session, today)
     instrument_id = holding.instrument_id
-    await execute_fill(
+    fill = await execute_fill(
         session, clock, order=order, price=price, data_quality=data_quality, rates=rates
     )
     # One commit for the whole call. `execute_fill` above sold `holding.qty`
@@ -338,6 +339,21 @@ async def fire_trigger(
     # reconcile.py) or swallows and logs (evaluate_triggers_for below), and
     # none of them can undo a commit that has already happened.
     await settle_watch_entry(session, redis, instrument_id=instrument_id)
+    # Also strictly after the commit above, for the identical reason: both
+    # calls only announce what is already durable, and `publish_fill` /
+    # `publish_trigger_fired` swallow their own `RedisError` (events.py), so
+    # a Redis fault here cannot turn this already-committed, already-filled
+    # trigger into a reported failure. Two events for one trade, on purpose
+    # -- `fill` is the generic "something filled" notice every fill gets,
+    # `trigger_fired` is the specific "your stop-loss/target just fired" one
+    # a plain fill never carries. One call site here covers all four of
+    # `fire_trigger`'s own callers (sweeps.py x2, reconcile.py,
+    # evaluate_triggers_for below), the same chokepoint argument this
+    # project already relies on elsewhere.
+    await events.publish_fill(redis, user_id=locked_portfolio.user_id, order=order, fill=fill)
+    await events.publish_trigger_fired(
+        redis, user_id=locked_portfolio.user_id, order=order, fill=fill
+    )
     return order
 
 

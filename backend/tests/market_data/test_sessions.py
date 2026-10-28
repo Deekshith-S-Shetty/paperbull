@@ -60,3 +60,13 @@ async def test_sessions_for_builds_nse_from_the_database(db_session) -> None:
 async def test_sessions_for_rejects_an_unknown_asset_class(db_session) -> None:
     with pytest.raises(UnknownAssetClass, match="crypto"):
         await sessions_for("crypto", db_session)
+
+
+async def test_an_index_trades_on_the_same_session_as_equity(db_session) -> None:
+    # The index's levels are published across the equity session, so it
+    # reuses those bounds rather than declaring its own -- but it goes
+    # through `sessions_for` like everything else, so a third asset class
+    # (crypto, with 24/7 bounds) has a place to be added.
+    sessions = await sessions_for(AssetClass.NSE_INDEX, db_session)
+    equity = await sessions_for(AssetClass.NSE_EQUITY, db_session)
+    assert sessions.session_bounds(date(2026, 9, 11)) == equity.session_bounds(date(2026, 9, 11))

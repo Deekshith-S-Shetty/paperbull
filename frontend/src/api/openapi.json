@@ -18,6 +18,32 @@
         "title": "AuthOut",
         "type": "object"
       },
+      "BenchmarkPointOut": {
+        "properties": {
+          "close": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Close",
+            "type": "string"
+          },
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "indexed": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Indexed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "close",
+          "indexed"
+        ],
+        "title": "BenchmarkPointOut",
+        "type": "object"
+      },
       "CandleOut": {
         "properties": {
           "close": {
@@ -1168,6 +1194,43 @@
         "title": "PortfolioOut",
         "type": "object"
       },
+      "PortfolioSnapshotsOut": {
+        "properties": {
+          "base_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Date"
+          },
+          "benchmark": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkPointOut"
+            },
+            "title": "Benchmark",
+            "type": "array"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotPointOut"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "base_date",
+          "points",
+          "benchmark"
+        ],
+        "title": "PortfolioSnapshotsOut",
+        "type": "object"
+      },
       "QuoteOut": {
         "properties": {
           "change_pct": {
@@ -1259,6 +1322,63 @@
           "feed"
         ],
         "title": "QuotesOut",
+        "type": "object"
+      },
+      "SnapshotPointOut": {
+        "properties": {
+          "cash": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Cash",
+            "type": "string"
+          },
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "indexed": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Indexed"
+          },
+          "invested": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Invested",
+            "type": "string"
+          },
+          "realised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Realised Pnl",
+            "type": "string"
+          },
+          "total_value": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Total Value",
+            "type": "string"
+          },
+          "unrealised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Unrealised Pnl",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "total_value",
+          "cash",
+          "invested",
+          "realised_pnl",
+          "unrealised_pnl",
+          "indexed"
+        ],
+        "title": "SnapshotPointOut",
         "type": "object"
       },
       "SystemStatusOut": {
@@ -2328,6 +2448,27 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "in": "query",
+            "name": "trigger_reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "stop_loss",
+                    "target",
+                    "exit_date"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trigger Reason"
+            }
           }
         ],
         "responses": {
@@ -2400,6 +2541,83 @@
           }
         },
         "summary": "Reset Portfolio",
+        "tags": [
+          "trading"
+        ]
+      }
+    },
+    "/api/v1/portfolios/{portfolio_id}/snapshots": {
+      "get": {
+        "description": "A portfolio's daily equity curve, and the Nifty 50 beside it (spec \u00a74.5, \u00a78).\n\n`from`/`to` default the way `GET /instruments/{id}/candles` does: `to`\nto today (IST) and `from` to a year before it.\n\nBoth `indexed` series share one base: `base_date`, the earliest date in\nthis window for which the portfolio and the index both have a figure\n(`index_on_shared_base`, `trading/benchmark.py`). 100 therefore means\nthe same instant on both lines, and `base_date` is sent so the client\ncan say which instant that is. Neither series is trimmed to the shared\nwindow -- the index's own earlier history is real and worth drawing,\nand a point before the base honestly reads below or above 100.\n\nWhen the two series share no date at all, the benchmark comes back\nempty rather than indexed to a base the portfolio has no part in; see\n`index_on_shared_base` for why that is the honest answer rather than a\ndegraded one.",
+        "operationId": "get_snapshots_api_v1_portfolios__portfolio_id__snapshots_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "portfolio_id",
+            "required": true,
+            "schema": {
+              "title": "Portfolio Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioSnapshotsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Snapshots",
         "tags": [
           "trading"
         ]

@@ -35,6 +35,7 @@ dev = [
   "types-pyyaml>=6.0",
   "respx>=0.23",
   "grpcio-tools>=1.84",
+  "pytest-timeout>=2.4.0",
 ]
 
 [build-system]
@@ -95,6 +96,24 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+# Suite-wide backstop against a hang, not a performance budget: Postgres and
+# Redis containers are session-scoped (tests/conftest.py), so their startup
+# never counts against any one test's clock, and `--durations=30` on the
+# full 807-test suite shows nothing over ~1.7s (Hypothesis-driven invariant
+# tests included). 30s leaves roughly 18x headroom over the slowest
+# legitimately-slow test observed, while still turning a true hang into a
+# failure in well under a minute instead of never.
+timeout = 30
+# Pinned explicitly (it is also the default on POSIX) because it was chosen
+# on measured evidence, not left implicit: against the regression this
+# suite's own websocket tests were written to catch (tests/api/test_live_ws.py),
+# `signal` raised cleanly out of Starlette TestClient's blocking
+# `receive_text()` every time, while `thread` dumped stacks and then killed
+# the whole pytest process outright (no per-test failure, no summary line) --
+# worse than the hang it replaces. `thread` remains available via
+# `--timeout-method=thread` for a one-off stack dump if a future hang is not
+# a plain Condition.wait().
+timeout_method = "signal"
 filterwarnings = [
   # starlette.testclient is the only way to drive a WebSocket from tests, and
   # both of these fire at import time inside starlette itself.

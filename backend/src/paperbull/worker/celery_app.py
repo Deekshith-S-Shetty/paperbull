@@ -95,6 +95,56 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.exit_date_triggers",
         "schedule": crontab(minute=20, hour=15),
     },
+    # 18:35 IST, ten minutes ahead of "snapshot-portfolios" below. The
+    # benchmark needs today's Nifty level for the same day the snapshot
+    # covers, so this runs first -- but the two are independent Celery
+    # tasks on independent schedules, nothing in either task body awaits
+    # the other, and the snapshot job never inspects this one's outcome.
+    # A day with no index level yet (this job failed, or Yahoo has not
+    # published it) still gets every portfolio its snapshot.
+    "index-levels": {
+        "task": "paperbull.index_levels_ingest",
+        "schedule": crontab(minute=35, hour=18),
+    },
+    # 18:45 IST, after the ~18:30 bhavcopy lands (spec §3.2) -- comfortably
+    # clear of it, and after "index-levels" above. `write_snapshot`
+    # (trading/snapshots.py) itself refuses to write before the session's
+    # close instant, so this margin is a courtesy, not the enforcement.
+    #
+    # Asserted as IST in tests/worker/test_worker.py because
+    # `celery_app.conf.timezone` (not `enable_utc`) is what governs how
+    # `hour`/`minute` here are read -- an M2b crontab was once written as
+    # if it were UTC and fired 5 1/2 hours early, invisible to every test
+    # that only read the crontab's own arguments back. The test for this
+    # entry instead asks the crontab what instant it next fires at.
+    "snapshot-portfolios": {
+        "task": "paperbull.snapshot_portfolios",
+        "schedule": crontab(minute=45, hour=18),
+    },
+    # Retries on the *same* trading date, which is what makes
+    # `_snapshot_portfolios`'s non-terminal failure worth anything (M2d
+    # whole-branch review, F2). A bhavcopy landing after 18:45 is routine --
+    # "eod-ingest-retries" above runs every half hour to 22:30 and
+    # "eod-ingest-2300" once more after that, precisely because it does --
+    # and until this wave a snapshot run that found no close recorded
+    # `succeeded`, which is terminal, so that evening was lost forever. It
+    # now records `failed` instead; a non-terminal status with no later tick
+    # to claim it would simply have lost the evening in red rather than in
+    # green, so these are half of that fix, not a flourish.
+    #
+    # 21:30 sits after four bhavcopy retries, 23:30 after the 23:00 one --
+    # the last chance before the IST date rolls and `run_scheduled` would
+    # start recording tomorrow instead. Both no-op in the ordinary case:
+    # SUCCEEDED and SKIPPED are terminal, so a tick after a good 18:45 run
+    # returns `ran=False` without touching a portfolio.
+    "snapshot-portfolios-retry-2130": {
+        "task": "paperbull.snapshot_portfolios",
+        "schedule": crontab(minute=30, hour=21),
+    },
+    "snapshot-portfolios-retry-2330": {
+        "task": "paperbull.snapshot_portfolios",
+        "schedule": crontab(minute=30, hour=23),
+    },
 }
 
 
