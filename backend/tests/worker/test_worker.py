@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.indices import NIFTY50_YAHOO, ensure_index_instrument
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import JobDeps
 from paperbull.market_data.nse.http import NseHttp
 from paperbull.market_data.yf.adapter import YFinanceAdapter
@@ -25,6 +26,8 @@ from tests.trading.test_ledger import make_portfolio
 from tests.trading.test_schema import make_holding, make_instrument
 
 DAY = date(2026, 9, 28)  # a Monday -- a trading day, and `test_ledger.NOW`'s own date
+PREVIOUS_SESSION = date(2026, 9, 25)  # the Friday before it: one session back
+LONG_GONE = date(2026, 8, 3)  # far outside either unpriceable window
 AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 15:30 close
 # 18:30 IST on a Saturday: the scheduler can still fire on a non-trading day,
 # and that is exactly the case this file's "does nothing" test exercises.
@@ -48,6 +51,32 @@ async def put_candle(db_session: AsyncSession, instrument_id: int, day: date, cl
             source="test",
         )
     )
+    await db_session.flush()
+
+
+async def still_trading(db_session: AsyncSession, instrument: Instrument) -> None:
+    """An ordinary scrip NSE lists and that traded at the last bhavcopy.
+
+    `make_instrument` leaves `in_equity_master` False and `last_traded_on`
+    None, which is exactly what a *delisted* scrip looks like to
+    `unpriceable_instruments`. Any test about a close that has not arrived
+    *yet* has to say so out loud, or it is measuring the other branch.
+    """
+    instrument.in_equity_master = True
+    instrument.last_traded_on = PREVIOUS_SESSION
+    await db_session.flush()
+
+
+async def delisted(db_session: AsyncSession, instrument: Instrument) -> None:
+    """A scrip that has left the equity master and stopped trading.
+
+    §4.5's "suspended/delisted holdings: frozen, valued at last traded
+    price, not sellable" state, as the data actually records it: dropped
+    from EQUITY_L by `sync_equity_master` and no longer carried by any
+    bhavcopy.
+    """
+    instrument.in_equity_master = False
+    instrument.last_traded_on = LONG_GONE
     await db_session.flush()
 
 
@@ -334,9 +363,16 @@ async def test_a_late_bhavcopy_fails_the_run_and_the_next_tick_recovers_the_even
     Run through `run_scheduled` rather than the job function alone,
     because the defect was in the recorded *status* and its terminality,
     neither of which the job function can show on its own.
+
+    `still_trading` is load-bearing since item 31's narrowing: it is what
+    makes this the *late file* case rather than the delisted one. Left at
+    `make_instrument`'s defaults (off the master, never traded) the holding
+    is unpriceable, the run is correctly recorded `succeeded`, and this test
+    would be silently measuring the other branch.
     """
     portfolio = await make_portfolio(db_session, "snap-late-bhavcopy@example.com")
     instrument = await make_instrument(db_session)
+    await still_trading(db_session, instrument)
     await make_holding(db_session, portfolio.id, instrument.id)
     await db_session.commit()
     clock = FakeClock(AFTER_CLOSE)
@@ -397,6 +433,7 @@ async def test_one_portfolios_missing_close_does_not_cost_the_others_their_row(
     priced = await make_portfolio(db_session, "snap-priced@example.com")
     unpriced = await make_portfolio(db_session, "snap-unpriced@example.com")
     held = await make_instrument(db_session)
+    await still_trading(db_session, held)  # the late-file case, not the delisted one
     await make_holding(db_session, unpriced.id, held.id)
     await db_session.commit()
 
@@ -411,6 +448,95 @@ async def test_one_portfolios_missing_close_does_not_cost_the_others_their_row(
     assert "snapshots=1/2" in outcome.detail
     rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
     assert [row.portfolio_id for row in rows] == [priced.id]
+
+
+async def test_a_delisted_holding_completes_the_run_instead_of_failing_forever(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    """Deferred note item 31, the measured scenario.
+
+    F2 made a run that writes nothing record `failed` so a late bhavcopy
+    retries. But snapshots refuse to value a holding at a stale price, and
+    §4.5 anticipates frozen holdings -- so one portfolio holding a delisted
+    scrip made this job fail **every evening forever**: three red ticks a
+    night (18:45, 21:30, 23:30), repeating the next day, with
+    `/system/status` redacting the detail to `"RuntimeError"` outside dev.
+    The retry worked and the alarm did not: with the light permanently red,
+    the late bhavcopy F2 exists to catch became invisible.
+
+    Run through `run_scheduled` twice, because the defect was in the
+    recorded status *and its terminality* -- a job that merely returns a
+    string tells you nothing about whether the next tick will run again.
+    """
+    portfolio = await make_portfolio(db_session, "snap-delisted@example.com")
+    gone = await make_instrument(db_session)
+    await delisted(db_session, gone)
+    await make_holding(db_session, portfolio.id, gone.id)
+    await db_session.commit()
+    clock = FakeClock(AFTER_CLOSE)
+
+    first = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert first.status is JobStatus.SUCCEEDED
+    # The count is in the detail, which is what an operator reads: a
+    # succeeded detail is never redacted, so the cause survives to
+    # production unlike the `"RuntimeError"` this replaces.
+    assert first.detail == "snapshots=0/1 unpriceable=1"
+    # The data behaviour is untouched: still no row, because a historical
+    # series carries no badge to explain a stale price.
+    assert await db_session.scalar(select(func.count()).select_from(PortfolioSnapshot)) == 0
+
+    # And it is terminal, so the evening is not re-attempted three times a
+    # night forever for something no retry can fix.
+    second = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+    assert second.ran is False
+    assert second.status is JobStatus.SUCCEEDED
+
+
+async def test_one_delisted_holding_does_not_hide_another_portfolios_late_close(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    # The case the narrowing must not over-reach into, and the sharpest
+    # statement of item 31's harm: once any user holds a delisted scrip the
+    # job was permanently red, so a genuinely late bhavcopy elsewhere was
+    # invisible. Both portfolios are unpriced here; only one of them is
+    # unpriceable, and that one must not make the run look done.
+    frozen = await make_portfolio(db_session, "snap-both-frozen@example.com")
+    waiting = await make_portfolio(db_session, "snap-both-waiting@example.com")
+    gone = await make_instrument(db_session, symbol="DELISTED", isin="INE000D01010")
+    live = await make_instrument(db_session)
+    await delisted(db_session, gone)
+    await still_trading(db_session, live)
+    await make_holding(db_session, frozen.id, gone.id)
+    await make_holding(db_session, waiting.id, live.id)
+    await db_session.commit()
+    clock = FakeClock(AFTER_CLOSE)
+
+    first = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert first.status is JobStatus.FAILED
+    assert "snapshots=0/2 unpriceable=1" in first.detail
+
+    # The bhavcopy lands late; the live holding's evening is recovered and
+    # the delisted one is still counted rather than silently dropped.
+    await put_candle(db_session, live.id, DAY, "1300.0000")
+    await db_session.commit()
+
+    second = await run_scheduled(
+        "snapshot_portfolios", JOBS["snapshot_portfolios"], settings=settings, clock=clock
+    )
+
+    assert second.ran is True, "FAILED must not be terminal, or the late evening is lost"
+    assert second.status is JobStatus.SUCCEEDED
+    assert second.detail == "snapshots=1/2 unpriceable=1"
+    rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
+    assert [row.portfolio_id for row in rows] == [waiting.id]
 
 
 _Row = tuple[str, float, float, float, float, int]

@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import func, select, text
@@ -13,7 +13,11 @@ from paperbull.trading.enums import DataQuality, OrderSide
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.models import Holding, PortfolioSnapshot
 from paperbull.trading.portfolios import STARTING_CAPITAL
-from paperbull.trading.snapshots import write_snapshot
+from paperbull.trading.snapshots import (
+    unpriceable_holdings,
+    unpriceable_instruments,
+    write_snapshot,
+)
 
 from .test_charges import RATES
 from .test_fills import pending_order
@@ -558,3 +562,234 @@ async def test_four_decimal_places_survive_a_round_trip_through_a_fresh_session(
         ("unrealised_pnl", stored.unrealised_pnl),
     ):
         assert value.as_tuple().exponent == -4, f"{column} came back at a different scale"
+
+
+# --- is a missing close ever coming? (deferred note item 31) ----------------
+#
+# The sessions before DAY (a Monday) under the plain weekday calendar:
+# Fri 09-25, Thu 09-24, Wed 09-23, Tue 09-22, Mon 09-21. So the five-session
+# window closes at 09-21 and the two-session window at 09-24, and the dates
+# below are chosen to sit either side of each.
+FIVE_SESSIONS_BACK = date(2026, 9, 21)
+TWO_SESSIONS_BACK = date(2026, 9, 24)
+
+
+async def mark(db_session, inst, *, in_master: bool, last_traded_on: date | None) -> None:
+    """State an instrument's trading status out loud.
+
+    `make_instrument` leaves `in_equity_master` False and `last_traded_on`
+    None -- which is exactly what a delisted scrip looks like -- so every
+    test below says which of the four combinations it means rather than
+    inheriting a default that happens to decide the answer.
+    """
+    inst.in_equity_master = in_master
+    inst.last_traded_on = last_traded_on
+    await db_session.flush()
+
+
+async def test_a_close_is_still_expected_while_the_instrument_is_trading(db_session) -> None:
+    # The late-bhavcopy case F2 exists for: a perfectly ordinary scrip that
+    # traded at Friday's close and has no row for today yet, because today's
+    # file has not landed. Nothing here may be written off.
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=True, last_traded_on=PREVIOUS)
+
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == []
+
+
+async def test_an_instrument_off_the_master_that_still_trades_is_not_written_off(
+    db_session,
+) -> None:
+    # The reason `in_equity_master` alone is not the condition.
+    # `ensure_from_bhavcopy` creates instruments with the flag False, and an
+    # SME listing (series SM/ST, tradeable with a warning per validation.py)
+    # is never in EQUITY_L at all. Treating "off the master" as proof the
+    # close is never coming would hand back the lost evening F2 fixed, for a
+    # holding that is trading perfectly normally.
+    inst = await make_instrument(db_session, symbol="SMEONE", isin="INE000S01011")
+    await mark(db_session, inst, in_master=False, last_traded_on=PREVIOUS)
+
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == []
+
+
+async def test_a_listed_instrument_that_stopped_trading_is_unpriceable(db_session) -> None:
+    # Still in EQUITY_L, so NSE lists it -- but no trade for more than a
+    # trading week, which is a halt or a suspension rather than a late file.
+    inst = await make_instrument(db_session)
+    await mark(
+        db_session, inst, in_master=True, last_traded_on=FIVE_SESSIONS_BACK - timedelta(days=1)
+    )
+
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == [
+        inst.id
+    ]
+
+
+async def test_the_five_session_window_is_exclusive_at_its_own_edge(db_session) -> None:
+    # Exactly five sessions back is still expected; one session further is
+    # not. Pinned on both sides, because an off-by-one here is the difference
+    # between writing off a quiet week and never writing anything off.
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=True, last_traded_on=FIVE_SESSIONS_BACK)
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == []
+
+    await mark(db_session, inst, in_master=True, last_traded_on=date(2026, 9, 18))
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == [
+        inst.id
+    ]
+
+
+async def test_a_delisted_instrument_is_unpriceable_two_sessions_later(db_session) -> None:
+    # Off the master *and* not trading: two independent signals agree, so the
+    # shorter window applies and the nightly alarm clears within days rather
+    # than after a week.
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=False, last_traded_on=TWO_SESSIONS_BACK)
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == []
+
+    await mark(db_session, inst, in_master=False, last_traded_on=date(2026, 9, 23))
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == [
+        inst.id
+    ]
+
+
+async def test_an_instrument_no_bhavcopy_ever_carried_is_unpriceable(db_session) -> None:
+    # `last_traded_on` NULL: no ingest has ever seen it trade, so there is no
+    # evidence of a close to wait for.
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=True, last_traded_on=None)
+
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == [
+        inst.id
+    ]
+
+
+async def test_the_windows_are_counted_in_sessions_not_calendar_days(db_session) -> None:
+    # Five *sessions* before Monday 09-28 is Monday 09-21, not 09-23. If the
+    # cutoff were five calendar days it would land on 09-23 and this scrip --
+    # last traded on the 22nd, three sessions ago -- would be written off.
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=True, last_traded_on=date(2026, 9, 22))
+
+    assert await unpriceable_instruments(db_session, [inst.id], day=DAY, sessions=sessions()) == []
+
+
+async def test_one_still_expected_close_keeps_the_whole_portfolio_owed(db_session) -> None:
+    # A portfolio holding one delisted scrip and one live one whose close is
+    # merely late: the evening is still owed, so `unpriceable_holdings`
+    # reports nothing and the job keeps retrying. Reporting the delisted id
+    # here would record the run as done and lose the live holding's close
+    # for good.
+    portfolio = await make_portfolio(db_session)
+    gone = await make_instrument(db_session, symbol="DELISTED", isin="INE000D01010")
+    live = await make_instrument(db_session)
+    await mark(db_session, gone, in_master=False, last_traded_on=date(2026, 9, 1))
+    await mark(db_session, live, in_master=True, last_traded_on=PREVIOUS)
+    await put_holding(db_session, portfolio.id, gone.id, qty="10", avg_cost="1200.0000")
+    await put_holding(db_session, portfolio.id, live.id, qty="10", avg_cost="1200.0000")
+
+    assert (
+        await unpriceable_holdings(
+            db_session, portfolio_id=portfolio.id, day=DAY, sessions=sessions()
+        )
+        == []
+    )
+
+    # The live holding's close lands; now only the delisted one is left, and
+    # the evening is no longer owed.
+    await put_candle(db_session, live.id, DAY, "1250.0000")
+    assert await unpriceable_holdings(
+        db_session, portfolio_id=portfolio.id, day=DAY, sessions=sessions()
+    ) == [gone.id]
+    # And it is still the case that nothing is stored for the day.
+    assert await snapshot_count(db_session, portfolio.id) == 0
+
+
+async def test_a_zero_quantity_holding_in_a_delisted_scrip_owes_nothing(db_session) -> None:
+    # A closed position is kept for a later re-buy and needs no price, so it
+    # must not be able to make a portfolio unpriceable any more than it can
+    # withhold a snapshot. Without this, a portfolio that once held a scrip
+    # that has since delisted would report `unpriceable=1` forever while
+    # happily getting its row.
+    portfolio = await make_portfolio(db_session)
+    gone = await make_instrument(db_session, symbol="DELISTED", isin="INE000D01010")
+    await mark(db_session, gone, in_master=False, last_traded_on=date(2026, 9, 1))
+    await put_holding(db_session, portfolio.id, gone.id, qty="0", avg_cost="1200.0000")
+
+    assert (
+        await unpriceable_holdings(
+            db_session, portfolio_id=portfolio.id, day=DAY, sessions=sessions()
+        )
+        == []
+    )
+    snap = await write_snapshot(
+        db_session,
+        FakeClock(AFTER_CLOSE),
+        portfolio_id=portfolio.id,
+        day=DAY,
+        sessions=sessions(),
+    )
+    assert snap is not None
+
+
+async def test_an_unpriceable_holding_still_stores_no_snapshot(db_session) -> None:
+    # The whole point of the narrowing: it changes the *job's* verdict, never
+    # the data. A delisted holding is as unpriceable as it ever was, and a
+    # historical series carries no badge to explain a stale price -- so there
+    # is still no row, and `write_snapshot` is untouched.
+    portfolio = await make_portfolio(db_session)
+    gone = await make_instrument(db_session)
+    await mark(db_session, gone, in_master=False, last_traded_on=date(2026, 9, 1))
+    await put_holding(db_session, portfolio.id, gone.id, qty="10", avg_cost="1200.0000")
+    await put_candle(db_session, gone.id, date(2026, 9, 1), "1100.0000")
+
+    assert (
+        await write_snapshot(
+            db_session,
+            FakeClock(AFTER_CLOSE),
+            portfolio_id=portfolio.id,
+            day=DAY,
+            sessions=sessions(),
+        )
+        is None
+    )
+    assert await snapshot_count(db_session, portfolio.id) == 0
+
+
+async def test_asking_about_no_instruments_costs_no_query(db_session) -> None:
+    # The empty guard: `unpriceable_instruments` is public and the nightly
+    # job is not its only possible caller, so an empty list answers without
+    # reaching the database rather than building an `IN ()`.
+    assert await unpriceable_instruments(db_session, [], day=DAY, sessions=sessions()) == []
+
+
+async def test_a_portfolio_whose_closes_all_arrived_owes_nothing_and_is_frozen_by_nothing(
+    db_session,
+) -> None:
+    # Reachable in production: the job asks this of every portfolio that got
+    # no row, and "the session has not closed yet" is a refusal that has
+    # nothing to do with prices -- every close may well be on file. Nothing
+    # is missing, so nothing is unpriceable, so the evening stays owed and
+    # the later tick writes it.
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    await mark(db_session, inst, in_master=True, last_traded_on=PREVIOUS)
+    await put_holding(db_session, portfolio.id, inst.id, qty="10", avg_cost="1200.0000")
+    await put_candle(db_session, inst.id, DAY, "1250.0000")
+
+    assert (
+        await write_snapshot(
+            db_session,
+            FakeClock(MID_SESSION),
+            portfolio_id=portfolio.id,
+            day=DAY,
+            sessions=sessions(),
+        )
+        is None
+    )
+    assert (
+        await unpriceable_holdings(
+            db_session, portfolio_id=portfolio.id, day=DAY, sessions=sessions()
+        )
+        == []
+    )

@@ -680,9 +680,20 @@ git-ignored directory. They are here because this milestone **already lost one
 25KB review report** to a reaped worktree: a finding that exists in one
 scratch file is a finding that does not exist.
 
-31. **A portfolio holding a suspended or delisted instrument makes the
+31. ~~**A portfolio holding a suspended or delisted instrument makes the
     nightly snapshot job fail every evening, forever — and the alarm it
-    raises carries no information.** The fix wave made a run that writes no
+    raises carries no information.**~~ **Closed before the merge by the
+    owner's ruling: the recommended fix below, with one deviation recorded in
+    `2026-10-23-m2d-rulings.md` — `in_equity_master` being false is not on
+    its own proof that a close is never coming (`ensure_from_bhavcopy`
+    creates instruments with the flag false, and an SME listing never enters
+    `EQUITY_L` at all), so `last_traded_on` is the trigger and the master
+    flag only shortens the wait: five sessions while NSE still lists the
+    scrip, two once the master sync has dropped it.** The original finding
+    is kept whole below, because the three rejected alternatives are the
+    reason the fix is shaped the way it is.
+
+    The fix wave made a run that writes no
     snapshot record `failed` rather than terminal `succeeded`, so a late
     bhavcopy retries instead of silently losing the evening (F2). But
     snapshots deliberately refuse to value a holding at a stale price, and
@@ -731,8 +742,31 @@ scratch file is a finding that does not exist.
     `snapshots=1/2 unpriceable=1`. **Both columns already exist and are
     already maintained** (`instruments/service.py:118-119` clears
     `in_equity_master`; `:161-163` advances `last_traded_on`) — a condition
-    and a detail string, not new plumbing. Resolve before M3; until then, red
-    on this job tells the owner nothing.
+    and a detail string, not new plumbing.
+
+    **What shipped** (`trading/snapshots.py: unpriceable_instruments` /
+    `unpriceable_holdings`, `worker/tasks.py: _snapshot_portfolios`): the
+    data behaviour is byte-for-byte unchanged — an unpriceable holding still
+    gets **no snapshot row**, and `write_snapshot` was not touched. A
+    portfolio whose every missing close is never coming is counted into the
+    detail and recorded `succeeded`; one missing close that is merely late
+    still raises, so F2's retry is intact. Verified by mutation in both
+    directions: making every missing close retryable again fails the two new
+    worker tests; making none of them retryable fails the late-bhavcopy
+    retry test. The three-way distinction (not a trading day / nothing to do
+    / still owed) was sabotaged in each direction too and each leg failed on
+    its own.
+
+    **Two things this did not close.** A *genuinely* late bhavcopy still
+    shows production the bare exception class (`"RuntimeError"`) because
+    `api/system_routes.py:_detail` redacts a failed detail to the head
+    before the first colon — only the *permanent* red is gone, not the
+    uninformative one; naming the exception after the condition would make
+    that one word useful for a one-line change. And the windows are keyed on
+    `last_traded_on`, which only advances when the bhavcopy ingests, so a
+    bhavcopy outage longer than the window reads as a trading halt; the
+    rulings note records the sharper signal (has the day's *equity* bhavcopy
+    landed at all) and why it was out of scope.
 
 32. **`_index_levels_ingest` has the same shape of defect F2 just fixed.**
     One beat entry (18:35), its only caller passes `start=today, end=today`,

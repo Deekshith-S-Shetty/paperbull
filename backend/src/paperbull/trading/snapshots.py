@@ -14,6 +14,14 @@ stated here rather than left to be inferred:
   and the user can see the badge explaining it -- it is deliberately not
   reused here, because a historical series carries no such label.
 
+  **This refusal is unconditional, and `unpriceable_instruments` below does
+  not soften it.** That function answers a different question -- whether the
+  nightly job should retry -- and a holding whose close is never coming
+  withholds exactly the same snapshot as one whose close is merely late. The
+  two cases differ only in what the *job* reports, because a permanent
+  failure that cannot be fixed by retrying is an alarm that tells an operator
+  nothing.
+
 * **`realised_pnl` is summed over every holding of the portfolio, including
   the ones whose quantity has reached zero.** `fills.py` deliberately keeps a
   holding row after a position closes, so a later re-buy reuses it; an
@@ -63,7 +71,7 @@ from collections.abc import Iterable, Sequence
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -80,6 +88,27 @@ log = logging.getLogger("paperbull.trading.snapshots")
 _MONEY = Decimal("0.0001")
 _CONSTRAINT = "uq_portfolio_snapshots_portfolio_date"
 _FIGURES = ("total_value", "cash", "invested", "realised_pnl", "unrealised_pnl")
+
+# How many sessions an instrument may go without a trade before a missing
+# close is "never coming" rather than "not here yet". Two windows, because the
+# two states carry different evidence:
+#
+# * **Still in the NSE equity master** (`in_equity_master`) -- the ISIN was in
+#   the last EQUITY_L sync, so as far as NSE is concerned it is a listed
+#   security. Not trading for a full trading week is then a halt or a
+#   suspension, not a delisting, and the longer window is what keeps a
+#   genuinely thin scrip (SEBI's illiquid definition allows long gaps) from
+#   being written off after a quiet Monday.
+# * **Dropped from the master** -- `sync_equity_master` clears
+#   `in_equity_master` the day an ISIN leaves EQUITY_L
+#   (`instruments/service.py`), which is the delisting event itself. With that
+#   second, independent signal agreeing, two sessions is enough, and it is
+#   what keeps a delisting from holding the nightly alarm red for a week.
+#
+# Both windows are measured in *sessions*, from the calendar, not in calendar
+# days: a Friday evening must not be judged against a Saturday and a Sunday.
+UNPRICEABLE_AFTER_SESSIONS = 5
+UNPRICEABLE_AFTER_SESSIONS_OFF_MASTER = 2
 
 
 def _money(value: Decimal) -> Decimal:
@@ -120,6 +149,122 @@ async def _name_them(session: AsyncSession, instrument_ids: Iterable[int]) -> st
         .order_by(Instrument.id)
     )
     return ", ".join(f"{symbol} ({instrument_id})" for instrument_id, symbol in rows)
+
+
+async def _holdings_of(session: AsyncSession, portfolio_id: int) -> list[Holding]:
+    """Every holding row of the portfolio, zero-quantity ones included."""
+    return list(await session.scalars(select(Holding).where(Holding.portfolio_id == portfolio_id)))
+
+
+def _open(holdings: Iterable[Holding]) -> list[Holding]:
+    """The holdings that actually hold something, and so need a price.
+
+    Zero-quantity rows are kept by `fills.py` for a later re-buy. They still
+    carry realised P&L (summed over *every* holding, not this list) but they
+    hold nothing, so they need no price and must not be able to withhold a
+    snapshot by lacking one. One definition, read by the snapshot arithmetic
+    and by the unpriceable check below, so the two can never disagree about
+    which holdings owe a close.
+    """
+    return [holding for holding in holdings if holding.qty > 0]
+
+
+def _sessions_before(day: date, count: int, sessions: MarketSessions) -> date:
+    """The trading day `count` sessions before `day`, via the real calendar."""
+    cutoff = day
+    for _ in range(count):
+        cutoff = sessions.previous_trading_day(cutoff)
+    return cutoff
+
+
+async def unpriceable_instruments(
+    session: AsyncSession,
+    instrument_ids: Sequence[int],
+    *,
+    day: date,
+    sessions: MarketSessions,
+) -> list[int]:
+    """Those of `instrument_ids` whose close for `day` is never coming.
+
+    This answers one question and only one: *is it worth retrying?* It changes
+    nothing about what gets stored. A holding with no close for the day still
+    withholds the whole snapshot either way -- see the module docstring for
+    why a stale price is not an acceptable substitute -- and that refusal is
+    `write_snapshot`'s, not this function's.
+
+    The signal is `last_traded_on`, which `mark_traded` advances for every
+    instrument each bhavcopy carries (`candles/ingest.py`), corroborated by
+    `in_equity_master`, which `sync_equity_master` clears the day an ISIN
+    leaves EQUITY_L. See the two window constants above for why there are
+    two.
+
+    **`in_equity_master` being false is deliberately not sufficient on its
+    own**, which is the one place this departs from the recommendation it
+    implements. `ensure_from_bhavcopy` creates instruments with
+    `in_equity_master=False`, and an SME listing (series SM/ST, which
+    `validation.py` lets a user trade with a warning) is never in EQUITY_L at
+    all while trading perfectly normally -- so "off the master" alone would
+    declare a live, daily-traded holding unpriceable and hand back exactly
+    the lost evening F2 exists to prevent. Worse, on any install where
+    `eod_ingest` has run but `instruments_sync` has not, *every* instrument is
+    off the master and a late bhavcopy would be recorded as a completed run
+    for every portfolio at once. The flag therefore shortens the wait; it
+    never starts it.
+    """
+    if not instrument_ids:
+        return []
+    listed = _sessions_before(day, UNPRICEABLE_AFTER_SESSIONS, sessions)
+    off_master = _sessions_before(day, UNPRICEABLE_AFTER_SESSIONS_OFF_MASTER, sessions)
+    rows = await session.scalars(
+        select(Instrument.id).where(
+            Instrument.id.in_(list(instrument_ids)),
+            or_(
+                # Never carried by any bhavcopy we have ingested: there is no
+                # evidence it trades at all, so there is nothing to wait for.
+                Instrument.last_traded_on.is_(None),
+                and_(
+                    Instrument.in_equity_master.is_(True),
+                    Instrument.last_traded_on < listed,
+                ),
+                and_(
+                    Instrument.in_equity_master.is_(False),
+                    Instrument.last_traded_on < off_master,
+                ),
+            ),
+        )
+    )
+    return sorted(rows)
+
+
+async def unpriceable_holdings(
+    session: AsyncSession,
+    *,
+    portfolio_id: int,
+    day: date,
+    sessions: MarketSessions,
+) -> list[int]:
+    """Instrument ids that cost this portfolio its `day` snapshot for good.
+
+    Non-empty only when the portfolio has at least one open holding with no
+    close for `day` **and** every such holding's close is never coming. If a
+    single missing close is still expected -- a bhavcopy landing after 18:45
+    is routine -- this returns `[]`, because the evening is still owed and a
+    later tick can still deliver it.
+
+    Read-only, and meant to be called by the nightly job on the portfolios
+    `write_snapshot` returned `None` for. It deliberately takes no lock: by
+    then the row lock `write_snapshot` took is still held by the same
+    transaction, and this is an alerting question, not an accounting one.
+    """
+    held = {holding.instrument_id for holding in _open(await _holdings_of(session, portfolio_id))}
+    if not held:
+        return []
+    closes = await _closes_on(session, sorted(held), day)
+    missing = sorted(held - closes.keys())
+    if not missing:
+        return []
+    frozen = await unpriceable_instruments(session, missing, day=day, sessions=sessions)
+    return frozen if len(frozen) == len(missing) else []
 
 
 async def write_snapshot(
@@ -175,14 +320,8 @@ async def write_snapshot(
         log.warning("portfolio %s: no snapshot for %s, no such portfolio", portfolio_id, day)
         return None
 
-    holdings = list(
-        await session.scalars(select(Holding).where(Holding.portfolio_id == portfolio_id))
-    )
-    # Zero-quantity rows are kept by `fills.py` for a later re-buy. They
-    # still carry realised P&L (summed below over `holdings`, not this list)
-    # but they hold nothing, so they need no price and must not be able to
-    # withhold a snapshot by lacking one.
-    open_holdings = [holding for holding in holdings if holding.qty > 0]
+    holdings = await _holdings_of(session, portfolio_id)
+    open_holdings = _open(holdings)
     priced = {holding.instrument_id for holding in open_holdings}
     closes = await _closes_on(session, sorted(priced), day)
 

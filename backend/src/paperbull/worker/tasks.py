@@ -27,7 +27,7 @@ from paperbull.platform.jobs.runner import SkipJob
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
-from paperbull.trading.snapshots import write_snapshot
+from paperbull.trading.snapshots import unpriceable_holdings, write_snapshot
 from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
@@ -118,17 +118,37 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
     is not terminal, "so the next Beat tick retries instead of giving up
     forever".
 
-    The two cases are distinguished rather than collapsed, because only one
-    of them is retryable: **no active portfolios** is a legitimate
-    nothing-to-do and stays `snapshots=0/0 succeeded`; a portfolio that
-    exists and did not get its row is the retryable one. Every earlier
-    portfolio's commit survives the raise, and `write_snapshot` upserts on
-    (portfolio_id, snapshot_date), so a retry fills only the gaps (§9.1).
-    Raising needs a tick left to retry on, which is why
-    `snapshot-portfolios` carries two retry entries in `celery_app.py`
-    rather than the single 18:45 one it had: with one tick per trading
-    date, a non-terminal status has nothing to retry on and the evening is
-    lost just the same, red instead of green.
+    **But only a close that is actually coming makes it retryable.** This is
+    the fix wave's own F2 one layer up (deferred note item 31): §4.5
+    anticipates frozen holdings ("Suspended/delisted holdings: frozen,
+    valued at last traded price, not sellable"), snapshots correctly refuse
+    to value one at a stale price, and so a single portfolio holding a
+    delisted instrument made this job fail **every evening forever** --
+    three red ticks a night, repeating the next day. The retry then worked
+    and the alarm did not: with the light permanently red, a genuinely late
+    bhavcopy -- the case F2 exists to catch -- became invisible. So a
+    missing close whose instrument has stopped trading
+    (`trading/snapshots.py: unpriceable_instruments`, keyed on
+    `last_traded_on` and `in_equity_master`) is skipped, logged and counted
+    into the detail (`snapshots=1/2 unpriceable=1`) and the run is recorded
+    `succeeded`; a missing close that is merely late still raises.
+
+    **What is stored does not change.** That portfolio still gets no
+    snapshot row, because a series carries no staleness label and a point
+    drawn from a stale price is indistinguishable from a real one forever
+    after. The only thing this decides is whether the evening is still owed.
+
+    Three cases are distinguished rather than collapsed, because only one of
+    them is retryable: **not a trading day** is terminal `skipped`;
+    **nothing to do** (no active portfolios, or every refusal unpriceable)
+    is `succeeded`; **a close that has not arrived yet** is the retryable
+    one. Every earlier portfolio's commit survives the raise, and
+    `write_snapshot` upserts on (portfolio_id, snapshot_date), so a retry
+    fills only the gaps (§9.1). Raising needs a tick left to retry on, which
+    is why `snapshot-portfolios` carries two retry entries in
+    `celery_app.py` rather than the single 18:45 one it had: with one tick
+    per trading date, a non-terminal status has nothing to retry on and the
+    evening is lost just the same, red instead of green.
 
     Commits once per *portfolio*, never once for the whole run -- the same
     shape `fill_at_session_open` and `expire_due_orders` use, and for the
@@ -149,11 +169,21 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
         )
     )
     written = 0
+    unpriceable = 0
     for portfolio_id in portfolio_ids:
         try:
             snapshot = await write_snapshot(
                 session, deps.clock, portfolio_id=portfolio_id, day=today, sessions=sessions
             )
+            if snapshot is None:
+                # Only asked of a portfolio that got no row, and only to
+                # decide whether the evening is still owed -- it never
+                # changes what was (not) stored above.
+                frozen = await unpriceable_holdings(
+                    session, portfolio_id=portfolio_id, day=today, sessions=sessions
+                )
+            else:
+                frozen = []
         except SQLAlchemyError:
             # A database fault on one portfolio must not cost every other
             # portfolio its snapshot. Safe to roll back here: every earlier
@@ -168,13 +198,28 @@ async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) 
                 portfolio_id,
                 exc_info=True,
             )
+            # Deliberately not counted as unpriceable: a database fault is
+            # exactly the kind of thing a retry fixes, so this portfolio
+            # stays owed and keeps the run red.
             continue
         if snapshot is not None:
             written += 1
+        elif frozen:
+            unpriceable += 1
+            log.info(
+                "snapshot_portfolios: portfolio %s gets no snapshot for %s -- "
+                "instruments %s have stopped trading, so their closes are never "
+                "coming and there is nothing to retry",
+                portfolio_id,
+                today,
+                frozen,
+            )
         await session.commit()
 
     detail = f"snapshots={written}/{len(portfolio_ids)}"
-    if written < len(portfolio_ids):
+    if unpriceable:
+        detail = f"{detail} unpriceable={unpriceable}"
+    if written + unpriceable < len(portfolio_ids):
         # Not `SkipJob`: that is terminal, and this day's snapshot is still
         # owed. `write_snapshot` logged which portfolio and which
         # instrument for each one.
