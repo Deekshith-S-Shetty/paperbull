@@ -124,8 +124,18 @@ class TickRelay:
             "source": quote.source,
         }
 
-    async def send_feed(self, socket: SupportsWs) -> None:
+    async def send_data_status(self, socket: SupportsWs) -> None:
         """Send the feed badge whenever the *user-visible* badge changed.
+
+        The frame's `type` is `data_status`, which is the name spec §8 fixes
+        for this event (the fifth of `tick`, `order_update`, `fill`,
+        `trigger_fired`, `data_status`). It is deliberately not `feed`, which
+        is what four milestones of live-price work actually sent: the wire
+        name and the spec line had never been owned by one task at the same
+        time, and the spec is the authority. `pb:feed` (the Redis hash),
+        `GET /market/feed` and `QuotesOut.feed` keep their own names -- they
+        are different identifiers that merely share a word, and renaming them
+        would be a data and HTTP-contract change rather than this one.
 
         Dedup on state, never on the stored status: `pb:feed` has no TTL, so a
         crashed streamer leaves the hash frozen at "live" forever and every
@@ -142,7 +152,7 @@ class TickRelay:
         heartbeat forever.
         """
         body = feed_out(await self.store.status(), self.settings, self.clock)
-        frame = {"type": "feed", **body.model_dump(mode="json")}
+        frame = {"type": "data_status", **body.model_dump(mode="json")}
         key = (
             frame["state"],
             frame["source"],
@@ -184,11 +194,11 @@ class TickRelay:
             await asyncio.sleep(self.interest_refresh.total_seconds())
             if self.subscribed:
                 await self.store.register_interest(sorted(self.subscribed))
-            await self.send_feed(socket)
+            await self.send_data_status(socket)
 
     async def run(self, socket: SupportsWs, order_relay: "OrderRelay | None" = None) -> None:
         """Relay until the client goes away, then leave no task behind."""
-        await self.send_feed(socket)
+        await self.send_data_status(socket)
         tasks = [
             asyncio.create_task(self._read_client(socket)),
             asyncio.create_task(self._pump_ticks(socket)),

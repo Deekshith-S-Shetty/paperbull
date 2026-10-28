@@ -19,7 +19,7 @@ describe("useLiveTicks", () => {
     await waitFor(() => expect(result.current.connected).toBe(true));
     expect(JSON.parse(socket.sent[0])).toEqual({ action: "subscribe", instrument_ids: [7] });
 
-    act(() => socket.emit({ type: "feed", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
+    act(() => socket.emit({ type: "data_status", state: "live", source: "upstox_ws", mode: "live", delayed: false, detail: "", market_open: true, since: null, upstox_token_expires_on: null, upstox_token_days_left: null }));
     act(() => socket.emit({ type: "tick", instrument_id: 7, price: "1257.50", change_pct: "-1.30", ts: "2026-09-11T09:45:00Z", mode: "live", source: "upstox_ws" }));
 
     await waitFor(() => expect(result.current.ticks[7]?.price).toBe("1257.50"));

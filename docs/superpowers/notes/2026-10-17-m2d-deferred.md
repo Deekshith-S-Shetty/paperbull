@@ -74,23 +74,42 @@ these sections completely.
 
 ### Not implemented, and recorded here
 
-- **§8's fifth server event is named `data_status` in the spec and `feed` on
+- ~~**§8's fifth server event is named `data_status` in the spec and `feed` on
   the wire.** `ws.py:145` sends `{"type": "feed", …}`;
-  `lib/useLiveTicks.ts:64` reads `payload.type === "feed"`. The *capability*
-  is implemented and correct — the socket does push feed health, and the
-  data-status badge is driven by it — but the event name a client has to
-  match on is not the one §8 publishes, and the divergence appears in no
-  note, no docstring and no spec amendment. Found by this walk, and it is a
-  **gate failure** by the rule that a §8 requirement must be either
-  implemented or recorded: until this line, it was neither.
+  `lib/useLiveTicks.ts:64` reads `payload.type === "feed"`.~~ **Closed before
+  the merge by the owner's ruling: the spec is the authority and the code
+  conforms.** The frame's `type` is now `data_status` on both sides in one
+  commit — `TickRelay.send_data_status` (`market_data/ws.py`) and
+  `useLiveTicks` — because a backend sending `data_status` to a frontend
+  matching `feed` is a broken product and the two are not independently
+  deployable here. Eight backend assertions and five frontend emits moved
+  with them.
 
-  Pre-dates M2d (`feed` is the live-prices work of M1b/M2a), which is
-  exactly why it survived four milestones of per-task review: no task ever
-  owned both the spec line and the wire name at once. Decide it rather than
-  inherit it — either rename the frame to `data_status` and update the three
-  frontend readers plus their tests, or amend §8 to say `feed`. Renaming is
-  the cheaper of the two today and gets cheaper the sooner it happens,
-  since every new client is another reader to migrate.
+  The *capability* was always implemented and correct — the socket did push
+  feed health, and the data-status badge was driven by it — only the event
+  name a client matches on was not the one §8 publishes. It pre-dated M2d
+  (`feed` is the live-prices work of M1b/M2a), which is exactly why it
+  survived four milestones of per-task review: no task ever owned both the
+  spec line and the wire name at once.
+
+  **What deliberately did *not* move, because it is a different identifier
+  that merely shares the word:** the Redis hash key `pb:feed`
+  (`live/store.py:FEED_KEY`) — a data change, not a wire change;
+  `GET /market/feed` and the `feed` field on `/quotes`' response
+  (`QuotesOut.feed`) — the HTTP contract, which §8 names separately; the
+  `FeedStatus` / `FeedOut` / `feed_out` symbols; and `useLiveTicks`'s
+  returned `feed` field with its `["feed"]` query key. Only the frame
+  discriminator was in scope.
+
+  **Still true, and the reason this closure is thinner than it looks:**
+  nothing pins the two sides *to each other*. The frontend tests hand-roll
+  the frame they feed the hook, so each side is pinned only to its own copy
+  of the wire contract, and no e2e spec exercises the socket's status frame
+  at all (`e2e/live-prices.spec.ts` asserts the "off" badge, which comes
+  from `/quotes`' HTTP `feed` field). Measured by mutation: renaming one
+  side alone fails that side's own tests and nothing else. A contract test
+  that drives the real `/ws` frame through `useLiveTicks` would be the thing
+  that catches the next divergence; that is the shape worth adding in M3.
 
 - **§4.5 cumulative charges per portfolio are still never exposed.**
   Derivable by summing the ledger's `charges` entries; no API field carries

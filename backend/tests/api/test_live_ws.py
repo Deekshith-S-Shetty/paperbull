@@ -48,7 +48,7 @@ async def test_websocket_streams_subscribed_ticks(
     sync_signup(ws_client, "a@example.com")
     store = TickStore(redis_client, api.clock)
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
         socket.send_text(json.dumps({"action": "subscribe", "instrument_ids": [1]}))
         await _await_interest(store, 1)
 
@@ -73,7 +73,7 @@ async def test_websocket_releases_its_subscription_when_the_client_goes_away(
 ) -> None:
     sync_signup(ws_client, "a@example.com")
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
         assert await _tick_subscribers(redis_client) == 1
 
     for _ in range(200):
@@ -127,19 +127,19 @@ class FakeSocket:
         self.sent.append(json.loads(data))
 
 
-async def test_relay_resends_the_feed_badge_only_when_it_changed(
+async def test_relay_resends_the_data_status_badge_only_when_it_changed(
     redis_client: Redis, settings: Settings
 ) -> None:
     relay = _relay(redis_client, settings)
     socket = FakeSocket()
 
-    await relay.send_feed(socket)
-    await relay.send_feed(socket)
-    assert [frame["type"] for frame in socket.sent] == ["feed"]
+    await relay.send_data_status(socket)
+    await relay.send_data_status(socket)
+    assert [frame["type"] for frame in socket.sent] == ["data_status"]
     assert socket.sent[0]["state"] == "off" and socket.sent[0]["delayed"] is True
 
     await relay.store.set_status(FeedStatus("live", "upstox_ws", "live", NOW, "subscribed=1", True))
-    await relay.send_feed(socket)
+    await relay.send_data_status(socket)
     assert [frame["state"] for frame in socket.sent] == ["off", "live"]
 
 
@@ -166,13 +166,13 @@ async def test_relay_turns_the_badge_red_when_the_streamer_stops_writing(
     socket = FakeSocket()
     await relay.store.set_status(FeedStatus("live", "upstox_ws", "live", NOW, "subscribed=1", True))
 
-    await relay.send_feed(socket)
+    await relay.send_data_status(socket)
     assert socket.sent[-1]["state"] == "live" and socket.sent[-1]["delayed"] is False
 
     # `pb:feed` has no TTL, so a crashed streamer leaves the hash frozen at
     # "live" and every later read is byte-identical. Only the clock knows.
     clock.advance(timedelta(seconds=settings.stream_stale_after_seconds + 10))
-    await relay.send_feed(socket)
+    await relay.send_data_status(socket)
     assert [frame["state"] for frame in socket.sent] == ["live", "stale"]
     assert socket.sent[-1]["delayed"] is True
     assert socket.sent[-1]["detail"] == "no update for 100s"
@@ -182,7 +182,7 @@ async def test_relay_turns_the_badge_red_when_the_streamer_stops_writing(
     # source, mode, delayed, market_open) is unchanged, so the client already
     # has everything it needs to render.
     clock.advance(timedelta(seconds=30))
-    await relay.send_feed(socket)
+    await relay.send_data_status(socket)
     assert [frame["state"] for frame in socket.sent] == ["live", "stale"]
 
 
@@ -275,7 +275,7 @@ async def test_a_socket_never_receives_another_users_order(
     other_id = uuid4()  # nobody real; no socket is listening for this id
 
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
 
         await publish_order_update(redis_client, user_id=other_id, order=_order(id=8))
         await publish_order_update(redis_client, user_id=user_id, order=_order(id=7))
@@ -298,7 +298,7 @@ async def test_an_order_event_needs_no_instrument_subscription(
     user_id = _signup_user_id(ws_client, "trader@example.com")
 
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
         # Deliberately never sends a `subscribe` frame: `self.subscribed`
         # stays empty for the whole test.
 
@@ -322,7 +322,7 @@ async def test_the_relay_forwards_trigger_fired_events_too(
     user_id = _signup_user_id(ws_client, "trader2@example.com")
 
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
 
         order = _order(id=99, side=OrderSide.SELL)
         await publish_trigger_fired(
@@ -356,7 +356,7 @@ async def test_deleting_the_order_pump_from_run_fails_this_test_not_the_suite(
     user_id = _signup_user_id(ws_client, "wiring@example.com")
 
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
 
         await publish_order_update(redis_client, user_id=user_id, order=_order(id=55))
 
@@ -387,7 +387,7 @@ async def test_a_malformed_order_channel_payload_does_not_kill_the_connection(
     user_id = _signup_user_id(ws_client, "resilient@example.com")
 
     with ws_client.websocket_connect("/api/v1/ws") as socket:
-        assert json.loads(socket.receive_text())["type"] == "feed"
+        assert json.loads(socket.receive_text())["type"] == "data_status"
 
         await redis_client.publish(ORDER_CHANNEL, "not valid json {{{")
         await publish_order_update(redis_client, user_id=user_id, order=_order(id=66))
