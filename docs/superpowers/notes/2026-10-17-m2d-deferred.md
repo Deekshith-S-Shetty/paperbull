@@ -966,15 +966,52 @@ scratch file is a finding that does not exist.
 
     One residual false positive is left deliberately unguarded and is the
     thing to watch: a *partially* truncated master (not empty, so the zero
-    guard misses it) would freeze whatever it omits. The non-arbitrary
-    corroborator is already in the database and costs no request — refuse to
-    freeze an instrument that has traded in the last session or two
-    (`last_traded_on`, which `mark_traded` maintains) — but it needs the
-    calendar, which `sync_equity_master` has no access to, and a window
-    constant, which the two sibling guards both deliberately chose *not* to
-    invent. A plausibility bound on the *removal count* (a real day loses a
-    handful of ISINs, never a large fraction of 2,600) is the cheaper version
-    of the same idea. Either is a good early-M3 item; neither was invented here.
+    guard misses it) would freeze whatever it omits. **The fix is
+    corroboration from `last_traded_on`, and nothing else** — refuse to
+    freeze an instrument that has traded in the last session or two. The
+    column already exists on the model
+    (`market_data/instruments/models.py:38`) and `mark_traded` already
+    maintains it on every bhavcopy ingest, so it needs no migration and no
+    upstream request; the one genuine obstacle is the **calendar access
+    `sync_equity_master` cannot currently reach**, which is what "the last
+    session or two" has to be counted in. (A window constant is the smaller
+    half of the same problem, and the two sibling guards both deliberately
+    chose not to invent one.) A good early-M3 item; not invented here.
+
+    A plausibility bound on the *removal count* was carried here as the
+    cheaper version of that idea. **The follow-up review measured it useless,
+    so it is struck** (review finding F2). A payload keeping the real header
+    but losing rows parses non-empty, slips the zero guard, and freezes every
+    omitted ISIN — and while truncating to one row froze 2 of 3, a **single
+    dropped line froze exactly that one instrument and reported
+    `removed_from_master=1`, which is precisely what a real day looks like.**
+    So a bound on the count provably cannot catch the narrow case: it cannot
+    separate one spuriously dropped line from one ordinary delisting, and the
+    narrow case is the likelier one. Carrying it alongside a corroborator
+    that does work would only invite someone to implement the cheap one.
+
+    Two further findings from the same review, both about where a guard sits
+    rather than what it checks:
+
+    - **The zero-listings guard lives in the job, not the writer** (F3).
+      `market_data/demo_seed.py:39` is a second caller that reaches
+      `sync_equity_master` directly and so bypasses `sync_instruments` and
+      its guard entirely: the reviewer passed `[]` straight through it and
+      **froze 3 of 3 instruments.** Safe today only because the committed
+      demo fixture has three rows and is read from the repo rather than
+      fetched — the invariant is simply not enforced where the damage is
+      done. Asserting it in `sync_equity_master` as well is the narrow fix;
+      the only reason it was written in the job is the symmetry with
+      `apply_surveillance`'s zero-flag guard, which has no second caller.
+    - **A false-positive freeze never self-corrects** (F4).
+      `ensure_from_bhavcopy` deliberately never touches `is_suspended` — it
+      must not become a second writer of the flag — so an instrument frozen
+      by a dropped line **stays frozen while it demonstrably still trades in
+      the bhavcopy**, with nothing anywhere surfacing the contradiction. Only
+      the 08:00 master sync can lift it, and only once NSE's file carries the
+      line again. That is the truncation residual above seen from the other
+      end, and `last_traded_on` corroboration closes both: **one fix, two
+      findings.**
 
     Found by the implementer of the owner's two pre-merge fixes while working
     out what actually signals "this close is never coming" — which is the
