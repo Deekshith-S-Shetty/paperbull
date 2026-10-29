@@ -3,33 +3,32 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
-from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.indices import NIFTY50_SYMBOL, ensure_index_instrument
-from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.models import MarketSeriesPoint
+from paperbull.market_data.series.repository import SeriesPoint, upsert_points
+from paperbull.platform.clock import FakeClock
 from paperbull.trading.benchmark import BenchmarkLevel, benchmark_series, index_on_shared_base
 
 DAY1 = date(2026, 9, 28)  # a Monday
-DAY2 = date(2026, 9, 29)  # left with no candle in the gap test below
+DAY2 = date(2026, 9, 29)  # left with no level in the gap test below
 DAY3 = date(2026, 9, 30)
-NOW = datetime(2026, 9, 28, 4, 0, tzinfo=UTC)
+DAY4 = date(2026, 10, 1)
+CLOCK = FakeClock(datetime(2026, 9, 28, 13, 30, tzinfo=UTC))  # 19:00 IST, the job's own hour
 
 
-async def put_index_candle(db_session, instrument_id: int, day: date, close: str) -> None:
-    db_session.add(
-        CandleDaily(
-            instrument_id=instrument_id,
-            trade_date=day,
-            open=Decimal(close),
-            high=Decimal(close),
-            low=Decimal(close),
-            close=Decimal(close),
-            prev_close=Decimal(close),
-            volume=0,
-            turnover=Decimal("0.00"),
-            source="test",
-        )
+async def put_index_level(db_session, day: date, close: str, *, key: str = keys.NIFTY_50) -> None:
+    """One day's index level, written the way `sync_market_series` writes it.
+
+    Through `upsert_points` with `source="nse"` rather than an ORM row built
+    here, so these tests exercise the real writer the official NSE index
+    close file goes through (`market_data/jobs.py`). A reader and a writer
+    pinned to the same `series_key` constant cannot drift apart on the
+    spelling -- which is the whole failure mode `benchmark_series`'s
+    previous instrument-symbol lookup was exposed to.
+    """
+    await upsert_points(
+        db_session, [SeriesPoint(key, day, Decimal(close))], source="nse", clock=CLOCK
     )
-    await db_session.flush()
 
 
 def level(day: date, close: str) -> BenchmarkLevel:
@@ -45,9 +44,8 @@ def flat(*days: date, value: str = "1000000.0000") -> list[tuple[date, Decimal]]
 
 
 async def test_the_series_is_the_stored_closes_in_date_order(db_session) -> None:
-    index = await ensure_index_instrument(db_session)
-    await put_index_candle(db_session, index.id, DAY3, "24949.4000")
-    await put_index_candle(db_session, index.id, DAY1, "24850.0000")
+    await put_index_level(db_session, DAY3, "24949.4000")
+    await put_index_level(db_session, DAY1, "24850.0000")
 
     assert await benchmark_series(db_session, start=DAY1, end=DAY3) == [
         level(DAY1, "24850.0000"),
@@ -58,13 +56,12 @@ async def test_the_series_is_the_stored_closes_in_date_order(db_session) -> None
 async def test_a_benchmark_gap_is_a_gap_not_a_zero(db_session) -> None:
     # A missing index level must not render as a crash to zero, and must not
     # be the previous day's level carried forward and presented as DAY2's
-    # either. Candles exist on *both* sides of the gap -- the point of that
+    # either. Levels exist on *both* sides of the gap -- the point of that
     # is to prove the omission is deliberate, not merely the fixture never
     # reaching that far (the vacuity this milestone has already hit twice).
-    index = await ensure_index_instrument(db_session)
-    await put_index_candle(db_session, index.id, DAY1, "24850.0000")
-    # DAY2 deliberately gets no candle.
-    await put_index_candle(db_session, index.id, DAY3, "25000.0000")
+    await put_index_level(db_session, DAY1, "24850.0000")
+    # DAY2 deliberately gets no level.
+    await put_index_level(db_session, DAY3, "25000.0000")
 
     levels = await benchmark_series(db_session, start=DAY1, end=DAY3)
 
@@ -72,59 +69,103 @@ async def test_a_benchmark_gap_is_a_gap_not_a_zero(db_session) -> None:
     assert all(point.close != Decimal("0.0000") for point in levels)
 
 
-async def test_a_window_with_no_index_candles_is_an_empty_series(db_session) -> None:
-    index = await ensure_index_instrument(db_session)
-    await put_index_candle(db_session, index.id, DAY1, "24850.0000")
+async def test_a_stored_non_positive_level_is_read_as_no_level_at_all(db_session) -> None:
+    # The follow-up review's F1, at the read. A level of zero or below is
+    # not a level: no index NSE publishes can reach either, and dividing by
+    # or plotting one produces a crash to zero or a sign flip this module's
+    # docstring forbids outright. So it is read exactly as an absent row is
+    # -- a gap -- rather than served and indexed.
+    #
+    # The ingest guard in `sync_market_series` keeps new rows like these out
+    # of the table; this is the second half, and it is not the same rule
+    # twice: it covers the rows already written by every run that predates
+    # that guard, and it is the only guard `benchmark.py` owns for a table
+    # five writers share.
+    #
+    # Real levels on both sides again, so the omission cannot be the
+    # fixture failing to reach the bad days. Both bad days are deliberately
+    # *not* the first date in the window: a zero on the base date is
+    # `_on_base`'s existing case, and the defect was every other day.
+    await put_index_level(db_session, DAY1, "24850.0000")
+    await put_index_level(db_session, DAY2, "0.000000")
+    await put_index_level(db_session, DAY3, "-24000.000000")
+    await put_index_level(db_session, DAY4, "25000.0000")
 
-    # The window sits entirely after the only candle that exists.
+    levels = await benchmark_series(db_session, start=DAY1, end=DAY4)
+
+    assert levels == [level(DAY1, "24850.0000"), level(DAY4, "25000.0000")]
+    # The rows are still in the table -- this guard omits, it does not
+    # delete, and a GET must not write (see the next test but one).
+    assert await db_session.scalar(select(func.count()).select_from(MarketSeriesPoint)) == 4
+
+
+async def test_a_level_that_rounds_down_to_zero_is_not_served_as_zero(db_session) -> None:
+    # A positive level below half a basis point of a rupee quantizes to
+    # exactly "0.0000" at the served scale, so the figure on the wire is the
+    # crash to zero even though the stored value is not. The guard therefore
+    # tests the *served* figure, after the quantize, not the stored one.
+    await put_index_level(db_session, DAY1, "0.000040")
+
+    assert await benchmark_series(db_session, start=DAY1, end=DAY1) == []
+
+
+async def test_a_window_with_no_index_levels_is_an_empty_series(db_session) -> None:
+    await put_index_level(db_session, DAY1, "24850.0000")
+
+    # The window sits entirely after the only level that exists.
     assert await benchmark_series(db_session, start=DAY2, end=DAY3) == []
 
 
-async def test_no_index_instrument_at_all_is_an_empty_series_not_an_error(db_session) -> None:
-    # Nobody has run Task 4's ingestion job yet. A GET request must not
-    # create the index instrument itself as a side effect of being read --
-    # that is `ensure_index_instrument`'s job, reserved for the ingestion
-    # write path.
+async def test_nothing_ingested_at_all_is_an_empty_series_not_an_error(db_session) -> None:
+    # No evening has ingested the official index close file yet. An index
+    # with no series is an empty benchmark, not an error -- and a GET must
+    # not write anything on its way to discovering that.
     assert await benchmark_series(db_session, start=DAY1, end=DAY3) == []
-    # The row's absence, not just the empty return: the comment above is a
-    # claim about side effects, and `== []` is true whether or not the call
-    # created an instrument on its way to finding no candles. Asserted in
-    # *this* session, because the route's own session is never committed
+    # The absence of a row, not just the empty return: `== []` is true
+    # whether or not the call wrote on its way to finding nothing. Asserted
+    # in *this* session, because the route's own session is never committed
     # (`api/deps.py`) -- so a real write inside a GET would roll back and
-    # leave an HTTP-level assertion passing too. Found vacuous by review
-    # mutation: swapping the lookup for `ensure_index_instrument` passed
-    # both this test and an HTTP round trip before this line existed.
-    assert (
-        await db_session.scalar(
-            select(func.count()).select_from(Instrument).where(Instrument.symbol == NIFTY50_SYMBOL)
-        )
-        == 0
-    )
+    # leave an HTTP-level assertion passing too. Kept from the previous
+    # implementation, where review mutation found the equivalent assertion
+    # vacuous without this line: swapping the lookup for a fetch-or-create
+    # passed both the test and an HTTP round trip.
+    assert await db_session.scalar(select(func.count()).select_from(MarketSeriesPoint)) == 0
 
 
-async def test_the_benchmark_never_reads_another_instruments_candles(db_session) -> None:
-    # A second instrument with a close inside the same window must not leak
-    # into the index's own series -- the query is scoped to the index's own
-    # `instrument_id`, not to the date window alone.
-    index = await ensure_index_instrument(db_session)
-    await put_index_candle(db_session, index.id, DAY1, "24850.0000")
-
-    other = Instrument(
-        isin="INE999999998",
-        symbol="OTHERCO",
-        name="Other Co",
-        series="EQ",
-        symbol_as_of=DAY1,
-        created_at=NOW,
-        updated_at=NOW,
-        asset_class="nse_equity",
-    )
-    db_session.add(other)
-    await db_session.flush()
-    await put_index_candle(db_session, other.id, DAY3, "9999.0000")
+async def test_the_benchmark_never_reads_another_series(db_session) -> None:
+    # `market_series` holds six indices plus India VIX and the Nifty
+    # put-call ratio in one table, keyed on (series_key, trade_date) with no
+    # instrument_id -- so the key is the *only* thing scoping this read, and
+    # a neighbouring series inside the same window must not leak into it.
+    # Nifty Bank's levels here are deliberately far from the Nifty 50's, and
+    # on a date the Nifty 50 has no level for, so pointing the benchmark at
+    # the wrong key cannot coincidentally produce the right answer.
+    await put_index_level(db_session, DAY1, "24850.0000")
+    await put_index_level(db_session, DAY3, "9999.0000", key=keys.NIFTY_BANK)
+    await put_index_level(db_session, DAY2, "13.5000", key=keys.INDIA_VIX)
 
     levels = await benchmark_series(db_session, start=DAY1, end=DAY3)
-    assert [point.date for point in levels] == [DAY1]
+    assert levels == [level(DAY1, "24850.0000")]
+
+
+async def test_a_level_is_served_at_the_four_decimal_price_scale(db_session) -> None:
+    # `market_series.value` is NUMERIC(20, 6) -- one column shared with
+    # India VIX and the put-call ratio -- while every figure this route
+    # serves carries four decimals. Narrowing happens in `benchmark_series`
+    # rather than at the route so that `indexed` is derived from the very
+    # figure the client is sent as `close`; a client dividing one served
+    # close by another must land on the served `indexed`.
+    #
+    # 24000.123450 is an exact tie at the 4th decimal with an *even* digit
+    # (4) before it, so the value also pins the rounding mode: ROUND_HALF_UP
+    # breaks the tie away from zero (-> ...1235), ROUND_HALF_EVEN leaves the
+    # even digit alone (-> ...1234), and omitting the quantize altogether
+    # leaves all six decimals.
+    await put_index_level(db_session, DAY1, "24000.123450")
+
+    levels = await benchmark_series(db_session, start=DAY1, end=DAY1)
+    assert [point.close for point in levels] == [Decimal("24000.1235")]
+    assert str(levels[0].close) == "24000.1235"
 
 
 # ---------------------------------------------------------------------------
@@ -331,11 +372,11 @@ def test_the_benchmark_series_rounds_half_up_not_half_even() -> None:
 
 
 async def test_the_mode_is_pinned_through_the_stored_closes_too(db_session) -> None:
-    # And once more from the database, so the tie survives the NUMERIC(14,4)
-    # round trip rather than only existing as a Python literal.
-    index = await ensure_index_instrument(db_session)
-    await put_index_candle(db_session, index.id, DAY1, "24000.0000")
-    await put_index_candle(db_session, index.id, DAY3, "24000.0600")
+    # And once more from the database, so the tie survives the
+    # `market_series.value` NUMERIC(20,6) round trip and the narrowing to
+    # four decimals above it, rather than only existing as a Python literal.
+    await put_index_level(db_session, DAY1, "24000.0000")
+    await put_index_level(db_session, DAY3, "24000.0600")
 
     chart = index_on_shared_base(
         portfolio=flat(DAY1, DAY3),

@@ -21,6 +21,12 @@ class MasterSyncResult:
     updated: int
     symbol_changes: int
     removed_from_master: int
+    # §4.5's "suspended/delisted" state, both directions. `removed_from_master`
+    # is also the count of instruments *frozen* by this sync -- the same rows,
+    # by construction, because leaving EQUITY_L is the event that sets the flag
+    # (see `sync_equity_master`). `unsuspended` has no such twin: it counts the
+    # ISINs NSE listed again, whose freeze this sync lifted.
+    unsuspended: int
 
 
 def _escape_like(text: str) -> str:
@@ -67,9 +73,44 @@ class InstrumentsService:
     async def sync_equity_master(
         self, listings: Sequence[EquityListing], as_of: date
     ) -> MasterSyncResult:
+        """Reconcile the instrument table against NSE's EQUITY_L.csv.
+
+        This is also §4.5's writer for `is_suspended`, and the signal is the
+        *transition* out of the master, never the off-master state:
+
+        * An ISIN that **was** in EQUITY_L and is not in `listings` is frozen.
+          NSE titles that file "securities available for trading"; an ISIN it
+          withdraws is one the exchange no longer admits to the equity
+          segment, whatever the cause (suspension, compulsory or voluntary
+          delisting, a merger that retires the line). §4.5 asks for exactly
+          that consequence -- frozen, valued at last traded price, not
+          sellable -- so the cause does not have to be distinguished.
+        * An ISIN that reappears in `listings` is unfrozen, in the same sync.
+          A suspension that lifts has to release the holding or the position
+          is stranded for good; this is the same flagged-and-cleared pair
+          `apply_surveillance` keeps for ASM/GSM.
+
+        **Being off the master is deliberately not the signal** -- only
+        leaving it is. `ensure_from_bhavcopy` creates instruments with
+        `in_equity_master=False`, and whole classes of instrument trade every
+        day while never appearing in EQUITY_L at all: measured against the
+        real file, 476 SME lines (series SM/ST, which `validation.py` lets a
+        user trade with a warning) and ~355 EQ-series ETFs and fresh
+        listings. Keying on the state would freeze every one of them. The
+        WHERE clause below is what makes it a transition: `in_equity_master
+        is True` means the row was in the previous sync's master, so an
+        instrument that was never in it is never touched. `snapshots.py`
+        makes the same distinction for the same reason.
+
+        The empty-`listings` case cannot arrive here: `sync_instruments`
+        (jobs.py) refuses a payload that parsed to zero rows, because the
+        clear below is unconditional and a broken fetch would otherwise
+        freeze every holding in the product. Same split as
+        `apply_surveillance`, whose zero-flag guard also lives in the job.
+        """
         now = self._clock.now()
         existing = await self.by_isins([item.isin for item in listings])
-        created = updated = changes = 0
+        created = updated = changes = unsuspended = 0
         for item in listings:
             inst = existing.get(item.isin)
             if inst is None:
@@ -104,6 +145,14 @@ class InstrumentsService:
                 if getattr(inst, key) != value:
                     setattr(inst, key, value)
                     changed = True
+            if inst.is_suspended:
+                # NSE lists it for trading again, so the freeze lifts. Counted
+                # separately from `updated` as well as inside it: this is the
+                # direction a user's stranded position depends on, and an
+                # operator reading the job line should see it happen.
+                inst.is_suspended = False
+                unsuspended += 1
+                changed = True
             if as_of > inst.symbol_as_of:
                 inst.symbol_as_of = as_of
             if changed:
@@ -116,10 +165,14 @@ class InstrumentsService:
             await self._db.execute(
                 update(Instrument)
                 .where(Instrument.in_equity_master.is_(True), Instrument.isin.not_in(master_isins))
-                .values(in_equity_master=False, updated_at=now)
+                # `is_suspended=True` rides the same statement as the
+                # `in_equity_master` clear on purpose: one event, one write,
+                # so the two facts can never disagree about which instruments
+                # left the master on which day.
+                .values(in_equity_master=False, is_suspended=True, updated_at=now)
             ),
         )
-        return MasterSyncResult(created, updated, changes, removed.rowcount or 0)
+        return MasterSyncResult(created, updated, changes, removed.rowcount or 0, unsuspended)
 
     async def ensure_from_bhavcopy(
         self, rows: Sequence[BhavRow], day: date

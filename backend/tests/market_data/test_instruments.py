@@ -14,6 +14,9 @@ from paperbull.platform.clock import FakeClock
 
 DEMO = Path(__file__).resolve().parents[2] / "data" / "demo"
 TODAY = date(2026, 9, 15)
+# Every ISIN the demo fixtures carry: 3IINFOLTD (BE) and INFY/RELIANCE (EQ)
+# from EQUITY_L.csv, plus AAKAAR (SM) which only the bhavcopy knows about.
+ISINS = ("INE748C01038", "INE009A01021", "INE002A01018", "INE1GYP01013")
 
 
 @pytest.fixture
@@ -57,6 +60,62 @@ async def test_master_sync_records_symbol_change_and_removal(
     assert change is not None and (change.old_symbol, change.new_symbol) == ("INFY", "INFOSYS")
     three_i = (await svc.by_isins(["INE748C01038"]))["INE748C01038"]
     assert three_i.in_equity_master is False and three_i.is_t2t
+
+
+async def test_leaving_the_equity_master_is_what_freezes_an_instrument(
+    svc: InstrumentsService, db_session: AsyncSession
+) -> None:
+    """§4.5's writer: the *transition* out of EQUITY_L sets `is_suspended`.
+
+    AAKAAR is in this fixture for the false positive that matters, not for
+    decoration: it is an SME listing (series SM), discovered from the
+    bhavcopy, which trades every day and is never in EQUITY_L at all. Keying
+    the flag on `in_equity_master` being false -- rather than on it changing
+    -- would freeze it and every other bhavcopy-born instrument (476 SME
+    lines and ~355 EQ-series ETFs in the real file). It is asserted unfrozen
+    *after* a sync that really did freeze something, so the assertion cannot
+    pass by nothing happening at all.
+    """
+    await svc.sync_equity_master(listings(), TODAY)
+    await svc.ensure_from_bhavcopy(udiff_rows("20260911"), date(2026, 9, 11))
+    await db_session.commit()
+    assert not any(inst.is_suspended for inst in (await svc.by_isins(ISINS)).values())
+
+    result = await svc.sync_equity_master(
+        [x for x in listings() if x.symbol != "3IINFOLTD"], date(2026, 9, 16)
+    )
+    await db_session.commit()
+
+    assert (result.removed_from_master, result.unsuspended) == (1, 0)
+    by_isin = await svc.by_isins(ISINS)
+    assert by_isin["INE748C01038"].is_suspended is True  # withdrawn from EQUITY_L
+    assert by_isin["INE1GYP01013"].is_suspended is False  # SME: never in EQUITY_L
+    assert by_isin["INE009A01021"].is_suspended is False  # still in EQUITY_L
+
+
+async def test_returning_to_the_equity_master_lifts_the_freeze(
+    svc: InstrumentsService, db_session: AsyncSession
+) -> None:
+    """A suspension that lifts must release the holding, or it is stranded.
+
+    The same flagged-and-cleared pair `apply_surveillance` keeps for ASM/GSM.
+    """
+    await svc.sync_equity_master(listings(), TODAY)
+    await svc.sync_equity_master(
+        [x for x in listings() if x.symbol != "3IINFOLTD"], date(2026, 9, 16)
+    )
+    await db_session.commit()
+    assert (await svc.by_isins(["INE748C01038"]))["INE748C01038"].is_suspended is True
+
+    result = await svc.sync_equity_master(listings(), date(2026, 9, 17))
+    await db_session.commit()
+
+    assert result.unsuspended == 1
+    back = (await svc.by_isins(["INE748C01038"]))["INE748C01038"]
+    assert back.is_suspended is False and back.in_equity_master is True
+    # A sync that changes nothing reports no clearing -- `unsuspended` counts
+    # freezes actually lifted, not instruments that happen to be unfrozen.
+    assert (await svc.sync_equity_master(listings(), date(2026, 9, 18))).unsuspended == 0
 
 
 async def test_bhavcopy_discovers_sme_instrument(

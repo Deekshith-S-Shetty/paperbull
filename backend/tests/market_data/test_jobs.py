@@ -40,7 +40,7 @@ from paperbull.market_data.nse.urls import (
     index_close_url,
 )
 from paperbull.market_data.series import keys
-from paperbull.market_data.series.repository import latest_points
+from paperbull.market_data.series.repository import SeriesPoint, latest_points, upsert_points
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import SkipJob
@@ -151,7 +151,7 @@ async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None
     )
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
-        "created=3 updated=0 symbol_changes=0 removed_from_master=0 "
+        "created=3 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
         "skipped_malformed=0 linked_actions=0"
     )
 
@@ -170,9 +170,40 @@ async def test_sync_instruments_skips_malformed_rows(
     )
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
-        "created=2 updated=0 symbol_changes=0 removed_from_master=0 "
+        "created=2 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
         "skipped_malformed=1 linked_actions=0"
     )
+
+
+@respx.mock
+async def test_sync_instruments_refuses_a_payload_that_parsed_to_nothing(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Zero listings is a broken fetch, not an empty exchange -- fail, don't clear.
+
+    `sync_equity_master`'s clear is unconditional, and §4.5's suspended flag
+    now rides it, so succeeding on an unrecognised payload would freeze every
+    holding in the product: not sellable, no trigger, no queued fill. The
+    instrument seeded below is in the master *and* carries a trade, so the
+    assertions cannot pass vacuously against an empty table.
+    """
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    await sync_instruments(db_session, deps, DAY)
+    await db_session.commit()
+
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=b"<html>Access Denied</html>\n")
+    )
+    with pytest.raises(RuntimeError, match="parsed to zero listings"):
+        await sync_instruments(db_session, deps, DAY)
+    await db_session.rollback()
+
+    rows = list(await db_session.scalars(select(Instrument)))
+    assert len(rows) == 3
+    assert all(inst.in_equity_master for inst in rows)
+    assert not any(inst.is_suspended for inst in rows)
 
 
 @respx.mock
@@ -369,6 +400,118 @@ async def test_global_cues_job_reports_partial_success_when_one_ticker_fails(
     latest = await latest_points(db_session, list(keys.GLOBAL_TICKERS.values()))
     assert len(latest) == 4
     assert keys.BRENT not in latest  # BZ=F is the failing ticker
+
+
+def published_with(index: str, close: str) -> bytes:
+    """The real index-close fixture with one index's published close replaced.
+
+    Derived from the committed `ind_close_all_11092026.csv` rather than
+    hand-written, so the header, the column order and the other six indices
+    stay exactly what NSE publishes -- the two assertions are what stop the
+    substitution from silently becoming a no-op (and the test from passing
+    vacuously) if that fixture is ever re-cut.
+    """
+    lines = (FIXTURES / "ind_close_all_11092026.csv").read_text().splitlines()
+    header = lines[0].split(",")
+    assert header[5] == "Closing Index Value", header
+    replaced = 0
+    for position, line in enumerate(lines):
+        fields = line.split(",")
+        if fields[0] == index:
+            fields[5] = close
+            lines[position] = ",".join(fields)
+            replaced += 1
+    assert replaced == 1, f"{index} appears {replaced} times in the fixture"
+    return ("\n".join(lines) + "\n").encode()
+
+
+@respx.mock
+async def test_a_non_positive_published_index_level_is_refused_at_the_door(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """The follow-up review's F1, at ingest.
+
+    `parse_index_close` accepts any syntactically valid `Decimal`, and this
+    job applied no validation at all, so a published `0.000000` was stored
+    and served (`close=0.0000, indexed=0.0000` over HTTP). No index NSE
+    publishes can be zero or below, so the row is refused here and counted
+    on the job line rather than written -- §3.5's discipline of rejecting
+    bad data at the door, which protects the Market Mood tile as well as
+    the benchmark chart.
+
+    The *other* six tracked indices in the same file must still be written:
+    one unusable row is not a reason to lose the day.
+    """
+    respx.get(index_close_url(DAY)).mock(
+        return_value=httpx.Response(200, content=published_with("Nifty 50", "0.000000"))
+    )
+    respx.get(fo_bhavcopy_url(DAY)).mock(return_value=httpx.Response(200, content=fo_zip_bytes()))
+
+    detail = await sync_market_series(db_session, deps, DAY)
+
+    assert "rejected=1" in detail
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.NIFTY_BANK, keys.INDIA_VIX])
+    assert keys.NIFTY_50 not in latest
+    assert latest[keys.NIFTY_BANK].value == Decimal("50402.750000")
+    assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+
+
+@respx.mock
+async def test_a_negative_published_index_level_never_overwrites_a_stored_one(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """And the ingest guard's own reason for existing, which no read-side
+
+    guard can supply. `upsert_points` overwrites on `(series_key,
+    trade_date)` and has no notion of a good row it should not replace, so
+    without this check a re-run over a corrupt body -- the
+    `market-series-retry-2130` tick on a day the 19:00 fetch was not served
+    from the on-disk cache, a backfill, a fresh container -- would *replace*
+    the correct level already stored with a negative one. Spec §3.5: good
+    data is never overwritten by failed data.
+    """
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.NIFTY_50, DAY, Decimal("23358.900000"))],
+        source="nse",
+        clock=deps.clock,
+    )
+    respx.get(index_close_url(DAY)).mock(
+        return_value=httpx.Response(200, content=published_with("Nifty 50", "-23358.900000"))
+    )
+    respx.get(fo_bhavcopy_url(DAY)).mock(return_value=httpx.Response(404))
+
+    detail = await sync_market_series(db_session, deps, DAY)
+
+    assert "rejected=1" in detail
+    assert (await latest_points(db_session, [keys.NIFTY_50]))[keys.NIFTY_50].value == Decimal(
+        "23358.900000"
+    )
+
+
+@respx.mock
+async def test_a_market_flow_is_stored_with_the_sign_nse_published(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """The counterweight to the guard above, and the reason it is scoped to
+
+    index levels rather than applied to `points`. `market_series` holds FII
+    and DII net flows in the same column as index levels, and a net *outflow*
+    is negative -- it is negative on the committed fixture. A positivity
+    check written for the table rather than for index levels would silently
+    drop every selling day in the market-flows series.
+    """
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    await sync_market_flows(db_session, deps, date(2026, 9, 19))
+
+    latest = await latest_points(db_session, [keys.FII_NET, keys.DII_NET])
+    assert latest[keys.FII_NET].value == Decimal("-1468.580000")
+    assert latest[keys.FII_NET].value < 0
+    assert latest[keys.DII_NET].value > 0  # the same payload's buying side
 
 
 @respx.mock

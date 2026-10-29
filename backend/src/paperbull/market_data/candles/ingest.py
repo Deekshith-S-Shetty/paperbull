@@ -46,13 +46,13 @@ _COALESCED = ("delivery_qty", "delivery_pct")
 async def upsert_daily_candles(session: AsyncSession, rows: Sequence[Mapping[str, Any]]) -> None:
     """Insert or update `candles_daily` rows, keyed on (instrument_id, trade_date).
 
-    The one upsert both the equity bhavcopy path (`ingest_day`, below) and
-    the index-levels path (`market_data/indices.py`) write `candles_daily`
-    through, so the two can never come to disagree on how a re-run updates
-    a row rather than duplicating it (spec 9.1). Every row must carry the
-    same keys as `_UPDATABLE` plus `_COALESCED` plus the two primary keys --
-    a caller with nothing honest to put in a delivery field (an index has
-    no delivery data at all) passes `None` for it explicitly rather than
+    The one upsert every path that writes `candles_daily` goes through --
+    today the equity bhavcopy (`ingest_day`, below) alone, since M2d's
+    index-levels path was retired with item 28 -- so no two writers can
+    come to disagree on how a re-run updates a row rather than duplicating
+    it (spec 9.1). Every row must carry the same keys as `_UPDATABLE` plus
+    `_COALESCED` plus the two primary keys; a caller with nothing honest to
+    put in a delivery field passes `None` for it explicitly rather than
     omitting the key.
     """
     for chunk in batched(rows, _BATCH):

@@ -236,6 +236,37 @@ async def test_market_mood_returns_latest_points_with_change(
     assert points[keys.NIFTY_50]["label"] == "Nifty 50"
 
 
+async def test_a_negative_market_flow_is_served_with_its_sign(
+    api: ApiHarness, db_session: AsyncSession
+) -> None:
+    """The Market Mood tile reads the same `market_series` table the Nifty 50
+
+    benchmark does, and a net FII *outflow* is a legitimately negative
+    figure in it -- so the follow-up review's F1 guard against a
+    non-positive *index level* must be scoped to index levels and nowhere
+    near this. A blanket positivity rule on the table would blank the two
+    flow rows on every selling day, which would be a worse defect than the
+    one it fixed. Asserted on the served figure, including the change
+    percentage computed off a negative previous day.
+    """
+    await signup(api.client, "a@example.com")
+    await upsert_points(
+        db_session,
+        [
+            SeriesPoint(keys.FII_NET, date(2026, 9, 10), Decimal("-1000.00")),
+            SeriesPoint(keys.FII_NET, date(2026, 9, 11), Decimal("-1468.58")),
+            SeriesPoint(keys.DII_NET, date(2026, 9, 11), Decimal("1019.69")),
+        ],
+        source="nse",
+        clock=api.clock,
+    )
+    body = (await api.client.get("/api/v1/market/mood")).json()
+    points = {p["key"]: p for p in body["points"]}
+    assert Decimal(points[keys.FII_NET]["value"]) == Decimal("-1468.58")
+    assert Decimal(points[keys.DII_NET]["value"]) == Decimal("1019.69")
+    assert points[keys.FII_NET]["change_pct"] == "46.86"
+
+
 async def test_minute_candles_are_served_and_capped(
     api: ApiHarness, db_session: AsyncSession
 ) -> None:

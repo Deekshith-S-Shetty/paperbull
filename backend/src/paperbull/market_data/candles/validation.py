@@ -1,13 +1,18 @@
 """The §3.5 checks every daily bar must pass before it is stored.
 
-One pair of functions, applied by every path that writes `candles_daily`:
-the NSE bhavcopy (`ingest_day`, `candles/ingest.py`) and the Nifty 50's
-daily levels (`ingest_index_levels`, `market_data/indices.py`). They take a
-`PricedBar` rather than a `BhavRow` for exactly that reason -- the second
-caller has no bhavcopy row to offer, and a second copy of these checks
-written for it is how the two paths would come to disagree about what a
-storable bar is. (They did: the index path bypassed validation entirely
-until the M2d fix wave, and stored a bar with `high=1, low=999, close=0`.)
+One pair of functions, applied by every path that writes `candles_daily` --
+which today is the NSE bhavcopy alone (`ingest_day`, `candles/ingest.py`).
+They take a `PricedBar` rather than a `BhavRow` because there was a second
+caller and the shape is what kept the two honest: M2d's Nifty 50 level
+ingest (`ingest_index_levels`) had no bhavcopy row to offer, bypassed
+validation entirely at first, and stored a bar with
+`high=1, low=999, close=0` that the benchmark then divided by. The fix was
+to route it through *these* functions rather than write a second copy of
+them. That path is gone -- the benchmark reads the official NSE index
+series from `market_series` instead (M2d deferred note, item 28) -- so
+`PricedBar` has one production implementor again. The protocol is kept
+because the lesson is not: the next writer of `candles_daily` validates
+through here, in whatever shape it has, rather than beside here.
 """
 
 from decimal import Decimal
@@ -19,9 +24,9 @@ FLAG_MOVE = Decimal("0.20")
 class PricedBar(Protocol):
     """The fields these checks read, and nothing else.
 
-    `BhavRow` (`market_data/nse/parsers.py`) satisfies this structurally, as
-    does `indices._IndexBar`; neither inherits from it, so neither path can
-    quietly stop being validated by changing what it passes.
+    `BhavRow` (`market_data/nse/parsers.py`) satisfies this structurally and
+    does not inherit from it, so that path cannot quietly stop being
+    validated by changing what it passes.
     """
 
     @property

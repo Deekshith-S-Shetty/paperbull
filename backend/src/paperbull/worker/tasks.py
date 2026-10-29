@@ -7,7 +7,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
-from paperbull.market_data.indices import ingest_index_levels
 from paperbull.market_data.jobs import (
     JobDeps,
     MarketJob,
@@ -57,38 +56,13 @@ async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -
     return f"filled {filled} orders"
 
 
-async def _index_levels_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
-    """The Nifty 50's daily level, fetched once from Yahoo (market_data/indices.py).
-
-    Scheduled at 18:35 IST (`index-levels`, celery_app.py), ten minutes
-    ahead of `_snapshot_portfolios` below, because the benchmark needs
-    today's level for the same day the snapshot covers. That ordering is
-    the whole connection between the two: this function never touches a
-    portfolio, `_snapshot_portfolios` never calls this one or inspects its
-    result, and a day this job fails or finds nothing published yet still
-    lets every portfolio get its snapshot (carried item C5).
-
-    "Today" is read from the clock, like `_snapshot_portfolios` and the
-    sweeps above, rather than trusted from the `day` argument -- there is
-    only one symbol, so there is nothing to iterate or commit per-row the
-    way the portfolio loop below must.
-    """
-    assert deps.yahoo is not None  # run_scheduled always supplies one
-    today = deps.clock.now().astimezone(IST).date()
-    written = await ingest_index_levels(
-        session, deps.yahoo, start=today, end=today, clock=deps.clock
-    )
-    return f"index_levels={written}"
-
-
 async def _snapshot_portfolios(session: AsyncSession, deps: JobDeps, day: date) -> str:
     """Value every active portfolio at today's close (spec §4.5, §7).
 
     Scheduled at 18:45 IST (`snapshot-portfolios`, celery_app.py), after the
-    ~18:30 bhavcopy lands and after `_index_levels_ingest` above --
-    `write_snapshot` (trading/snapshots.py) itself already refuses to write
-    before the session's close instant (carried item C1), so this schedule
-    is a margin, not the enforcement.
+    ~18:30 bhavcopy lands -- `write_snapshot` (trading/snapshots.py) itself
+    already refuses to write before the session's close instant (carried
+    item C1), so this schedule is a margin, not the enforcement.
 
     Always today, never the `day` argument: `write_snapshot` reads cash and
     realised P&L as of *now*, so a snapshot requested for an earlier day
@@ -254,7 +228,6 @@ JOBS: dict[str, MarketJob] = {
     "global_cues_sync": sync_global_cues,
     "expire_orders": _expire_orders,
     "session_open_fills": _session_open_fills,
-    "index_levels_ingest": _index_levels_ingest,
     "snapshot_portfolios": _snapshot_portfolios,
     "exit_date_triggers": _exit_date_triggers,
 }
@@ -323,11 +296,6 @@ def expire_orders_task() -> str:
 @celery_app.task(name="paperbull.session_open_fills")
 def session_open_fills_task() -> str:
     return _run("session_open_fills")
-
-
-@celery_app.task(name="paperbull.index_levels_ingest")
-def index_levels_ingest_task() -> str:
-    return _run("index_levels_ingest")
 
 
 @celery_app.task(name="paperbull.snapshot_portfolios")

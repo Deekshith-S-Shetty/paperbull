@@ -10,7 +10,8 @@ import { login } from "./helpers";
 //    job (18:45 IST), which no e2e run can wait for, and `write_snapshot`
 //    deliberately refuses to write a row before the session it is valuing has
 //    closed (`trading/snapshots.py`).
-//  - the Nifty 50's levels come from Yahoo (`^NSEI`), and this suite makes no
+//  - the Nifty 50's levels are the official NSE index close file, ingested by
+//    the `market_series_sync` job at 19:00 IST, and this suite makes no
 //    network calls.
 //
 // What is under test here is therefore the *browser round trip* -- route to
@@ -36,35 +37,28 @@ const LAST_LEVEL = "25250.0000"; // 101.0000 indexed
 const EXPECTED_PORTFOLIO = "₹10,20,000.00";
 const EXPECTED_BENCHMARK = "101.0000";
 
-// The index instrument's placeholder columns are
-// `market_data/indices.py`'s (`NO-ISIN-IDX`, `NIFTY 50`, `IDX`,
-// `nse_index`) -- `ensure_index_instrument` is the only thing that creates
-// this row, and it needs a Yahoo-backed ingest to be worth running. Repeating
-// the literals is a second copy of that contract, so note how it fails:
-// `benchmark_series` finds the index by `NIFTY 50` alone, so a renamed symbol
-// leaves the benchmark series empty and this spec red at the legend
-// assertion below. It cannot go quietly green against the wrong row.
+// `market_series` is keyed on (series_key, trade_date) and carries no
+// instrument_id, so the only literal this seed has to restate is the series
+// key -- `index:nifty_50`, which `keys.index_key("Nifty 50")` derives
+// (`market_data/series/keys.py`). The index instrument row, its placeholder
+// ISIN and series, and the `candles_daily` levels this seed used to write all
+// went with M2d deferred item 28: the benchmark reads the official NSE series
+// now, which is the same series the Market Mood tile above the chart reads.
+//
+// Note how the remaining literal fails: `benchmark_series` reads this one key
+// alone, so a changed key leaves the benchmark series empty and this spec red
+// at the legend assertion below. It cannot go quietly green against the wrong
+// series.
 function seed(portfolioId: number): void {
   const sql = `
-    INSERT INTO instruments
-      (isin, symbol, name, series, symbol_as_of, created_at, updated_at,
-       asset_class, in_equity_master)
-    VALUES
-      ('NO-ISIN-IDX', 'NIFTY 50', 'Nifty 50 Index', 'IDX', DATE '${FIRST_DAY}',
-       now(), now(), 'nse_index', false)
-    ON CONFLICT (isin) DO NOTHING;
-
-    INSERT INTO candles_daily
-      (instrument_id, trade_date, open, high, low, close, prev_close,
-       volume, turnover, trades, delivery_qty, delivery_pct, source)
-    SELECT i.id, level.day, level.close, level.close, level.close, level.close,
-           level.close, 0, 0, NULL, NULL, NULL, 'e2e'
-      FROM instruments i,
-           (VALUES (DATE '${FIRST_DAY}', ${FIRST_LEVEL}),
+    INSERT INTO market_series
+      (series_key, trade_date, value, open, high, low, source, updated_at)
+    SELECT 'index:nifty_50', level.day, level.close, level.close, level.close,
+           level.close, 'e2e', now()
+      FROM (VALUES (DATE '${FIRST_DAY}', ${FIRST_LEVEL}),
                    (DATE '${LAST_DAY}', ${LAST_LEVEL})) AS level(day, close)
-     WHERE i.symbol = 'NIFTY 50'
-    ON CONFLICT (instrument_id, trade_date)
-      DO UPDATE SET close = EXCLUDED.close, source = EXCLUDED.source;
+    ON CONFLICT (series_key, trade_date)
+      DO UPDATE SET value = EXCLUDED.value, source = EXCLUDED.source;
 
     INSERT INTO portfolio_snapshots
       (portfolio_id, snapshot_date, total_value, cash, invested,

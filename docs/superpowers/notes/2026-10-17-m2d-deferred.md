@@ -50,6 +50,14 @@ these sections completely.
   `ROUND_HALF_UP`**; no money arithmetic crosses into TypeScript. A day with
   no stored level is omitted outright and drawn as a gap, never a zero and
   never a carried-forward level.
+
+  **Superseded in part by item 28's closure** — the indexing above is
+  unchanged and still accurate, but the *source* is not: the benchmark now
+  reads the official NSE index series from `market_series`, and
+  `market_data/indices.py`'s Yahoo ingest, its `candles_daily` rows and its
+  18:35 beat entry are gone. This paragraph is left standing rather than
+  rewritten because it is the record of what M2d shipped; read item 28 for
+  what it ships now.
 - **§4.5 reset** — `reset_portfolio` cancels pending orders, releases their
   reservations, archives read-only and funds a new portfolio at
   `STARTING_CAPITAL = 1000000.00`.
@@ -552,9 +560,47 @@ was **re-verified against the code at `580030b`** rather than copied from
 the review's summary — which is all that survived of it; the report itself
 was lost with the worktree it wrote to.
 
-28. **⏳ We built a second copy of data the project already ingests
+28. ~~**⏳ We built a second copy of data the project already ingests
     officially, and both render on the same Dashboard.** `resolve before
-    M3.`
+    M3.`~~ **Closed in the M2d follow-up wave** (`m2d-followups`, task 1):
+    **NSE won, and the Yahoo path is gone.**
+
+    `benchmark_series` (`trading/benchmark.py`) now reads `market_series`
+    under `keys.NIFTY_50` through `series/repository.load_series`, so the
+    Dashboard's Market Mood tile and the equity curve beneath it are the
+    **same figure from the same source on the same schedule** — and the
+    benchmark is **official exchange data** rather than a third-party
+    mirror of it, with full OHLC available and a 21:30 retry it never had.
+    `market_series` has no `instrument_id`, so the instrument lookup went
+    with it: a GET can no longer create a row as a side effect of being
+    read, and the hazard that lookup had to guard against is now
+    structurally absent.
+
+    Deleted as dead: the `index-levels` beat entry, `_index_levels_ingest`
+    and its Celery wrapper, and `ingest_index_levels` with its Yahoo
+    plumbing — which also **removes a daily third-party request**, in line
+    with the standing constraint on upstream rate limiting. The e2e spec's
+    SQL seed lost the instrument row and its placeholder ISIN/series with
+    them; it now seeds one `market_series` row per day and restates only
+    the series key (so item 25 above is substantially narrowed — read it
+    with this closure, not on its own).
+
+    **What was deliberately kept**, by the owner's ruling: `AssetClass.NSE_INDEX`
+    and every guard built on it (`validate()`, `execute_fill`,
+    `InstrumentsService.search`, the watchlist, `KeyMap.yahoo_symbols()`).
+    The index *instrument* merely stops being the benchmark's source.
+    `ensure_index_instrument` survives with **no production caller** —
+    every caller is now a guard test that needs a persisted `NSE_INDEX`
+    row — which is what makes the rest of item 30 above stale too: no
+    synthetic `'NIFTY 50'` row is created in a running system any more, so
+    `/system/status`'s `instruments` count is the tradeable universe again
+    and `candles_daily` holds equities only. Confirmed by running the
+    suite: `market_data/indices.py` is 17 statements at 100% coverage and
+    nothing in `src/` imports it.
+
+    The original finding is kept whole below, because the question it
+    framed — which source is authoritative, and what happens to the other —
+    is the reason the answer is shaped this way.
 
     Verified: `market_series_daily` already holds the **official NSE**
     Nifty 50 under `keys.NIFTY_50` (`market_data/series/keys.py:10`,
@@ -768,12 +814,33 @@ scratch file is a finding that does not exist.
     rulings note records the sharper signal (has the day's *equity* bhavcopy
     landed at all) and why it was out of scope.
 
-32. **`_index_levels_ingest` has the same shape of defect F2 just fixed.**
+32. ~~**`_index_levels_ingest` has the same shape of defect F2 just fixed.**
     One beat entry (18:35), its only caller passes `start=today, end=today`,
     and it records `index_levels=0` as terminal `succeeded` — so a day the
     Nifty level does not arrive is a permanent hole in the benchmark, with no
     later tick on that date and no backfill path anywhere in `src/` or
-    `scripts/`.
+    `scripts/`.~~ **Closed in the M2d follow-up wave (`m2d-followups`, task
+    1) — and it was never fixed. It disappeared with the job**, exactly as
+    the paragraph below predicted: item 28's decision went to the official
+    NSE series, so the whole Yahoo path was deleted and the defect went with
+    it rather than being repaired. Nothing records a terminal `succeeded`
+    for a missing index level any more, because nothing ingests one.
+    `market_series_sync` owns that series and already raises `SkipJob` when
+    the file is not published, with a retry on the same IST date
+    (`market-series-retry-2130`) — which is the behaviour this item was
+    asking for.
+
+    One consequence worth stating rather than leaving to be rediscovered:
+    the official series lands at **19:00, after** the 18:45 snapshot, where
+    the Yahoo tick ran at 18:35 **before** it. That is not a regression and
+    needs no reordering — the two series are joined at *read* time by
+    `GET /portfolios/{id}/snapshots`, so between 18:45 and 19:00 the chart
+    shows a portfolio point with no benchmark point beside it, which
+    `benchmark_series` draws as a gap at the right-hand edge. It cannot
+    disturb the shared base either, which is the *earliest* date both series
+    have, never the latest. `tests/worker/test_worker.py` still pins the
+    schedules' real IST firing instants and deliberately no longer asserts
+    an ordering between them; its comment says why.
 
     Deliberately not fixed, for two reasons worth keeping. The blast radius
     is a comparison *backdrop* rather than the user's money record: it can
@@ -786,29 +853,175 @@ scratch file is a finding that does not exist.
     entire Yahoo path disappears along with the defect. Resolve as part of
     item 28, not before it.
 
-33. **§4.5's "suspended" state has no writer — nothing in the codebase ever
+33. ~~**§4.5's "suspended" state has no writer — nothing in the codebase ever
     sets `Instrument.is_suspended`.** Verified: twelve readers across
     `src/`, and the only two assignments are response-serialisation kwargs
     (`market_data/routes.py:51`, `trading/routes.py:482`) copying the column
     into an output model. No ingest path, no sync job, no admin route sets
-    it. So the state is reachable today only by hand-editing the database.
+    it. So the state is reachable today only by hand-editing the database.~~
+    **Closed in the M2d follow-up wave (`m2d-followups`, task 2): the flag now
+    has a writer, and the state is reachable end to end.**
 
     §4.5 specifies it plainly — "Suspended/delisted holdings: frozen, valued
     at last traded price, not sellable, badge explains" — and the behaviour
-    around it is **fully built**: `validate()` refuses an order, `execute_fill`
-    refuses a fill, the two sweeps skip the holding, M2c's holdings screen
-    renders the badge, and item 31's whole trade-off discussion turns on this
-    flag. All of it correct, all of it guarding a condition production cannot
-    currently produce.
+    around it was already **fully built**: `validate()` refuses an order,
+    `execute_fill` refuses a fill, the two sweeps skip the holding, M2c's
+    holdings screen renders the badge, and item 31's whole trade-off
+    discussion turns on this flag. All of it correct, all of it guarding a
+    condition production could not produce. **No reader was changed.** This
+    supplied the input only.
+
+    **What the flag now means, exactly:** *NSE has withdrawn this ISIN from
+    `EQUITY_L.csv`* — the file NSE titles "securities available for trading"
+    in the equity segment. The writer is the **transition** out of that list,
+    not the off-master state: `sync_equity_master`
+    (`instruments/service.py`) sets `is_suspended=True` in the very same bulk
+    `UPDATE` that already cleared `in_equity_master`, whose `WHERE` is
+    `in_equity_master IS TRUE AND isin NOT IN (master)`. An ISIN that
+    reappears in the master is unfrozen in the same sync (reported as
+    `unsuspended=N` on the job line), because a suspension that lifts and
+    leaves the position frozen is a position stranded for good. It rides
+    `instruments_sync`'s existing 08:00 IST schedule and its existing
+    payload: **no new upstream request.**
+
+    **Why the transition and not the state** — and this is the trap four
+    milestones' worth of readers would have walked into. Measured against the
+    real `EQUITY_L.csv` on 2026-10-28 (2,618 rows, series EQ/BE/BZ only)
+    against a real bhavcopy: **476 SME lines (series SM/ST) and ~355
+    EQ-series ETFs and fresh listings traded that day while appearing nowhere
+    in the master**, and `ensure_from_bhavcopy` creates exactly those with
+    `in_equity_master` false. Keying on the state would have frozen every one
+    of them — a live holding a user owns, made unsellable. The
+    `in_equity_master IS TRUE` clause is what makes it a transition: a row
+    that was never in the master is never touched. `snapshots.py` draws the
+    same distinction, for the same reason, and says so.
+
+    **Alternatives weighed and rejected**, so nobody re-litigates them from
+    scratch:
+
+    - *A surveillance stage (ASM/GSM).* **Rejected: no stage means halted.**
+      A GSM-flagged scrip still trades, under price bands, 100% margin or a
+      periodic call auction. Worse, `gsmStage` in the live payload is not the
+      graded I–IV scale at all — the ASM/GSM fixtures carry `"LXII"`
+      alongside `survCode "IBC - Receipt & GSM 0 (62)"`, i.e. the surveillance
+      code's own index. And measured: all 33 BZ-series scrips in the bhavcopy
+      (BZ *is* the non-compliance T2T series) are present in the master.
+      Surveillance relegation does not remove a security from EQUITY_L, which
+      is precisely why removal is the stronger event.
+    - *A dedicated NSE suspension list.* **Rejected on the standing no-new-
+      upstream-request constraint.** What NSE publishes is a listing-
+      compliance report behind the JS site and per-security circulars as
+      PDFs — not a stable structured file on the `nsearchives` path the
+      project already uses, and the project ingests neither HTML reports nor
+      PDFs.
+    - *Prolonged absence of trades.* **Rejected as a sole signal.** It is
+      what item 31 settled on for a *different* question, and the blast
+      radii are not comparable: there, a false positive costs a gap in a
+      chart; here it makes a tradeable holding unsellable. The window would
+      also have to tolerate genuinely illiquid scrips (60 master EQ rows did
+      not trade on the sample day), and `last_traded_on` only advances when
+      the bhavcopy ingests — so a bhavcopy outage longer than the window
+      would freeze the entire book. Item 31's own note already records that
+      weakness for the milder consequence.
+
+    **The guard that came with it, and the measurement that justifies it.**
+    `sync_equity_master`'s clear is unconditional, so `sync_instruments` now
+    refuses a payload that parsed to zero listings — the same shape and the
+    same reasoning as `sync_calendar`'s and `sync_instrument_details`'
+    existing guards. Not optional housekeeping: measured with the guard
+    removed, an `<html>Access Denied</html>` body froze **3 of 3**
+    instruments and the job reported `succeeded`. This change escalated the
+    blast radius of a hazard that was already latent (before it, the same
+    payload silently cleared `in_equity_master` market-wide), which is why
+    the guard belongs to this commit.
+
+    **The deliverable is reachability, proven through the real ingest.**
+    `tests/trading/test_suspension.py` drives an actual `EQUITY_L.csv` over a
+    mocked transport through the real `instruments_sync` job, then asserts a
+    sell order is refused (`validate()`) and a due exit-date plan is skipped
+    by `fire_due_exit_dates` — and then re-ingests the restored listing and
+    asserts the same order is accepted and the same sweep fires, so neither
+    half can pass vacuously. Mutation-confirmed in seven directions, every
+    one seen to fire: dropping `is_suspended=True` from the bulk `UPDATE`
+    (4 tests); keying on the off-master state instead of the transition (the
+    SME assertion itself, not merely a count); deleting the clearing branch
+    (3 tests, including the stranded-position half of the e2e); removing the
+    zero-listings guard; and neutering each of `validate()`'s,
+    `fire_trigger`'s and `execute_fill`'s own guards.
+
+    **What this writer still cannot see, stated rather than implied.** Two
+    false negatives, both structural:
+
+    - **An SME holding can never be frozen by it.** SME securities (SM/ST)
+      are never in `EQUITY_L` — NSE publishes them separately — and
+      `validation.py` lets a user trade them with a warning. Covering them
+      needs the SME list, i.e. a new upstream source.
+    - **A short suspension NSE rides out without withdrawing the line is
+      missed.** A few days' halt, or a relegation to BZ, keeps the ISIN in
+      the master. What is caught is the exchange withdrawing the security,
+      whatever the cause — suspension, compulsory or voluntary delisting, a
+      merger retiring the line — which is the set of causes §4.5's
+      consequence ("frozen, valued at last traded price, not sellable") is
+      the same for.
+
+    One residual false positive is left deliberately unguarded and is the
+    thing to watch: a *partially* truncated master (not empty, so the zero
+    guard misses it) would freeze whatever it omits. **The fix is
+    corroboration from `last_traded_on`, and nothing else** — refuse to
+    freeze an instrument that has traded in the last session or two. The
+    column already exists on the model
+    (`market_data/instruments/models.py:38`) and `mark_traded` already
+    maintains it on every bhavcopy ingest, so it needs no migration and no
+    upstream request; the one genuine obstacle is the **calendar access
+    `sync_equity_master` cannot currently reach**, which is what "the last
+    session or two" has to be counted in. (A window constant is the smaller
+    half of the same problem, and the two sibling guards both deliberately
+    chose not to invent one.) A good early-M3 item; not invented here.
+
+    A plausibility bound on the *removal count* was carried here as the
+    cheaper version of that idea. **The follow-up review measured it useless,
+    so it is struck** (review finding F2). A payload keeping the real header
+    but losing rows parses non-empty, slips the zero guard, and freezes every
+    omitted ISIN — and while truncating to one row froze 2 of 3, a **single
+    dropped line froze exactly that one instrument and reported
+    `removed_from_master=1`, which is precisely what a real day looks like.**
+    So a bound on the count provably cannot catch the narrow case: it cannot
+    separate one spuriously dropped line from one ordinary delisting, and the
+    narrow case is the likelier one. Carrying it alongside a corroborator
+    that does work would only invite someone to implement the cheap one.
+
+    Two further findings from the same review, both about where a guard sits
+    rather than what it checks:
+
+    - **The zero-listings guard lives in the job, not the writer** (F3).
+      `market_data/demo_seed.py:39` is a second caller that reaches
+      `sync_equity_master` directly and so bypasses `sync_instruments` and
+      its guard entirely: the reviewer passed `[]` straight through it and
+      **froze 3 of 3 instruments.** Safe today only because the committed
+      demo fixture has three rows and is read from the repo rather than
+      fetched — the invariant is simply not enforced where the damage is
+      done. Asserting it in `sync_equity_master` as well is the narrow fix;
+      the only reason it was written in the job is the symmetry with
+      `apply_surveillance`'s zero-flag guard, which has no second caller.
+    - **A false-positive freeze never self-corrects** (F4).
+      `ensure_from_bhavcopy` deliberately never touches `is_suspended` — it
+      must not become a second writer of the flag — so an instrument frozen
+      by a dropped line **stays frozen while it demonstrably still trades in
+      the bhavcopy**, with nothing anywhere surfacing the contradiction. Only
+      the 08:00 master sync can lift it, and only once NSE's file carries the
+      line again. That is the truncation residual above seen from the other
+      end, and `last_traded_on` corroboration closes both: **one fix, two
+      findings.**
 
     Found by the implementer of the owner's two pre-merge fixes while working
     out what actually signals "this close is never coming" — which is the
     useful framing: the *reason* item 31's narrowing could not key on
-    suspension is that suspension is not a signal anything emits. It keys on
-    `last_traded_on` instead, which is maintained.
+    suspension is that suspension was not a signal anything emitted. It keys
+    on `last_traded_on` instead, which is maintained, and **it still should**
+    — this writer is correct for "is this instrument frozen?" and is not the
+    right answer to "is this close coming?".
 
     Not a defect in any milestone's work — no milestone owned populating it —
-    but it is the kind of gap that looks closed from every direction: the
-    guards exist, the tests pass against hand-built fixtures, and the screen
-    renders. The missing piece is a writer, most plausibly in the equity
-    master sync that already clears `in_equity_master`.
+    but it was the kind of gap that looks closed from every direction: the
+    guards existed, the tests passed against hand-built fixtures, and the
+    screen rendered.
