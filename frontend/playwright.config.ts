@@ -16,10 +16,10 @@ import { defineConfig, devices } from "@playwright/test";
 // Exported because `equity-curve.spec.ts` seeds rows this project has no API
 // to create (portfolio snapshots are written by a nightly job, and the Nifty
 // 50 series by a nightly ingest of NSE's own index close file), and it must
-// reach the same
-// database the API below is pointed at. One spelling of the name, so a spec
-// can never seed one database while the server reads another -- and in
-// particular can never reach the `paperbull` database the dev stack uses.
+// reach the same database the API below is pointed at. One spelling of the
+// name, so a spec can never seed one database while the server reads
+// another -- and in particular can never reach the `paperbull` database the
+// dev stack uses.
 export const E2E_PSQL_URL = "postgresql://paperbull:paperbull@localhost:5432/paperbull_e2e";
 const E2E_PG_ADMIN_URL = "postgresql://paperbull:paperbull@localhost:5432/postgres";
 const E2E_DATABASE_URL = E2E_PSQL_URL.replace("postgresql://", "postgresql+asyncpg://");
