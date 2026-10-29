@@ -215,15 +215,81 @@ async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: dat
 
 
 async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """NSE's own index close file, plus the Nifty put-call ratio, into `market_series`.
+
+    **A non-positive index level is refused here rather than written.**
+    `parse_index_close` accepts any syntactically valid `Decimal`, zero and
+    negatives included, and this job applied no bar validation at all -- so a
+    published `0.000000` reached the snapshots chart as `close=0.0000,
+    indexed=0.0000` and `-24000.000000` as `indexed=-100.0000`, measured over
+    HTTP. "A crash to zero would read as a real loss that never happened"
+    (`trading/benchmark.py`) is the standard, and no index NSE publishes --
+    India VIX included -- can be zero or below, so such a row carries no
+    figure worth keeping and the day is better left as the gap a missing
+    level already renders as. (Non-finite values cannot arrive: the parser's
+    `_optional_decimal` rejects them before this point.)
+
+    Refusing it **here** rather than only at the read does two things a read
+    guard cannot. It protects every consumer of the series, the Dashboard's
+    Market Mood tile (`live_routes.get_mood`) included, which would otherwise
+    show "Nifty 50: 0" and a -100% day. And because `upsert_points`
+    overwrites on `(series_key, trade_date)` with no notion of a good row it
+    should not replace, it stops a re-run over a corrupt body *replacing* a
+    correct level already stored -- spec §3.5's "good data is never
+    overwritten by failed data". (`NseHttp`'s on-disk cache makes the
+    `market-series-retry-2130` tick re-read the 19:00 bytes when they are
+    still cached, so that particular retry is usually the same body; a
+    backfill, a pruned or invalidated cache entry, or a fresh container is
+    not.) `benchmark_series` stays defensive at the read for the rows written
+    before this guard existed; its docstring says why that is not the same
+    rule in two places.
+
+    **Scoped to index levels, and scoped by where the check sits.**
+    `market_series` deliberately mixes shapes in one column: `FII_NET` and
+    `DII_NET` are net flows that are negative on every selling day,
+    `PCR_NIFTY` is a ratio, and the `global:` cues include a bond yield. A
+    positivity rule for the *table* would blank the market flows outright --
+    a worse defect than the one being fixed. So the check sits inside the
+    loop over `parse_index_close`, which reads NSE's index close file and
+    nothing else; the flows are written by `sync_market_flows` and never pass
+    through here.
+
+    A refused row is **skipped and counted on the job line**, not written to
+    `quarantined_rows`. That table has exactly one writer
+    (`candles/ingest.ingest_day`), whose re-run idempotency is a
+    delete-by-`(source, trade_date)` before its insert, and `/system/status`
+    reports its two counters as bhavcopy rows; a second writer here would
+    need its own copy of that idempotency for the evening retry and would
+    change what those counters mean. The job line is this job family's
+    existing surface for exactly this, and `run_job` already records it
+    against the run.
+
+    Zero *usable* levels is deliberately **not** a failure, unlike
+    `sync_calendar`'s and `sync_instruments`' zero-payload guards: those
+    exist because an empty payload clears or destroys stored data, while
+    `upsert_points` only ever writes what it has. A wholly unusable file
+    therefore leaves yesterday's levels intact and today's absent, which is
+    the honest outcome; `rejected=N` on the run is what surfaces it.
+    """
     try:
         text = (await deps.http.get_bytes(index_close_url(day), cache=True)).decode("utf-8-sig")
     except NotPublished:
         raise SkipJob(f"no index close file for {day}") from None
 
     points: list[SeriesPoint] = []
+    rejected = 0
     for row in parse_index_close(text):
         key = keys.TRACKED_INDICES.get(row.name)
         if key is None:
+            continue
+        if row.close <= 0:
+            rejected += 1
+            log.warning(
+                "refusing %s for %s: published index level %s is not positive",
+                key,
+                row.day,
+                row.close,
+            )
             continue
         points.append(SeriesPoint(key, row.day, row.close, row.open, row.high, row.low))
 
@@ -239,7 +305,10 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
     indices = sum(
         1 for p in points if p.series_key.startswith("index:") or p.series_key == keys.INDIA_VIX
     )
-    return f"indices={indices} pcr={pcr if pcr is not None else 'unavailable'} written={written}"
+    return (
+        f"indices={indices} rejected={rejected} "
+        f"pcr={pcr if pcr is not None else 'unavailable'} written={written}"
+    )
 
 
 async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> str:

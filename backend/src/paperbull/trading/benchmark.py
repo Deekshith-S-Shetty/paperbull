@@ -33,9 +33,10 @@ what happened. Trimming would throw that away, and -- when the *index* is
 the series that starts late -- would throw away the user's own earlier
 equity curve to satisfy the benchmark, which is the wrong way round.
 
-A day with no stored index level is omitted outright, never a zero and
-never the previous day's level carried forward and presented as that day's
--- see `benchmark_series`.
+A day with no usable stored index level is omitted outright -- never a
+zero, never the previous day's level carried forward and presented as that
+day's, and (since the follow-up wave) never a published zero or negative
+served as though it were a level. See `benchmark_series`.
 """
 
 from collections.abc import Sequence
@@ -121,12 +122,15 @@ def _on_base(values: Sequence[Decimal], base: Decimal) -> list[Decimal] | None:
     benchmark path did not, so a stored index close of zero divided
     straight into an `InvalidOperation` and a 500 on the snapshots route.
 
-    Still load-bearing now the benchmark reads `market_series`, and for a
-    plainer reason than the one it was written for: `sync_market_series`
-    (`market_data/jobs.py`) applies no §3.5 bar validation at all -- it
-    writes whatever `parse_index_close` reads out of NSE's file -- so a
-    zeroed or malformed published row reaches this division with nothing in
-    between. The guard is the only thing standing there.
+    Still load-bearing, and now for the portfolio's own base above all:
+    a portfolio can genuinely be worth zero, and `index_on_shared_base` is
+    a pure function any caller may hand a zero `BenchmarkLevel`. The
+    benchmark's own path no longer arrives here with one -- since the
+    follow-up wave `benchmark_series` omits a non-positive stored level and
+    `sync_market_series` refuses to write one -- but this is the guard that
+    turns an unusable base into a stated absence rather than an
+    `InvalidOperation` and a 500, which is what it did before M2d's fix
+    wave.
 
     A base of zero makes *every* ratio in the series undefined, not just
     the first: 0/0 is not 1 either. So the answer is the whole series or
@@ -239,11 +243,33 @@ async def benchmark_series(
     portfolio's point, and 19:00, when this series is ingested; a benchmark
     one day shorter than the portfolio curve is correct, and it cannot
     disturb the shared base, which is the *earliest* date both series have.
+
+    **A stored level of zero or below is read as no level at all** -- the
+    same gap, for the same reason. No index NSE publishes can reach either
+    figure, so such a row is not a level that happens to be low; it is an
+    unusable row, and serving it draws the crash to zero (or, for a
+    negative, a sign flip: `-24000.000000` was measured reaching the wire
+    as `indexed=-100.0000`) that the paragraph above forbids. The test is
+    applied to the **quantized** figure, because that is the figure the
+    client is sent and divides: a stored `0.000040` is positive and still
+    reaches the wire as `0.0000`.
+
+    This is the second half of a guard whose first half is at the door --
+    `sync_market_series` refuses to write such a row at all -- and the two
+    are **not the same rule twice**. That one keeps new rows out of a table
+    three jobs write (index levels, market flows, global cues) and, because
+    `upsert_points` overwrites, stops a corrupt re-run replacing a level
+    already stored correctly; this one covers the rows written
+    by every run that predates it, which no ingest guard can reach, and is
+    the only guard this module owns over a table it does not write. It also
+    means `benchmark.py` keeps the promise its own docstring makes without
+    depending on a distant module continuing to behave.
     """
     points = (await load_series(session, [keys.NIFTY_50], start, end)).get(keys.NIFTY_50, [])
-    return [
-        BenchmarkLevel(
-            date=point.trade_date, close=point.value.quantize(_LEVEL, rounding=ROUND_HALF_UP)
-        )
-        for point in points
-    ]
+    levels: list[BenchmarkLevel] = []
+    for point in points:
+        close = point.value.quantize(_LEVEL, rounding=ROUND_HALF_UP)
+        if close <= 0:
+            continue
+        levels.append(BenchmarkLevel(date=point.trade_date, close=close))
+    return levels

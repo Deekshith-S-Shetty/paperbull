@@ -12,6 +12,7 @@ from paperbull.trading.benchmark import BenchmarkLevel, benchmark_series, index_
 DAY1 = date(2026, 9, 28)  # a Monday
 DAY2 = date(2026, 9, 29)  # left with no level in the gap test below
 DAY3 = date(2026, 9, 30)
+DAY4 = date(2026, 10, 1)
 CLOCK = FakeClock(datetime(2026, 9, 28, 13, 30, tzinfo=UTC))  # 19:00 IST, the job's own hour
 
 
@@ -66,6 +67,46 @@ async def test_a_benchmark_gap_is_a_gap_not_a_zero(db_session) -> None:
 
     assert [point.date for point in levels] == [DAY1, DAY3]
     assert all(point.close != Decimal("0.0000") for point in levels)
+
+
+async def test_a_stored_non_positive_level_is_read_as_no_level_at_all(db_session) -> None:
+    # The follow-up review's F1, at the read. A level of zero or below is
+    # not a level: no index NSE publishes can reach either, and dividing by
+    # or plotting one produces a crash to zero or a sign flip this module's
+    # docstring forbids outright. So it is read exactly as an absent row is
+    # -- a gap -- rather than served and indexed.
+    #
+    # The ingest guard in `sync_market_series` keeps new rows like these out
+    # of the table; this is the second half, and it is not the same rule
+    # twice: it covers the rows already written by every run that predates
+    # that guard, and it is the only guard `benchmark.py` owns for a table
+    # five writers share.
+    #
+    # Real levels on both sides again, so the omission cannot be the
+    # fixture failing to reach the bad days. Both bad days are deliberately
+    # *not* the first date in the window: a zero on the base date is
+    # `_on_base`'s existing case, and the defect was every other day.
+    await put_index_level(db_session, DAY1, "24850.0000")
+    await put_index_level(db_session, DAY2, "0.000000")
+    await put_index_level(db_session, DAY3, "-24000.000000")
+    await put_index_level(db_session, DAY4, "25000.0000")
+
+    levels = await benchmark_series(db_session, start=DAY1, end=DAY4)
+
+    assert levels == [level(DAY1, "24850.0000"), level(DAY4, "25000.0000")]
+    # The rows are still in the table -- this guard omits, it does not
+    # delete, and a GET must not write (see the next test but one).
+    assert await db_session.scalar(select(func.count()).select_from(MarketSeriesPoint)) == 4
+
+
+async def test_a_level_that_rounds_down_to_zero_is_not_served_as_zero(db_session) -> None:
+    # A positive level below half a basis point of a rupee quantizes to
+    # exactly "0.0000" at the served scale, so the figure on the wire is the
+    # crash to zero even though the stored value is not. The guard therefore
+    # tests the *served* figure, after the quantize, not the stored one.
+    await put_index_level(db_session, DAY1, "0.000040")
+
+    assert await benchmark_series(db_session, start=DAY1, end=DAY1) == []
 
 
 async def test_a_window_with_no_index_levels_is_an_empty_series(db_session) -> None:

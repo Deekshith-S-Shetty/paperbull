@@ -2079,6 +2079,63 @@ async def test_the_two_series_share_one_base_date_over_the_round_trip(
     assert benchmark[str(early)] == "83.3333"
 
 
+async def test_a_non_positive_published_level_never_reaches_the_wire(
+    api: ApiHarness, db_session
+) -> None:
+    """The follow-up review's F1, measured where the reviewer measured it.
+
+    `sync_market_series` applies no bar validation, so a published
+    `0.000000` or a negative level lands in `market_series` as written.
+    `_on_base`'s zero guard covers only a zero on the *base* date, so on
+    any other day the reviewer read back `close=0.0000, indexed=0.0000`
+    for a zero and `indexed=-100.0000` for `-24000.000000` -- a crash to
+    zero and a sign flip the chart draws as real, which is exactly what
+    `benchmark.py`'s own docstring forbids.
+
+    Both bad days sit *inside* the window with good levels on either side,
+    so this cannot pass merely because the fixture never reached them: the
+    served dates prove the omission is deliberate. Asserted on the response
+    body, not on the stored row -- the stored row is the ingest guard's
+    business (`tests/market_data/test_jobs.py`) and this is the figure a
+    reader actually sees.
+    """
+    signed_up = await signup(api.client, "a@example.com")
+    portfolio = await create_portfolio(api, signed_up["csrf_token"])
+    day1, zero_day, negative_day, day4 = (DAY + timedelta(days=offset) for offset in range(4))
+
+    for day in (day1, zero_day, negative_day, day4):
+        snap = await write_snapshot(
+            db_session,
+            FakeClock(_after_close(day)),
+            portfolio_id=portfolio["id"],
+            day=day,
+            sessions=_sessions(),
+        )
+        assert snap is not None
+
+    await _put_index_level(db_session, day1, "24000.0000")
+    await _put_index_level(db_session, zero_day, "0.000000")
+    await _put_index_level(db_session, negative_day, "-24000.000000")
+    await _put_index_level(db_session, day4, "24240.0000")
+    await db_session.commit()
+
+    response = await api.client.get(
+        f"/api/v1/portfolios/{portfolio['id']}/snapshots",
+        params={"from": str(day1), "to": str(day4)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # The two unusable days are gaps, and the two real days are untouched --
+    # the base is still day1 and the real move is still the real move.
+    assert body["benchmark"] == [
+        {"date": str(day1), "close": "24000.0000", "indexed": "100.0000"},
+        {"date": str(day4), "close": "24240.0000", "indexed": "101.0000"},
+    ]
+    assert body["base_date"] == str(day1)
+    for point in body["benchmark"]:
+        assert Decimal(point["close"]) > 0 and Decimal(point["indexed"]) > 0
+
+
 async def test_you_cannot_read_someone_elses_snapshots(api: ApiHarness) -> None:
     """`get_portfolio` -- the same ownership check every other portfolio
 
