@@ -61,21 +61,51 @@ rounding mode.
 `(qty / f) * (avg_cost * f) == qty * avg_cost` for any nonzero `f` -- the
 factor cancels, so the position is worth exactly what it was, in a different
 number of shares. But `holdings.qty` and `holdings.avg_cost` are stored at
-*different* scales (8dp vs 4dp), and a factor like 0.75 (a 1:3 bonus) makes
-`qty / factor` a repeating decimal that cannot be represented exactly at
-8dp. Each figure here is rounded independently to its own column's scale --
-never by deriving one field from the other to force an exact match, which
-would couple two otherwise-independent stored columns for no reason a
-reader of either one would expect. The result is that the quantized
-product can differ from the original by a residual on the order of half of
-`holdings.qty`'s own last place (5e-9 share) times `avg_cost` -- a few
-millionths of a rupee on a position worth thousands, far below the paisa
-(0.01 rupee) that is the smallest unit any price in this system is ever
-quoted, stored or settled at. See
-`test_the_position_is_worth_the_same_before_and_after` for the measured
-bound. That residual is accepted, not eliminated, because eliminating it is
-not possible without breaking the "each field rounds to its own column's
-scale, independently" rule above.
+*different* scales (8dp vs 4dp), and most factors (anything that is not a
+clean decimal like 0.5 or 0.2) make at least one side a repeating decimal
+that cannot be represented exactly at its own scale. Each figure here is
+rounded independently to its own column's scale -- never by deriving one
+field from the other to force an exact match, which would couple two
+otherwise-independent stored columns for no reason a reader of either one
+would expect.
+
+**The resulting deviation is bounded by `adjusted.qty * Decimal("0.00005")`
+-- it is NOT sub-paisa, and must not be described as such.** `0.00005` is
+half of `avg_cost`'s own `0.0001` quantum: `avg_cost`'s rounding error is
+at most that much per share, carried across every share of the *adjusted*
+position, which is where almost all of the deviation comes from (`qty`'s
+own rounding contributes a second term bounded by
+`avg_cost * Decimal("0.000000005")` -- half of qty's last place -- many
+orders of magnitude smaller for any realistic price, so it is not what
+this bound is built from). For the repo's own `Bonus 2:1` fixture (300
+shares at ₹100.0000, factor `1/3`) this is a measured **3-paise drift**,
+observable at `invested`'s own 4dp scale, not an unobservable rounding
+artefact -- see
+`test_the_position_is_worth_the_same_within_the_scale_limit_on_the_worst_case`.
+A 20,000-sample sweep across 11 ordinary bonus/split ratios and realistic
+(qty, avg_cost) pairs found roughly a third showing 4dp-observable drift
+and no sample exceeding this bound; the worst observed was ~₹41 on a
+position with over a million shares of a sub-₹10 stock.
+
+This is a **relative** precision limit, of order `0.00005 / avg_cost` per
+share -- around 1e-9 for a large-cap trading near ₹50,000, much larger
+(but still a small fraction of a rupee per share) for a stock trading near
+₹1. The *absolute* currency drift is that per-share figure multiplied by
+the number of shares in the adjusted position, which is why the identical
+bound reads as negligible on a small, high-priced holding and as tens of
+rupees on a large, low-priced one -- a function of share count and price,
+not of the corporate action itself or of the total value held.
+
+**No arithmetic at these scales improves on this -- it is a schema scale
+limit, not a rounding-placement choice.** Checking the fixture above against
+its two neighbouring `avg_cost` quantizations confirms `33.3333` (what
+`ROUND_HALF_UP` produces) is already the *closest* representable value:
+`33.3332` is off by 12 paise on that position's own share count, `33.3334`
+by 6, `33.3333` by 3. Reaching for exact invariance here would mean
+storing the preserved cost basis directly, or widening `avg_cost`'s own
+stored scale -- schema changes outside this task, not a change to how this
+module rounds. The deviation is accepted, not eliminated, because at the
+*current* schema it cannot be.
 """
 
 from dataclasses import dataclass

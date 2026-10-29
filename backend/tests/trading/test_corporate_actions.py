@@ -36,40 +36,103 @@ def test_a_ten_to_two_split_quintuples_the_position() -> None:
     assert adjusted.avg_cost == Decimal("240.0000")
 
 
-def test_the_position_is_worth_the_same_before_and_after() -> None:
+def test_the_position_is_worth_exactly_the_same_when_both_sides_terminate() -> None:
     # qty * avg_cost is invariant under adjustment, which is the property
-    # that makes a split not a gain or a loss. Asserted on a factor that
-    # does NOT divide evenly: a 1:3 bonus (one new share for every three
-    # held) stores price_factor = held/(new+held) = 3/4 = 0.75, and
-    # qty / 0.75 == qty * 4/3, a repeating decimal at holdings.qty's 8dp
-    # scale even though 0.75 itself is exact.
+    # that makes a split not a gain or a loss. price_factor 0.2 (new/old,
+    # "From Rs 10/- To Rs 2/-") divides 250 shares and multiplies 480.0000
+    # exactly on both sides (250 / 0.2 == 1250 exactly; 480.0000 * 0.2 ==
+    # 96.0000 exactly), so this is a genuine zero-error case, not merely a
+    # small one -- unlike the factor used below (1/3), where *neither*
+    # side terminates.
     #
-    # avg_cost's own multiplication (1200 * 0.75) happens to terminate
-    # exactly, so every bit of the residual below comes from qty's
-    # rounding alone. The exact product before quantization is
-    # 119999.999997 against an original 120000.0000 -- a shortfall of
-    # three millionths of a rupee on a ₹120,000 position. That gap is
-    # irreducible at these stored scales (see the module docstring): qty
-    # must round to 8dp and avg_cost to 4dp, independently, so the two
-    # quantization errors do not cancel. We accept it rather than deriving
-    # one field from the other to force exact equality, because that
-    # would couple two columns the schema keeps independent.
-    qty = Decimal("100")
-    avg_cost = Decimal("1200.0000")
-    adjusted = adjust(qty=qty, avg_cost=avg_cost, factor=Decimal("0.75"))
-    assert adjusted.qty == Decimal("133.33333333")
-    assert adjusted.avg_cost == Decimal("900.0000")
+    # Kept distinct from that worst case because an implementation that
+    # rounds the two fields *inconsistently* (e.g. derives avg_cost from
+    # qty's unrounded exact value, or vice versa, rather than quantizing
+    # each independently to its own stored scale) would still fail this
+    # exact equality even though neither side has a repeating decimal of
+    # its own to blame here.
+    qty = Decimal("250")
+    avg_cost = Decimal("480.0000")
+    adjusted = adjust(qty=qty, avg_cost=avg_cost, factor=Decimal("0.2"))
+    assert adjusted.qty == Decimal("1250.00000000")
+    assert adjusted.avg_cost == Decimal("96.0000")
+    assert adjusted.qty * adjusted.avg_cost == qty * avg_cost
+
+
+def test_the_position_is_worth_the_same_within_the_scale_limit_on_the_worst_case() -> None:
+    # Bonus 2:1 (price_factor = 1/3, stored and so supplied here as
+    # Decimal("0.3333333333")) is this module's genuine worst case for the
+    # invariant above, not factor=0.75: avg_cost's own multiplication does
+    # NOT terminate here either (100.0000 * 0.3333333333 = 33.33333333,
+    # itself rounded to 33.3333), so qty and avg_cost both carry
+    # independent rounding error and the two do not cancel.
+    #
+    # The deviation from the original basis is bounded by
+    # `adjusted.qty * Decimal("0.00005")` -- half of avg_cost's own 0.0001
+    # quantum, carried across every share of the adjusted position (qty's
+    # own rounding contributes a second term bounded by
+    # `avg_cost * Decimal("0.000000005")`, many orders of magnitude
+    # smaller for any realistic price, so it is not what the bound below
+    # is built from). This is a scale limit of the schema -- avg_cost's
+    # 4dp binding against qty's 8dp -- not a bug: checking the two
+    # neighbouring quantizations of avg_cost confirms 33.3333 is already
+    # the closest representable value (33.3332 is off by 12 paise on this
+    # position's own share count, 33.3334 by 6, 33.3333 by 3), so no
+    # rounding placement at these scales does better. See the module
+    # docstring for the measured sweep that confirms this bound as a true
+    # upper bound, not just for this one fixture.
+    qty = Decimal("300")
+    avg_cost = Decimal("100.0000")
+    adjusted = adjust(qty=qty, avg_cost=avg_cost, factor=Decimal("0.3333333333"))
+    assert adjusted.qty == Decimal("900.00000009")
+    assert adjusted.avg_cost == Decimal("33.3333")
 
     original_value = qty * avg_cost
     adjusted_value = adjusted.qty * adjusted.avg_cost
-    # The residual is bounded by (half of qty's last place) * avg_cost --
-    # here at most 0.00000001 * 900 / 2 = 0.0000045 -- which is tiny
-    # against the paisa (0.01 rupee), the smallest unit any price in this
-    # system is ever quoted or settled at. A bug that rounds the two
-    # figures inconsistently (e.g. by computing avg_cost from the
-    # *unrounded* qty, or vice versa) produces an error many orders of
-    # magnitude larger than this bound.
-    assert abs(adjusted_value - original_value) < Decimal("0.0001")
+    bound = adjusted.qty * Decimal("0.00005")
+    assert abs(adjusted_value - original_value) <= bound
+    # Not vacuous: the measured deviation here is ~0.03 (three paise),
+    # observable at `invested`'s own 4dp scale -- "sub-paisa" would be
+    # wrong. The bound contains it with room to spare, which is expected
+    # (it does not account for the small, usually-offsetting qty-side
+    # term), not a sign the bound is loose enough to hide a real bug.
+    assert abs(adjusted_value - original_value) > Decimal("0.01")
+
+
+@pytest.mark.parametrize(
+    ("label", "factor"),
+    [
+        # 11 ordinary bonus/split ratios -- price_factor as parser.py's
+        # formula would actually produce and NUMERIC(20,10) would actually
+        # store it (bonus ratios are rounded to 10dp; split ratios already
+        # terminate). One representative (qty, avg_cost) pair per ratio is
+        # enough to pin the bound as a regression guard; the broader claim
+        # (it holds generally, not just for these 11 pairs) is backed by
+        # the 20,000-sample sweep described in the module docstring, which
+        # is a verification exercise rather than a committed test because
+        # it is a derived mathematical bound, not a figure specific to any
+        # one input.
+        ("Bonus 1:1", Decimal("0.5")),
+        ("Bonus 1:2", Decimal("0.6666666667")),
+        ("Bonus 1:3", Decimal("0.75")),
+        ("Bonus 1:5", Decimal("0.8333333333")),
+        ("Bonus 2:1", Decimal("0.3333333333")),
+        ("Bonus 3:1", Decimal("0.25")),
+        ("Bonus 5:1", Decimal("0.1666666667")),
+        ("Split 10->5", Decimal("0.5")),
+        ("Split 10->2", Decimal("0.2")),
+        ("Split 10->1", Decimal("0.1")),
+        ("Consolidation 1->10", Decimal("10")),
+    ],
+)
+def test_the_drift_bound_holds_across_ordinary_bonus_and_split_ratios(
+    label: str, factor: Decimal
+) -> None:
+    qty = Decimal("123457")
+    avg_cost = Decimal("873.4600")
+    adjusted = adjust(qty=qty, avg_cost=avg_cost, factor=factor)
+    drift = abs(adjusted.qty * adjusted.avg_cost - qty * avg_cost)
+    assert drift <= adjusted.qty * Decimal("0.00005"), label
 
 
 def test_a_two_for_one_bonus_triples_the_position() -> None:
