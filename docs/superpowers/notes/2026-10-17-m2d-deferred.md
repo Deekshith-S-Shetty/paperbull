@@ -50,6 +50,14 @@ these sections completely.
   `ROUND_HALF_UP`**; no money arithmetic crosses into TypeScript. A day with
   no stored level is omitted outright and drawn as a gap, never a zero and
   never a carried-forward level.
+
+  **Superseded in part by item 28's closure** — the indexing above is
+  unchanged and still accurate, but the *source* is not: the benchmark now
+  reads the official NSE index series from `market_series`, and
+  `market_data/indices.py`'s Yahoo ingest, its `candles_daily` rows and its
+  18:35 beat entry are gone. This paragraph is left standing rather than
+  rewritten because it is the record of what M2d shipped; read item 28 for
+  what it ships now.
 - **§4.5 reset** — `reset_portfolio` cancels pending orders, releases their
   reservations, archives read-only and funds a new portfolio at
   `STARTING_CAPITAL = 1000000.00`.
@@ -552,9 +560,47 @@ was **re-verified against the code at `580030b`** rather than copied from
 the review's summary — which is all that survived of it; the report itself
 was lost with the worktree it wrote to.
 
-28. **⏳ We built a second copy of data the project already ingests
+28. ~~**⏳ We built a second copy of data the project already ingests
     officially, and both render on the same Dashboard.** `resolve before
-    M3.`
+    M3.`~~ **Closed in the M2d follow-up wave** (`m2d-followups`, task 1):
+    **NSE won, and the Yahoo path is gone.**
+
+    `benchmark_series` (`trading/benchmark.py`) now reads `market_series`
+    under `keys.NIFTY_50` through `series/repository.load_series`, so the
+    Dashboard's Market Mood tile and the equity curve beneath it are the
+    **same figure from the same source on the same schedule** — and the
+    benchmark is **official exchange data** rather than a third-party
+    mirror of it, with full OHLC available and a 21:30 retry it never had.
+    `market_series` has no `instrument_id`, so the instrument lookup went
+    with it: a GET can no longer create a row as a side effect of being
+    read, and the hazard that lookup had to guard against is now
+    structurally absent.
+
+    Deleted as dead: the `index-levels` beat entry, `_index_levels_ingest`
+    and its Celery wrapper, and `ingest_index_levels` with its Yahoo
+    plumbing — which also **removes a daily third-party request**, in line
+    with the standing constraint on upstream rate limiting. The e2e spec's
+    SQL seed lost the instrument row and its placeholder ISIN/series with
+    them; it now seeds one `market_series` row per day and restates only
+    the series key (so item 25 above is substantially narrowed — read it
+    with this closure, not on its own).
+
+    **What was deliberately kept**, by the owner's ruling: `AssetClass.NSE_INDEX`
+    and every guard built on it (`validate()`, `execute_fill`,
+    `InstrumentsService.search`, the watchlist, `KeyMap.yahoo_symbols()`).
+    The index *instrument* merely stops being the benchmark's source.
+    `ensure_index_instrument` survives with **no production caller** —
+    every caller is now a guard test that needs a persisted `NSE_INDEX`
+    row — which is what makes the rest of item 30 above stale too: no
+    synthetic `'NIFTY 50'` row is created in a running system any more, so
+    `/system/status`'s `instruments` count is the tradeable universe again
+    and `candles_daily` holds equities only. Confirmed by running the
+    suite: `market_data/indices.py` is 17 statements at 100% coverage and
+    nothing in `src/` imports it.
+
+    The original finding is kept whole below, because the question it
+    framed — which source is authoritative, and what happens to the other —
+    is the reason the answer is shaped this way.
 
     Verified: `market_series_daily` already holds the **official NSE**
     Nifty 50 under `keys.NIFTY_50` (`market_data/series/keys.py:10`,
@@ -768,12 +814,33 @@ scratch file is a finding that does not exist.
     rulings note records the sharper signal (has the day's *equity* bhavcopy
     landed at all) and why it was out of scope.
 
-32. **`_index_levels_ingest` has the same shape of defect F2 just fixed.**
+32. ~~**`_index_levels_ingest` has the same shape of defect F2 just fixed.**
     One beat entry (18:35), its only caller passes `start=today, end=today`,
     and it records `index_levels=0` as terminal `succeeded` — so a day the
     Nifty level does not arrive is a permanent hole in the benchmark, with no
     later tick on that date and no backfill path anywhere in `src/` or
-    `scripts/`.
+    `scripts/`.~~ **Closed in the M2d follow-up wave (`m2d-followups`, task
+    1) — and it was never fixed. It disappeared with the job**, exactly as
+    the paragraph below predicted: item 28's decision went to the official
+    NSE series, so the whole Yahoo path was deleted and the defect went with
+    it rather than being repaired. Nothing records a terminal `succeeded`
+    for a missing index level any more, because nothing ingests one.
+    `market_series_sync` owns that series and already raises `SkipJob` when
+    the file is not published, with a retry on the same IST date
+    (`market-series-retry-2130`) — which is the behaviour this item was
+    asking for.
+
+    One consequence worth stating rather than leaving to be rediscovered:
+    the official series lands at **19:00, after** the 18:45 snapshot, where
+    the Yahoo tick ran at 18:35 **before** it. That is not a regression and
+    needs no reordering — the two series are joined at *read* time by
+    `GET /portfolios/{id}/snapshots`, so between 18:45 and 19:00 the chart
+    shows a portfolio point with no benchmark point beside it, which
+    `benchmark_series` draws as a gap at the right-hand edge. It cannot
+    disturb the shared base either, which is the *earliest* date both series
+    have, never the latest. `tests/worker/test_worker.py` still pins the
+    schedules' real IST firing instants and deliberately no longer asserts
+    an ordering between them; its comment says why.
 
     Deliberately not fixed, for two reasons worth keeping. The blast radius
     is a comparison *backdrop* rather than the user's money record: it can
