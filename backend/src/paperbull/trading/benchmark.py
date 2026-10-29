@@ -43,16 +43,21 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.indices import NIFTY50_SYMBOL
-from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import load_series
 
-# candles_daily.close is NUMERIC(14, 4); the indexed figure gets the same
-# scale rather than inventing its own, since both are sent to the client as
-# plain decimal strings.
+# The scale both figures this module serves are expressed at, matching the
+# 4-decimal price scale every other money figure on the snapshots route
+# carries (`routes._PRICE`). `market_series.value` is the wider
+# NUMERIC(20, 6) -- one column serving index levels, India VIX and the
+# put-call ratio alike -- so narrowing happens here rather than at the
+# route, which keeps `indexed` derived from *the same figure* the client is
+# sent as `close`. A client that divides one served close by another must
+# arrive at the served `indexed`; it cannot if the division happens on a
+# precision the client never sees. NSE's own index close file publishes at
+# most four decimals, so in practice this discards nothing.
 _LEVEL = Decimal("0.0001")
 
 
@@ -113,10 +118,15 @@ def _on_base(values: Sequence[Decimal], base: Decimal) -> list[Decimal] | None:
 
     The one zero guard, for the same reason `_indexed` is the one formula:
     until the M2d fix wave the portfolio path guarded a zero base and the
-    benchmark path did not, so a stored index close of zero -- which the
-    index's own ingestion would happily write, before that wave taught it
-    §3.5 validation -- divided straight into an `InvalidOperation` and a
-    500 on the snapshots route.
+    benchmark path did not, so a stored index close of zero divided
+    straight into an `InvalidOperation` and a 500 on the snapshots route.
+
+    Still load-bearing now the benchmark reads `market_series`, and for a
+    plainer reason than the one it was written for: `sync_market_series`
+    (`market_data/jobs.py`) applies no §3.5 bar validation at all -- it
+    writes whatever `parse_index_close` reads out of NSE's file -- so a
+    zeroed or malformed published row reaches this division with nothing in
+    between. The guard is the only thing standing there.
 
     A base of zero makes *every* ratio in the series undefined, not just
     the first: 0/0 is not 1 either. So the answer is the whole series or
@@ -193,37 +203,47 @@ async def benchmark_series(
 ) -> list[BenchmarkLevel]:
     """The Nifty 50's own daily closes over `[start, end]`, unindexed.
 
-    The index instrument is located through `NIFTY50_SYMBOL`
-    (`market_data/indices.py`), never a symbol literal of this module's own
-    -- two spellings of the same instrument is how a benchmark would read an
-    empty series off the one nobody ingested into and draw a flat line
-    nobody questions. This is a plain lookup, not `ensure_index_instrument`:
-    that helper creates the row when it is missing, which is correct for the
-    ingestion job that owns writing it (Task 4) but wrong for a GET request,
-    which must not create rows as a side effect of being read. An index that
-    has not been ingested yet simply has no benchmark series -- an empty
-    list, same as a window with no candles at all.
+    Read from `market_series` under `keys.NIFTY_50`, which is the **official
+    NSE index close file** (`ind_close_all_DDMMYYYY.csv`) as ingested by
+    `sync_market_series` (`market_data/jobs.py`) with `source="nse"` on the
+    `market-series-1900` schedule and its `market-series-retry-2130` retry.
+    So the benchmark is authoritative exchange data, not a third-party
+    mirror of it -- and it is the *same* figure the Dashboard's Market Mood
+    tile reads for its "Nifty 50" percentage (`live_routes.py`), which sits
+    directly above this chart. Until this follow-up the tile read NSE and
+    the chart read a second, Yahoo-sourced copy in `candles_daily`
+    (`market_data/indices.py`, `^NSEI`, 18:35), so a reader comparing the
+    two was comparing two vendors on two schedules and would eventually
+    find them disagreeing about the same day. One source for one index is
+    the whole point; see the M2d deferred note's item 28.
 
-    A day inside `[start, end]` with no stored close for the index -- a
-    Yahoo gap, a day not yet ingested -- has no row in `candles_daily` for
-    it, and therefore no point in the result: never a zero, never the
-    previous day's close presented as that day's. The chart this feeds
-    (Task 10) draws that absence as a gap in the line, which is the honest
-    picture; a crash to zero would read as a real loss that never happened.
+    Reached through `series/repository.load_series`, the project's existing
+    reader for this table, rather than a query of this module's own -- the
+    standing preference for one mechanism over a second one, and the reason
+    a `series_key` spelling cannot drift between writer and reader here the
+    way two spellings of an instrument symbol could.
+
+    `market_series` carries **no `instrument_id`**: it is keyed on
+    `(series_key, trade_date)`. There is deliberately no instrument lookup
+    here any more, so nothing creates a synthetic index instrument row as a
+    side effect of a GET -- the hazard the previous implementation had to
+    guard against explicitly.
+
+    A day inside `[start, end]` the index has no stored level for -- a day
+    NSE has not published yet, an evening the job is still retrying -- has
+    no row and therefore no point in the result: never a zero, never the
+    previous day's close presented as that day's. The chart draws that
+    absence as a gap in the line, which is the honest picture; a crash to
+    zero would read as a real loss that never happened. Today's own level
+    is one such gap between 18:45, when the snapshot job writes the
+    portfolio's point, and 19:00, when this series is ingested; a benchmark
+    one day shorter than the portfolio curve is correct, and it cannot
+    disturb the shared base, which is the *earliest* date both series have.
     """
-    index = await session.scalar(select(Instrument).where(Instrument.symbol == NIFTY50_SYMBOL))
-    if index is None:
-        return []
-
-    rows = (
-        await session.execute(
-            select(CandleDaily.trade_date, CandleDaily.close)
-            .where(
-                CandleDaily.instrument_id == index.id,
-                CandleDaily.trade_date >= start,
-                CandleDaily.trade_date <= end,
-            )
-            .order_by(CandleDaily.trade_date)
+    points = (await load_series(session, [keys.NIFTY_50], start, end)).get(keys.NIFTY_50, [])
+    return [
+        BenchmarkLevel(
+            date=point.trade_date, close=point.value.quantize(_LEVEL, rounding=ROUND_HALF_UP)
         )
-    ).all()
-    return [BenchmarkLevel(date=trade_date, close=close) for trade_date, close in rows]
+        for point in points
+    ]

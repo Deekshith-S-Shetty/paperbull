@@ -8,6 +8,8 @@ from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.indices import ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import LTP_KEY, Quote, TickStore
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import IST, FakeClock
 from paperbull.trading import ledger
@@ -1850,22 +1852,21 @@ def _after_close(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, 12, 0, tzinfo=UTC)
 
 
-async def _put_index_candle(db_session, instrument_id: int, day: date, close: str) -> None:
-    db_session.add(
-        CandleDaily(
-            instrument_id=instrument_id,
-            trade_date=day,
-            open=Decimal(close),
-            high=Decimal(close),
-            low=Decimal(close),
-            close=Decimal(close),
-            prev_close=Decimal(close),
-            volume=0,
-            turnover=Decimal("0.00"),
-            source="test",
-        )
+async def _put_index_level(db_session, day: date, close: str) -> None:
+    """One day's Nifty 50 level, written the way `sync_market_series` writes it.
+
+    The benchmark reads the official NSE index close series from
+    `market_series` under `keys.NIFTY_50` -- the same series the Dashboard's
+    Market Mood tile reads -- so these round trips seed it through its real
+    writer rather than through a second, Yahoo-sourced copy in
+    `candles_daily` (M2d deferred note, item 28).
+    """
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.NIFTY_50, day, Decimal(close))],
+        source="nse",
+        clock=FakeClock(datetime(day.year, day.month, day.day, 13, 30, tzinfo=UTC)),
     )
-    await db_session.flush()
 
 
 async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
@@ -1889,8 +1890,7 @@ async def test_the_snapshot_route_returns_points_and_the_benchmark_beside_them(
     )
     assert snap is not None
 
-    index = await ensure_index_instrument(db_session)
-    await _put_index_candle(db_session, index.id, DAY, "24850.0000")
+    await _put_index_level(db_session, DAY, "24850.0000")
     await db_session.commit()
 
     response = await api.client.get(
@@ -1926,7 +1926,7 @@ async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
     """A day the index has no stored level for must be *absent* from the
 
     response, never a zero and never the previous day's level repeated --
-    candles exist on both sides of the gap, which is what proves this is a
+    levels exist on both sides of the gap, which is what proves this is a
     deliberate omission rather than the fixture simply never reaching that
     far.
     """
@@ -1944,10 +1944,9 @@ async def test_a_benchmark_gap_survives_the_round_trip_as_a_gap(
         )
         assert snap is not None
 
-    index = await ensure_index_instrument(db_session)
-    await _put_index_candle(db_session, index.id, day1, "24850.0000")
-    # gap_day deliberately gets no index candle.
-    await _put_index_candle(db_session, index.id, day3, "25000.0000")
+    await _put_index_level(db_session, day1, "24850.0000")
+    # gap_day deliberately gets no index level.
+    await _put_index_level(db_session, day3, "25000.0000")
     await db_session.commit()
 
     response = await api.client.get(
@@ -2056,10 +2055,9 @@ async def test_the_two_series_share_one_base_date_over_the_round_trip(
 
     # The index is backfilled from a week earlier, and gains 1.0% over the
     # two days the portfolio exists for.
-    index = await ensure_index_instrument(db_session)
-    await _put_index_candle(db_session, index.id, early, "20000.0000")
-    await _put_index_candle(db_session, index.id, day1, "24000.0000")
-    await _put_index_candle(db_session, index.id, day2, "24240.0000")
+    await _put_index_level(db_session, early, "20000.0000")
+    await _put_index_level(db_session, day1, "24000.0000")
+    await _put_index_level(db_session, day2, "24240.0000")
     await db_session.commit()
 
     response = await api.client.get(

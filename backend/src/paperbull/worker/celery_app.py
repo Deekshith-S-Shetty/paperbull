@@ -95,21 +95,20 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.exit_date_triggers",
         "schedule": crontab(minute=20, hour=15),
     },
-    # 18:35 IST, ten minutes ahead of "snapshot-portfolios" below. The
-    # benchmark needs today's Nifty level for the same day the snapshot
-    # covers, so this runs first -- but the two are independent Celery
-    # tasks on independent schedules, nothing in either task body awaits
-    # the other, and the snapshot job never inspects this one's outcome.
-    # A day with no index level yet (this job failed, or Yahoo has not
-    # published it) still gets every portfolio its snapshot.
-    "index-levels": {
-        "task": "paperbull.index_levels_ingest",
-        "schedule": crontab(minute=35, hour=18),
-    },
     # 18:45 IST, after the ~18:30 bhavcopy lands (spec §3.2) -- comfortably
-    # clear of it, and after "index-levels" above. `write_snapshot`
-    # (trading/snapshots.py) itself refuses to write before the session's
-    # close instant, so this margin is a courtesy, not the enforcement.
+    # clear of it. `write_snapshot` (trading/snapshots.py) itself refuses to
+    # write before the session's close instant, so this margin is a
+    # courtesy, not the enforcement.
+    #
+    # No longer ordered against an index job: the benchmark reads the
+    # official NSE index series from `market_series`, ingested by
+    # "market-series-1900" above, so there is nothing for this entry to
+    # wait on. That series lands *after* this one, at 19:00 -- which is
+    # fine and needs no reordering. The two series are joined at read time
+    # by `GET /portfolios/{id}/snapshots`, not at write time, and a
+    # benchmark that is one day behind the portfolio curve between 18:45
+    # and 19:00 draws a gap at the right-hand edge rather than a wrong
+    # figure anywhere (`trading/benchmark.py`).
     #
     # Asserted as IST in tests/worker/test_worker.py because
     # `celery_app.conf.timezone` (not `enable_utc`) is what governs how

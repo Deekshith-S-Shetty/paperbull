@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -9,11 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.indices import NIFTY50_YAHOO, ensure_index_instrument
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import JobDeps
 from paperbull.market_data.nse.http import NseHttp
-from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus, SkipJob
@@ -190,18 +188,29 @@ def test_the_snapshot_job_has_ticks_left_to_retry_a_late_bhavcopy_on() -> None:
     assert max(hours) >= max(BEAT_SCHEDULE["eod-ingest-2300"]["schedule"].hour)
 
 
-def test_the_index_levels_job_is_scheduled_before_the_snapshot_job() -> None:
-    # 18:35 IST -- ten minutes ahead of "snapshot-portfolios" (18:45), so
-    # the benchmark's level for today is on file before the snapshot job
-    # that will compare against it runs.
-    assert "index_levels_ingest" in JOBS
-    assert celery_app.conf.timezone == "Asia/Kolkata"
-    entry = BEAT_SCHEDULE["index-levels"]["schedule"]
-    assert (entry.hour, entry.minute) == ({18}, {35})
-    # Binds this entry to its own job, so the ordering these two tests
-    # assert between them cannot be satisfied by two schedules pointing at
-    # each other's work. See the companion assertion above.
-    assert BEAT_SCHEDULE["index-levels"]["task"] == "paperbull.index_levels_ingest"
+def test_no_job_ingests_the_index_separately_from_the_market_series() -> None:
+    """The benchmark reads one source, and it is the official NSE series.
+
+    M2d ran a second, Yahoo-sourced Nifty 50 ingest at 18:35
+    (`index-levels` / `paperbull.index_levels_ingest`) and the benchmark
+    read *that* out of `candles_daily`, while the Dashboard's Market Mood
+    tile directly above the chart read NSE's own figure. Retired with M2d
+    deferred item 28: `trading/benchmark.py` now reads `market_series`
+    under `keys.NIFTY_50`, written by the `market_series_sync` job below.
+
+    Asserted as an absence because a reinstated second ingest is how the
+    two-source divergence comes back, and it would come back green --
+    nothing else in the suite would notice a job that only ever *adds* a
+    copy of a series.
+    """
+    assert "index_levels_ingest" not in JOBS
+    assert "index-levels" not in BEAT_SCHEDULE
+    assert "paperbull.index_levels_ingest" not in celery_app.tasks
+    # The one job that does own the benchmark's series, still scheduled with
+    # the retry the Yahoo path never had.
+    assert "market_series_sync" in JOBS
+    assert BEAT_SCHEDULE["market-series-1900"]["task"] == "paperbull.market_series_sync"
+    assert BEAT_SCHEDULE["market-series-retry-2130"]["task"] == "paperbull.market_series_sync"
 
 
 def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
@@ -237,25 +246,36 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
         assert abs((computed - target).total_seconds()) < 1, (entry_key, computed, target)
         return computed
 
-    next_index = next_fire("index-levels", 18, 35)
-    next_snapshot = next_fire("snapshot-portfolios", 18, 45)
-
-    # The index job's next real occurrence is strictly before the
-    # snapshot job's next real occurrence, on the same evening -- not just
-    # a smaller `hour`/`minute` pair read off the crontab objects.
-    assert next_index.date() == next_snapshot.date()
-    assert next_index < next_snapshot
+    # Each of the three entries the evening's equity-curve picture depends
+    # on, checked against the IST instant its own comment claims. `next_fire`
+    # does the asserting; a UTC/IST mix-up would miss by 5 1/2 hours.
+    #
+    # Deliberately *no* cross-entry ordering assertion. M2d had one, because
+    # its Yahoo index ingest at 18:35 had to beat the 18:45 snapshot. The
+    # benchmark now reads the official NSE series, which lands at 19:00 --
+    # after the snapshot -- and that is fine: the two series are joined at
+    # read time by `GET /portfolios/{id}/snapshots`, so between 18:45 and
+    # 19:00 the chart shows a portfolio point with no benchmark point beside
+    # it, which `benchmark_series` draws as a gap at the right-hand edge
+    # rather than a carried-forward level. Comparing "next occurrence"
+    # instants across entries is also only well-defined while the wall clock
+    # sits outside the span they cover, which is why M2d's version of this
+    # assertion was quietly flaky for the ten minutes between 18:35 and
+    # 18:45 each day.
+    next_fire("snapshot-portfolios", 18, 45)
+    next_fire("market-series-1900", 19, 0)
+    next_fire("market-series-retry-2130", 21, 30)
 
 
 @pytest.fixture
 async def job_deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
-    """`http`/`assets` are real `NseHttp` instances, never called by either
+    """`http`/`assets` are real `NseHttp` instances, never called by the job
 
-    job under test here -- `_snapshot_portfolios` and `_index_levels_ingest`
-    touch neither, so this only needs to satisfy `JobDeps`'s required
-    fields, the same way `tests/market_data/test_jobs.py`'s own `deps`
-    fixture does. `clock` starts after DAY's close; tests that need a
-    different instant call `job_deps.clock.set(...)`.
+    under test here -- `_snapshot_portfolios` touches neither, so this only
+    needs to satisfy `JobDeps`'s required fields, the same way
+    `tests/market_data/test_jobs.py`'s own `deps` fixture does. `clock`
+    starts after DAY's close; tests that need a different instant call
+    `job_deps.clock.set(...)`.
     """
     async with (
         NseHttp(tmp_path / "nse", min_interval=0.0) as http,
@@ -537,55 +557,6 @@ async def test_one_delisted_holding_does_not_hide_another_portfolios_late_close(
     assert second.detail == "snapshots=1/2 unpriceable=1"
     rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
     assert [row.portfolio_id for row in rows] == [waiting.id]
-
-
-_Row = tuple[str, float, float, float, float, int]
-
-
-def _fake_yahoo_download(day: date, close: float) -> Callable[..., dict[str, list[_Row]]]:
-    def download(tickers: list[str], **kwargs: object) -> dict[str, list[_Row]]:
-        return {tickers[0]: [(day.isoformat(), close, close, close, close, 0)]}
-
-    return download
-
-
-async def test_index_levels_ingest_writes_todays_level(
-    db_session: AsyncSession, job_deps: JobDeps
-) -> None:
-    index = await ensure_index_instrument(db_session)
-    yahoo = YFinanceAdapter(download=_fake_yahoo_download(DAY, 24850.15), clock=job_deps.clock)
-    deps = JobDeps(http=job_deps.http, clock=job_deps.clock, assets=job_deps.assets, yahoo=yahoo)
-
-    detail = await JOBS["index_levels_ingest"](db_session, deps, DAY)
-
-    assert detail == "index_levels=1"
-    stored = await db_session.scalar(
-        select(CandleDaily.close).where(
-            CandleDaily.instrument_id == index.id, CandleDaily.trade_date == DAY
-        )
-    )
-    assert stored is not None
-
-
-async def test_index_levels_ingest_fetches_the_yahoo_symbol_not_the_nse_one(
-    db_session: AsyncSession, job_deps: JobDeps
-) -> None:
-    # Pins the wiring between the job and `ingest_index_levels`: the symbol
-    # requested from the adapter must be `NIFTY50_YAHOO` ("^NSEI"), the one
-    # Yahoo actually serves, not the NSE display name ("NIFTY 50").
-    seen: list[str] = []
-
-    def download(tickers: list[str], **kwargs: object) -> dict[str, list[_Row]]:
-        seen.append(tickers[0])
-        return {}
-
-    yahoo = YFinanceAdapter(download=download, clock=job_deps.clock)
-    deps = JobDeps(http=job_deps.http, clock=job_deps.clock, assets=job_deps.assets, yahoo=yahoo)
-
-    detail = await JOBS["index_levels_ingest"](db_session, deps, DAY)
-
-    assert seen == [NIFTY50_YAHOO]
-    assert detail == "index_levels=0"
 
 
 async def test_run_scheduled_records_job_for_ist_date(
