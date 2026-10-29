@@ -151,7 +151,7 @@ async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None
     )
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
-        "created=3 updated=0 symbol_changes=0 removed_from_master=0 "
+        "created=3 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
         "skipped_malformed=0 linked_actions=0"
     )
 
@@ -170,9 +170,40 @@ async def test_sync_instruments_skips_malformed_rows(
     )
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
-        "created=2 updated=0 symbol_changes=0 removed_from_master=0 "
+        "created=2 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
         "skipped_malformed=1 linked_actions=0"
     )
+
+
+@respx.mock
+async def test_sync_instruments_refuses_a_payload_that_parsed_to_nothing(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Zero listings is a broken fetch, not an empty exchange -- fail, don't clear.
+
+    `sync_equity_master`'s clear is unconditional, and §4.5's suspended flag
+    now rides it, so succeeding on an unrecognised payload would freeze every
+    holding in the product: not sellable, no trigger, no queued fill. The
+    instrument seeded below is in the master *and* carries a trade, so the
+    assertions cannot pass vacuously against an empty table.
+    """
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    await sync_instruments(db_session, deps, DAY)
+    await db_session.commit()
+
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=b"<html>Access Denied</html>\n")
+    )
+    with pytest.raises(RuntimeError, match="parsed to zero listings"):
+        await sync_instruments(db_session, deps, DAY)
+    await db_session.rollback()
+
+    rows = list(await db_session.scalars(select(Instrument)))
+    assert len(rows) == 3
+    assert all(inst.in_equity_master for inst in rows)
+    assert not any(inst.is_suspended for inst in rows)
 
 
 @respx.mock

@@ -94,12 +94,30 @@ async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
 async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> str:
     text = (await deps.http.get_bytes(EQUITY_LIST_URL, cache=False)).decode("utf-8-sig")
     listings, malformed = parse_equity_list_with_errors(text)
+    if not listings:
+        # `sync_equity_master` clears `in_equity_master` for every ISIN absent
+        # from `listings` and -- since §4.5's suspended flag now rides that
+        # same clear -- freezes every one of them: not sellable, no trigger,
+        # no queued fill. That is the right semantic for a real master and a
+        # product-wide outage for a broken fetch. `parse_equity_list_with_errors`
+        # returns [] for any payload whose header it does not recognise (an
+        # HTML interstitial, a truncated body), and EQUITY_L.csv is never
+        # empty -- ~2,600 rows in practice -- so zero listings means the
+        # response changed, not that NSE delisted the market. Failing keeps
+        # every existing flag, shows red on /system/status now, and lets the
+        # next Beat tick retry. Same guard, same reasoning, as `sync_calendar`
+        # and `sync_instrument_details` above.
+        raise RuntimeError(
+            "equity master parsed to zero listings; refusing to clear the master "
+            f"(skipped_malformed={len(malformed)})"
+        )
     result = await InstrumentsService(session, deps.clock).sync_equity_master(listings, day)
     linked = await CorporateActionsService(session, deps.clock).link_instruments()
     return (
         f"created={result.created} updated={result.updated} "
         f"symbol_changes={result.symbol_changes} "
         f"removed_from_master={result.removed_from_master} "
+        f"unsuspended={result.unsuspended} "
         f"skipped_malformed={len(malformed)} linked_actions={linked}"
     )
 
