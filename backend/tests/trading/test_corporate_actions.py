@@ -1523,6 +1523,18 @@ async def test_applying_the_same_split_twice_adjusts_the_holding_once(
     assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
     # One record, for this portfolio, written by the first pass.
     assert await _applications(db_session, action) == [portfolio.id]
+    # Timed by §2.4's injected clock, not the wall clock. Nothing reads this
+    # column back today, which is exactly why it is asserted here: a
+    # `datetime.now(UTC)` in the gate would otherwise be invisible until
+    # whatever reconciliation first trusts the figure.
+    assert (
+        await db_session.scalar(
+            select(CorporateActionApplication.applied_at).where(
+                CorporateActionApplication.corporate_action_id == action.id
+            )
+        )
+        == clock.now()
+    )
     assert (first.already_applied, second.already_applied) == (False, True)
     # Reported last, because it is the weakest of the three facts: the second
     # pass did no arithmetic at all, which the stored qty above already says.
