@@ -1261,27 +1261,38 @@ async def test_the_plan_row_is_locked_against_a_concurrent_edit(
 ) -> None:
     """The other half of the plan read: the lock itself, not the refresh.
 
-    `populate_existing` is what makes an *already committed* edit visible;
-    the `FOR UPDATE` is what stops an edit that is still **in flight** from
-    interleaving. `set_plan` takes its own `FOR UPDATE` on this row, so with
-    both locks in place the two serialise -- and with this applier's lock
-    removed, nothing does, because the portfolio lock does not cover
-    `set_plan` at all.
+    `populate_existing` is what makes an *already committed* edit visible.
+    The `FOR UPDATE` does something different and narrower: it makes the
+    applier block **before it reads the figures** it is about to scale, so it
+    can never compute from values a concurrent writer is in the middle of
+    replacing. `set_plan` takes its own `FOR UPDATE` on this row, so with
+    both in place the two serialise at the read; and the portfolio lock
+    cannot stand in, because `set_plan` does not take one.
 
     Proved with Postgres's own `lock_timeout` rather than by cancelling a
     task: session B holds the plan row locked and uncommitted, and session A
     is given 250ms to acquire it. A statement-level timeout is deterministic
     and leaves the session in the ordinary "statement failed, roll back"
-    state; cancelling an in-flight asyncpg operation does not. The error
-    raised is asyncpg's `LockNotAvailableError`, which SQLAlchemy's asyncpg
-    dialect wraps as a plain `DBAPIError` rather than `OperationalError`, and
-    it names the blocked statement -- `SELECT ... FROM exit_plans WHERE
-    holding_id = $1 FOR UPDATE` -- so the failure identifies the row it
-    waited on rather than merely reporting that something timed out.
+    state; cancelling an in-flight asyncpg operation does not. asyncpg raises
+    `LockNotAvailableError`, which SQLAlchemy's asyncpg dialect wraps as a
+    plain `DBAPIError` (not `OperationalError`).
 
-    Remove `.with_for_update()` from the plan read and this test fails with
-    `DID NOT RAISE` -- the applier sails past a row another transaction is
-    holding and writes its own figures over the top.
+    **The assertion is on *which statement* blocked, and that is the whole
+    test -- measured, after the obvious version of it failed to fire.**
+    Asserting only that a lock timeout happened passes with the
+    `.with_for_update()` deleted: Postgres takes a row lock at `UPDATE` time
+    regardless, so the applier still blocks, just one statement later. The
+    instrumented run named it --
+    `UPDATE exit_plans SET stop_loss=$1, target=$2 WHERE exit_plans.id = $3`
+    -- which is the same shadowing shape Task 3 hit, where an earlier
+    predicate discarded the row a later one was supposed to be tested on.
+
+    And the difference between the two statements is exactly the harm. Blocked
+    at the **SELECT**, the applier waits, then reads the user's new stop and
+    scales that. Blocked at the **UPDATE**, it has already read the old stop,
+    already computed from it, and waits only to overwrite the user's
+    committed edit with a scaled copy of the figure they replaced -- a lost
+    update, with the lock *appearing* to have done its job.
     """
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session, "planlock@example.com")
@@ -1304,10 +1315,19 @@ async def test_the_plan_row_is_locked_against_a_concurrent_edit(
         # left free, so the single row session A can block on is this one.
         await blocker.execute(select(ExitPlan.id).where(ExitPlan.id == plan.id).with_for_update())
         await db_session.execute(text("SET LOCAL lock_timeout = '250ms'"))
-        with pytest.raises(DBAPIError, match="lock timeout"):
+        with pytest.raises(DBAPIError, match="lock timeout") as excinfo:
             await apply_to_portfolio(
                 db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
             )
+        blocked = excinfo.value.statement
+        assert blocked is not None
+        # The *read* is what waited, not the later write. Delete
+        # `.with_for_update()` from the plan read and this becomes
+        # `UPDATE exit_plans SET ...`, which is the lost-update shape the
+        # docstring describes.
+        assert blocked.strip().upper().startswith("SELECT"), blocked
+        assert "exit_plans" in blocked
+        assert "FOR UPDATE" in blocked.upper()
         await db_session.rollback()
         await blocker.rollback()
 
