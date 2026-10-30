@@ -2077,6 +2077,15 @@ async def test_an_order_placed_after_the_application_survives_a_re_run(
     `Order.placed_at <= applied_at`, which admits everything on a first
     application (the record carries that same instant) and only the earlier
     pass's leftovers on a re-run.
+
+    **The re-run is driven with a clock two days on, and that is the
+    assertion rather than scene-setting.** Fencing on `clock.now()` instead of
+    on the *recorded* `applied_at` is the obvious wrong implementation, and
+    with both passes on one `FakeClock(NOW)` the two are the same instant --
+    measured: that sabotage passed all 56 tests in this file. Advancing the
+    clock is what separates them, because only the recorded time still sits
+    before the order. It is also what a re-run really looks like: a later
+    pass, reading an earlier application's record.
     """
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session, "afterwards@example.com")
@@ -2111,8 +2120,14 @@ async def test_an_order_placed_after_the_application_survives_a_re_run(
     await db_session.commit()
     funded = await ledger.balance(db_session, portfolio.id)
 
+    # Two days on: past the order above, so a fence reading this clock would
+    # admit it and a fence reading the record would not.
     applied = await apply_to_portfolio(
-        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+        db_session,
+        FakeClock(NOW + timedelta(days=2)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
     )
     await db_session.commit()
 
