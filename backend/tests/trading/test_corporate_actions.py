@@ -749,8 +749,11 @@ async def test_a_dividend_on_a_closed_position_writes_no_ledger_row(
     )
     await db_session.commit()
 
-    assert applied.dividend is None
-    assert await ledger.balance(db_session, portfolio.id) == before
+    # The row's absence is asserted first, deliberately. It is the whole
+    # subject of the decision: a ₹0.00 credit leaves the *balance* unchanged
+    # either way, so the balance assertion below can never distinguish "no
+    # row" from "a row saying nothing", and failing on the returned field
+    # first would report the weakest of the three facts.
     assert (
         await db_session.scalar(
             select(CashLedgerEntry.id).where(
@@ -760,6 +763,8 @@ async def test_a_dividend_on_a_closed_position_writes_no_ledger_row(
         )
         is None
     )
+    assert await ledger.balance(db_session, portfolio.id) == before
+    assert applied.dividend is None
 
 
 async def test_a_dividend_on_a_portfolio_holding_nothing_writes_no_ledger_row(
