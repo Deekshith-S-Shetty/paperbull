@@ -132,6 +132,7 @@ module rounds. The deviation is accepted, not eliminated, because at the
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
@@ -261,10 +262,28 @@ class Application:
     already_applied: bool = False
 
 
+@dataclass(frozen=True)
+class _Claim:
+    """The gate's answer: who claimed this (action, portfolio) pair, and when.
+
+    `first` is `True` only for the caller whose insert affected a row -- the
+    one application allowed to move shares or credit cash.
+
+    `applied_at` is the *effective* record's time, which is this caller's
+    `clock.now()` when it claimed and the earlier claimer's otherwise. It is
+    not bookkeeping: `_cancel_pending_limit_orders` fences on it, so an order
+    placed after the application was recorded survives a re-run. That makes
+    the field load-bearing on exactly the path where `first` is `False`.
+    """
+
+    first: bool
+    applied_at: datetime
+
+
 async def _record_application(
     session: AsyncSession, clock: Clock, *, corporate_action_id: int, portfolio_id: int
-) -> bool:
-    """Claim this (action, portfolio) pair. **`True` only for the claimer.**
+) -> _Claim:
+    """Claim this (action, portfolio) pair. **`first` only for the claimer.**
 
     This is the once-only gate, and the three things about it that matter are
     all in the one statement below.
@@ -308,12 +327,19 @@ async def _record_application(
     silently apply everything twice. The comparison fails loudly in the one
     direction that can be wrong.
 
-    Concurrency, for completeness: two appliers reaching this statement in
-    overlapping transactions do not both get `True`. The portfolio lock above
-    already serialises them, and if it did not, `ON CONFLICT DO NOTHING`
-    itself waits on the conflicting speculative insertion and then reports
-    zero rows once the other transaction commits.
+    **Concurrency, measured rather than argued** (see
+    `test_the_gate_itself_serialises_two_uncommitted_claimers`, which calls
+    this function directly so that the portfolio lock is *not* in the way).
+    Two appliers reaching this statement in overlapping, uncommitted
+    transactions do not both claim: the second one's insert **blocks** on the
+    first's speculative insertion -- it does not report zero rows against a
+    row it cannot yet see -- and then reports zero once the first commits. And
+    if the first **rolls back**, the second claims, so a crashed claimer does
+    not permanently poison the pair. The portfolio lock above makes this
+    redundant today; the property is what keeps the gate correct if a future
+    caller ever stops holding it.
     """
+    now = clock.now()
     result = cast(
         "CursorResult[Any]",
         await session.execute(
@@ -322,12 +348,33 @@ async def _record_application(
                 corporate_action_id=corporate_action_id,
                 portfolio_id=portfolio_id,
                 # §2.4's injected clock, never the wall clock.
-                applied_at=clock.now(),
+                applied_at=now,
             )
             .on_conflict_do_nothing(index_elements=["corporate_action_id", "portfolio_id"])
         ),
     )
-    return result.rowcount == 1
+    if result.rowcount == 1:
+        return _Claim(first=True, applied_at=now)
+    # Zero rows means the UNIQUE constraint refused the insert, so the row it
+    # conflicted with exists and is committed -- `ON CONFLICT DO NOTHING`
+    # waits for an uncommitted conflicter rather than returning past it, and
+    # READ COMMITTED gives this statement a fresh snapshot that includes it.
+    # Read rather than assumed, because the fence below depends on *when* the
+    # earlier application happened and this caller's clock does not know.
+    existing = await session.scalar(
+        select(CorporateActionApplication.applied_at).where(
+            CorporateActionApplication.corporate_action_id == corporate_action_id,
+            CorporateActionApplication.portfolio_id == portfolio_id,
+        )
+    )
+    # "The constraint refused my insert but the row it refused against is
+    # gone" is a genuine invariant violation, not a state to paper over. The
+    # only way to reach it is an action row deleted (CASCADE) between the two
+    # statements, and the portfolio lock rules out the portfolio side. Failing
+    # loudly beats the alternative, which would be falling back to `now` and
+    # silently cancelling orders placed long after the application.
+    assert existing is not None
+    return _Claim(first=False, applied_at=existing)
 
 
 async def _locked_holding(
@@ -416,10 +463,43 @@ def _aligned_plan_figures(
 
 
 async def _cancel_pending_limit_orders(
-    session: AsyncSession, clock: Clock, *, portfolio_id: int, instrument_id: int, redis: Redis
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    portfolio_id: int,
+    instrument_id: int,
+    applied_at: datetime,
+    redis: Redis,
 ) -> tuple[int, ...]:
     """§3.4 row 1's second half: cancel this portfolio's pending limit orders
     on the instrument, releasing their reserved cash.
+
+    **`applied_at` fences this on the recorded application's own time, and
+    that fence is the whole reason cancellation can safely sit outside the
+    once-only gate.** Only orders with `placed_at <= applied_at` are
+    cancelled: those are the orders whose limit price was chosen against the
+    *pre*-adjustment share count, which is what §3.4 is about.
+
+    Both halves of that are load-bearing, and the second was a measured bug
+    before this parameter existed:
+
+    * **On a first application the fence admits everything**, because
+      `applied_at` is the same `clock.now()` the record was written with and
+      no order can be placed after it while this transaction holds the
+      portfolio lock. So the ordinary path is unchanged.
+    * **On a re-run it admits only what the earlier pass should have
+      cancelled.** `cancel_order`'s idempotency makes re-cancelling *the same*
+      order harmless -- it re-reads `FOR UPDATE` and raises before any write
+      on anything not `PENDING` -- but it says nothing about the *first*
+      cancellation of a **different** order that did not exist when the action
+      was applied. Without the fence, a user who places a perfectly valid
+      limit order at post-split prices has it cancelled by the next re-run,
+      with nothing stale about it. Pinned by
+      `test_an_order_placed_after_the_application_survives_a_re_run`.
+
+    This still cancels an order placed *before* the application but after the
+    user's quote, which is not something a timestamp can tell apart and is the
+    same pre-existing race Task 4 recorded for a concurrent `set_plan` INSERT.
 
     **Limit orders only, and that is the spec's reading rather than a narrow
     one.** A limit order names a price, and a split makes that price refer to
@@ -458,6 +538,9 @@ async def _cancel_pending_limit_orders(
                 Order.instrument_id == instrument_id,
                 Order.status == OrderStatus.PENDING,
                 Order.type == OrderType.LIMIT,
+                # The fence. Last of the four filters so a reader meets the
+                # §3.4 conditions first and this one as the qualifier it is.
+                Order.placed_at <= applied_at,
             )
             # Locked, matching `reset_portfolio`'s bulk-cancel loop, which is
             # the closest precedent for cancelling a set of orders inside a
@@ -525,16 +608,29 @@ async def apply_to_portfolio(
     * A re-run of an already-recorded application returns
       `Application(already_applied=True)` with no arithmetic performed. It is
       not an error: a sweep re-entering a portfolio it already finished is the
-      expected recovery path, not a fault.
+      expected recovery path, not a fault. **It is also not a pure no-op** --
+      see the next point -- so it is safe to re-enter at any later time, but
+      not free of side effects.
     * **Cancellation is deliberately outside the gate** and runs on every
-      pass. The holding scaling and the dividend credit are not idempotent, so
-      they are gated; cancelling an order is, because `cancel_order` re-reads
-      it `FOR UPDATE` and refuses anything not `PENDING`. So a re-run cannot
-      re-scale a holding and *can* finish a cancellation set the forced commit
-      left half-done -- which is the only self-healing available for the
-      partial state described at the end of this docstring, and the reason
-      consequence 3 below now reads "the orders heal, the holding is held" and
-      not "nothing heals".
+      pass, **fenced on the recorded application's own time.** The holding
+      scaling and the dividend credit are not idempotent, so they are gated;
+      cancelling an order is, because `cancel_order` re-reads it `FOR UPDATE`
+      and refuses anything not `PENDING`. So a re-run cannot re-scale a
+      holding and *can* finish a cancellation set the forced commit left
+      half-done -- which is the only self-healing available for the partial
+      state described at the end of this docstring, and the reason consequence
+      3 below reads "the orders heal, the holding is held" and not "nothing
+      heals".
+
+      That idempotency argument has a limit, and the fence is where it stops:
+      re-cancelling *the same* order is harmless, but **the first
+      cancellation of a different order that did not exist when the action was
+      applied is not.** So `_cancel_pending_limit_orders` only considers
+      orders with `placed_at <= claim.applied_at`. On a first application that
+      admits everything; on a re-run it admits only what the earlier pass
+      should already have cancelled. Without it, a re-run cancels a valid
+      limit order the user placed afterwards at post-adjustment prices --
+      measured, before the fence existed.
 
     **Lock order: portfolio, then holding, then exit plan, then order.**
     `corporate_actions` is not in that chain at all -- it is market data, read
@@ -688,6 +784,28 @@ async def apply_to_portfolio(
         # desynchronise the global stamp from the holdings it covers.
         return Application()
 
+    if action.price_factor is not None and action.dividend_amount is not None:
+        # A row carrying **both** columns, which `parser.py` never writes (it
+        # returns one or the other or neither) and `alembic 0006` does not
+        # forbid -- both are plain nullable NUMERICs with no CHECK behind
+        # them. The branch order below would take the factor and silently drop
+        # the dividend, and **the gate would then make that permanent**: the
+        # record says "applied", so no later pass can ever pay the dividend
+        # half. Before this task the row was at least re-applicable.
+        #
+        # Raised rather than half-applied, and checked **before the gate** so
+        # nothing is recorded, for exactly the reason the NULL
+        # `instrument_id` above raises: a caller that selected this row has a
+        # selection bug, and a silent partial application is how that bug gets
+        # stamped as applied. The real fix is a CHECK constraint on
+        # `corporate_actions` -- a migration against another milestone's table
+        # and against data this task cannot see, so it is recorded here and in
+        # the deferred note rather than added.
+        raise ValueError(
+            f"corporate action {action.id} carries both a price_factor and a dividend_amount, "
+            "so which §3.4 row applies is undefined"
+        )
+
     # The head of the lock chain, taken before any read this function trusts.
     # Id-only: nothing here needs a column off the portfolio row, and
     # `cancel_order` re-reads it itself for the `user_id` its event needs.
@@ -705,7 +823,7 @@ async def apply_to_portfolio(
         return Application()
 
     # The gate. Everything below this line is conditional on it.
-    first_application = await _record_application(
+    claim = await _record_application(
         session, clock, corporate_action_id=action.id, portfolio_id=portfolio_id
     )
 
@@ -717,10 +835,10 @@ async def apply_to_portfolio(
             portfolio_id=portfolio_id,
             instrument_id=instrument_id,
             factor=action.price_factor,
-            adjust_position=first_application,
+            claim=claim,
             redis=redis,
         )
-    if not first_application:
+    if not claim.first:
         # The credit *is* the whole of a dividend's effect, so a re-run has
         # nothing it can usefully do -- unlike the factor path, which still
         # has cancellations to finish. Returned here rather than left to
@@ -752,17 +870,19 @@ async def _apply_factor(
     portfolio_id: int,
     instrument_id: int,
     factor: Decimal,
-    adjust_position: bool,
+    claim: _Claim,
     redis: Redis,
 ) -> Application:
     """The split/bonus half of §3.4 row 1, under the locks already taken.
 
-    `adjust_position` is the gate's answer: `False` means this (action,
-    portfolio) pair is already recorded, so the holding and its plan must not
-    be touched -- and are not even *read*, since the lock this would take is
-    on a row the application has no business in. The cancellation below still
-    runs; `apply_to_portfolio`'s docstring says why that asymmetry is the
-    right one.
+    `claim` is the gate's answer, and **both of its fields are used here.**
+    `claim.first is False` means this (action, portfolio) pair is already
+    recorded, so the holding and its plan must not be touched -- and are not
+    even *read*, since the lock that read would take is on a row the
+    application has no business in. The cancellation below still runs, fenced
+    on `claim.applied_at`; `apply_to_portfolio`'s docstring says why that
+    asymmetry is the right one and `_cancel_pending_limit_orders`'s says why
+    the fence is what makes it safe.
     """
     now = clock.now()
     adjusted: AdjustedPosition | None = None
@@ -770,7 +890,7 @@ async def _apply_factor(
 
     holding = (
         await _locked_holding(session, portfolio_id=portfolio_id, instrument_id=instrument_id)
-        if adjust_position
+        if claim.first
         else None
     )
     if holding is not None:
@@ -843,13 +963,18 @@ async def _apply_factor(
     # already scaled it. Last, because `cancel_order` commits -- see this
     # module's `apply_to_portfolio` docstring.
     cancelled = await _cancel_pending_limit_orders(
-        session, clock, portfolio_id=portfolio_id, instrument_id=instrument_id, redis=redis
+        session,
+        clock,
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        applied_at=claim.applied_at,
+        redis=redis,
     )
     return Application(
         adjusted=adjusted,
         plan_adjusted=plan_adjusted,
         cancelled_order_ids=cancelled,
-        already_applied=not adjust_position,
+        already_applied=not claim.first,
     )
 
 

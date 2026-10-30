@@ -2056,3 +2056,229 @@ async def test_a_deleted_portfolio_records_no_application(db_session, redis_clie
 
     assert applied == Application()
     assert await _applications(db_session, action) == []
+
+
+async def test_an_order_placed_after_the_application_survives_a_re_run(
+    db_session, redis_client
+) -> None:
+    """The cancellation is outside the gate, and this is the fence that makes
+    that safe rather than merely self-healing.
+
+    `cancel_order`'s idempotency covers re-cancelling **the same** order: it
+    re-reads `FOR UPDATE` and raises before any write on anything not
+    `PENDING`. It says nothing about the **first** cancellation of a
+    *different* order that did not exist when the action was applied -- and a
+    re-run is invited at any later time, so that order is an ordinary one a
+    user placed at post-split prices with nothing stale about it.
+
+    Measured as a real bug before `_cancel_pending_limit_orders` took
+    `applied_at`: the re-run returned `already_applied=True`, cancelled the
+    day-old order and released its ₹20,100. The fence is
+    `Order.placed_at <= applied_at`, which admits everything on a first
+    application (the record carries that same instant) and only the earlier
+    pass's leftovers on a re-run.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "afterwards@example.com")
+    instrument = await make_instrument(db_session, symbol="AFTER1", isin="INEAFTER1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    # A clean first application: nothing pending, nothing to cancel.
+    first = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+    assert first.cancelled_order_ids == ()
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+
+    # A day later the user places an ordinary limit order, priced against the
+    # post-split share count they can see.
+    later = await _pending_order(
+        db_session,
+        FakeClock(NOW + timedelta(days=1)),
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("20100.00"),
+    )
+    await db_session.commit()
+    funded = await ledger.balance(db_session, portfolio.id)
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # Still pending, still reserved: the stored state first, because the
+    # returned tuple being empty cannot tell "left alone" from "nothing was
+    # there to begin with".
+    assert (
+        await db_session.scalar(select(Order.status).where(Order.id == later.id))
+    ) == OrderStatus.PENDING
+    assert await ledger.balance(db_session, portfolio.id) == funded
+    assert applied.cancelled_order_ids == ()
+    assert applied.already_applied is True
+
+
+async def test_the_gate_itself_serialises_two_uncommitted_claimers(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The gate's own concurrency claim, which neither of this file's other
+    two-session tests reaches.
+
+    `test_two_concurrent_appliers_in_separate_sessions_apply_once` is
+    serialised by the portfolio lock, and
+    `test_the_record_outlives_the_commit_the_cancellation_forces` has the
+    record already committed before the second session opens -- both collide
+    with a *committed* row. This one calls `_record_application` directly, so
+    the portfolio lock is not in the way, and both inserts are **uncommitted**
+    at the moment they collide. That is the only shape that would survive
+    someone dropping the portfolio lock, which `apply_to_portfolio`'s own
+    docstring contemplates.
+
+    What it proves, and the order matters: the second insert **blocks** on the
+    first's speculative insertion rather than reporting zero rows against a
+    row it cannot see. A gate that returned `first=False` immediately here
+    would be reading "no visible row" as "someone else claimed it" -- both
+    appliers would decline and the action would never be applied at all.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "uncommitted@example.com")
+    instrument = await make_instrument(db_session, symbol="UNCOM1", isin="INEUNCOM1AB")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+    action_id, portfolio_id = action.id, portfolio.id
+
+    async with db_sessionmaker() as other:
+        mine = await corporate_actions._record_application(
+            db_session, clock, corporate_action_id=action_id, portfolio_id=portfolio_id
+        )
+        assert mine.first is True
+
+        theirs = asyncio.create_task(
+            corporate_actions._record_application(
+                other, clock, corporate_action_id=action_id, portfolio_id=portfolio_id
+            )
+        )
+        # Half a second is not a timing guess about how long a claim takes --
+        # it is the whole assertion. An insert that returned without waiting
+        # would already be done here.
+        done, _ = await asyncio.wait({theirs}, timeout=0.5)
+        assert done == set(), "the second claim did not wait on the first"
+
+        await db_session.commit()
+        settled = await asyncio.wait_for(theirs, timeout=5)
+        await other.commit()
+
+    assert settled.first is False
+    # And it learned *when* the first application happened, not when it
+    # itself ran -- which is what the cancellation fence depends on.
+    assert settled.applied_at == clock.now()
+    assert await _applications(db_session, action) == [portfolio_id]
+
+
+async def test_a_rolled_back_claim_leaves_the_pair_claimable(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The other half of the gate's concurrency: a claimer that dies does not
+    poison the pair.
+
+    If `ON CONFLICT DO NOTHING` merely saw "a row is being inserted" and gave
+    up, a crashed or rolled-back applier would leave the (action, portfolio)
+    pair permanently unclaimable -- the action never applied, and the gate
+    itself the reason. It does not: the waiting insert proceeds once the
+    conflicting transaction aborts.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "rolledback@example.com")
+    instrument = await make_instrument(db_session, symbol="RBACK1", isin="INERBACK1AB")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+    action_id, portfolio_id = action.id, portfolio.id
+
+    async with db_sessionmaker() as other:
+        mine = await corporate_actions._record_application(
+            db_session, clock, corporate_action_id=action_id, portfolio_id=portfolio_id
+        )
+        assert mine.first is True
+
+        theirs = asyncio.create_task(
+            corporate_actions._record_application(
+                other, clock, corporate_action_id=action_id, portfolio_id=portfolio_id
+            )
+        )
+        done, _ = await asyncio.wait({theirs}, timeout=0.5)
+        assert done == set(), "the second claim did not wait on the first"
+
+        # The first applier crashes instead of committing.
+        await db_session.rollback()
+        settled = await asyncio.wait_for(theirs, timeout=5)
+        await other.commit()
+
+    assert settled.first is True
+    assert list(
+        await db_session.scalars(
+            select(CorporateActionApplication.portfolio_id).where(
+                CorporateActionApplication.corporate_action_id == action_id
+            )
+        )
+    ) == [portfolio_id]
+
+
+async def test_an_action_carrying_both_a_factor_and_an_amount_is_refused(
+    db_session, redis_client
+) -> None:
+    """A shape `parser.py` never writes and `alembic 0006` does not forbid --
+    both columns are plain nullable NUMERICs with no CHECK behind them.
+
+    The branch order would take the factor and silently drop the dividend, and
+    **the gate would make that permanent**: the record says "applied", so no
+    later pass could ever pay the dividend half. Before this task the row was
+    at least re-applicable, so the gate is what turns a latent hazard into a
+    final one -- which is why this raises, and why it raises *before* the gate
+    so nothing is recorded.
+
+    Same reasoning as the NULL `instrument_id` refusal: a caller that selected
+    this row has a selection bug, and a silent partial application is how that
+    bug gets stamped as applied.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "bothcols@example.com")
+    instrument = await make_instrument(db_session, symbol="BOTH2", isin="INEBOTH2ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    with pytest.raises(ValueError, match="both a price_factor and a dividend_amount"):
+        await apply_to_portfolio(
+            db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+        )
+
+    # Nothing moved and nothing was claimed, so a corrected row still applies.
+    assert await _applications(db_session, action) == []
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))

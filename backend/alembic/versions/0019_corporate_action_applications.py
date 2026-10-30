@@ -64,6 +64,16 @@ def upgrade() -> None:
         # impossible rather than merely unlikely. Action first because that is
         # the way the sweep reads it back ("which portfolios has this action
         # reached?"); the gate supplies both columns and does not care.
+        # **No index leads with `portfolio_id`, and that is a choice.** The
+        # unique index above does not serve a per-portfolio read, so a
+        # portfolio-first reconciliation and every `DELETE FROM portfolios`
+        # cascade will sequential-scan this table. That matches the house
+        # convention -- `cash_ledger.portfolio_id` and `holdings.portfolio_id`
+        # carry no index either -- and it is free while the table is small,
+        # but the row count here is one per (action, portfolio) pair the sweep
+        # *visits*, which is the sweep's selection to bound and not this
+        # table's. Add `ix_corporate_action_applications_portfolio` the day a
+        # portfolio-first reader exists or a cascade delete gets slow.
         sa.UniqueConstraint(
             "corporate_action_id",
             "portfolio_id",
