@@ -516,22 +516,45 @@ action = st.one_of(
     # docstring), so a position that was worth a handful of rupees becomes
     # worth three to five times that -- and a handful of rupees is precisely
     # the window both cash guards are calibrated in, on the PENNY instrument.
-    # Letting applications land on PENNY cost the generated sell guard almost
-    # everything: at `--hypothesis-seed=1,2,3` and 200 examples, generated
-    # sell-side refusals were **0, 2, 0** with PENNY included, against
-    # **16, 19, 305** for the identical file with this kind removed (and
-    # 127, 0, 152 for the file before M2e, whose draw stream differs). The
-    # mechanism is `target`'s own hill-climb as much as the arithmetic:
+    # The controlled measurement: `st.just(BIG)` against `st.just(PENNY)` in
+    # these two branches and nothing else changed, so the draw count is
+    # identical and there is no stream shift to confound it. Five fixed seeds,
+    # 200 examples, the **generated** half only:
+    #
+    #     seed  BIG buy  BIG sell  BIG adj   PENNY buy  PENNY sell  PENNY adj
+    #     1        32       29       81          2          3          35
+    #     2        17      132       28          1        144          30
+    #     3        36        4        4         21          0          62
+    #     4         0       74        2          0          0          62
+    #     5        17      177       15        136          0          27
+    #     total   102      416      130        160        147         216
+    #
+    # Read it as a shape, not a ratio. On PENNY the **sell** guard reaches zero
+    # at three of five seeds against none of five on BIG, and the **buy** guard
+    # degrades more consistently still (2, 1, 21, 0, 136 against 32, 17, 36, 0,
+    # 17). That is the reason for the restriction. An earlier version of this
+    # comment put a "60x" on it from the seeds 1-3 subset; that figure is not
+    # supported and is withdrawn -- seed 2 gives PENNY *more* sell refusals
+    # than BIG, which is what a distribution this file documents as bimodal
+    # does at n=3.
+    #
+    # The trade is real and goes the other way too: BIG-only **costs**
+    # generated application reach, 130 against 216 over the same five seeds,
+    # because a drawn BIG action is less often held at that moment. That is
+    # accepted -- an unreached cash guard is a guard nothing tests, while fewer
+    # applications is a thinner but still non-empty sample of a property the
+    # pinned route guarantees outright.
+    #
+    # The mechanism is `target`'s own hill-climb as much as the arithmetic:
     # `_sell_headroom` is a min over positions, an application raises the term
     # PENNY contributes, and so every mutation of a promising sequence that
     # inserted one scored worse and the search stopped working that basin.
     #
-    # BIG is immune to all of that, for the reason `_mostly_penny` exists:
-    # "a sell of the 1,250 instrument has large proceeds almost by
-    # construction and can never be the small sale this test needs". A BIG
-    # position is never the minimum of `_sell_headroom` while any PENNY
-    # position exists, and is already far outside the window when it is the
-    # only one held -- so multiplying it moves neither guard's reach. The
+    # BIG is immune to that for the reason `_mostly_penny` exists: "a sell of
+    # the 1,250 instrument has large proceeds almost by construction and can
+    # never be the small sale this test needs". A BIG position is never the
+    # minimum of `_sell_headroom` while any PENNY position exists, and is
+    # already far outside the window when it is the only one held. The
     # generated side therefore exercises an applied action on BIG, and
     # `_SPLIT_ROUTE` pins one on PENNY where the arithmetic is controlled.
     st.tuples(st.just(CORPORATE_ACTION), st.just(0), st.just(BIG)),
@@ -569,12 +592,20 @@ gaps = st.fixed_dictionaries(
 )
 
 # Each instrument's corporate action, drawn per example: the stored
-# `price_factor` and the NSE subject line it was parsed from. Every pair here
+# `price_factor` and the NSE subject line it was parsed from. Every triple here
 # is one `market_data/corporate_actions/parser.py` really produces -- a bonus
 # of `new:held` stores `held / (new + held)`, a split stores `new / old` face
-# value -- and the first three are the exact cases the repo's own parser test
-# pins (`tests/market_data/test_corporate_actions.py::test_parse_subject`).
-# `price_factor` is the reciprocal of §3.4's ratio, so every one of these
+# value -- and that claim is **checked by running the parser**, not asserted
+# from the regexes. It was wrong once: review found the split subject here read
+# "Face value split From Rs 10/- to Rs 2/-", which `parse_subject` resolves to
+# `kind=OTHER, price_factor=None`, because `_SPLIT` requires "Per Share" on
+# both sides of the ratio. The factor was right and the subject was fiction.
+# The string below is the one the repo's own fixture and parser test pin
+# (`tests/fixtures/nse/corporate_actions.json`,
+# `tests/market_data/test_corporate_actions.py::test_parse_subject`), verified
+# to give `kind=SPLIT, price_factor=Decimal("0.2")`.
+#
+# `price_factor` is the reciprocal of §3.4's ratio, so every factor here
 # *increases* the share count: 0.5 doubles, 1/3 triples, 0.2 quintuples,
 # 0.75 multiplies by four thirds.
 #
@@ -589,20 +620,36 @@ gaps = st.fixed_dictionaries(
 # NUMERIC(18, 8), so its integer part holds ten digits; a ten-lakh portfolio
 # can hold about 500,000 shares of the 2.00 instrument, and one application
 # capped at 5x leaves four digits of headroom. Two factors below 0.2, or an
-# uncapped number of applications, would overflow the column.
+# uncapped number of factor-bearing applications, would overflow the column.
 ACTION_FACTORS = [
     (Decimal("0.5"), ActionKind.BONUS, "Bonus 1:1"),
     (Decimal("0.3333333333"), ActionKind.BONUS, "Bonus 2:1"),
     (Decimal("0.75"), ActionKind.BONUS, "Bonus 1:3"),
-    (Decimal("0.2"), ActionKind.SPLIT, "Face value split From Rs 10/- to Rs 2/-"),
+    (
+        Decimal("0.2"),
+        ActionKind.SPLIT,
+        "Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 2/- Per Share",
+    ),
 ]
 factors = st.fixed_dictionaries(
     {BIG: st.sampled_from(ACTION_FACTORS), PENNY: st.sampled_from(ACTION_FACTORS)}
 )
-# How many `corporate_actions` rows one instrument gets per example. See
-# `_apply_corporate_action` for the measurement that chose 2 and for the
-# NUMERIC(18, 8) ceiling that stops it being higher.
+# How many **factor-bearing** `corporate_actions` rows one instrument gets per
+# example. See `_seed_corporate_actions` for the measurement that chose 2 and
+# for the NUMERIC(18, 8) ceiling that stops it being higher. Each instrument
+# also gets one dividend row, which is deliberately *not* counted here: a
+# dividend carries no `price_factor`, so it multiplies nothing and spends none
+# of that ceiling's budget.
 _ACTIONS_PER_INSTRUMENT = 2
+# The dividend row seeded alongside them, and the reason it exists: without a
+# row carrying no `price_factor`, the `price_factor IS NOT NULL` filter in
+# `_qty_rebuilt_from_fills_and_actions` is dead code -- review caught that the
+# mutation removing it could not fire. Production has unapplied dividend rows
+# in this table constantly (§3.4 credits cash for them), so this is the
+# ordinary state of the table and not an edge case. The subject is the repo's
+# own fixture line, verified to parse to `kind=DIVIDEND, price_factor=None`.
+_DIVIDEND_SUBJECT = "Dividend - Rs 12 Per Share"
+_DIVIDEND_AMOUNT = Decimal("12.0000")
 
 
 def _buy_qty(pct: int, available_cash: Decimal, price: Decimal) -> Decimal:
@@ -915,6 +962,31 @@ async def _seed_corporate_actions(
     500,000 shares of the 2.00 instrument, compounded twice at the deepest
     factor offered (0.2, so 25x), is 1.25e7 against the ten digits that
     column's integer part holds.
+
+    **Plus one dividend row, which is what makes the fold's
+    `price_factor IS NOT NULL` filter mean anything.** Review's reading was
+    that without it the mutation removing that filter cannot fire, and it was
+    right: a table containing only factor-bearing rows cannot tell a fold that
+    reads every row from one that reads only the rows that scale a quantity.
+    The dividend row carries no factor, so it compounds nothing and spends none
+    of the ceiling above -- which is why `_ACTIONS_PER_INSTRUMENT` counts only
+    the factor-bearing rows.
+
+    It is seeded **already applied**, which took a second measurement to get
+    right: left unapplied, it is thrown out by the fold's
+    `applied_at IS NOT NULL` filter before the factor filter is reached, and
+    the mutation removing the factor filter still passed seven green tests. An
+    *applied* row carrying no factor is the only shape that filter alone can
+    handle, and it is an ordinary one -- a dividend with an ex-date two days
+    back, settled the day before this session.
+
+    What this file deliberately does **not** do is credit the cash. §3.4's
+    dividend credit is Task 4's, and writing one here would also mean teaching
+    `_cash_rebuilt_from_fills` about `cash_ledger` entries that have no fill
+    behind them -- i.e. reopening invariant 3 -- for no gain to the quantity
+    invariant, which is what this task owns. So this row says only "an action
+    was applied to this instrument and it moved no shares", which is exactly
+    the fact the replay has to respect.
     """
     price_factor, kind, subject = factor
     instrument_id, isin, symbol = instrument
@@ -938,6 +1010,34 @@ async def _seed_corporate_actions(
                 applied_at=None,
             )
         )
+    db_session.add(
+        CorporateAction(
+            instrument_id=instrument_id,
+            isin=isin,
+            symbol=symbol,
+            # Earlier than every factor-bearing row above, deliberately: if the
+            # stand-in's `order_by` ever stopped filtering it out, it would be
+            # the *first* row selected and would trip that function's own
+            # `price_factor is not None` assertion immediately, rather than
+            # lurking until some later example happened to reach it.
+            ex_date=TODAY - timedelta(days=_ACTIONS_PER_INSTRUMENT),
+            record_date=None,
+            kind=ActionKind.DIVIDEND.value,
+            price_factor=None,
+            dividend_amount=_DIVIDEND_AMOUNT,
+            subject=_DIVIDEND_SUBJECT,
+            created_at=clock.now(),
+            # **Seeded already applied**, unlike the rows above, and that is
+            # the whole point of it. An *unapplied* dividend is excluded from
+            # the replay by the `applied_at IS NOT NULL` filter before
+            # `price_factor IS NOT NULL` is ever consulted -- measured: with
+            # this row left unapplied, the mutation removing the factor filter
+            # still passed seven green tests. Applied and factorless is the
+            # state only that filter can handle, and a dividend settled a day
+            # before this session is the ordinary way the table holds one.
+            applied_at=OPEN - timedelta(days=1),
+        )
+    )
 
 
 async def _apply_corporate_action(
@@ -953,25 +1053,52 @@ async def _apply_corporate_action(
     It also does not cancel the instrument's pending orders (§3.4's other
     requirement) or move its price; see the module docstring for both.
 
-    **The clock advances by a second either side of the stamp, and that is
-    load-bearing.** The replay below orders fills against applications by
-    timestamp, and `buy then split` (200 shares) is a different position from
-    `split then buy` (100), so an ambiguous order is a wrong answer rather
-    than an awkward one. Every other action in this file shares one frozen
-    instant, so without this the stamp would tie with the fills either side of
-    it. Advancing here and nowhere else means an example that draws no
-    application keeps exactly the timings -- and therefore the arithmetic --
-    every figure measured in this file was measured against. A second is
-    arbitrary but safe: the whole sequence stays inside OPEN's own trading
-    session and its own IST calendar date, which is what `sessions`, DAY
-    validity and the TODAY candle are all read against.
+    **The clock advances by a second either side of the stamp, and the two
+    advances are not equally load-bearing -- only the one after the stamp is.**
+    The replay below orders fills against applications by timestamp, and `buy
+    then split` (200 shares) is a different position from `split then buy`
+    (100), so an ambiguous order is a wrong answer rather than an awkward one.
+    Every other action in this file shares one frozen instant, so without these
+    the stamp ties with the fills either side of it -- and the fold's `kind`
+    tie-break resolves a tie by putting fills *first*:
+
+    * a fill that truly **preceded** the action and ties with it is still
+      folded first, which is the right answer. So removing the **pre**-stamp
+      advance changes no result, and review proved that by running exactly that
+      mutation: it passed as a clean six-test run. An earlier version of this
+      docstring claimed both advances were load-bearing, inferred from a
+      mutation that removed *both* -- which conflated them.
+    * a fill that truly **followed** the action and ties with it is folded
+      first too, which is wrong by the whole factor. So removing the
+      **post**-stamp advance fails loudly: `77 == 154`, and `300 == 250` on the
+      deterministic pair. That one is the guarantee.
+
+    Both are kept anyway, and on purpose: with both, "an application never
+    shares an instant with a fill" is literally true, which leaves the
+    tie-break as belt-and-braces instead of the thing holding the fold up. A
+    reader changing either should know which one they are spending.
+
+    Advancing here and nowhere else means an example that draws no application
+    keeps exactly the timings -- and therefore the arithmetic -- every figure
+    measured in this file was measured against. A second is arbitrary but safe:
+    the whole sequence stays inside OPEN's own trading session and its own IST
+    calendar date, which is what `sessions`, DAY validity and the TODAY candle
+    are all read against.
 
     **Each row is applied exactly once**, selected by `applied_at IS NULL`,
     because that is what §3.4 says an action is. An instrument has
-    `_ACTIONS_PER_INSTRUMENT` rows (seeded by `_seed_corporate_actions`), so a
-    draw past that is a generated no-op -- a small preview of what Task 5 has
-    to guarantee under concurrency. The factor comes off the row rather than
-    from the caller, as a real applier's would.
+    `_ACTIONS_PER_INSTRUMENT` factor-bearing rows (seeded by
+    `_seed_corporate_actions`), so a draw past that is a generated no-op -- a
+    small preview of what Task 5 has to guarantee under concurrency. The factor
+    comes off the row rather than from the caller, as a real applier's would.
+
+    **`price_factor IS NOT NULL` is in the selection, not just the fold.** The
+    same instrument also carries an unapplied dividend row, which this
+    stand-in has no business touching: §3.4 settles a dividend in cash, not in
+    shares, and that credit is Task 4's. Without this predicate the dividend --
+    seeded with the earliest ex-date of the three precisely so this fails fast
+    rather than subtly -- would be the first row selected and would trip the
+    assertion below.
     """
     ACTION_COUNTS["corporate_action_draws"] += 1
     action = await db_session.scalar(
@@ -979,6 +1106,7 @@ async def _apply_corporate_action(
         .where(
             CorporateAction.instrument_id == instrument_id,
             CorporateAction.applied_at.is_(None),
+            CorporateAction.price_factor.is_not(None),
         )
         .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
         .limit(1)
@@ -987,7 +1115,7 @@ async def _apply_corporate_action(
         ACTION_COUNTS["corporate_action_skipped_already_applied"] += 1
         return
     price_factor = action.price_factor
-    assert price_factor is not None, "every action this file seeds carries a price_factor"
+    assert price_factor is not None, "the selection above excludes the factorless rows"
 
     clock.advance(timedelta(seconds=1))
     holding = await holding_for(db_session, portfolio_id=portfolio_id, instrument_id=instrument_id)
@@ -1182,15 +1310,33 @@ async def _qty_rebuilt_from_fills_and_actions(
     inverted factor in the engine must not invert in the check as well.
 
     Only actions carrying a `price_factor` take part. A dividend's row has
-    none, and a dividend moves cash rather than shares.
+    none, and a dividend moves cash rather than shares -- and that predicate is
+    not theoretical here: `_seed_corporate_actions` puts an unapplied dividend
+    on every instrument of every example, so removing it folds a `None` factor
+    into a division.
 
     **Ordering.** Fills commute with each other -- they are signed addition --
-    so ties among them are harmless, and the tie-break below only fixes a
-    deterministic order rather than a meaningful one. An application never
-    shares an instant with a fill, because `_apply_corporate_action` advances
-    the clock either side of its stamp; the `kind` tie-break is there so that
-    a future action which broke that would fail loudly on a wrong quantity
-    instead of varying with the order Postgres returned rows in.
+    so ties among them are harmless, and for those the tie-break below only
+    fixes a deterministic order rather than a meaningful one. An application
+    never shares an instant with a fill, because `_apply_corporate_action`
+    advances the clock either side of its stamp.
+
+    **What the `kind` tie-break does if that ever breaks is asymmetric, and an
+    earlier version of this docstring had it backwards.** It sorts fills
+    *before* adjustments, so on a tie:
+
+    * a fill that truly preceded the action is folded first, which is the
+      **right** answer, reached **silently**. So a tie on that side hides
+      itself -- which is why removing `_apply_corporate_action`'s *pre*-stamp
+      advance passes as a clean run.
+    * a fill that truly followed the action is also folded first, which is the
+      **wrong** answer, and wrong by the whole factor, so it fails loudly. That
+      is the side the *post*-stamp advance protects, and the side the mutation
+      evidence comes from.
+
+    So the tie-break is not a safety net for both directions. It is a
+    deterministic order for the harmless case and a loud failure for one of the
+    two harmful ones; the post-stamp advance is what keeps either from arising.
 
     **Scope: `applied_at` is global, not per portfolio.** This fold reads it
     as "applied to every holding of this instrument", which is what Task 6's
@@ -1847,6 +1993,14 @@ def test_the_pinned_corporate_action_route_still_adjusts_a_held_position() -> No
     `holding.qty` was greater than zero, not draws: an application against a
     closed or never-opened holding divides zero by the factor and would be
     evidence of nothing.
+
+    **The generated half has no floor, and "never zero" would be the wrong
+    thing to read into the figures.** Three 400-example runs gave 38, 29 and
+    15, but review measured **2** at seed 4 and **9** on an unseeded run at
+    200. That is not a defect and nothing here treats it as one -- the
+    generated tally is reported and never asserted, and `_SPLIT_ROUTE`'s two
+    pinned applications are the whole of the guarantee. Treat 15 as one sample
+    rather than a bound.
     """
     if not GUARD_REACH:
         pytest.skip("the §4.7 property test did not run in this session")
