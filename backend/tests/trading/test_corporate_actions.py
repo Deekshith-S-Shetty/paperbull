@@ -1980,8 +1980,39 @@ async def test_an_action_nothing_can_act_on_records_no_application(
     assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
     assert applied == Application()
 
-    # And the correction still applies, which is the half the record would
-    # have cost: the same row, given the factor it should have had.
+
+async def test_a_corrected_action_can_still_be_applied(db_session, redis_client) -> None:
+    """The cost of recording a no-op, as its own test rather than as the
+    second half of the one above.
+
+    Split deliberately: a sabotage that records the `OTHER` no-op fails the
+    test above on `[1] == []`, which names the *rule* but not the harm. This
+    one names the harm -- the same row, given the factor it should have had,
+    is refused forever on the strength of an application that did nothing --
+    and fails on `100` where `500` is owed, which is a share count a user
+    would see.
+
+    The scenario is not hypothetical. `alembic 0006` puts no CHECK constraint
+    on `price_factor`/`dividend_amount` (both are plain nullable NUMERICs), so
+    a row's shape is a `parser.py` guarantee rather than a schema one, and a
+    corrected ingest or a manual fix can turn an `OTHER` row into a split.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "corrected@example.com")
+    instrument = await make_instrument(db_session, symbol="CORR1", isin="INECORR1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.OTHER,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+    )
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # The correction: the factor this row should have carried all along.
     action.price_factor = Decimal("0.2")
     await db_session.flush()
     await apply_to_portfolio(
