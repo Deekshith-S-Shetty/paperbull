@@ -32,7 +32,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
@@ -47,6 +47,7 @@ from paperbull.trading.enums import (
     OrderType,
     Validity,
 )
+from paperbull.trading.holdings import holding_for
 from paperbull.trading.models import CashLedgerEntry, ExitPlan, Holding, Order
 from paperbull.trading.portfolios import STARTING_CAPITAL
 from paperbull.trading.triggers import evaluate_tick, fire_trigger
@@ -1071,6 +1072,70 @@ async def test_an_action_linked_to_no_instrument_is_refused(db_session, redis_cl
         await apply_to_portfolio(
             db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
         )
+
+
+async def test_the_adjustment_uses_a_concurrent_fills_committed_quantity(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """Ruling 10, as a two-session probe rather than as reasoning.
+
+    `.execution_options(populate_existing=True)` on the locked holding read
+    is the one thing in this applier that **no single-transaction test can
+    see**, which is exactly why it is the most likely piece of it to be
+    deleted by a later reader as noise. Taking a `FOR UPDATE` lock does not
+    refresh an instance SQLAlchemy already holds in its identity map: the
+    lock succeeds and the ORM hands back the *pre-lock* column values, so
+    `qty / factor` is computed from a stale `qty` and written back --
+    silently discarding whatever another transaction committed in between.
+    Applying twice is detectable; applying once to stale numbers is not.
+
+    Removing that option was mutation 7 of this task's battery and it
+    **survived the whole suite**, 45 tests green, before this test existed.
+    It fires here: `200.00000000` instead of `400.00000000`, which is a
+    hundred shares of a real fill erased.
+
+    The sequence is the one the sweep really runs into. Session A reads
+    holdings before it locks anything -- `_apply_corporate_action`'s own
+    counter does precisely that, and so does `quote_order` on the
+    `place_order` path -- then a user's fill lands and commits in session B,
+    and only then does A take its lock. With `expire_on_commit=False`
+    (`platform/db.py`) A's copy of that row survives its own commit, so by
+    the time A locks it, the object is stale by one fill.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "stale@example.com")
+    instrument = await make_instrument(db_session, symbol="STALE1", isin="INESTALE1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+    await db_session.commit()
+
+    # Session A's pre-lock read: this is what puts the row in A's identity map
+    # at 100 shares and makes the staleness reachable at all.
+    cached = await holding_for(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
+    assert cached is not None
+    assert cached.qty == Decimal("100.00000000")
+
+    # Session B: a buy of another 100 shares fills and commits, the way any
+    # user's order would while a sweep is working through other portfolios.
+    async with db_sessionmaker() as other:
+        await other.execute(
+            update(Holding).where(Holding.id == holding.id).values(qty=Decimal("200"))
+        )
+        await other.commit()
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # 200 shares doubled, not the 100 session A still had in hand.
+    assert await _stored(db_session, holding) == (Decimal("400.00000000"), Decimal("625.0000"))
 
 
 async def test_a_bonus_makes_a_fractional_position_that_still_exits_in_full(
