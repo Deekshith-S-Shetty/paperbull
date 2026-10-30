@@ -1,7 +1,13 @@
-"""The pure arithmetic of applying one corporate action to one holding.
+"""Applying one corporate action: the arithmetic, then the plumbing.
 
-No session, no fixtures from the shared conftest -- `adjust` takes plain
-Decimals and returns plain Decimals, so every test here is self-contained.
+Two sections, matching the two layers of
+`paperbull.trading.corporate_actions`:
+
+* **The arithmetic** (`adjust`) -- no session, no fixtures from the shared
+  conftest, plain Decimals in and out, so every test in that section is
+  self-contained.
+* **The application** (`apply_to_portfolio`) -- a real database, a real
+  portfolio, a real pending order. §3.4's two portfolio rows end up here.
 
 A reminder for whoever next touches this file, because it is easy to get
 backwards: `factor` is `corporate_actions.price_factor` as the parser
@@ -11,13 +17,42 @@ derivation; the short version is `tests/market_data/test_corporate_actions.py`
 confirms `Bonus 1:1` stores `0.5` and `Bonus 2:1` stores `1/3`, so a bonus
 *divides* qty by its stored factor (and *multiplies* every money figure by
 it) to get the spec's intended effect.
+
+**Why the second section is the only cover the exit-plan wiring has.** Task
+3's review measured this directly: `plan.stop_loss` and `plan.target` could
+be inverted, swapped or dropped and `test_invariants.py` would stay green,
+because nothing in that file asserts on either field -- Task 2's live
+factor-inverting mutations sat in the working tree through a whole run of it
+without failing anything. The arithmetic section below pins `adjust()`'s
+numbers; only the application section pins that those numbers reach the two
+columns they are for, the right way round and tick-aligned.
 """
 
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
-from paperbull.trading.corporate_actions import adjust
+from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.corporate_actions.parser import ActionKind
+from paperbull.platform.clock import FakeClock
+from paperbull.trading import exit_plans, ledger
+from paperbull.trading.corporate_actions import Application, adjust, apply_to_portfolio
+from paperbull.trading.enums import (
+    DataQuality,
+    LedgerType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Validity,
+)
+from paperbull.trading.models import CashLedgerEntry, ExitPlan, Holding, Order
+from paperbull.trading.portfolios import STARTING_CAPITAL
+from paperbull.trading.triggers import evaluate_tick, fire_trigger
+
+from .test_ledger import NOW, make_portfolio
+from .test_schema import make_holding, make_instrument
 
 
 def test_a_one_for_one_bonus_doubles_the_position_and_halves_its_cost() -> None:
@@ -206,3 +241,888 @@ def test_a_non_positive_factor_is_rejected() -> None:
         adjust(qty=Decimal("100"), avg_cost=Decimal("100.0000"), factor=Decimal("0"))
     with pytest.raises(ValueError, match="must be positive"):
         adjust(qty=Decimal("100"), avg_cost=Decimal("100.0000"), factor=Decimal("-0.5"))
+
+
+# --- apply_to_portfolio: §3.4's two portfolio rows -------------------------
+#
+# Built inline here rather than added to the shared trading conftest, matching
+# `test_triggers.py`'s and `test_exit_plans.py`'s own holding fixtures -- no
+# other test module needs a holding with a corporate action pending on it.
+
+# `make_instrument` sets `tick_size_paise=5`, so every instrument below has a
+# five-paise tick. Named rather than inlined because Ruling 8's whole subject
+# is that an adjusted stop or target must land on a multiple of it.
+_TICK = Decimal("0.05")
+# One trading day before the holdings below were created, which is the state
+# `corporate_actions` is really in when the applier runs: the 07:30 ingest has
+# written the row and nothing has applied it yet.
+_EX_DATE = date(2026, 9, 28)
+
+
+async def _seed_action(
+    db_session,
+    instrument,
+    *,
+    kind: ActionKind,
+    subject: str,
+    price_factor: Decimal | None = None,
+    dividend_amount: Decimal | None = None,
+    applied_at: datetime | None = None,
+    ex_date: date = _EX_DATE,
+) -> CorporateAction:
+    """One `corporate_actions` row, shaped the way `parser.py` really writes
+    them: a factor or a dividend amount, never both and never neither.
+    """
+    action = CorporateAction(
+        instrument_id=instrument.id,
+        isin=instrument.isin,
+        symbol=instrument.symbol,
+        ex_date=ex_date,
+        record_date=None,
+        kind=kind.value,
+        price_factor=price_factor,
+        dividend_amount=dividend_amount,
+        subject=subject,
+        created_at=NOW,
+        applied_at=applied_at,
+    )
+    db_session.add(action)
+    await db_session.flush()
+    return action
+
+
+async def _pending_order(
+    db_session,
+    clock: FakeClock,
+    *,
+    portfolio_id: int,
+    instrument_id: int,
+    order_type: str,
+    reserved: Decimal = Decimal("100500.00"),
+) -> Order:
+    """A pending buy with its cash reserved, exactly as `place_order` leaves
+    one behind.
+
+    Written directly rather than placed through `place_order`, which would
+    need a tick store, a quote and a candle to reach the same two facts this
+    needs -- a `PENDING` row and a matching `reserve` entry in the ledger.
+    What is under test is whether the applier cancels it *through*
+    `cancel_order` (so the reservation comes back), not how it came to exist.
+    """
+    order = Order(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        side=OrderSide.BUY,
+        type=order_type,
+        qty=Decimal("100"),
+        limit_price=Decimal("1000.0000") if order_type == OrderType.LIMIT else None,
+        validity=Validity.DAY,
+        status=OrderStatus.PENDING,
+        reserved_amount=reserved,
+        placed_at=clock.now(),
+    )
+    db_session.add(order)
+    await db_session.flush()
+    await ledger.reserve(
+        db_session,
+        portfolio_id=portfolio_id,
+        amount=reserved,
+        clock=clock,
+        ref_type="order",
+        ref_id=order.id,
+    )
+    await db_session.flush()
+    return order
+
+
+async def _plan_on(
+    db_session,
+    holding: Holding,
+    *,
+    stop_loss: Decimal | None,
+    target: Decimal | None,
+    exit_date: date | None = None,
+) -> ExitPlan:
+    plan = ExitPlan(
+        holding_id=holding.id,
+        stop_loss=stop_loss,
+        target=target,
+        exit_date=exit_date,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(plan)
+    await db_session.flush()
+    return plan
+
+
+async def _stored(db_session, holding: Holding) -> tuple[Decimal, Decimal]:
+    """`holdings.qty` and `holdings.avg_cost` as Postgres actually holds them.
+
+    Read back as scalar columns rather than off the ORM object, so a test can
+    never pass on an in-memory value the column would have truncated or
+    rounded differently on its way in.
+    """
+    row = (
+        await db_session.execute(
+            select(Holding.qty, Holding.avg_cost).where(Holding.id == holding.id)
+        )
+    ).one()
+    return row[0], row[1]
+
+
+async def _stored_plan(db_session, plan: ExitPlan) -> tuple[Decimal | None, Decimal | None]:
+    row = (
+        await db_session.execute(
+            select(ExitPlan.stop_loss, ExitPlan.target).where(ExitPlan.id == plan.id)
+        )
+    ).one()
+    return row[0], row[1]
+
+
+async def test_a_split_adjusts_the_holding_and_leaves_the_action_unstamped(
+    db_session, redis_client
+) -> None:
+    """A ₹10 -> ₹2 split stores `price_factor = 0.2` and quintuples the
+    position: 100 shares at ₹1,250 becomes 500 at ₹250.
+
+    Also pins the boundary with Tasks 5 and 6: `applied_at` is **one global
+    stamp** on a table with no `portfolio_id`, so a function that applies one
+    action to *one* portfolio must not set it -- stamping after the first
+    portfolio is what would make the stamp claim coverage the holdings do not
+    have. Writing it belongs to whatever applies the action across every
+    portfolio.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "split@example.com")
+    instrument = await make_instrument(db_session, symbol="SPLIT1", isin="INESPLIT1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert applied.adjusted is not None
+    assert applied.adjusted.qty == Decimal("500.00000000")
+    assert applied.dividend is None
+    assert applied.cancelled_order_ids == ()
+    stamped = await db_session.scalar(
+        select(CorporateAction.applied_at).where(CorporateAction.id == action.id)
+    )
+    assert stamped is None
+
+
+async def test_a_bonus_doubles_the_holding_and_halves_its_cost(db_session, redis_client) -> None:
+    """`Bonus 1:1` stores 0.5 -- the factor whose literal reading halves a
+    position instead of doubling it, so this is the inversion guard at the
+    application layer rather than inside `adjust()`.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "bonus@example.com")
+    instrument = await make_instrument(db_session, symbol="BONUS1", isin="INEBONUS1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+
+
+async def test_the_stop_and_target_move_with_the_factor_and_land_on_a_tick(
+    db_session, redis_client
+) -> None:
+    """Ruling 8, which the plan omitted entirely: `set_plan` is the only other
+    writer of these two columns and it *always* aligns to the instrument's
+    tick, so every stop and target already in the database is on a tick.
+    `adjust()` returns `stop_loss * factor` quantized to 4dp and nothing more
+    -- a ₹100 stop under a `Bonus 2:1` becomes ₹33.3333, which is not a
+    multiple of any NSE tick.
+
+    **The two directions are load-bearing and must not be collapsed into one
+    rounding**: a stop aligns *down* and a target *up*, so neither can move
+    against the trader. Here that is the difference between ₹33.30/₹46.70
+    (correct) and ₹33.35/₹46.65 (one rounding, both against the trader).
+
+    This is also the swap guard. Scaling both fields by the same factor means
+    every "each field times the factor" assertion passes just as happily with
+    the two fields exchanged; these figures differ, so a swap fails here.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "ticks@example.com")
+    instrument = await make_instrument(db_session, symbol="TICK1", isin="INETICK1ABC")
+    holding = Holding(
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        qty=Decimal("300"),
+        avg_cost=Decimal("100.0000"),
+        realised_pnl=Decimal("0.00"),
+        opened_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(holding)
+    await db_session.flush()
+    plan = await _plan_on(
+        db_session, holding, stop_loss=Decimal("100.0000"), target=Decimal("140.0000")
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 2:1",
+        price_factor=Decimal("0.3333333333"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # 100.0000 * 0.3333333333 = 33.3333 (4dp), then DOWN to the 5-paise tick.
+    # 140.0000 * 0.3333333333 = 46.6667 (4dp), then UP.
+    assert await _stored_plan(db_session, plan) == (Decimal("33.3000"), Decimal("46.7000"))
+    stored_stop, stored_target = await _stored_plan(db_session, plan)
+    assert stored_stop is not None and stored_target is not None
+    assert stored_stop % _TICK == 0
+    assert stored_target % _TICK == 0
+    # Not vacuous: the unaligned figures `adjust()` returns are genuinely off
+    # the tick, so alignment is doing something here rather than agreeing by
+    # luck with a value that was already a multiple of five paise.
+    unaligned = adjust(
+        qty=holding.qty,
+        avg_cost=Decimal("100.0000"),
+        factor=Decimal("0.3333333333"),
+        stop_loss=Decimal("100.0000"),
+        target=Decimal("140.0000"),
+    )
+    assert unaligned.stop_loss == Decimal("33.3333")
+    assert unaligned.target == Decimal("46.6667")
+    assert unaligned.stop_loss % _TICK != 0
+    assert unaligned.target % _TICK != 0
+
+
+@pytest.mark.parametrize(
+    ("factor", "expected_stop", "expected_target", "collapse_that_breaks"),
+    [
+        # Both rows start from a stop and a target exactly one tick apart --
+        # the closest a real plan can be, since `set_plan` aligns both -- and
+        # each row is the case where collapsing the two directions into one
+        # makes them collide:
+        #
+        # * at 0.5 the pair scales to 50.0000 / 50.0250, so rounding *both*
+        #   down gives 50.00 / 50.00;
+        # * at 1/3 it scales to 33.3333 / 33.3500, so rounding *both* up gives
+        #   33.35 / 33.35.
+        (Decimal("0.5"), Decimal("50.0000"), Decimal("50.0500"), "both down"),
+        (Decimal("0.3333333333"), Decimal("33.3000"), Decimal("33.3500"), "both up"),
+    ],
+)
+async def test_an_adjusted_stop_still_sits_strictly_below_its_target(
+    db_session,
+    redis_client,
+    factor: Decimal,
+    expected_stop: Decimal,
+    expected_target: Decimal,
+    collapse_that_breaks: str,
+) -> None:
+    """What replaces `_validate`'s `stop_loss >= target` check, measured
+    rather than asserted in prose.
+
+    The applier mutates the `ExitPlan` row directly (Ruling 9), so
+    `_validate` never runs. Its stop/target check cannot be violated by an
+    adjustment because scaling both by the same strictly positive factor
+    preserves their order -- and because the two alignment directions then
+    push them *apart*: `align_down(s * f) <= s * f < t * f <= align_up(t * f)`.
+    Collapse the directions and that chain breaks, which is what each row
+    here reproduces.
+    """
+    clock = FakeClock(NOW)
+    suffix = collapse_that_breaks.replace(" ", "")
+    portfolio = await make_portfolio(db_session, f"order-{suffix}@example.com")
+    instrument = await make_instrument(
+        db_session, symbol=f"ORD{suffix}", isin=f"INEORD{suffix[:5]}"
+    )
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    plan = await _plan_on(
+        db_session, holding, stop_loss=Decimal("100.0000"), target=Decimal("100.0500")
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject=f"Bonus for {collapse_that_breaks}",
+        price_factor=factor,
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    stored_stop, stored_target = await _stored_plan(db_session, plan)
+    assert (stored_stop, stored_target) == (expected_stop, expected_target)
+    assert stored_stop is not None and stored_target is not None
+    assert stored_stop < stored_target, collapse_that_breaks
+
+
+async def test_the_exit_plan_survives_the_adjustment_with_its_exit_date(
+    db_session, redis_client
+) -> None:
+    """An adjustment is not a close, so the plan must still be the same row
+    afterwards -- M2b's rule is that *a position reaching zero* spends its
+    plan, and 100 shares becoming 500 reaches nothing.
+
+    The exit date is the half Ruling 9 is really about. `set_plan`'s
+    `_validate` rejects an `exit_date` in the past, so re-supplying a stale
+    one would turn this adjustment into an `ExitPlanInvalid` on a holding
+    whose only irregularity is a date that has gone by. Mutating the row
+    directly leaves the date alone, which is also what §3.4 asks for: a
+    corporate action changes a share count and a price, never a calendar
+    commitment the user made.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "survives@example.com")
+    instrument = await make_instrument(db_session, symbol="SURV1", isin="INESURV1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    # Deliberately in the past relative to `clock`: this is the exact plan
+    # `set_plan` would refuse to write back.
+    stale = NOW.date() - timedelta(days=3)
+    plan = await _plan_on(
+        db_session,
+        holding,
+        stop_loss=Decimal("1200.0000"),
+        target=Decimal("1400.0000"),
+        exit_date=stale,
+    )
+    plan_id = plan.id
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    survivor = await exit_plans.get_plan(db_session, holding_id=holding.id)
+    assert survivor is not None
+    assert survivor.id == plan_id
+    assert survivor.exit_date == stale
+    assert (survivor.stop_loss, survivor.target) == (Decimal("600.0000"), Decimal("700.0000"))
+
+
+async def test_a_holding_with_no_plan_does_not_get_one(db_session, redis_client) -> None:
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "noplan@example.com")
+    instrument = await make_instrument(db_session, symbol="NOPL1", isin="INENOPL1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.plan_adjusted is False
+    assert await exit_plans.get_plan(db_session, holding_id=holding.id) is None
+
+
+async def test_a_dividend_credits_the_ledger_and_moves_no_shares(db_session, redis_client) -> None:
+    """`LedgerType.DIVIDEND` has existed since M2a with no writer; this is it.
+
+    ₹12.50 a share on 100 shares is ₹1,250.00, written through
+    `ledger.append` (which quantizes to paise with `ROUND_HALF_UP`) and
+    traced back to the action that caused it by `ref_type`/`ref_id`. Cash is
+    derived by summing `cash_ledger` and never stored, so this row *is* the
+    credit -- there is nothing else to check it against.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "dividend@example.com")
+    instrument = await make_instrument(db_session, symbol="DIV1", isin="INEDIV1ABCD")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.dividend == Decimal("1250.00")
+    assert applied.adjusted is None
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL + Decimal("1250.00")
+    entry = await db_session.scalar(
+        select(CashLedgerEntry).where(
+            CashLedgerEntry.portfolio_id == portfolio.id,
+            CashLedgerEntry.type == LedgerType.DIVIDEND,
+        )
+    )
+    assert entry is not None
+    assert entry.amount == Decimal("1250.00")
+    assert (entry.ref_type, entry.ref_id) == ("corporate_action", action.id)
+    assert entry.created_at == clock.now()
+    # A dividend is paid in cash, not in shares: nothing about the position
+    # moves. `price_factor` is NULL on this row, and an applier that reached
+    # for `adjust()` regardless would divide by None rather than quietly
+    # mis-scale -- but it could also "helpfully" default the factor to 1 and
+    # rewrite both columns with their own values, which this catches.
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+
+
+async def test_a_dividend_on_a_closed_position_writes_no_ledger_row(
+    db_session, redis_client
+) -> None:
+    """The decision the plan left open, and the reasoning behind it.
+
+    M2b deliberately keeps a holding row after a position closes (`fills.py`
+    reuses it on a re-buy), so `qty` is routinely 0 at an ex-date. Zero times
+    anything is zero, so the arithmetic is safe either way -- what is not
+    safe is the row. `cash_ledger` is the **only** source of cash and the one
+    log a user can audit, there is nothing that ever reclaims a row from it,
+    and a `dividend` line reading ₹0.00 against a stock they sold months ago
+    says "you were paid a dividend of nothing", which is both untrue and
+    unexplainable. So no entitlement means no row.
+
+    `cancel_order` is the precedent in this same engine: it releases cash
+    only `if fresh.reserved_amount`, and writes no ₹0.00 `release` row for an
+    order that reserved nothing.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "closed@example.com")
+    instrument = await make_instrument(db_session, symbol="CLOSED1", isin="INECLOSE1AB")
+    # Exactly what `execute_fill` leaves behind after a full sell.
+    holding = Holding(
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        qty=Decimal("0"),
+        avg_cost=Decimal("0.0000"),
+        realised_pnl=Decimal("0.00"),
+        opened_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(holding)
+    await db_session.flush()
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    before = await ledger.balance(db_session, portfolio.id)
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.dividend is None
+    assert await ledger.balance(db_session, portfolio.id) == before
+    assert (
+        await db_session.scalar(
+            select(CashLedgerEntry.id).where(
+                CashLedgerEntry.portfolio_id == portfolio.id,
+                CashLedgerEntry.type == LedgerType.DIVIDEND,
+            )
+        )
+        is None
+    )
+
+
+async def test_a_dividend_on_a_portfolio_holding_nothing_writes_no_ledger_row(
+    db_session, redis_client
+) -> None:
+    """No holding row at all -- the ordinary case for every portfolio that has
+    never traded the stock, and the one the sweep will hit most often.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "nothing@example.com")
+    instrument = await make_instrument(db_session, symbol="NONE1", isin="INENONE1ABC")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied == Application(
+        adjusted=None, plan_adjusted=False, dividend=None, cancelled_order_ids=()
+    )
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_a_pending_limit_order_is_cancelled_and_its_reservation_released(
+    db_session, redis_client
+) -> None:
+    """§3.4 row 1's second half: a pending limit order's price refers to a
+    share that no longer exists at that price, so the order is cancelled --
+    and a cancelled order's reserved cash comes back, through `cancel_order`
+    rather than through a second copy of its ledger work.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "cancelled@example.com")
+    instrument = await make_instrument(db_session, symbol="CANC1", isin="INECANC1ABC")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL - Decimal("100500.00")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.cancelled_order_ids == (order.id,)
+    stored_status, stored_reserved = (
+        await db_session.execute(
+            select(Order.status, Order.reserved_amount).where(Order.id == order.id)
+        )
+    ).one()
+    assert stored_status == OrderStatus.CANCELLED
+    assert stored_reserved is None
+    # The whole reservation is back, which is the fact a user can see.
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_a_pending_market_order_on_the_instrument_is_left_alone(
+    db_session, redis_client
+) -> None:
+    """§3.4 says *limit* orders, and that is the right reading rather than a
+    narrow one. A limit order names a price, and a split makes that price
+    refer to a different share; a market order names no price at all, so the
+    open it fills at is already the adjusted one and there is nothing stale
+    about it. A queued market buy's reservation carries §4.1's 0.5% buffer on
+    the *pre*-split price, so a downward price adjustment leaves it
+    over-reserved, never short.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "market@example.com")
+    instrument = await make_instrument(db_session, symbol="MKT1", isin="INEMKT1ABCD")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.MARKET,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.cancelled_order_ids == ()
+    stored_status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
+    assert stored_status == OrderStatus.PENDING
+
+
+async def test_only_this_portfolio_and_this_instrument_are_touched(
+    db_session, redis_client
+) -> None:
+    """The two scoping filters, each with a row that would be wrong to move.
+
+    A sibling portfolio holding the same stock is a different application of
+    the same action (the sweep's job, one call per portfolio), and a pending
+    limit order on an unrelated instrument has nothing to do with this split
+    at all.
+    """
+    clock = FakeClock(NOW)
+    mine = await make_portfolio(db_session, "mine@example.com")
+    theirs = await make_portfolio(db_session, "theirs@example.com")
+    instrument = await make_instrument(db_session, symbol="SCOPE1", isin="INESCOPE1AB")
+    other = await make_instrument(db_session, symbol="SCOPE2", isin="INESCOPE2AB")
+    my_holding = await make_holding(db_session, mine.id, instrument.id)
+    their_holding = await make_holding(db_session, theirs.id, instrument.id)
+    their_order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=theirs.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    my_unrelated_order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=mine.id,
+        instrument_id=other.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=mine.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.cancelled_order_ids == ()
+    assert await _stored(db_session, my_holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+    assert await _stored(db_session, their_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
+    for untouched in (their_order, my_unrelated_order):
+        status = await db_session.scalar(select(Order.status).where(Order.id == untouched.id))
+        assert status == OrderStatus.PENDING
+
+
+async def test_a_dividend_cancels_nothing(db_session, redis_client) -> None:
+    """§3.4's table puts the cancellation in the split/bonus row only, and a
+    dividend genuinely does not invalidate a limit price the way a split does
+    -- the share is the same share, and the ex-date drop is an ordinary price
+    movement a limit order is *for*. Pinned because "cancel pending orders on
+    the instrument" is the easy over-generalisation here.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "divcancel@example.com")
+    instrument = await make_instrument(db_session, symbol="DIVC1", isin="INEDIVC1ABC")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.cancelled_order_ids == ()
+    status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
+    assert status == OrderStatus.PENDING
+
+
+async def test_a_suspended_instruments_holding_is_still_adjusted(db_session, redis_client) -> None:
+    """A split does not stop because trading did.
+
+    `fire_trigger` and `fill_at_session_open` both return a quiet no-op on
+    `instrument.is_suspended` (§4.5: suspended is "not sellable"), and an
+    applier written by analogy to them would skip the holding -- while
+    `applied_at`, which has no `portfolio_id` and is therefore one global
+    stamp, still claimed the action was applied everywhere. Suspension
+    governs whether a position can be *traded*, not whether its share count
+    is real.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "suspended@example.com")
+    instrument = await make_instrument(db_session, symbol="SUSP1", isin="INESUSP1ABC")
+    instrument.is_suspended = True
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+
+
+async def test_an_action_carrying_neither_a_factor_nor_an_amount_does_nothing(
+    db_session, redis_client
+) -> None:
+    """`parser.py`'s `OTHER` kind: NCRPS, a buyback, a capital reduction. The
+    row exists and will be swept, but it has no §3.4 portfolio effect at all.
+
+    The no-op is uniform across every portfolio -- there is nothing an
+    instrument's holdings could differ on -- so it cannot desynchronise the
+    global `applied_at` stamp from the holdings that stamp claims to cover,
+    which is the one thing a skip inside this function has to be able to say.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "other@example.com")
+    instrument = await make_instrument(db_session, symbol="OTH1", isin="INEOTH1ABCD")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    before = await ledger.balance(db_session, portfolio.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.OTHER,
+        subject="Scheme of Arrangement",
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied.adjusted is None
+    assert applied.dividend is None
+    assert applied.cancelled_order_ids == ()
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert await ledger.balance(db_session, portfolio.id) == before
+    status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
+    assert status == OrderStatus.PENDING
+
+
+async def test_an_action_linked_to_no_instrument_is_refused(db_session, redis_client) -> None:
+    """`corporate_actions.instrument_id` is nullable (ON DELETE SET NULL, and
+    the ingest writes NULL for an ISIN this engine does not carry), so a row
+    that names no instrument is a real state of that table -- and one no
+    portfolio can be adjusted against, since a holding is keyed on an
+    instrument id. Refused rather than treated as a no-op: a caller that
+    selected such a row has a selection bug, and a silent no-op here is
+    exactly how it would then be stamped as applied.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "unlinked@example.com")
+    instrument = await make_instrument(db_session, symbol="UNLK1", isin="INEUNLK1ABC")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+    action.instrument_id = None
+    await db_session.flush()
+
+    with pytest.raises(ValueError, match="no instrument"):
+        await apply_to_portfolio(
+            db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+        )
+
+
+async def test_a_bonus_makes_a_fractional_position_that_still_exits_in_full(
+    db_session, redis_client
+) -> None:
+    """Ruling 14: `adjust()` on a `Bonus 1:3` (factor 0.75) turns 100 shares
+    into `133.33333333`, and that is intended -- `holdings.qty` is
+    NUMERIC(18,8), §4.1's "Integer >= 1" binds *user-placed order quantity*
+    where it is written, and this project must stay open to crypto, where
+    holdings are fractional by nature.
+
+    **But M2e makes a new path reachable and this is it.** `fire_trigger`
+    places its exit with `qty=holding.qty`, and §4.1's integer check lives on
+    the `place_order` path, not in `fire_trigger`. Before this milestone a
+    fractional holding could not exist, because fills only ever add integer
+    quantities -- so no test has ever driven an engine-placed sell of a
+    fraction of a share through `execute_fill`'s charge, cash and holding
+    arithmetic. This drives the whole path: bonus, then stop, then full exit.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "fractional@example.com")
+    instrument = await make_instrument(db_session, symbol="FRAC1", isin="INEFRAC1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    plan = await _plan_on(db_session, holding, stop_loss=Decimal("1200.0000"), target=None)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:3",
+        price_factor=Decimal("0.75"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # 100 / 0.75 = 133.333... -> 133.33333333 at qty's own 8dp; the stop
+    # scales to 900.0000, which is already on the five-paise tick.
+    assert await _stored(db_session, holding) == (Decimal("133.33333333"), Decimal("937.5000"))
+    assert await _stored_plan(db_session, plan) == (Decimal("900.0000"), None)
+
+    decision = evaluate_tick(plan, ltp=Decimal("900.00"))
+    assert decision is not None
+    order = await fire_trigger(
+        db_session,
+        clock,
+        plan=plan,
+        decision=decision,
+        data_quality=DataQuality.LIVE,
+        redis=redis_client,
+    )
+
+    assert order is not None
+    assert order.qty == Decimal("133.33333333")
+    assert order.status == OrderStatus.FILLED
+    # The whole position, to the last satoshi-scale fraction of a share.
+    assert await _stored(db_session, holding) == (Decimal("0.00000000"), Decimal("0.0000"))
+    assert await exit_plans.get_plan(db_session, holding_id=holding.id) is None

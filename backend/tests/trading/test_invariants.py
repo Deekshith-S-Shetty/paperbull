@@ -238,7 +238,7 @@ from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import exit_plans, ledger
-from paperbull.trading.corporate_actions import adjust
+from paperbull.trading.corporate_actions import adjust, apply_to_portfolio
 from paperbull.trading.enums import (
     DataQuality,
     OrderSide,
@@ -1041,17 +1041,46 @@ async def _seed_corporate_actions(
 
 
 async def _apply_corporate_action(
-    db_session, clock: FakeClock, *, portfolio_id: int, instrument_id: int
+    db_session, clock: FakeClock, redis, *, portfolio_id: int, instrument_id: int
 ) -> None:
-    """Apply this instrument's oldest unapplied corporate action, if any.
+    """Select this instrument's oldest unapplied corporate action and hand it
+    to the engine's own applier.
 
-    A stand-in for Task 4's applier, deliberately minimal: it writes what
-    Task 2's `adjust()` returns onto the holding and its exit plan, and stamps
-    `applied_at`. It takes no portfolio lock -- there is one session and no
-    concurrency here, and taking a holding lock without the portfolio lock
-    above it would be a lock-order violation this file has no reason to model.
-    It also does not cancel the instrument's pending orders (§3.4's other
-    requirement) or move its price; see the module docstring for both.
+    **This used to contain a stand-in applier of its own, and deleting that
+    was Task 4's closing step.** While it existed, this file validated the
+    stand-in's arithmetic and ordering rather than the engine's, and the two
+    were free to diverge silently forever with the suite still green. What is
+    left here is the *driver* -- the shape Task 6's sweep will have, minus the
+    sweep -- and `trading/corporate_actions.apply_to_portfolio` is what
+    actually moves the numbers.
+
+    Four things survived the swap because they are this file's, not the
+    applier's:
+
+    1. **The selection.** `applied_at IS NULL`, oldest `ex_date` first,
+       because that is what §3.4 says an action is. An instrument has
+       `_ACTIONS_PER_INSTRUMENT` factor-bearing rows (seeded by
+       `_seed_corporate_actions`), so a draw past that is a generated no-op --
+       a small preview of what Task 5 has to guarantee under concurrency.
+    2. **`ACTION_COUNTS["corporate_action_adjusted_a_position"]`**, read from
+       the quantity held *before* the application, because the applier has
+       overwritten it by the time it returns. That counter is the entire
+       subject of
+       `test_the_pinned_corporate_action_route_still_adjusts_a_held_position`,
+       and it is counted only when there was really a position to multiply:
+       an application against a closed or never-opened holding is arithmetic
+       on zero and proves nothing about the replay, so folding it into the
+       same tally would report reach the run did not have -- the same defect
+       the pinned/generated split exists to prevent.
+    3. **The `applied_at` stamp**, which the applier deliberately does not
+       write: `corporate_actions` has no `portfolio_id`, so `applied_at` is
+       one *global* stamp, and a function scoped to one portfolio that set it
+       would claim coverage the other portfolios' holdings do not have.
+       Stamping it is the sweep's job, and here this driver stands in for the
+       sweep.
+    4. **The commit**, for the same reason -- `apply_to_portfolio` leaves it
+       to its caller (except through `cancel_order`, which commits
+       internally; that only means the work lands a moment earlier).
 
     **The clock advances by a second either side of the stamp, and the two
     advances are not equally load-bearing -- only the one after the stamp is.**
@@ -1085,13 +1114,6 @@ async def _apply_corporate_action(
     calendar date, which is what `sessions`, DAY validity and the TODAY candle
     are all read against.
 
-    **Each row is applied exactly once**, selected by `applied_at IS NULL`,
-    because that is what §3.4 says an action is. An instrument has
-    `_ACTIONS_PER_INSTRUMENT` factor-bearing rows (seeded by
-    `_seed_corporate_actions`), so a draw past that is a generated no-op -- a
-    small preview of what Task 5 has to guarantee under concurrency. The factor
-    comes off the row rather than from the caller, as a real applier's would.
-
     **`price_factor IS NOT NULL` is in the selection, not just the fold --
     and it is currently redundant, deliberately.** The instrument's dividend
     row is seeded *already applied* (see `_seed_corporate_actions`), so
@@ -1100,10 +1122,11 @@ async def _apply_corporate_action(
     defence-in-depth, because **production's normal state is the opposite** --
     dividend rows sit in that table unapplied between the ingest and whatever
     settles them -- and the moment one is seeded unapplied here, this
-    predicate is the only thing stopping the stand-in selecting a factorless
-    row and tripping the assertion below. §3.4 settles a dividend in cash,
-    not in shares, so this stand-in has no business touching one either way;
-    that credit is Task 4's.
+    predicate is what stops a dividend being credited to this file's
+    portfolio. The real applier would credit it (§3.4 settles a dividend in
+    cash), and that would mean teaching `_cash_rebuilt_from_fills` about
+    `cash_ledger` entries with no fill behind them, i.e. reopening invariant 3
+    for no gain to the quantity invariant this file owns.
 
     An earlier version of this paragraph claimed the dividend was seeded
     unapplied and that this predicate was what excluded it. That was false in
@@ -1111,6 +1134,16 @@ async def _apply_corporate_action(
     introduced it -- which is worth leaving on the record, because a redundant
     guard described as a live one is how a later reader comes to believe a
     filter is load-bearing when the data has quietly stopped reaching it.
+
+    **`redis` is new on this signature and is the applier's, not this
+    driver's.** §3.4 cancels a split's pending limit orders, the applier does
+    that through `cancel_order`, and `cancel_order` needs Redis to settle the
+    watch set and publish the `order_update` event. So an application drawn
+    on an instrument this example also has a pending limit order on now
+    cancels it and releases its reservation -- a real behaviour change in this
+    file, and one `_cash_rebuilt_from_fills` already handles, because a
+    cancelled order is no longer `PENDING` and its reservation is no longer
+    outstanding.
     """
     ACTION_COUNTS["corporate_action_draws"] += 1
     action = await db_session.scalar(
@@ -1126,44 +1159,21 @@ async def _apply_corporate_action(
     if action is None:
         ACTION_COUNTS["corporate_action_skipped_already_applied"] += 1
         return
-    price_factor = action.price_factor
-    assert price_factor is not None, "the selection above excludes the factorless rows"
 
     clock.advance(timedelta(seconds=1))
-    holding = await holding_for(db_session, portfolio_id=portfolio_id, instrument_id=instrument_id)
-    if holding is not None:
-        plan = await exit_plans.get_plan(db_session, holding_id=holding.id)
-        adjusted = adjust(
-            qty=holding.qty,
-            avg_cost=holding.avg_cost,
-            factor=price_factor,
-            stop_loss=None if plan is None else plan.stop_loss,
-            target=None if plan is None else plan.target,
-        )
-        # Counted only when there was really a position to multiply. An
-        # application against a closed or never-opened holding is arithmetic
-        # on zero and proves nothing about the replay, so folding it into the
-        # same tally would report reach the run did not have -- the same
-        # defect the pinned/generated split above exists to prevent.
-        if holding.qty > 0:
-            ACTION_COUNTS["corporate_action_adjusted_a_position"] += 1
-        else:
-            ACTION_COUNTS["corporate_action_nothing_to_adjust"] += 1
-        holding.qty = adjusted.qty
-        holding.avg_cost = adjusted.avg_cost
-        holding.updated_at = clock.now()
-        if plan is not None:
-            # Mutated rather than pushed through `set_plan`, which is a full
-            # replace that re-runs `_validate` -- and `_validate` rejects a
-            # past `exit_date`, so a plan whose date has gone by would turn a
-            # price adjustment into an error. Task 4 has to settle that
-            # properly; here it is a stand-in and the figures are what matter.
-            plan.stop_loss = adjusted.stop_loss
-            plan.target = adjusted.target
-            plan.updated_at = clock.now()
-            ACTION_COUNTS["corporate_action_adjusted_a_plan"] += 1
+    held_before = await holding_qty(
+        db_session, portfolio_id=portfolio_id, instrument_id=instrument_id
+    )
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio_id, redis=redis
+    )
+    if held_before > 0:
+        ACTION_COUNTS["corporate_action_adjusted_a_position"] += 1
     else:
         ACTION_COUNTS["corporate_action_nothing_to_adjust"] += 1
+    if applied.plan_adjusted:
+        ACTION_COUNTS["corporate_action_adjusted_a_plan"] += 1
+    ACTION_COUNTS["corporate_action_cancelled_orders"] += len(applied.cancelled_order_ids)
     action.applied_at = clock.now()
     await db_session.commit()
     clock.advance(timedelta(seconds=1))
@@ -1766,6 +1776,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
                 await _apply_corporate_action(
                     db_session,
                     clock,
+                    redis_client,
                     portfolio_id=user_portfolio.id,
                     instrument_id=instrument_ids[which],
                 )
@@ -2217,7 +2228,7 @@ async def test_a_bonus_makes_the_unadjusted_fill_sum_false(db_session, redis_cli
     )
     await buy("100")
     await _apply_corporate_action(
-        db_session, clock, portfolio_id=portfolio.id, instrument_id=instrument.id
+        db_session, clock, redis_client, portfolio_id=portfolio.id, instrument_id=instrument.id
     )
 
     holding = await holding_for(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
@@ -2249,7 +2260,7 @@ async def test_a_fill_after_an_action_makes_the_factor_quotient_false(
     )
     await buy("100")
     await _apply_corporate_action(
-        db_session, clock, portfolio_id=portfolio.id, instrument_id=instrument.id
+        db_session, clock, redis_client, portfolio_id=portfolio.id, instrument_id=instrument.id
     )
     await buy("50")
 
@@ -2284,10 +2295,17 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
     place, so `ROUND_HALF_EVEN` would keep `125.00000002` and `ROUND_HALF_UP`
     gives `125.00000003`.
 
-    Asserted against `adjust()`'s own answer as well as against the literal,
-    because the thing that actually has to hold is that the replay and the
-    engine round the *same way*: either one changing mode alone is a bug this
-    pins, and a tie is the only input that can see the difference.
+    Asserted three ways, against `adjust()`, against the literal, **and
+    against the column the engine's own applier writes**, because the thing
+    that actually has to hold is that all three round identically. The first
+    two alone were not enough, and review caught why: this test creates no
+    `holdings` row and called no applier, so it would still have passed with
+    an applier that bypassed `adjust()` altogether -- say an
+    `UPDATE holdings SET qty = qty / :f`, where Postgres's own division
+    precision followed by the cast to NUMERIC(18,8) is a *different*
+    double-rounding path from Python's 28-significant-digit division. Driving
+    `apply_to_portfolio` against a seeded holding and reading `holdings.qty`
+    back closes fold <-> applier <-> column end to end.
 
     The fill is written directly rather than placed, because a tie needs a
     fractional share count and `place_order` is not the way positions in this
@@ -2324,23 +2342,35 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
             filled_at=OPEN,
         )
     )
-    db_session.add(
-        CorporateAction(
-            instrument_id=instrument.id,
-            isin=instrument.isin,
-            symbol=instrument.symbol,
-            ex_date=TODAY,
-            record_date=None,
-            kind=ActionKind.BONUS.value,
-            price_factor=factor,
-            dividend_amount=None,
-            subject="Bonus 1:4",
-            created_at=OPEN,
-            # Strictly after the fill, so the replay folds the bonus onto it
-            # rather than the other way round.
-            applied_at=OPEN + timedelta(seconds=1),
-        )
+    action = CorporateAction(
+        instrument_id=instrument.id,
+        isin=instrument.isin,
+        symbol=instrument.symbol,
+        ex_date=TODAY,
+        record_date=None,
+        kind=ActionKind.BONUS.value,
+        price_factor=factor,
+        dividend_amount=None,
+        subject="Bonus 1:4",
+        created_at=OPEN,
+        # Strictly after the fill, so the replay folds the bonus onto it
+        # rather than the other way round.
+        applied_at=OPEN + timedelta(seconds=1),
     )
+    db_session.add(action)
+    # The position the fill above would have left behind, written directly for
+    # the same reason the fill is: `place_order` cannot buy a fraction of a
+    # share. This is what `apply_to_portfolio` is driven against below.
+    holding = Holding(
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        qty=qty,
+        avg_cost=PRICES[BIG],
+        realised_pnl=Decimal("0.00"),
+        opened_at=OPEN,
+        updated_at=OPEN,
+    )
+    db_session.add(holding)
     await db_session.commit()
 
     # The tie is real: the exact quotient sits dead between the two
@@ -2352,3 +2382,18 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
     )
     assert replayed == Decimal("125.00000003")
     assert replayed == adjust(qty=qty, avg_cost=PRICES[BIG], factor=factor).qty
+
+    # And the engine's own applier, against `holdings.qty` as Postgres holds
+    # it -- read back as a scalar column rather than off the ORM object, so an
+    # in-memory Decimal the column would have rounded differently on its way
+    # in cannot pass for the stored one.
+    await apply_to_portfolio(
+        db_session,
+        FakeClock(OPEN + timedelta(seconds=1)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
+    )
+    await db_session.commit()
+    stored = await db_session.scalar(select(Holding.qty).where(Holding.id == holding.id))
+    assert stored == Decimal("125.00000003")
