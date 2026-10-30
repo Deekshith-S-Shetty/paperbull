@@ -413,9 +413,16 @@ async def apply_to_portfolio(
     order" chain literally will conclude one of us is wrong: **the portfolio
     row is the real global mutex, not the holding/order ordering.** Every path
     in the engine that touches more than one of these rows takes the
-    `Portfolio` lock first and holds it across the whole span, and all four
-    rows belong to one portfolio -- so two such paths can never interleave
-    their inner acquisitions at all, whatever order those are in. The chain's
+    `Portfolio` lock first and holds it for as long as it holds any of the
+    others, and all four rows belong to one portfolio -- so two such paths can
+    never interleave their inner acquisitions at all, whatever order those are
+    in. ("For as long as it holds any of the others" rather than "across the
+    whole span", because *this* function is the exception that proves the
+    rule: `cancel_order`'s commit drops the portfolio lock mid-loop, as
+    `_cancel_pending_limit_orders` and the batch-read comment both say. The
+    deadlock argument survives because each of the N+1 transactions
+    individually begins with the portfolio lock, and no holding or plan lock
+    is ever held outside one of them.) The chain's
     inner ordering is a convention that keeps the code readable and would
     matter the moment any path stopped taking the portfolio lock first; it is
     not what rules the deadlock out today.

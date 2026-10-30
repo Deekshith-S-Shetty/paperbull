@@ -1206,10 +1206,14 @@ async def test_the_adjustment_uses_a_concurrent_plan_edits_committed_figures(
     plan row, because that is a row to lock. It cannot serialise a concurrent
     `set_plan` **INSERT** when the holding has no plan at read time: there is
     no row, `FOR UPDATE` locks nothing, and the unique constraint on
-    `holding_id` settles the race afterwards. That case is benign -- the
-    plan the user creates is written against the post-split price they are
-    looking at, so it needs no adjustment -- but it is the boundary of the
-    guarantee, not part of it.
+    `holding_id` settles the race afterwards. That case is benign **on the
+    expected timeline** -- the plan the user creates is written against the
+    post-split price they are looking at, so it needs no adjustment -- but
+    note that this half rests on what the UI is showing, not on a mechanism:
+    a user looking at unadjusted figures between the 07:30 ingest and the
+    09:17 open would create a pre-split plan on a post-split position. Narrow
+    window, and either way it is the boundary of the guarantee rather than
+    part of it.
     """
     clock = FakeClock(NOW)
     portfolio = await make_portfolio(db_session, "staleplan@example.com")
