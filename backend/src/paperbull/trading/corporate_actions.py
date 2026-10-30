@@ -476,12 +476,24 @@ async def apply_to_portfolio(
         # rather than raising on a tick path.
         return Application()
 
-    holding = await session.scalar(
-        select(Holding)
-        .where(Holding.portfolio_id == portfolio_id, Holding.instrument_id == instrument_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    # `one_or_none()` rather than `session.scalar()`, which would silently take
+    # the first of several rows. `uq_holdings_portfolio_instrument`
+    # (alembic 0014) makes (portfolio, instrument) unique, so this can never
+    # raise while the filters are right -- and it raises loudly the moment one
+    # of them is wrong. That is not hypothetical tidiness: review measured
+    # that deleting `Holding.instrument_id == instrument_id` left every test
+    # in `test_corporate_actions.py` green, because `scalar()` happened to
+    # return the correct row of the two on offer, and only the §4.7 suite
+    # noticed. Enforcing the cardinality the schema already guarantees is what
+    # makes that mutation fire wherever Postgres puts the rows.
+    holding = (
+        await session.scalars(
+            select(Holding)
+            .where(Holding.portfolio_id == portfolio_id, Holding.instrument_id == instrument_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).one_or_none()
 
     if action.price_factor is not None:
         return await _apply_factor(
