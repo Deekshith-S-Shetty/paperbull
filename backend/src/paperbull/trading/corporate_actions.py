@@ -347,6 +347,14 @@ async def _cancel_pending_limit_orders(
             # reads a column off these objects, and `cancel_order` re-reads
             # each one `FOR UPDATE` with `populate_existing` itself -- which
             # is the read whose freshness actually decides anything.
+            #
+            # **This batch lock has a one-iteration lifetime**, and that is
+            # worth saying rather than leaving to be discovered: the first
+            # `cancel_order` commits, which releases every lock this statement
+            # took, so orders 2..N are unlocked for the rest of the loop. It
+            # is harmless only because `cancel_order` re-locks each one
+            # itself, and it is why the `OrderNotCancellable` catch below is
+            # reachable at all rather than merely defensive.
             .with_for_update()
             .order_by(Order.id)
         )
@@ -396,6 +404,21 @@ async def apply_to_portfolio(
     in the published chain either (`set_plan` locks only the plan row, and
     nothing else holds a plan lock while reaching for a portfolio or a
     holding), so inserting it between holding and order adds no cycle.
+
+    **The holding/order half of that order is inverted relative to
+    `sweeps.py`, and that is not a bug in either.** `fill_at_session_open`
+    takes portfolio -> order -> holding -> exit plan; this takes portfolio ->
+    holding -> exit plan -> order. Both are safe for a reason worth stating,
+    because the next reader who takes the published "portfolio -> holding ->
+    order" chain literally will conclude one of us is wrong: **the portfolio
+    row is the real global mutex, not the holding/order ordering.** Every path
+    in the engine that touches more than one of these rows takes the
+    `Portfolio` lock first and holds it across the whole span, and all four
+    rows belong to one portfolio -- so two such paths can never interleave
+    their inner acquisitions at all, whatever order those are in. The chain's
+    inner ordering is a convention that keeps the code readable and would
+    matter the moment any path stopped taking the portfolio lock first; it is
+    not what rules the deadlock out today.
 
     **`populate_existing=True` on every row this locks and then mutates.** A
     `FOR UPDATE` lock does *not* refresh an instance already in the session's
@@ -448,9 +471,36 @@ async def apply_to_portfolio(
     publish are all built around that commit), so an application that cancels
     an order is committed by the first such call, carrying this function's
     holding and plan writes with it. That is why the cancellations run last:
-    everything else is already flushed, so the commit they force lands a
-    complete application rather than half of one. `reset_portfolio` has the
-    same shape for the same reason.
+    everything else is already flushed, so the commit they force carries a
+    *finished* holding and plan rather than half of one. `reset_portfolio`
+    has the same shape for the same reason.
+
+    Three consequences of that forced commit, all of them the caller's to
+    live with rather than this function's to fix:
+
+    1. **Recovery is by detection, never by rollback.** On an exception the
+       caller gets no `Application` back at all, so it cannot tell from the
+       return value whether a commit already landed. `session.rollback()`
+       after a failure part-way through is therefore not an undo -- whatever
+       `cancel_order` committed is already durable, and the rollback discards
+       only what came after it. A caller that needs to know what happened has
+       to read the rows.
+    2. **The commit makes everything else open in the caller's session
+       durable too**, not just this application's writes. So a sweep **must
+       commit per portfolio and must never batch several portfolios into one
+       transaction**: portfolio A's cancellation would make portfolio B's
+       half-finished work permanent. `fill_at_session_open`'s per-portfolio
+       commit is the shape to copy, and this is a second, independent reason
+       for it beyond the one it already has.
+    3. **With two or more orders to cancel the set itself can land partly.**
+       Each `cancel_order` is its own transaction, so a failure between them
+       leaves a measured state like `qty=500.00000000`,
+       `statuses=['cancelled', 'pending']`, one reservation still held, and
+       nothing anywhere recording that it was partial. The order residue is
+       self-healing -- a re-run cancels what is still pending -- but the
+       holding is not, because it has already been scaled and a re-run would
+       scale it again. That is the `applied_at` window, it is Task 5's to
+       close, and it is identical whether 0, 1 or N orders were cancelled.
     """
     if action.instrument_id is None:
         # `corporate_actions.instrument_id` is nullable: ON DELETE SET NULL,
@@ -650,6 +700,28 @@ async def _credit_dividend(
     unexplainable row. `ledger.append` quantizes identically
     (`ROUND_HALF_UP` to paise), so passing the already-quantized figure is
     idempotent rather than a second, different rounding.
+
+    **`credit <= 0` rather than `== 0`, and the inequality is doing work.**
+    It also swallows a *negative* `dividend_amount`, which is not a thing a
+    dividend can be -- and swallowing is deliberately not what
+    `apply_to_portfolio` does with the other impossible input it meets, a row
+    naming no instrument, which raises. The asymmetry is on purpose: a NULL
+    `instrument_id` is a *selection* fault in the caller, and a silent no-op
+    there is how a row that was never applicable gets stamped as applied,
+    whereas a negative amount is a corrupt *value* in one row and refusing to
+    pay a negative dividend is the right answer to it in every case. Nothing
+    is lost by not raising: the row is still unapplied, and it is visible as
+    a negative in a column no other code reads.
+
+    **One thing this relies on that the schema does not enforce.** The two
+    paths are exclusive because `parser.py` makes them exclusive -- it
+    returns a `price_factor` or a `dividend_amount` or neither, never both.
+    `alembic 0006_corporate_actions.py` has **no CHECK constraint** on that;
+    both columns are plain nullable NUMERICs. So a row carrying both would
+    take `apply_to_portfolio`'s factor branch and silently drop the dividend.
+    That exclusivity is a parser guarantee, not a schema one, and a future
+    writer of that table (a manual correction, a second ingest source) would
+    not inherit it.
     """
     qty = holding.qty if holding is not None else Decimal("0")
     credit = _quantize(amount_per_share * qty, _PAISE)
