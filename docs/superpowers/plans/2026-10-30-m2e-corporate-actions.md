@@ -255,7 +255,7 @@ one would pass under any of the three.
 
 Requirements the table compresses:
 
-- **`LedgerEntryType.DIVIDEND` exists at `trading/enums.py:39` with no writer.** This task is its first. Use `ledger.append`, which already quantises to paise with `ROUND_HALF_UP`, and set `ref_type`/`ref_id` so the credit traces back to the action that caused it.
+- **`LedgerType.DIVIDEND` exists at `trading/enums.py:32` with no writer.** This task is its first. Use `ledger.append`, which already quantises to paise with `ROUND_HALF_UP`, and set `ref_type`/`ref_id` so the credit traces back to the action that caused it. (Corrected during execution: this plan and the pre-flight scan both said `LedgerEntryType`, a type that does not exist. The member and the file were right; the type name was never re-derived from the code. Task 4 found it.)
 - **Take the portfolio lock first.** The global order is portfolio → holding → order, and M2b reproduced a real `asyncpg.DeadlockDetectedError` from an inversion. This function touches all three, so it is exactly the shape that deadlocks.
 - **A cancelled order releases its reserved cash.** `cancel_order` already does this; do not reimplement it, and do not bypass it.
 - **An exit plan survives the adjustment.** M2b's rule is that *a position reaching zero spends its plan* — an adjustment does not reach zero, so the plan must persist with adjusted figures. Do not let a quantity change look like a close.
