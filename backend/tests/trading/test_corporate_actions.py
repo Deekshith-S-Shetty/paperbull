@@ -879,9 +879,12 @@ async def test_a_pending_market_order_on_the_instrument_is_left_alone(
     )
     await db_session.commit()
 
-    assert applied.cancelled_order_ids == ()
+    # Stored state before the returned ids, as everywhere else in this
+    # section: an empty `cancelled_order_ids` is the weakest of the facts
+    # here, and failing on it first would make it the only one reported.
     stored_status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
     assert stored_status == OrderStatus.PENDING
+    assert applied.cancelled_order_ids == ()
 
 
 async def test_only_this_portfolio_and_this_instrument_are_touched(
@@ -928,7 +931,9 @@ async def test_only_this_portfolio_and_this_instrument_are_touched(
     )
     await db_session.commit()
 
-    assert applied.cancelled_order_ids == ()
+    # Stored state before the returned ids, as everywhere else in this
+    # section: an empty `cancelled_order_ids` is the weakest of the facts
+    # here, and failing on it first would make it the only one reported.
     assert await _stored(db_session, my_holding) == (Decimal("200.00000000"), Decimal("625.0000"))
     assert await _stored(db_session, their_holding) == (
         Decimal("100.00000000"),
@@ -937,6 +942,7 @@ async def test_only_this_portfolio_and_this_instrument_are_touched(
     for untouched in (their_order, my_unrelated_order):
         status = await db_session.scalar(select(Order.status).where(Order.id == untouched.id))
         assert status == OrderStatus.PENDING
+    assert applied.cancelled_order_ids == ()
 
 
 async def test_a_dividend_cancels_nothing(db_session, redis_client) -> None:
@@ -970,9 +976,12 @@ async def test_a_dividend_cancels_nothing(db_session, redis_client) -> None:
     )
     await db_session.commit()
 
-    assert applied.cancelled_order_ids == ()
+    # Stored state before the returned ids, as everywhere else in this
+    # section: an empty `cancelled_order_ids` is the weakest of the facts
+    # here, and failing on it first would make it the only one reported.
     status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
     assert status == OrderStatus.PENDING
+    assert applied.cancelled_order_ids == ()
 
 
 async def test_a_suspended_instruments_holding_is_still_adjusted(db_session, redis_client) -> None:
@@ -1042,13 +1051,16 @@ async def test_an_action_carrying_neither_a_factor_nor_an_amount_does_nothing(
     )
     await db_session.commit()
 
-    assert applied.adjusted is None
-    assert applied.dividend is None
-    assert applied.cancelled_order_ids == ()
+    # Stored state before the returned ids, as everywhere else in this
+    # section: an empty `cancelled_order_ids` is the weakest of the facts
+    # here, and failing on it first would make it the only one reported.
     assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
     assert await ledger.balance(db_session, portfolio.id) == before
     status = await db_session.scalar(select(Order.status).where(Order.id == order.id))
     assert status == OrderStatus.PENDING
+    assert applied.adjusted is None
+    assert applied.dividend is None
+    assert applied.cancelled_order_ids == ()
 
 
 async def test_an_action_linked_to_no_instrument_is_refused(db_session, redis_client) -> None:
