@@ -30,8 +30,9 @@ def upgrade() -> None:
     # otherwise. Hence a row per (action, portfolio), whose *existence* is the
     # evidence and therefore survives any commit boundary.
     #
-    # `0018`'s filename anticipated this table and created only the column;
-    # this revision is the table, and its filename matches its content.
+    # `0018`'s filename anticipated this table and created only the column.
+    # It has been renamed to `0018_corporate_action_applied_at.py` to say what
+    # it does, so this revision is the only one whose name claims the table.
     op.create_table(
         "corporate_action_applications",
         sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),

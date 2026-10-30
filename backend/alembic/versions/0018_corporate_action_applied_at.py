@@ -1,7 +1,14 @@
-"""corporate action applications
+"""corporate action applied_at
 
 Revision ID: 0018
 Revises: 0017
+
+Renamed from `0018_corporate_action_applications.py`, which promised a table
+this revision never created: it adds one nullable column and nothing else.
+The table arrived as `0019`, and two migrations sharing a descriptive slug is
+the kind of thing a reader resolves by guessing. Alembic keys on the revision
+id in this file, not on the filename, so the rename changes nothing about the
+history -- and `0018` has not left this branch.
 """
 
 import sqlalchemy as sa
