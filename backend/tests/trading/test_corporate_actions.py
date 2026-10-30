@@ -28,17 +28,18 @@ numbers; only the application section pins that those numbers reach the two
 columns they are for, the right way round and tick-aligned.
 """
 
+import asyncio
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.platform.clock import FakeClock
-from paperbull.trading import exit_plans, ledger
+from paperbull.trading import corporate_actions, exit_plans, ledger
 from paperbull.trading.corporate_actions import Application, adjust, apply_to_portfolio
 from paperbull.trading.enums import (
     DataQuality,
@@ -49,7 +50,14 @@ from paperbull.trading.enums import (
     Validity,
 )
 from paperbull.trading.holdings import holding_for
-from paperbull.trading.models import CashLedgerEntry, ExitPlan, Holding, Order
+from paperbull.trading.models import (
+    CashLedgerEntry,
+    CorporateActionApplication,
+    ExitPlan,
+    Holding,
+    Order,
+    Portfolio,
+)
 from paperbull.trading.portfolios import STARTING_CAPITAL
 from paperbull.trading.triggers import evaluate_tick, fire_trigger
 
@@ -1456,3 +1464,552 @@ async def test_a_bonus_makes_a_fractional_position_that_still_exits_in_full(
     # The whole position, to the last satoshi-scale fraction of a share.
     assert await _stored(db_session, holding) == (Decimal("0.00000000"), Decimal("0.0000"))
     assert await exit_plans.get_plan(db_session, holding_id=holding.id) is None
+
+
+# --- Applied exactly once, under concurrency -------------------------------
+#
+# The whole point of a once-only gate. A split applied twice quadruples a
+# position; a dividend paid twice credits money that does not exist, and cash
+# is derived by summing `cash_ledger`, so a duplicate credit is
+# indistinguishable from real money the moment it lands.
+
+
+async def _applications(db_session, action: CorporateAction) -> list[int]:
+    """Which portfolios this action is recorded against, in id order.
+
+    The gate's own state, asserted as a *list* rather than a count so a test
+    fails on which portfolio is recorded and not merely on how many are --
+    `[]` against `[7]` and `[7]` against `[7, 8]` are different faults, and
+    the second is the one a gate keyed too broadly produces.
+    """
+    return list(
+        await db_session.scalars(
+            select(CorporateActionApplication.portfolio_id)
+            .where(CorporateActionApplication.corporate_action_id == action.id)
+            .order_by(CorporateActionApplication.portfolio_id)
+        )
+    )
+
+
+async def test_applying_the_same_split_twice_adjusts_the_holding_once(
+    db_session, redis_client
+) -> None:
+    """The simplest shape of the fault, and the one that is invisible after it
+    happens: 100 shares at a factor of 0.2 is 500 shares at ₹250, and applying
+    the same row twice makes it 2,500 at ₹50 with nothing in the schema or the
+    numbers afterwards to say which it was.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "twice@example.com")
+    instrument = await make_instrument(db_session, symbol="TWICE1", isin="INETWICE1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    first = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+    second = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    # One record, for this portfolio, written by the first pass.
+    assert await _applications(db_session, action) == [portfolio.id]
+    assert (first.already_applied, second.already_applied) == (False, True)
+    # Reported last, because it is the weakest of the three facts: the second
+    # pass did no arithmetic at all, which the stored qty above already says.
+    assert second.adjusted is None
+
+
+async def test_applying_the_same_dividend_twice_credits_once(db_session, redis_client) -> None:
+    """₹12.50 a share on 100 shares is ₹1,250.00 -- once.
+
+    The ledger row is asserted before the balance, which is the house order in
+    this file: cash is derived by summing `cash_ledger`, so two rows and one
+    row of twice the value produce the same balance, and the row count is the
+    only thing that says which happened.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "divtwice@example.com")
+    instrument = await make_instrument(db_session, symbol="DIVTW1", isin="INEDIVTW1AB")
+    await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    credits = list(
+        await db_session.scalars(
+            select(CashLedgerEntry.amount).where(
+                CashLedgerEntry.portfolio_id == portfolio.id,
+                CashLedgerEntry.type == LedgerType.DIVIDEND,
+            )
+        )
+    )
+    assert credits == [Decimal("1250.00")]
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL + Decimal("1250.00")
+    assert await _applications(db_session, action) == [portfolio.id]
+
+
+async def test_two_concurrent_appliers_in_separate_sessions_apply_once(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """Two appliers racing on one portfolio, each in its own session and its
+    own transaction, as two overlapping sweep processes would be.
+
+    The portfolio lock serialises them -- which is exactly why this test is
+    not sufficient on its own and why the forced-commit probe below exists.
+    Serialised is not the same as gated: without a gate the second applier
+    simply waits its turn and then scales the *already scaled* holding, which
+    is how a lock-only design produces 2,500 shares with no error anywhere.
+    """
+    portfolio = await make_portfolio(db_session, "race@example.com")
+    instrument = await make_instrument(db_session, symbol="RACE1", isin="INERACE1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    async def race() -> Application:
+        async with db_sessionmaker() as session:
+            mine = await session.get(CorporateAction, action.id)
+            assert mine is not None
+            applied = await apply_to_portfolio(
+                session,
+                FakeClock(NOW),
+                action=mine,
+                portfolio_id=portfolio.id,
+                redis=redis_client,
+            )
+            await session.commit()
+            return applied
+
+    both = await asyncio.gather(race(), race())
+
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applications(db_session, action) == [portfolio.id]
+    # Exactly one claimer, whichever of the two won the lock.
+    assert sorted(applied.already_applied for applied in both) == [False, True]
+
+
+async def test_a_second_portfolio_is_not_blocked_by_the_first_portfolios_application(
+    db_session, redis_client
+) -> None:
+    """The reason the gate cannot be keyed on the action alone, which is the
+    whole of why `corporate_actions.applied_at` cannot be it.
+
+    Two portfolios hold the same stock through the same split. Key the record
+    on `corporate_action_id` by itself -- which is the shape `applied_at`
+    forces, since `corporate_actions` has no `portfolio_id` -- and the second
+    portfolio is skipped the instant the first one finishes, leaving it
+    unadjusted behind a marker that says otherwise.
+    """
+    clock = FakeClock(NOW)
+    first = await make_portfolio(db_session, "firstpf@example.com")
+    second = await make_portfolio(db_session, "secondpf@example.com")
+    instrument = await make_instrument(db_session, symbol="BOTH1", isin="INEBOTH1ABC")
+    first_holding = await make_holding(db_session, first.id, instrument.id)
+    second_holding = await make_holding(db_session, second.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=first.id, redis=redis_client
+    )
+    await db_session.commit()
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=second.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, first_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    assert await _stored(db_session, second_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    # Two records for one action, which is the shape `applied_at` cannot have.
+    assert await _applications(db_session, action) == sorted([first.id, second.id])
+
+
+async def test_a_re_run_does_not_credit_a_dividend_on_shares_bought_afterwards(
+    db_session, redis_client
+) -> None:
+    """Why an application that credited nothing is still recorded.
+
+    The portfolio held nothing at the ex-date, so the first pass writes no
+    ledger row -- there is no entitlement and a ₹0.00 `dividend` line would
+    say something untrue. Then the user buys 100 shares. A re-run that gated
+    on "is there a dividend row for this action?" would see none, decide the
+    dividend was never paid, and credit ₹1,250 against a position bought
+    *after* the ex-date -- money the portfolio was never entitled to, in the
+    one column a user audits.
+
+    So the record is of the application, not of its effect: "nothing was due"
+    is a result, and it is as final as a credit.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "boughtlater@example.com")
+    instrument = await make_instrument(db_session, symbol="LATER1", isin="INELATER1AB")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # The buy that makes the re-run dangerous: a real position, held now, that
+    # did not exist at the ex-date.
+    await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    await db_session.commit()
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert (
+        await db_session.scalar(
+            select(CashLedgerEntry.id).where(
+                CashLedgerEntry.portfolio_id == portfolio.id,
+                CashLedgerEntry.type == LedgerType.DIVIDEND,
+            )
+        )
+        is None
+    )
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+    # Recorded by the first pass even though it credited nothing: that record
+    # is the only thing standing between the position above and ₹1,250 it was
+    # never entitled to.
+    assert await _applications(db_session, action) == [portfolio.id]
+
+
+class _CancellationFailed(Exception):
+    """A fault injected between two `cancel_order` calls, which is the one
+    place an application can genuinely land in halves."""
+
+
+async def test_a_re_run_repairs_the_order_a_partial_application_left_pending(
+    db_session, db_sessionmaker, redis_client, monkeypatch
+) -> None:
+    """The partial-application path, measured, then re-run.
+
+    `cancel_order` commits (`orders.py`), so with two pending limit orders an
+    application lands in two transactions and a failure between them is
+    durable: the holding is scaled and committed, order 1 is cancelled, order
+    2 is still pending with its cash reserved, and **nothing anywhere records
+    that it was partial.** This is the state Task 4 measured and documented.
+
+    What the gate decides is what a re-run does with it, and the two halves
+    want opposite treatment:
+
+    * the holding has already been scaled, and scaling it again is the
+      unrecoverable fault this task exists to prevent -- so the gate must
+      refuse it;
+    * order 2 is still priced in pre-adjustment rupees, and cancelling an
+      order that is already cancelled is impossible rather than harmful
+      (`cancel_order` raises `OrderNotCancellable`, which the loop catches) --
+      so the cancellation is **outside** the gate and a re-run repairs it.
+
+    Gate the cancellation too and this test's second half leaves order 2
+    pending forever with ₹20,100 of the user's cash reserved against a price
+    that no longer refers to anything.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "partial@example.com")
+    instrument = await make_instrument(db_session, symbol="PART1", isin="INEPART1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    first = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("10050.00"),
+    )
+    second = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("20100.00"),
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+    # Captured before the injected failure: the rollback below expires every
+    # object this session holds, so an `.id` read afterwards would be a lazy
+    # load from a sync context (`MissingGreenlet`) rather than a test failure.
+    portfolio_id, holding_id, action_id = portfolio.id, holding.id, action.id
+    first_id, second_id = first.id, second.id
+
+    real_cancel = corporate_actions.cancel_order
+    calls: list[int] = []
+
+    async def flaky_cancel(session, clock_, *, order, redis):
+        calls.append(order.id)
+        if len(calls) > 1:
+            raise _CancellationFailed(f"injected failure cancelling order {order.id}")
+        return await real_cancel(session, clock_, order=order, redis=redis)
+
+    # Patched on the module attribute the applier resolves at call time, not
+    # on a statement count inside `_cancel_pending_limit_orders`: this stays
+    # honest the next time that function gains a query.
+    monkeypatch.setattr(corporate_actions, "cancel_order", flaky_cancel)
+    with pytest.raises(_CancellationFailed):
+        await apply_to_portfolio(
+            db_session, clock, action=action, portfolio_id=portfolio_id, redis=redis_client
+        )
+    await db_session.rollback()
+    monkeypatch.undo()
+    assert calls == [first_id, second_id]
+
+    # The measured partial state, read through a *second* session so that
+    # "durable" means committed rather than merely present in the identity
+    # map of the session that wrote it.
+    async with db_sessionmaker() as observer:
+        assert (
+            await observer.scalar(select(Holding.qty).where(Holding.id == holding_id))
+        ) == Decimal("500.00000000")
+        assert list(
+            await observer.scalars(
+                select(Order.status).where(Order.id.in_([first_id, second_id])).order_by(Order.id)
+            )
+        ) == [OrderStatus.CANCELLED, OrderStatus.PENDING]
+        assert (
+            await observer.scalar(
+                select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
+            )
+        ) is None
+        # The record is durable too, and by the same commit: this is what
+        # makes the re-run below a repair rather than a second application.
+        assert list(
+            await observer.scalars(
+                select(CorporateActionApplication.portfolio_id).where(
+                    CorporateActionApplication.corporate_action_id == action_id
+                )
+            )
+        ) == [portfolio_id]
+
+    # The re-run re-selects its rows, which is what a second sweep pass does
+    # and what this session has to do anyway after the rollback.
+    rerun_action = await db_session.get(CorporateAction, action_id)
+    assert rerun_action is not None
+    applied = await apply_to_portfolio(
+        db_session, clock, action=rerun_action, portfolio_id=portfolio_id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # Not compounded: 500, not 2,500.
+    assert (
+        await db_session.execute(
+            select(Holding.qty, Holding.avg_cost).where(Holding.id == holding_id)
+        )
+    ).one() == (Decimal("500.00000000"), Decimal("250.0000"))
+    # And repaired: order 2 cancelled and its ₹20,100 back.
+    assert list(
+        await db_session.scalars(
+            select(Order.status).where(Order.id.in_([first_id, second_id])).order_by(Order.id)
+        )
+    ) == [OrderStatus.CANCELLED, OrderStatus.CANCELLED]
+    assert await ledger.balance(db_session, portfolio_id) == STARTING_CAPITAL
+    assert applied.cancelled_order_ids == (second_id,)
+    assert applied.adjusted is None
+    assert applied.already_applied is True
+
+
+async def test_the_record_outlives_the_commit_the_cancellation_forces(
+    db_session, db_sessionmaker, redis_client, monkeypatch
+) -> None:
+    """The probe that decides the mechanism, and the one no single-transaction
+    guard can pass.
+
+    `cancel_order` commits, and that commit **releases the portfolio lock**
+    this applier took as its first statement. So there is a real window,
+    inside one application, where a second applier can acquire the portfolio
+    lock and walk the same path -- and the only thing standing in front of it
+    is whatever the first applier has already made *durable*.
+
+    A `SELECT ... FOR UPDATE` on the `corporate_actions` row -- the plan's
+    other candidate -- is released by that same commit and leaves nothing
+    behind, so the second applier takes it unopposed and scales the holding
+    again. A record committed by that commit does not.
+
+    The second session is given a 250ms `lock_timeout` deliberately: it is far
+    more than enough when the lock is free, and nowhere near enough if the
+    first applier still held it. So this probe also *proves* the window it
+    claims to exploit, rather than assuming the commit dropped the lock.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "window@example.com")
+    instrument = await make_instrument(db_session, symbol="WIND1", isin="INEWIND1ABC")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("10050.00"),
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    real_cancel = corporate_actions.cancel_order
+    second: dict[str, Application] = {}
+
+    async def cancel_then_let_the_second_applier_in(session, clock_, *, order, redis):
+        cancelled = await real_cancel(session, clock_, order=order, redis=redis)
+        async with db_sessionmaker() as other:
+            await other.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            mine = await other.get(CorporateAction, action.id)
+            assert mine is not None
+            second["applied"] = await apply_to_portfolio(
+                other, FakeClock(NOW), action=mine, portfolio_id=portfolio.id, redis=redis
+            )
+            await other.commit()
+        return cancelled
+
+    monkeypatch.setattr(corporate_actions, "cancel_order", cancel_then_let_the_second_applier_in)
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+    monkeypatch.undo()
+
+    # One application, from two appliers that were never serialised by a lock.
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applications(db_session, action) == [portfolio.id]
+    assert second["applied"].already_applied is True
+    assert second["applied"].adjusted is None
+
+
+async def test_an_action_nothing_can_act_on_records_no_application(
+    db_session, redis_client
+) -> None:
+    """`ActionKind.OTHER` is a third table state §3.4's two-row table does not
+    cover -- `parser.py` writes it with neither a factor nor an amount (NCRPS,
+    a buyback, a capital reduction) and those rows are in the table today.
+
+    It is a no-op, and **the no-op must not be recorded.** A recorded
+    application is permanent and the gate cites it forever, while
+    `price_factor` and `dividend_amount` are plain nullable columns with no
+    CHECK constraint behind them (alembic 0006) -- a corrected ingest or a
+    manual fix can fill one in. Record the no-op and the corrected row is
+    refused on the strength of an application that did nothing at all.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "other@example.com")
+    instrument = await make_instrument(db_session, symbol="OTHER1", isin="INEOTHER1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.OTHER,
+        subject="Scheme of Arrangement",
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _applications(db_session, action) == []
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert applied == Application()
+
+    # And the correction still applies, which is the half the record would
+    # have cost: the same row, given the factor it should have had.
+    action.price_factor = Decimal("0.2")
+    await db_session.flush()
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applications(db_session, action) == [portfolio.id]
+
+
+async def test_a_deleted_portfolio_records_no_application(db_session, redis_client) -> None:
+    """The portfolio-missing exit sits *before* the gate, and this pins that
+    ordering rather than the exit itself (which Task 4 already covers).
+
+    `corporate_action_applications.portfolio_id` has a foreign key, so a
+    record for a portfolio that no longer exists cannot be written at all --
+    the question is only whether the attempt raises `IntegrityError` into a
+    sweep that was doing nothing wrong, or whether the quiet exit comes first.
+    It comes first.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "deleted@example.com")
+    instrument = await make_instrument(db_session, symbol="GONE1", isin="INEGONE1ABC")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    portfolio_id = portfolio.id
+    await db_session.commit()
+    await db_session.execute(delete(Portfolio).where(Portfolio.id == portfolio_id))
+    await db_session.commit()
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio_id, redis=redis_client
+    )
+    await db_session.commit()
+
+    assert applied == Application()
+    assert await _applications(db_session, action) == []

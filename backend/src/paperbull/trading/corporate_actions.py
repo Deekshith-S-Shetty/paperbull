@@ -133,9 +133,12 @@ module rounds. The deviation is accepted, not eliminated, because at the
 import logging
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, cast
 
 from redis.asyncio import Redis
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
@@ -144,7 +147,13 @@ from paperbull.platform.clock import Clock
 from paperbull.trading import ledger
 from paperbull.trading.enums import LedgerType, OrderStatus, OrderType
 from paperbull.trading.errors import OrderNotCancellable
-from paperbull.trading.models import ExitPlan, Holding, Order, Portfolio
+from paperbull.trading.models import (
+    CorporateActionApplication,
+    ExitPlan,
+    Holding,
+    Order,
+    Portfolio,
+)
 from paperbull.trading.orders import cancel_order
 from paperbull.trading.pricing import align_to_tick
 
@@ -233,12 +242,122 @@ class Application:
     not the same as a holding row at qty 0, where the arithmetic really ran
     and produced zeros. `dividend` is the credited amount in rupees, `None`
     when nothing was credited (see `apply_to_portfolio` for when that is).
+
+    `already_applied` is the one field that is not about this portfolio's
+    rows: it is `True` when the once-only gate found this (action, portfolio)
+    pair already recorded, so **nothing in `adjusted`, `plan_adjusted` or
+    `dividend` ran**. It is not redundant with "every other field is empty" --
+    a dividend on a portfolio holding nothing returns exactly the same empty
+    fields on its *first* application, and the sweep needs to tell "nothing
+    was due" from "this was done already". `cancelled_order_ids` can still be
+    non-empty alongside it; see `apply_to_portfolio` on why cancellation sits
+    outside the gate.
     """
 
     adjusted: AdjustedPosition | None = None
     plan_adjusted: bool = False
     dividend: Decimal | None = None
     cancelled_order_ids: tuple[int, ...] = ()
+    already_applied: bool = False
+
+
+async def _record_application(
+    session: AsyncSession, clock: Clock, *, corporate_action_id: int, portfolio_id: int
+) -> bool:
+    """Claim this (action, portfolio) pair. **`True` only for the claimer.**
+
+    This is the once-only gate, and the three things about it that matter are
+    all in the one statement below.
+
+    **1. The record is per portfolio, because the thing being tracked is.**
+    §3.4 says "applied once, tracked by `applied_at`", and
+    `corporate_actions.applied_at` cannot do it: that table has no
+    `portfolio_id`, so the stamp is global and §4.7's replay reads it as
+    "applied to every holding of this instrument, in every portfolio". A
+    per-portfolio applier that set it would claim that coverage after the
+    first portfolio and skip every other one. `applied_at` keeps the only
+    meaning it can honestly carry -- *the sweep ran to completion* -- and is
+    not written here.
+
+    **2. A row's existence survives the commit; a lock does not.** The other
+    candidate was `SELECT ... FOR UPDATE` on the `corporate_actions` row. It
+    cannot work *here*, whatever its isolation level, because an application
+    is not one transaction: `cancel_order` commits (`orders.py`), and that
+    commit releases the portfolio lock this applier took as its first
+    statement, so a second applier can enter the same path mid-application.
+    An action-row lock is released by that same commit and leaves nothing
+    behind; this row is committed *by* it.
+    `test_the_record_outlives_the_commit_the_cancellation_forces` is that
+    window, reproduced.
+
+    **3. The branch on the affected-row count is the whole guarantee, and the
+    UNIQUE constraint is what makes the branch honest.** The constraint
+    (`uq_corporate_action_applications_action_portfolio`, alembic 0019) is
+    what makes two applications *impossible*; `ON CONFLICT DO NOTHING` plus
+    this branch is what makes the second one a clean no-op instead of an
+    `IntegrityError` that would abort a sweep part-way through. Both halves
+    are load-bearing and they guarantee different things: delete the
+    constraint and a double application becomes possible; delete the
+    `ON CONFLICT` and it stays impossible but a re-run becomes fatal.
+
+    `rowcount == 1` rather than `bool(rowcount)`: this inserts exactly one row
+    and Postgres reports `INSERT 0 0` for a skipped conflict, so the only two
+    honest answers are 1 and 0. A driver that reported `-1` for "unknown"
+    would make this return `False` forever -- every application skipped, every
+    test red -- where `bool(-1)` would make it return `True` forever and
+    silently apply everything twice. The comparison fails loudly in the one
+    direction that can be wrong.
+
+    Concurrency, for completeness: two appliers reaching this statement in
+    overlapping transactions do not both get `True`. The portfolio lock above
+    already serialises them, and if it did not, `ON CONFLICT DO NOTHING`
+    itself waits on the conflicting speculative insertion and then reports
+    zero rows once the other transaction commits.
+    """
+    result = cast(
+        "CursorResult[Any]",
+        await session.execute(
+            insert(CorporateActionApplication)
+            .values(
+                corporate_action_id=corporate_action_id,
+                portfolio_id=portfolio_id,
+                # §2.4's injected clock, never the wall clock.
+                applied_at=clock.now(),
+            )
+            .on_conflict_do_nothing(index_elements=["corporate_action_id", "portfolio_id"])
+        ),
+    )
+    return result.rowcount == 1
+
+
+async def _locked_holding(
+    session: AsyncSession, *, portfolio_id: int, instrument_id: int
+) -> Holding | None:
+    """This portfolio's holding in this instrument, locked and refreshed.
+
+    `one_or_none()` rather than `session.scalar()`, which would silently take
+    the first of several rows. `uq_holdings_portfolio_instrument`
+    (alembic 0014) makes (portfolio, instrument) unique, so this can never
+    raise while the filters are right -- and it raises loudly the moment one
+    of them is wrong. That is not hypothetical tidiness: review measured that
+    deleting `Holding.instrument_id == instrument_id` left every test in
+    `test_corporate_actions.py` green, because `scalar()` happened to return
+    the correct row of the two on offer, and only the §4.7 suite noticed.
+    Enforcing the cardinality the schema already guarantees is what makes that
+    mutation fire wherever Postgres puts the rows.
+
+    `populate_existing=True` is not optional and its absence is invisible --
+    see `apply_to_portfolio`'s docstring, and the two-session probe
+    `test_the_adjustment_uses_a_concurrent_fills_committed_quantity`.
+    """
+    return (
+        await session.scalars(
+            select(Holding)
+            .where(Holding.portfolio_id == portfolio_id, Holding.instrument_id == instrument_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).one_or_none()
 
 
 def _aligned_plan_figures(
@@ -394,11 +513,43 @@ async def apply_to_portfolio(
     (`ActionKind.OTHER` -- NCRPS, a buyback, a capital reduction) has no §3.4
     portfolio effect and is a no-op.
 
+    **Applied exactly once, and the record is what says so.** Between the
+    portfolio lock and the first write, this claims the (action, portfolio)
+    pair by inserting a `corporate_action_applications` row
+    `ON CONFLICT DO NOTHING`; **only an insert that affected one row lets the
+    holding, plan and ledger writes run.** `_record_application` carries the
+    reasoning, including why `corporate_actions.applied_at` cannot be the gate
+    and why no single-transaction guard can be either. Two consequences a
+    caller has to know:
+
+    * A re-run of an already-recorded application returns
+      `Application(already_applied=True)` with no arithmetic performed. It is
+      not an error: a sweep re-entering a portfolio it already finished is the
+      expected recovery path, not a fault.
+    * **Cancellation is deliberately outside the gate** and runs on every
+      pass. The holding scaling and the dividend credit are not idempotent, so
+      they are gated; cancelling an order is, because `cancel_order` re-reads
+      it `FOR UPDATE` and refuses anything not `PENDING`. So a re-run cannot
+      re-scale a holding and *can* finish a cancellation set the forced commit
+      left half-done -- which is the only self-healing available for the
+      partial state described at the end of this docstring, and the reason
+      consequence 3 below now reads "the orders heal, the holding is held" and
+      not "nothing heals".
+
     **Lock order: portfolio, then holding, then exit plan, then order.**
     `corporate_actions` is not in that chain at all -- it is market data, read
     here and never locked -- so **this function enters the chain at its
     head**, taking the portfolio lock as its first statement, before anything
-    it goes on to read or write. M2b reproduced a real
+    it goes on to read or write. The gate's insert adds one lock that is worth
+    naming because it is not in the chain: a foreign key takes a `FOR KEY
+    SHARE` lock on each parent row, so the insert touches the
+    `corporate_actions` row as well as the already-`FOR UPDATE`-locked
+    portfolio. It adds no cycle. `FOR KEY SHARE` conflicts only with `FOR
+    UPDATE` and with an update of the key itself; nothing in this codebase
+    locks a `corporate_actions` row at all (the ingest's upsert and the
+    instrument-linking update both touch non-key columns, which `FOR KEY
+    SHARE` permits), and nothing that writes that table ever reaches for a
+    `portfolios` row. M2b reproduced a real
     `asyncpg.DeadlockDetectedError` from an inversion of exactly this
     sequence, and this function touches every link in it. `exit_plans` is not
     in the published chain either (`set_plan` locks only the plan row, and
@@ -440,14 +591,15 @@ async def apply_to_portfolio(
     `platform/db.py`), so a stale instance here is the expected case, not an
     exotic one.
 
-    **`applied_at` is deliberately not stamped here.** `corporate_actions`
-    has no `portfolio_id` and only `uq_corporate_actions_isin_ex_subject`, so
-    `applied_at` is **one global stamp**, read by §4.7's replay as "applied to
-    every holding of this instrument, in every portfolio". A function scoped
-    to *one* portfolio that stamped it would claim coverage after the first
-    portfolio and leave every other one unadjusted behind a stamp saying
-    otherwise. Writing it belongs to whatever applies the action across every
-    portfolio, which also owns the idempotency it is there for.
+    **`applied_at` is deliberately not stamped here**, and the gate above is
+    not a substitute for it -- the two say different things. `applied_at` is
+    **one global stamp** on a table with no `portfolio_id`, read by §4.7's
+    replay as "applied to every holding of this instrument, in every
+    portfolio"; the only claim it can honestly carry is *the sweep ran to
+    completion*, which is a fact about every portfolio and therefore belongs
+    to whatever walks all of them. A function scoped to one portfolio that
+    stamped it would claim that coverage after the first portfolio and leave
+    every other one unadjusted behind a stamp saying otherwise.
 
     **No skip conditions, and the two tempting ones are wrong.** A suspended
     instrument's holding is still adjusted -- `fire_trigger` and
@@ -503,11 +655,14 @@ async def apply_to_portfolio(
        Each `cancel_order` is its own transaction, so a failure between them
        leaves a measured state like `qty=500.00000000`,
        `statuses=['cancelled', 'pending']`, one reservation still held, and
-       nothing anywhere recording that it was partial. The order residue is
-       self-healing -- a re-run cancels what is still pending -- but the
-       holding is not, because it has already been scaled and a re-run would
-       scale it again. That is the `applied_at` window, it is Task 5's to
-       close, and it is identical whether 0, 1 or N orders were cancelled.
+       nothing in `corporate_actions` recording that it was partial. **The
+       orders heal and the holding is held**: the gate's record was committed
+       by the same `cancel_order` call that made the scaled holding durable,
+       so a re-run refuses to scale it again, while the cancellation -- which
+       sits outside the gate -- finishes the set and returns the reservation
+       the failure left held. Measured in
+       `test_a_re_run_repairs_the_order_a_partial_application_left_pending`.
+       The residue is bounded the same way at 0, 1 or N orders.
     """
     if action.instrument_id is None:
         # `corporate_actions.instrument_id` is nullable: ON DELETE SET NULL,
@@ -518,6 +673,20 @@ async def apply_to_portfolio(
         # how that bug would get stamped as applied.
         raise ValueError(f"corporate action {action.id} names no instrument, so nothing can apply")
     instrument_id = action.instrument_id
+
+    if action.price_factor is None and action.dividend_amount is None:
+        # `ActionKind.OTHER`: no factor, no amount, no §3.4 portfolio effect
+        # (NCRPS, a buyback, a capital reduction, a scheme of arrangement).
+        # **Checked before the gate, so nothing is recorded**, which is the
+        # one thing the gate must not get wrong in this direction: a recorded
+        # application is permanent, and `price_factor`/`dividend_amount` are
+        # plain nullable columns that a corrected ingest or a manual fix can
+        # fill in later. Record the no-op and the corrected row would be
+        # refused forever by a gate citing an application that did nothing.
+        # The no-op is also uniform across every portfolio -- there is nothing
+        # an instrument's holdings could differ on -- so skipping it cannot
+        # desynchronise the global stamp from the holdings it covers.
+        return Application()
 
     # The head of the lock chain, taken before any read this function trusts.
     # Id-only: nothing here needs a column off the portfolio row, and
@@ -530,27 +699,15 @@ async def apply_to_portfolio(
         # lock (users.id cascades to portfolios). Its holdings and orders went
         # with it, so there is nothing to apply and nothing to report --
         # `fire_trigger`'s own missing-row branch takes the same quiet exit
-        # rather than raising on a tick path.
+        # rather than raising on a tick path. Before the gate, deliberately:
+        # the record's foreign key would refuse the row anyway, and refusing
+        # it here keeps that an exit rather than an `IntegrityError`.
         return Application()
 
-    # `one_or_none()` rather than `session.scalar()`, which would silently take
-    # the first of several rows. `uq_holdings_portfolio_instrument`
-    # (alembic 0014) makes (portfolio, instrument) unique, so this can never
-    # raise while the filters are right -- and it raises loudly the moment one
-    # of them is wrong. That is not hypothetical tidiness: review measured
-    # that deleting `Holding.instrument_id == instrument_id` left every test
-    # in `test_corporate_actions.py` green, because `scalar()` happened to
-    # return the correct row of the two on offer, and only the §4.7 suite
-    # noticed. Enforcing the cardinality the schema already guarantees is what
-    # makes that mutation fire wherever Postgres puts the rows.
-    holding = (
-        await session.scalars(
-            select(Holding)
-            .where(Holding.portfolio_id == portfolio_id, Holding.instrument_id == instrument_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).one_or_none()
+    # The gate. Everything below this line is conditional on it.
+    first_application = await _record_application(
+        session, clock, corporate_action_id=action.id, portfolio_id=portfolio_id
+    )
 
     if action.price_factor is not None:
         return await _apply_factor(
@@ -559,24 +716,32 @@ async def apply_to_portfolio(
             action=action,
             portfolio_id=portfolio_id,
             instrument_id=instrument_id,
-            holding=holding,
             factor=action.price_factor,
+            adjust_position=first_application,
             redis=redis,
         )
-    if action.dividend_amount is not None:
-        return await _credit_dividend(
-            session,
-            clock,
-            action=action,
-            portfolio_id=portfolio_id,
-            holding=holding,
-            amount_per_share=action.dividend_amount,
-        )
-    # `ActionKind.OTHER`: no factor, no amount, no §3.4 portfolio effect. The
-    # no-op is uniform across every portfolio -- there is nothing an
-    # instrument's holdings could differ on -- so it cannot desynchronise the
-    # global stamp from the holdings that stamp claims to cover.
-    return Application()
+    if not first_application:
+        # The credit *is* the whole of a dividend's effect, so a re-run has
+        # nothing it can usefully do -- unlike the factor path, which still
+        # has cancellations to finish. Returned here rather than left to
+        # `_credit_dividend` to decline on a `None` holding: that would make
+        # the gate's effect indistinguishable from "nothing was held", so a
+        # gate that stopped working would be invisible in exactly the test
+        # that is supposed to see it.
+        return Application(already_applied=True)
+    # `action.dividend_amount` is not None: the pair of branches above is
+    # exhaustive given the `OTHER` exit at the top.
+    assert action.dividend_amount is not None
+    return await _credit_dividend(
+        session,
+        clock,
+        action=action,
+        portfolio_id=portfolio_id,
+        holding=await _locked_holding(
+            session, portfolio_id=portfolio_id, instrument_id=instrument_id
+        ),
+        amount_per_share=action.dividend_amount,
+    )
 
 
 async def _apply_factor(
@@ -586,15 +751,28 @@ async def _apply_factor(
     action: CorporateAction,
     portfolio_id: int,
     instrument_id: int,
-    holding: Holding | None,
     factor: Decimal,
+    adjust_position: bool,
     redis: Redis,
 ) -> Application:
-    """The split/bonus half of §3.4 row 1, under the locks already taken."""
+    """The split/bonus half of §3.4 row 1, under the locks already taken.
+
+    `adjust_position` is the gate's answer: `False` means this (action,
+    portfolio) pair is already recorded, so the holding and its plan must not
+    be touched -- and are not even *read*, since the lock this would take is
+    on a row the application has no business in. The cancellation below still
+    runs; `apply_to_portfolio`'s docstring says why that asymmetry is the
+    right one.
+    """
     now = clock.now()
     adjusted: AdjustedPosition | None = None
     plan_adjusted = False
 
+    holding = (
+        await _locked_holding(session, portfolio_id=portfolio_id, instrument_id=instrument_id)
+        if adjust_position
+        else None
+    )
     if holding is not None:
         plan = await session.scalar(
             select(ExitPlan)
@@ -659,15 +837,19 @@ async def _apply_factor(
             plan_adjusted = True
         await session.flush()
 
-    # Independent of whether anything was held: a pending limit order is
-    # priced in pre-adjustment rupees whether or not this portfolio also has
-    # a position. Last, because `cancel_order` commits -- see this module's
-    # `apply_to_portfolio` docstring.
+    # Independent of whether anything was held *and of the gate*: a pending
+    # limit order is priced in pre-adjustment rupees whether or not this
+    # portfolio also has a position, and whether or not an earlier pass
+    # already scaled it. Last, because `cancel_order` commits -- see this
+    # module's `apply_to_portfolio` docstring.
     cancelled = await _cancel_pending_limit_orders(
         session, clock, portfolio_id=portfolio_id, instrument_id=instrument_id, redis=redis
     )
     return Application(
-        adjusted=adjusted, plan_adjusted=plan_adjusted, cancelled_order_ids=cancelled
+        adjusted=adjusted,
+        plan_adjusted=plan_adjusted,
+        cancelled_order_ids=cancelled,
+        already_applied=not adjust_position,
     )
 
 

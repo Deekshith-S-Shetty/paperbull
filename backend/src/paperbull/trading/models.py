@@ -137,6 +137,60 @@ class ExitPlan(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class CorporateActionApplication(Base):
+    """One corporate action, applied once to one portfolio.
+
+    **The once-only gate for §3.4, and the reason it is not
+    `corporate_actions.applied_at`.** That column (alembic 0018) sits on a
+    table with no `portfolio_id`, so it is a single global stamp; an
+    application is per portfolio, and §4.7's replay reads a set stamp as
+    "applied to every holding of this instrument, in every portfolio". A
+    per-portfolio applier that wrote it would claim that coverage the moment
+    the *first* portfolio finished.
+
+    **And the gate has to survive a commit, which rules out every
+    single-transaction guard** -- a `SELECT ... FOR UPDATE` on the action row
+    included. `cancel_order` commits (`trading/orders.py`), and that commit
+    releases the portfolio lock the applier is holding, so one application
+    genuinely spans more than one transaction. A row's *existence* is evidence
+    that outlives the transaction that wrote it; a lock is not.
+
+    Lives in `trading` rather than beside `CorporateAction` in `market_data`
+    because it is keyed on a portfolio: the trading side owns the tables that
+    are, like `holdings` and `orders`, per-portfolio records referencing
+    market data.
+
+    Written by `trading/corporate_actions.py::_record_application` as
+    `INSERT ... ON CONFLICT DO NOTHING`, branched on the affected-row count.
+    Nothing reads these rows back today; Task 6's sweep and any later
+    reconciliation are the intended readers, which is why the row carries the
+    pair and the time and no derived summary of what the application did.
+    """
+
+    __tablename__ = "corporate_action_applications"
+    # Declared here as well as in the migration (`PortfolioSnapshot`'s own
+    # comment explains why that matters): this is the index
+    # `on_conflict_do_nothing(index_elements=...)` conflicts against, so a
+    # metadata copy that disagreed with the migration would be a gate that
+    # disagreed with its own enforcement.
+    __table_args__ = (
+        UniqueConstraint(
+            "corporate_action_id",
+            "portfolio_id",
+            name="uq_corporate_action_applications_action_portfolio",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    corporate_action_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("corporate_actions.id", ondelete="CASCADE")
+    )
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class PortfolioSnapshot(Base):
     __tablename__ = "portfolio_snapshots"
 
