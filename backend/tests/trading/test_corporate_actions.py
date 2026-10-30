@@ -822,7 +822,10 @@ async def test_a_pending_limit_order_is_cancelled_and_its_reservation_released(
     )
     await db_session.commit()
 
-    assert applied.cancelled_order_ids == (order.id,)
+    # The stored state is asserted before the returned ids, deliberately: a
+    # mutation that skips the cancellation breaks both, and if the id tuple
+    # were checked first it would be the only evidence the failure reported --
+    # which is the weaker of the two facts by a long way.
     stored_status, stored_reserved = (
         await db_session.execute(
             select(Order.status, Order.reserved_amount).where(Order.id == order.id)
@@ -832,6 +835,7 @@ async def test_a_pending_limit_order_is_cancelled_and_its_reservation_released(
     assert stored_reserved is None
     # The whole reservation is back, which is the fact a user can see.
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+    assert applied.cancelled_order_ids == (order.id,)
 
 
 async def test_a_pending_market_order_on_the_instrument_is_left_alone(
