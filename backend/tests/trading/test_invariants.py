@@ -1092,13 +1092,25 @@ async def _apply_corporate_action(
     small preview of what Task 5 has to guarantee under concurrency. The factor
     comes off the row rather than from the caller, as a real applier's would.
 
-    **`price_factor IS NOT NULL` is in the selection, not just the fold.** The
-    same instrument also carries an unapplied dividend row, which this
-    stand-in has no business touching: §3.4 settles a dividend in cash, not in
-    shares, and that credit is Task 4's. Without this predicate the dividend --
-    seeded with the earliest ex-date of the three precisely so this fails fast
-    rather than subtly -- would be the first row selected and would trip the
-    assertion below.
+    **`price_factor IS NOT NULL` is in the selection, not just the fold --
+    and it is currently redundant, deliberately.** The instrument's dividend
+    row is seeded *already applied* (see `_seed_corporate_actions`), so
+    `applied_at IS NULL` above already excludes it and this predicate guards
+    nothing today: removing it leaves the suite green. It is kept as
+    defence-in-depth, because **production's normal state is the opposite** --
+    dividend rows sit in that table unapplied between the ingest and whatever
+    settles them -- and the moment one is seeded unapplied here, this
+    predicate is the only thing stopping the stand-in selecting a factorless
+    row and tripping the assertion below. §3.4 settles a dividend in cash,
+    not in shares, so this stand-in has no business touching one either way;
+    that credit is Task 4's.
+
+    An earlier version of this paragraph claimed the dividend was seeded
+    unapplied and that this predicate was what excluded it. That was false in
+    both halves, and was caught by the re-review of the very fix round that
+    introduced it -- which is worth leaving on the record, because a redundant
+    guard described as a live one is how a later reader comes to believe a
+    filter is load-bearing when the data has quietly stopped reaching it.
     """
     ACTION_COUNTS["corporate_action_draws"] += 1
     action = await db_session.scalar(
