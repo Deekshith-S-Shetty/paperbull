@@ -108,7 +108,7 @@ between them.
 ## File Structure
 
 **Backend — new**
-- `backend/alembic/versions/0018_corporate_action_applications.py` — `applied_at` on `corporate_actions`, plus whatever Task 3 decides it needs for the §4.7 invariant.
+- `backend/alembic/versions/0018_corporate_action_applied_at.py` — `applied_at` on `corporate_actions`, plus whatever Task 3 decides it needs for the §4.7 invariant. (Renamed during execution: it was written as `0018_corporate_action_applications.py`, a name that promised a table it never created. Task 3 turned out to need no schema at all; the table arrived in Task 5 as `0019_corporate_action_applications.py`, and two revisions sharing one slug was the confusion worth removing.)
 - `backend/src/paperbull/trading/corporate_actions.py` — the applier. Owns "what an action does to a portfolio" and nothing else.
 - `backend/tests/trading/test_corporate_actions.py`
 
@@ -126,7 +126,7 @@ between them.
 ## Task 1: `applied_at`, and a constraint that makes double-application impossible
 
 **Files:**
-- Create: `backend/alembic/versions/0018_corporate_action_applications.py`
+- Create: `backend/alembic/versions/0018_corporate_action_applied_at.py` (renamed during execution — see the file list above)
 - Modify: `backend/src/paperbull/market_data/corporate_actions/models.py`
 - Test: `backend/tests/market_data/test_corporate_actions.py`, `backend/tests/alembic/test_migrations.py`
 
