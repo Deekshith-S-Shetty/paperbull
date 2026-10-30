@@ -130,6 +130,92 @@ to: `fire_trigger`'s own callers absorb a refused fill by rolling back
 (`sweeps.py`), and a rollback over an uncommitted setup would destroy the
 example's portfolio and instruments mid-sequence rather than the one refused
 order.
+
+M2e Task 3: invariant 2 is a replay, not a quotient
+---------------------------------------------------
+
+§4.7 reads *"Holding qty = Sum(buy fill qty) - Sum(sell fill qty) (adjusted for
+corporate actions)"*. Until M2e the parenthetical described behaviour that
+did not exist -- nothing in `src/` ever wrote `holdings.qty` except
+`fills.py` -- so the **unadjusted** sum was asserted here and was right by
+accident. Two measurements, both reproduced before anything was changed:
+
+* A `Bonus 1:1` (stored `price_factor` 0.5) on a 100-share position leaves
+  `holdings.qty` at 200 while the fill sum is still 100. The old assertion
+  fails by exactly the 100 shares the bonus created.
+* **`(Sum(buys) - Sum(sells)) / Prod(factors)` is false too**, which is why this file does
+  not carry a cumulative factor. Buy 100, apply the 1:1 bonus (qty 200), buy
+  50 more: the net fill sum is 150, the factor product is 0.5, the quotient is
+  **300**, and the holding is **250**. The 50 shares bought *after* the action
+  were never multiplied by it. A product of factors is order-blind and the
+  quantity is not: `buy 100 then split` is 200 shares, `split then buy 100` is
+  100. No aggregate of two sums can distinguish them.
+
+So invariant 2 is asserted as a **time-ordered replay** of the only two logs
+that move a quantity -- `fills` (via its order's side) and the corporate
+actions that have been applied (`corporate_actions.applied_at IS NOT NULL`
+with a `price_factor`) -- folded in timestamp order:
+`_qty_rebuilt_from_fills_and_actions`. Properties that made this the choice:
+
+* **It needs no new schema.** No column, no `0019`, no cumulative factor to
+  keep in step with the holding it describes. `fills.filled_at`,
+  `corporate_actions.applied_at` and `price_factor` all already exist; the
+  last two are M2e Task 1's column and `0006`'s.
+* **It stays exact, with no tolerance.** The replay quantises to
+  `holdings.qty`'s own 8dp with explicit `ROUND_HALF_UP` at the same points
+  the engine does, so it reproduces the engine's rounding by construction
+  rather than approximating it. (Unlike `qty * avg_cost`, which Task 2 showed
+  cannot be exactly invariant at the stored scales -- that is a product of two
+  differently-scaled columns, and this is one column.)
+* **It is still independent of the code it checks.** The division and the
+  quantisation are written out here rather than delegated to
+  `trading/corporate_actions.adjust`, exactly as `_cash_rebuilt_from_fills`
+  writes out `fills.py`'s turnover rounding instead of importing it. Inverting
+  the engine's factor would not invert this file's.
+* **It degenerates to the old assertion.** With no applied action the fold is
+  pure addition over the same rows the previous version summed, so nothing
+  that was checked before is checked less now.
+
+What the two rejected shapes would have cost:
+
+* **A cumulative factor per holding** (a column, so `0019`): wrong, per the
+  300-vs-250 measurement above, unless the column were really a *per-fill*
+  factor product -- which is the replay again, precomputed, denormalised, and
+  needing every fill revisited on every action.
+* **A fill-like row per adjustment**: the row's quantity would have to be
+  `qty * (1/factor - 1)`, i.e. a function of the position at that instant, so
+  it is not independent evidence -- it is the applier's own arithmetic written
+  into the table the assertion then reads back. Summing it checks that the
+  applier agrees with itself. It would also put non-fills into `fills`, which
+  the charges path, the snapshot path and the track record all read.
+* **Asserting only between actions**: the cheapest, and it stops checking
+  precisely the window M2e introduces. Worse here than elsewhere, because the
+  engine's only write to `holdings.qty` outside `fills.py` is the adjustment
+  itself.
+
+**What this file deliberately does not model.** A CORPORATE_ACTION action
+adjusts the holding and its exit plan; it does **not** move the instrument's
+price, and it does not cancel pending orders on it (§3.4's other requirement,
+which is Task 4's). Prices are fixed per instrument per example and every
+other action's arithmetic is calibrated against them -- the two cash-guard
+windows above are measured in rupees of those prices -- so a split that also
+divided the price would move every figure in this docstring. The consequence
+to know is that a split here multiplies a position's market value instead of
+preserving it -- and that consequence is **not** free. It is why the generated
+CORPORATE_ACTION draws are restricted to the 1,250 instrument; the measurement
+that forced that restriction, and what it cost when they were not, is written
+above the strategy's own CORPORATE_ACTION branches. The candle-side half of the
+adjustment is `market_data/candles/queries.py::apply_price_factors`, already
+tested against real factors in `tests/market_data/test_corporate_actions.py`.
+
+**The application is a stand-in and Task 4 must replace it.**
+`_apply_corporate_action` writes what Task 2's `adjust()` returns and stamps
+`applied_at`; it takes no portfolio lock (one session, no concurrency here)
+and Task 4 owns the real applier, the lock order and the order cancellation.
+The assertion is written against `fills` and `corporate_actions`, not against
+the applier, so swapping the stand-in for the real function changes nothing
+about what is asserted -- which is the point: the fold is a specification
+Task 4 has to satisfy.
 """
 
 import contextlib
@@ -146,10 +232,13 @@ from sqlalchemy import select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
+from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import exit_plans, ledger
+from paperbull.trading.corporate_actions import adjust
 from paperbull.trading.enums import (
     DataQuality,
     OrderSide,
@@ -184,6 +273,11 @@ OPEN = datetime(2026, 9, 28, 5, 0, tzinfo=UTC)  # Monday 10:30 IST
 PRE_OPEN = datetime(2026, 9, 28, 3, 0, tzinfo=UTC)  # Monday 08:30 IST
 TODAY = date(2026, 9, 28)  # OPEN's own IST calendar date
 _PAISE = Decimal("0.01")
+# `holdings.qty` NUMERIC(18, 8), per alembic/versions/0014_orders_fills_holdings.py.
+# The replay in `_qty_rebuilt_from_fills_and_actions` quantizes to this at the
+# same points the engine does, which is what keeps invariant 2 an exact
+# equality rather than one needing a tolerance.
+_QTY_SCALE = Decimal("0.00000001")
 
 BIG = "big"
 PENNY = "penny"
@@ -223,6 +317,13 @@ SESSION_OPEN = "session_open"
 QUEUE_MARKET_BUY = "queue_market_buy"
 SET_PLAN = "set_plan"
 FIRE_TRIGGER = "fire_trigger"
+# M2e Task 3: apply the drawn instrument's corporate action. Without this kind
+# the suite would never reach an applied action at all, and invariant 2 would
+# pass under any restatement of it -- including the wrong ones the module
+# docstring measures. `pct` is unused; the factor comes from `factors` below,
+# one per instrument per example, because a real instrument has at most one
+# action per ex-date and the schema says so (`uq_corporate_actions_isin_ex_subject`).
+CORPORATE_ACTION = "corporate_action"
 
 # What a whole run generated, for the two tallies
 # below -- a module-level tally because reaching a guard is a property of the
@@ -406,6 +507,35 @@ action = st.one_of(
     st.tuples(st.just(FIRE_TRIGGER), st.just(0), st.just(BIG)),
     st.tuples(st.just(FIRE_TRIGGER), st.just(0), st.just(BIG)),
     st.tuples(st.just(FIRE_TRIGGER), st.just(0), st.just(BIG)),
+    # M2e: apply a corporate action. Two branches, **on BIG only**, and
+    # `which` is a fixed placeholder for exactly that reason rather than for
+    # the "acts on the whole book" reason SET_PLAN's is.
+    #
+    # Measured, not chosen by feel. An application multiplies a held position's
+    # share count while this file holds its price fixed (see the module
+    # docstring), so a position that was worth a handful of rupees becomes
+    # worth three to five times that -- and a handful of rupees is precisely
+    # the window both cash guards are calibrated in, on the PENNY instrument.
+    # Letting applications land on PENNY cost the generated sell guard almost
+    # everything: at `--hypothesis-seed=1,2,3` and 200 examples, generated
+    # sell-side refusals were **0, 2, 0** with PENNY included, against
+    # **16, 19, 305** for the identical file with this kind removed (and
+    # 127, 0, 152 for the file before M2e, whose draw stream differs). The
+    # mechanism is `target`'s own hill-climb as much as the arithmetic:
+    # `_sell_headroom` is a min over positions, an application raises the term
+    # PENNY contributes, and so every mutation of a promising sequence that
+    # inserted one scored worse and the search stopped working that basin.
+    #
+    # BIG is immune to all of that, for the reason `_mostly_penny` exists:
+    # "a sell of the 1,250 instrument has large proceeds almost by
+    # construction and can never be the small sale this test needs". A BIG
+    # position is never the minimum of `_sell_headroom` while any PENNY
+    # position exists, and is already far outside the window when it is the
+    # only one held -- so multiplying it moves neither guard's reach. The
+    # generated side therefore exercises an applied action on BIG, and
+    # `_SPLIT_ROUTE` pins one on PENNY where the arithmetic is controlled.
+    st.tuples(st.just(CORPORATE_ACTION), st.just(0), st.just(BIG)),
+    st.tuples(st.just(CORPORATE_ACTION), st.just(0), st.just(BIG)),
 )
 
 # `min_size` is 8, not 1, and that is the single change with the largest effect
@@ -437,6 +567,42 @@ gaps = st.fixed_dictionaries(
         PENNY: st.sampled_from([True, True, False]),
     }
 )
+
+# Each instrument's corporate action, drawn per example: the stored
+# `price_factor` and the NSE subject line it was parsed from. Every pair here
+# is one `market_data/corporate_actions/parser.py` really produces -- a bonus
+# of `new:held` stores `held / (new + held)`, a split stores `new / old` face
+# value -- and the first three are the exact cases the repo's own parser test
+# pins (`tests/market_data/test_corporate_actions.py::test_parse_subject`).
+# `price_factor` is the reciprocal of §3.4's ratio, so every one of these
+# *increases* the share count: 0.5 doubles, 1/3 triples, 0.2 quintuples,
+# 0.75 multiplies by four thirds.
+#
+# Two of the four do not divide a share count evenly, which is the half that
+# matters: 1/3 arrives already rounded to `price_factor`'s own NUMERIC(20,10)
+# scale, so `qty / factor` is a repeating decimal at `holdings.qty`'s 8dp and
+# the replay has to reproduce the engine's `ROUND_HALF_UP` to agree with it at
+# all. A suite drawing only 0.5 and 0.2 would pass with the rounding mode
+# unpinned -- the same gap Task 2 found in its own prescribed figures.
+#
+# Nothing larger than 0.2 is offered on purpose. `holdings.qty` is
+# NUMERIC(18, 8), so its integer part holds ten digits; a ten-lakh portfolio
+# can hold about 500,000 shares of the 2.00 instrument, and one application
+# capped at 5x leaves four digits of headroom. Two factors below 0.2, or an
+# uncapped number of applications, would overflow the column.
+ACTION_FACTORS = [
+    (Decimal("0.5"), ActionKind.BONUS, "Bonus 1:1"),
+    (Decimal("0.3333333333"), ActionKind.BONUS, "Bonus 2:1"),
+    (Decimal("0.75"), ActionKind.BONUS, "Bonus 1:3"),
+    (Decimal("0.2"), ActionKind.SPLIT, "Face value split From Rs 10/- to Rs 2/-"),
+]
+factors = st.fixed_dictionaries(
+    {BIG: st.sampled_from(ACTION_FACTORS), PENNY: st.sampled_from(ACTION_FACTORS)}
+)
+# How many `corporate_actions` rows one instrument gets per example. See
+# `_apply_corporate_action` for the measurement that chose 2 and for the
+# NUMERIC(18, 8) ceiling that stops it being higher.
+_ACTIONS_PER_INSTRUMENT = 2
 
 
 def _buy_qty(pct: int, available_cash: Decimal, price: Decimal) -> Decimal:
@@ -714,6 +880,155 @@ async def _fire_one(
     return True
 
 
+async def _seed_corporate_actions(
+    db_session,
+    clock: FakeClock,
+    *,
+    instrument: tuple[int, str, str],
+    factor: tuple[Decimal, ActionKind, str],
+) -> None:
+    """Put this instrument's corporate actions in the table, **unapplied**.
+
+    Seeded at setup rather than created by the action that applies them, and
+    that ordering is deliberate: it is what `corporate_actions` really looks
+    like between the 07:30 NSE ingest and the applier that comes after it, and
+    it is the only way the `applied_at IS NOT NULL` filter in
+    `_qty_rebuilt_from_fills_and_actions` carries any weight. Created on
+    demand, every row would be applied the instant it existed, so a fold that
+    ignored `applied_at` entirely would agree with the engine on every example
+    and the filter would be untested. Seeded here, an example that draws no
+    CORPORATE_ACTION at all still has rows in the table that must not be
+    folded in -- which is most examples.
+
+    `_ACTIONS_PER_INSTRUMENT` rows, one ex-date apart, sharing the drawn
+    factor. Two rather than one is a measurement rather than a preference:
+    with one, a draw landing early -- before the sequence had bought anything
+    -- spent the instrument's only action on a position that did not exist
+    yet, and every later draw on it was a skip. At 200 examples that was 319
+    draws yielding 169 applications against nothing, 131 skips and **19**
+    against a real position; a second row doubled the last figure. It is also
+    the truer model: a bonus and then another one is an ordinary year for an
+    Indian listed company, and Task 6's sweep applies every unapplied action
+    with `ex_date <= today` in one pass.
+
+    Two is the ceiling, and `holdings.qty` NUMERIC(18, 8) is why. About
+    500,000 shares of the 2.00 instrument, compounded twice at the deepest
+    factor offered (0.2, so 25x), is 1.25e7 against the ten digits that
+    column's integer part holds.
+    """
+    price_factor, kind, subject = factor
+    instrument_id, isin, symbol = instrument
+    for index in range(_ACTIONS_PER_INSTRUMENT):
+        db_session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                isin=isin,
+                symbol=symbol,
+                # One day apart, so the row applied first also has the earlier
+                # ex-date, and so `uq_corporate_actions_isin_ex_subject` is
+                # satisfied without inventing a subject line the parser would
+                # never produce.
+                ex_date=TODAY - timedelta(days=_ACTIONS_PER_INSTRUMENT - 1 - index),
+                record_date=None,
+                kind=kind.value,
+                price_factor=price_factor,
+                dividend_amount=None,
+                subject=subject,
+                created_at=clock.now(),
+                applied_at=None,
+            )
+        )
+
+
+async def _apply_corporate_action(
+    db_session, clock: FakeClock, *, portfolio_id: int, instrument_id: int
+) -> None:
+    """Apply this instrument's oldest unapplied corporate action, if any.
+
+    A stand-in for Task 4's applier, deliberately minimal: it writes what
+    Task 2's `adjust()` returns onto the holding and its exit plan, and stamps
+    `applied_at`. It takes no portfolio lock -- there is one session and no
+    concurrency here, and taking a holding lock without the portfolio lock
+    above it would be a lock-order violation this file has no reason to model.
+    It also does not cancel the instrument's pending orders (§3.4's other
+    requirement) or move its price; see the module docstring for both.
+
+    **The clock advances by a second either side of the stamp, and that is
+    load-bearing.** The replay below orders fills against applications by
+    timestamp, and `buy then split` (200 shares) is a different position from
+    `split then buy` (100), so an ambiguous order is a wrong answer rather
+    than an awkward one. Every other action in this file shares one frozen
+    instant, so without this the stamp would tie with the fills either side of
+    it. Advancing here and nowhere else means an example that draws no
+    application keeps exactly the timings -- and therefore the arithmetic --
+    every figure measured in this file was measured against. A second is
+    arbitrary but safe: the whole sequence stays inside OPEN's own trading
+    session and its own IST calendar date, which is what `sessions`, DAY
+    validity and the TODAY candle are all read against.
+
+    **Each row is applied exactly once**, selected by `applied_at IS NULL`,
+    because that is what §3.4 says an action is. An instrument has
+    `_ACTIONS_PER_INSTRUMENT` rows (seeded by `_seed_corporate_actions`), so a
+    draw past that is a generated no-op -- a small preview of what Task 5 has
+    to guarantee under concurrency. The factor comes off the row rather than
+    from the caller, as a real applier's would.
+    """
+    ACTION_COUNTS["corporate_action_draws"] += 1
+    action = await db_session.scalar(
+        select(CorporateAction)
+        .where(
+            CorporateAction.instrument_id == instrument_id,
+            CorporateAction.applied_at.is_(None),
+        )
+        .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
+        .limit(1)
+    )
+    if action is None:
+        ACTION_COUNTS["corporate_action_skipped_already_applied"] += 1
+        return
+    price_factor = action.price_factor
+    assert price_factor is not None, "every action this file seeds carries a price_factor"
+
+    clock.advance(timedelta(seconds=1))
+    holding = await holding_for(db_session, portfolio_id=portfolio_id, instrument_id=instrument_id)
+    if holding is not None:
+        plan = await exit_plans.get_plan(db_session, holding_id=holding.id)
+        adjusted = adjust(
+            qty=holding.qty,
+            avg_cost=holding.avg_cost,
+            factor=price_factor,
+            stop_loss=None if plan is None else plan.stop_loss,
+            target=None if plan is None else plan.target,
+        )
+        # Counted only when there was really a position to multiply. An
+        # application against a closed or never-opened holding is arithmetic
+        # on zero and proves nothing about the replay, so folding it into the
+        # same tally would report reach the run did not have -- the same
+        # defect the pinned/generated split above exists to prevent.
+        if holding.qty > 0:
+            ACTION_COUNTS["corporate_action_adjusted_a_position"] += 1
+        else:
+            ACTION_COUNTS["corporate_action_nothing_to_adjust"] += 1
+        holding.qty = adjusted.qty
+        holding.avg_cost = adjusted.avg_cost
+        holding.updated_at = clock.now()
+        if plan is not None:
+            # Mutated rather than pushed through `set_plan`, which is a full
+            # replace that re-runs `_validate` -- and `_validate` rejects a
+            # past `exit_date`, so a plan whose date has gone by would turn a
+            # price adjustment into an error. Task 4 has to settle that
+            # properly; here it is a stand-in and the figures are what matter.
+            plan.stop_loss = adjusted.stop_loss
+            plan.target = adjusted.target
+            plan.updated_at = clock.now()
+            ACTION_COUNTS["corporate_action_adjusted_a_plan"] += 1
+    else:
+        ACTION_COUNTS["corporate_action_nothing_to_adjust"] += 1
+    action.applied_at = clock.now()
+    await db_session.commit()
+    clock.advance(timedelta(seconds=1))
+
+
 async def _sell_headroom(
     db_session, *, portfolio_id: int, balance: Decimal, prices: dict[int, Decimal]
 ) -> Decimal | None:
@@ -849,6 +1164,78 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
     return cash.quantize(_PAISE)
 
 
+async def _qty_rebuilt_from_fills_and_actions(
+    db_session, *, portfolio_id: int, instrument_id: int
+) -> Decimal:
+    """§4.7's invariant 2, recomputed: *"Sum(buy fill qty) - Sum(sell fill qty)
+
+    (adjusted for corporate actions)"*, as a replay of the two logs that move
+    a quantity rather than a quotient of two aggregates. See the module
+    docstring for the measurements that rule the quotient out.
+
+    Reads `fills` (through its order's side) and the applied rows of
+    `corporate_actions`, and nothing else -- never `holdings`, which is the
+    table it exists to check. The division and the 8dp `ROUND_HALF_UP` are
+    written out here rather than delegated to
+    `trading/corporate_actions.adjust`, for the same reason
+    `_cash_rebuilt_from_fills` writes out `fills.py`'s turnover rounding: an
+    inverted factor in the engine must not invert in the check as well.
+
+    Only actions carrying a `price_factor` take part. A dividend's row has
+    none, and a dividend moves cash rather than shares.
+
+    **Ordering.** Fills commute with each other -- they are signed addition --
+    so ties among them are harmless, and the tie-break below only fixes a
+    deterministic order rather than a meaningful one. An application never
+    shares an instant with a fill, because `_apply_corporate_action` advances
+    the clock either side of its stamp; the `kind` tie-break is there so that
+    a future action which broke that would fail loudly on a wrong quantity
+    instead of varying with the order Postgres returned rows in.
+
+    **Scope: `applied_at` is global, not per portfolio.** This fold reads it
+    as "applied to every holding of this instrument", which is what Task 6's
+    sweep must make true. §4.5 makes an archived portfolio read-only, so a
+    sweep that skips archived portfolios while still stamping `applied_at`
+    would leave their holdings unadjusted and this reconciliation wrong for
+    them. Every example here applies while its own portfolio is still ACTIVE
+    and archives only after asserting, so the question does not arise in this
+    file -- but it is a real constraint on Task 6, and the alternative
+    (recording the application per portfolio) is a schema decision that task
+    owns.
+    """
+    fills = (
+        await db_session.execute(
+            select(Fill.filled_at, Order.side, Fill.qty)
+            .select_from(Order)
+            .join(Fill, Fill.order_id == Order.id)
+            .where(Order.portfolio_id == portfolio_id, Order.instrument_id == instrument_id)
+        )
+    ).all()
+    adjustments = (
+        await db_session.execute(
+            select(CorporateAction.applied_at, CorporateAction.price_factor).where(
+                CorporateAction.instrument_id == instrument_id,
+                CorporateAction.applied_at.is_not(None),
+                CorporateAction.price_factor.is_not(None),
+            )
+        )
+    ).all()
+    # (when, 0 for a fill / 1 for an adjustment, the signed qty or the factor)
+    events: list[tuple[datetime, int, Decimal]] = [
+        (at, 0, Decimal(qty) if side == OrderSide.BUY else -Decimal(qty)) for at, side, qty in fills
+    ]
+    events += [(at, 1, Decimal(price_factor)) for at, price_factor in adjustments]
+    events.sort(key=lambda event: (event[0], event[1]))
+
+    qty = Decimal("0")
+    for _, kind, value in events:
+        if kind == 0:
+            qty += value
+        else:
+            qty = (qty / value).quantize(_QTY_SCALE, rounding=ROUND_HALF_UP)
+    return qty
+
+
 # Both guards' routes, pinned, and held as constants rather than written into
 # the decorators directly so that the test body can recognise them and keep
 # their refusals out of the generated tally (see `GUARD_REACH`).
@@ -859,10 +1246,7 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
 # convenience, it is the only thing making this file a regression test.
 #
 # Generation alone is bimodal -- it either finds the sell-side basin or it never
-# does. Review measured that over five fixed seeds with these examples neutered,
-# and the `generated_*` tallies this file now keeps reproduce those figures
-# exactly at `--hypothesis-seed=1..5`, which is as close to a cross-check as the
-# two measurements can get:
+# does. Review measured that over five fixed seeds with these examples neutered:
 #
 #     max_examples=200, generation only            max_examples=400 (review)
 #     seed  buy  sell  states a sale would         seed  buy  sell
@@ -880,6 +1264,26 @@ async def _cash_rebuilt_from_fills(db_session, portfolio_id: int) -> Decimal:
 # so much as *reaches* a position a sale would overdraw, so there is no
 # precondition to assert either. Generated reach is therefore reported and never
 # asserted; see `test_the_two_pinned_routes_still_reach_both_cash_guards`.
+#
+# **M2e: those figures are no longer reproducible seed-for-seed, and the
+# previous version of this comment claiming they were is now false.** The table
+# above is kept because its *conclusion* -- the basin is bimodal, so generated
+# reach may not be asserted -- is what it was recorded for, and that still
+# holds. What changed is the draw stream: `@given` now takes a third argument
+# (`factors`) and `action` has two more branches, so seed N no longer names the
+# same 200 examples it named in M2d. Re-measured at 200 examples on the file as
+# it now stands, with these examples still pinned:
+#
+#     seed  buy  sell  adjustments against a real position (generated)
+#     1      32    29   81
+#     2      17   132   28
+#     3      36     4    4
+#
+# Both sides are still reached on all three, and the bimodality is still
+# visible (seed 3's four sell-side refusals against seed 2's 132). The figure
+# that moved the most is the third column, and the measurement that put the
+# generated CORPORATE_ACTION draws on BIG only is written above `action`'s own
+# branches -- on PENNY, the same three seeds gave 0, 2 and 0 sell-side.
 #
 # Every figure above is generation only. The counts this file prints are split
 # into `pinned_*` and `generated_*` so that the two can never again be added up
@@ -913,6 +1317,10 @@ _SELL_GUARD_ROUTE = {
     # Irrelevant to this route -- it never runs the sweep -- so it takes the
     # shipped direction rather than inventing a gap this example does not use.
     "gap_up": {BIG: False, PENNY: False},
+    # Equally irrelevant: this route draws no CORPORATE_ACTION, so no action
+    # row is ever created and nothing reads these. Supplied because `@example`
+    # must name every argument `@given` draws.
+    "factors": {BIG: ACTION_FACTORS[0], PENNY: ACTION_FACTORS[0]},
 }
 _BUY_GUARD_ROUTE = {
     # A market buy queued before the bell reserves 950,847.49 against a 2.10
@@ -935,8 +1343,57 @@ _BUY_GUARD_ROUTE = {
         (SESSION_OPEN, 0, BIG),
     ],
     "gap_up": {BIG: True, PENNY: True},
+    "factors": {BIG: ACTION_FACTORS[0], PENNY: ACTION_FACTORS[0]},
 }
-_PINNED_ROUTES = (_SELL_GUARD_ROUTE, _BUY_GUARD_ROUTE)
+# The third pinned route, and the one M2e adds. Generation reaches an applied
+# action on its own -- the measured counts are in the report and in
+# `test_the_pinned_corporate_action_route_still_adjusts_a_held_position`'s
+# printout -- but this file's own history is the argument for pinning it
+# anyway: M2b measured that a guard reached "only sometimes" is a guard that
+# some runs do not test at all, and the generated basin here is no more
+# guaranteed than the cash guards' was. With this example, deleting the
+# adjustment term from `_qty_rebuilt_from_fills_and_actions` -- i.e. reverting
+# invariant 2 to the unadjusted sum -- produces a falsifying example on
+# *every* run rather than on some.
+#
+# It is built to break all three wrong shapes at once:
+#
+# * a fill lands before PENNY's first action and more after it, so a
+#   cumulative factor over aggregates is off (the docstring's 300-vs-250);
+# * PENNY's two actions are applied either side of a buy and a sell follows
+#   both, so a replay that ignored ordering, or only tracked buys, is off;
+# * PENNY is drawn a third time, past `_ACTIONS_PER_INSTRUMENT`, and must be a
+#   no-op -- an applier that ignored `applied_at` would cube the factor;
+# * BIG's action is applied while nothing is held and *then* BIG is bought,
+#   so a fold that multiplied every fill by every factor regardless of when
+#   it happened would be off there too.
+#
+# PENNY's pinned factor is 1/3, because it is the case whose quotient does not
+# terminate at `holdings.qty`'s 8dp: it is what makes the replay's own
+# `ROUND_HALF_UP` load-bearing rather than decorative. It is also the only
+# place in this file where an application lands on PENNY at all -- the
+# generated kind is restricted to BIG, for the measured reason above `action`'s
+# own CORPORATE_ACTION branches -- so the pinned route is what keeps the cheap
+# instrument covered without letting generation near the cash-guard windows.
+_SPLIT_ROUTE = {
+    "sequence": [
+        (MARKET_SELL, 5, PENNY),
+        (CANCEL_OLDEST, 1, BIG),
+        (MARKET_BUY, 10, PENNY),
+        (SET_PLAN, 50, BIG),
+        (CORPORATE_ACTION, 0, PENNY),
+        (MARKET_BUY, 10, PENNY),
+        (CORPORATE_ACTION, 0, PENNY),
+        (MARKET_SELL, 20, PENNY),
+        (CORPORATE_ACTION, 0, PENNY),
+        (CORPORATE_ACTION, 0, BIG),
+        (MARKET_BUY, 10, BIG),
+        (MARKET_SELL, 5, BIG),
+    ],
+    "gap_up": {BIG: False, PENNY: False},
+    "factors": {BIG: ACTION_FACTORS[0], PENNY: ACTION_FACTORS[1]},
+}
+_PINNED_ROUTES = (_SELL_GUARD_ROUTE, _BUY_GUARD_ROUTE, _SPLIT_ROUTE)
 
 
 @pytest.mark.timeout(300)
@@ -945,14 +1402,16 @@ _PINNED_ROUTES = (_SELL_GUARD_ROUTE, _BUY_GUARD_ROUTE)
     max_examples=200,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
-@given(sequence=actions, gap_up=gaps)
+@given(sequence=actions, gap_up=gaps, factors=factors)
 @example(**_SELL_GUARD_ROUTE)
 @example(**_BUY_GUARD_ROUTE)
+@example(**_SPLIT_ROUTE)
 async def test_invariants_hold_for_any_sequence_of_orders(
     db_session,
     redis_client,
     sequence: list[tuple[str, int, str]],
     gap_up: dict[str, bool],
+    factors: dict[str, tuple[Decimal, ActionKind, str]],
 ) -> None:
     clock = FakeClock(OPEN)
     # A second clock, pinned before the opening bell and never advanced, used
@@ -975,7 +1434,10 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     bucket = (
         "pinned"
         if any(
-            sequence == route["sequence"] and gap_up == route["gap_up"] for route in _PINNED_ROUTES
+            sequence == route["sequence"]
+            and gap_up == route["gap_up"]
+            and factors == route["factors"]
+            for route in _PINNED_ROUTES
         )
         else "generated"
     )
@@ -983,6 +1445,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
         ACTION_COUNTS["overdraw_refused_buy"],
         ACTION_COUNTS["overdraw_refused_sell"],
         ACTION_COUNTS["states_a_sale_would_overdraw"],
+        ACTION_COUNTS["corporate_action_adjusted_a_position"],
     )
 
     # A fresh portfolio and two fresh instruments per example, with genuinely
@@ -1007,6 +1470,23 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # ORM object the loop still needs is `user_portfolio`, which that rollback
     # path reloads for exactly this reason.
     instrument_ids = {BIG: big.id, PENNY: penny.id}
+    # This example's corporate actions, in the table and unapplied -- the state
+    # `corporate_actions` is really in between the 07:30 ingest and whatever
+    # applies them. Seeded for *both* instruments in every example, including
+    # the ones that never draw a CORPORATE_ACTION, which is what gives
+    # `_qty_rebuilt_from_fills_and_actions`'s `applied_at IS NOT NULL` filter
+    # something to be wrong about.
+    for which in (BIG, PENNY):
+        await _seed_corporate_actions(
+            db_session,
+            clock,
+            instrument=(
+                instrument_ids[which],
+                big.isin if which == BIG else penny.isin,
+                big.symbol if which == BIG else penny.symbol,
+            ),
+            factor=factors[which],
+        )
     store = TickStore(redis_client, clock)
     await store.publish(
         [
@@ -1124,6 +1604,13 @@ async def test_invariants_hold_for_any_sequence_of_orders(
                     prices=prices_by_instrument,
                     pct=pct,
                 )
+            elif kind == CORPORATE_ACTION:
+                await _apply_corporate_action(
+                    db_session,
+                    clock,
+                    portfolio_id=user_portfolio.id,
+                    instrument_id=instrument_ids[which],
+                )
             elif kind == FIRE_TRIGGER:
                 await _fire_live_triggers(
                     db_session,
@@ -1181,7 +1668,7 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # which kind of example it is inside.
     GUARD_REACH[f"{bucket}_examples"] += 1
     for key, before in zip(
-        ("buy_refusals", "sell_refusals", "sale_would_overdraw_states"),
+        ("buy_refusals", "sell_refusals", "sale_would_overdraw_states", "adjustments"),
         refusals_before,
         strict=True,
     ):
@@ -1189,6 +1676,12 @@ async def test_invariants_hold_for_any_sequence_of_orders(
             "buy_refusals": "overdraw_refused_buy",
             "sell_refusals": "overdraw_refused_sell",
             "sale_would_overdraw_states": "states_a_sale_would_overdraw",
+            # M2e: applications that really multiplied a position, split the
+            # same way and for the same reason. One tally fed by both the
+            # pinned route and generation would be held above zero forever by
+            # the pinned one, so it could never say whether the search reaches
+            # an applied action on its own.
+            "adjustments": "corporate_action_adjusted_a_position",
         }[key]
         GUARD_REACH[f"{bucket}_{key}"] += ACTION_COUNTS[total_key] - before
 
@@ -1211,23 +1704,19 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # Decimal arithmetic is untouched by this.
     target(-float(lowest_headroom), label="smallest margin before a sale overdraws (negated)")
 
-    # Invariant 2: each instrument's holding equals the fills that made it.
-    rows = (
-        await db_session.execute(
-            select(Order.instrument_id, Order.side, Fill.qty)
-            .join(Fill, Fill.order_id == Order.id)
-            .where(Order.portfolio_id == user_portfolio.id)
-        )
-    ).all()
-    net_qty: dict[int, Decimal] = {
-        instrument_ids[BIG]: Decimal("0"),
-        instrument_ids[PENNY]: Decimal("0"),
-    }
-    for instrument_id, side, filled_qty in rows:
-        delta = Decimal(filled_qty) if side == OrderSide.BUY else -Decimal(filled_qty)
-        net_qty[instrument_id] += delta
+    # Invariant 2: each instrument's holding equals the fills that made it,
+    # adjusted for the corporate actions applied to it -- §4.7's parenthetical,
+    # which M2e is the first milestone to make mean anything. Replayed in
+    # timestamp order rather than summed, because a factor product over
+    # aggregates is order-blind and the quantity is not; see
+    # `_qty_rebuilt_from_fills_and_actions` and the module docstring for the
+    # measurements. With no applied action this is the same sum the previous
+    # version asserted, row for row.
     held_by_instrument: dict[int, Decimal] = {}
-    for instrument_id, expected in net_qty.items():
+    for instrument_id in (instrument_ids[BIG], instrument_ids[PENNY]):
+        expected = await _qty_rebuilt_from_fills_and_actions(
+            db_session, portfolio_id=user_portfolio.id, instrument_id=instrument_id
+        )
         holding = await holding_for(
             db_session, portfolio_id=user_portfolio.id, instrument_id=instrument_id
         )
@@ -1335,6 +1824,41 @@ def test_the_two_pinned_routes_still_reach_both_cash_guards() -> None:
     )
 
 
+def test_the_pinned_corporate_action_route_still_adjusts_a_held_position() -> None:
+    """At least one *pinned* example applied an action to a real position.
+
+    Same guarantee and same limits as the test above, for the same reasons.
+    What it buys: a property suite that never applies a corporate action would
+    pass under every restatement of §4.7's invariant 2, including the two the
+    module docstring measures as wrong -- so "the suite reaches an applied
+    action" has to be a checked fact rather than a hope, and `_SPLIT_ROUTE` is
+    what makes it one on every run.
+
+    Only `pinned_adjustments` is asserted. The generated half is printed by
+    the test above and reported per run, never asserted: generation here is
+    the same bimodal search the cash guards face, and an application only
+    counts when it lands on a position that is actually held at that moment,
+    which is a conjunction of the same kind. Counting both in one number is
+    exactly the defect M2d found -- the pinned route holds the total above
+    zero forever, so a combined counter could never report that generation had
+    reached nothing.
+
+    `corporate_action_adjusted_a_position` counts applications where
+    `holding.qty` was greater than zero, not draws: an application against a
+    closed or never-opened holding divides zero by the factor and would be
+    evidence of nothing.
+    """
+    if not GUARD_REACH:
+        pytest.skip("the §4.7 property test did not run in this session")
+    print(f"\n§4.7 corporate-action reach, by origin: {dict(sorted(GUARD_REACH.items()))}")
+    assert GUARD_REACH["pinned_adjustments"], (
+        "the pinned corporate-action route no longer applies an action to a held position, "
+        "so nothing in this file exercises §4.7's `(adjusted for corporate actions)` clause "
+        "and invariant 2 would pass under any restatement of it. The route's own steps are "
+        f"written out above its `@example`. Reach by origin: {dict(sorted(GUARD_REACH.items()))}"
+    )
+
+
 # Closed-market clock, then the next session's open -- the same two-instant
 # shape `test_sweeps.py` uses, kept local here rather than imported so this
 # file's own fixtures (`make_portfolio`/`make_instrument` above) are the only
@@ -1422,3 +1946,243 @@ async def test_running_the_session_open_sweep_twice_fills_nothing_the_second_tim
 
     fills = (await db_session.scalars(select(Fill).where(Fill.order_id == order.id))).all()
     assert len(fills) == 1
+
+
+# The two measurements that chose invariant 2's shape, pinned deterministically
+# rather than left to the property suite. Both are reproductions of a *wrong*
+# formula, which is the point: the property test says the right formula holds
+# for every sequence, and these two say the obvious alternatives do not hold
+# even for one. Without them, a later reader with the module docstring's
+# argument in front of them has only prose; with them, reverting invariant 2
+# to either rejected shape fails a named test carrying the figures.
+async def _bought_position(db_session, redis_client, *, email: str, symbol: str, isin: str):
+    """A portfolio holding nothing yet, one instrument quoted at ₹1,250, its
+    `Bonus 1:1` rows seeded and unapplied, and the machinery to buy it.
+    Returns everything the two tests below need.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session, email)
+    instrument = await make_instrument(db_session, symbol=symbol, isin=isin)
+    await _seed_corporate_actions(
+        db_session,
+        clock,
+        instrument=(instrument.id, instrument.isin, instrument.symbol),
+        factor=ACTION_FACTORS[0],
+    )
+    store = TickStore(redis_client, clock)
+    await store.publish(
+        [
+            Quote(
+                instrument_id=instrument.id,
+                last_price=PRICES[BIG],
+                close_price=PRICES[BIG],
+                volume=None,
+                ts=OPEN,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+    db_session.add(
+        CandleDaily(
+            instrument_id=instrument.id,
+            trade_date=date(2026, 9, 25),
+            open=PRICES[BIG],
+            high=PRICES[BIG],
+            low=PRICES[BIG],
+            close=PRICES[BIG],
+            prev_close=PRICES[BIG],
+            volume=1_000_000,
+            turnover=PRICES[BIG] * 1_000_000,
+            source="nse_bhavcopy",
+        )
+    )
+    await db_session.commit()
+    sessions = NseSessions(TradingCalendar([]))
+
+    async def buy(qty: str) -> None:
+        await place_order(
+            db_session,
+            clock,
+            store,
+            portfolio=portfolio,
+            request=OrderRequest(
+                instrument_id=instrument.id,
+                side=OrderSide.BUY,
+                type=OrderType.MARKET,
+                qty=Decimal(qty),
+                limit_price=None,
+                validity=Validity.DAY,
+            ),
+            sessions=sessions,
+        )
+
+    return clock, portfolio, instrument, buy
+
+
+async def _net_fill_qty(db_session, *, portfolio_id: int) -> Decimal:
+    """Sum(buy fill qty) - Sum(sell fill qty): §4.7's invariant 2 *without* its
+    parenthetical, which is the form this file asserted before M2e.
+    """
+    rows = (
+        await db_session.execute(
+            select(Order.side, Fill.qty)
+            .select_from(Order)
+            .join(Fill, Fill.order_id == Order.id)
+            .where(Order.portfolio_id == portfolio_id)
+        )
+    ).all()
+    net = Decimal("0")
+    for side, filled_qty in rows:
+        net += Decimal(filled_qty) if side == OrderSide.BUY else -Decimal(filled_qty)
+    return net
+
+
+async def test_a_bonus_makes_the_unadjusted_fill_sum_false(db_session, redis_client) -> None:
+    """The reproduction that opened M2e Task 3: a `Bonus 1:1` leaves the
+    holding at 200 shares while the fill sum is still 100.
+
+    This is the assertion this file used to make, and it was true only because
+    nothing in `src/` ever wrote `holdings.qty` except `fills.py`. The replay
+    absorbs the difference exactly.
+    """
+    clock, portfolio, instrument, buy = await _bought_position(
+        db_session, redis_client, email="bonus@example.com", symbol="BONUS1", isin="INEBONUS1AB"
+    )
+    await buy("100")
+    await _apply_corporate_action(
+        db_session, clock, portfolio_id=portfolio.id, instrument_id=instrument.id
+    )
+
+    holding = await holding_for(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
+    assert holding is not None
+    assert holding.qty == Decimal("200.00000000")
+    # The old form, now false by exactly the hundred shares the bonus created.
+    assert await _net_fill_qty(db_session, portfolio_id=portfolio.id) == Decimal("100.00000000")
+    # The form this file asserts now.
+    assert await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    ) == Decimal("200.00000000")
+
+
+async def test_a_fill_after_an_action_makes_the_factor_quotient_false(
+    db_session, redis_client
+) -> None:
+    """Why this file carries no cumulative factor: 100 bought, a 1:1 bonus,
+    then 50 more. Net fills 150, factor product 0.5, quotient **300**, actual
+    holding **250** -- the 50 shares bought after the action were never
+    multiplied by it.
+
+    A product of factors cannot distinguish `buy then split` from `split then
+    buy`, and those are 200 shares and 100. The replay can, because it reads
+    `fills.filled_at` against `corporate_actions.applied_at` instead of
+    collapsing both logs into two totals.
+    """
+    clock, portfolio, instrument, buy = await _bought_position(
+        db_session, redis_client, email="quotient@example.com", symbol="QUOT1", isin="INEQUOT1ABC"
+    )
+    await buy("100")
+    await _apply_corporate_action(
+        db_session, clock, portfolio_id=portfolio.id, instrument_id=instrument.id
+    )
+    await buy("50")
+
+    holding = await holding_for(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
+    assert holding is not None
+    assert holding.qty == Decimal("250.00000000")
+    net = await _net_fill_qty(db_session, portfolio_id=portfolio.id)
+    assert net == Decimal("150.00000000")
+    assert net / ACTION_FACTORS[0][0] == Decimal("300")
+    assert await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    ) == Decimal("250.00000000")
+
+
+async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_client) -> None:
+    """The replay's rounding **mode** is pinned, not just the fact that it
+    rounds, and this test exists because the property suite could not pin it.
+
+    Switching `_qty_rebuilt_from_fills_and_actions` from `ROUND_HALF_UP` to
+    `ROUND_HALF_EVEN` was a mutation the 200-example property run did not
+    catch: the two modes differ only on an exact tie at `holdings.qty`'s
+    eighth decimal, and none of the four factors that suite draws produces one
+    from the quantities it reaches. That is the same gap Task 2 found in its
+    own prescribed figures, and the same remedy -- construct the tie.
+
+    `Bonus 1:4` stores `price_factor = held / (new + held) = 4/5 = 0.8`, so
+    `qty / 0.8 == qty * 1.25`, which lands exactly two decimal places past
+    `qty`'s own eight. A holding of `100.00000002` -- the kind of fractional
+    remainder an earlier non-terminating bonus really does leave, see
+    `trading/corporate_actions.py`'s `Bonus 2:1` figures -- gives
+    `125.000000025`: dead on the tie, with an **even** digit in the eighth
+    place, so `ROUND_HALF_EVEN` would keep `125.00000002` and `ROUND_HALF_UP`
+    gives `125.00000003`.
+
+    Asserted against `adjust()`'s own answer as well as against the literal,
+    because the thing that actually has to hold is that the replay and the
+    engine round the *same way*: either one changing mode alone is a bug this
+    pins, and a tie is the only input that can see the difference.
+
+    The fill is written directly rather than placed, because a tie needs a
+    fractional share count and `place_order` is not the way positions in this
+    file acquire one -- an earlier adjustment is. What is under test is the
+    replay's arithmetic, and `fills` is its input.
+    """
+    portfolio = await make_portfolio(db_session, "tie@example.com")
+    instrument = await make_instrument(db_session, symbol="TIE1", isin="INETIE1ABCD")
+    qty = Decimal("100.00000002")
+    factor = Decimal("0.8")
+
+    order = Order(
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        side=OrderSide.BUY,
+        type=OrderType.MARKET,
+        qty=qty,
+        limit_price=None,
+        validity=Validity.DAY,
+        status=OrderStatus.FILLED,
+        reserved_amount=None,
+        placed_at=OPEN,
+    )
+    db_session.add(order)
+    await db_session.flush()
+    db_session.add(
+        Fill(
+            order_id=order.id,
+            qty=qty,
+            price=PRICES[BIG],
+            charges={},
+            charges_total=Decimal("0.00"),
+            data_quality=DataQuality.LIVE,
+            filled_at=OPEN,
+        )
+    )
+    db_session.add(
+        CorporateAction(
+            instrument_id=instrument.id,
+            isin=instrument.isin,
+            symbol=instrument.symbol,
+            ex_date=TODAY,
+            record_date=None,
+            kind=ActionKind.BONUS.value,
+            price_factor=factor,
+            dividend_amount=None,
+            subject="Bonus 1:4",
+            created_at=OPEN,
+            # Strictly after the fill, so the replay folds the bonus onto it
+            # rather than the other way round.
+            applied_at=OPEN + timedelta(seconds=1),
+        )
+    )
+    await db_session.commit()
+
+    # The tie is real: the exact quotient sits dead between the two
+    # representable neighbours, so this test cannot quietly stop testing the
+    # rounding mode the way an off-tie figure would.
+    assert qty / factor == Decimal("125.000000025")
+    replayed = await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    )
+    assert replayed == Decimal("125.00000003")
+    assert replayed == adjust(qty=qty, avg_cost=PRICES[BIG], factor=factor).qty
