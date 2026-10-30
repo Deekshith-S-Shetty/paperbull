@@ -32,7 +32,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
@@ -896,6 +897,15 @@ async def test_only_this_portfolio_and_this_instrument_are_touched(
     the same action (the sweep's job, one call per portfolio), and a pending
     limit order on an unrelated instrument has nothing to do with this split
     at all.
+
+    **`mine` holds a second, unrelated instrument, and that row is the whole
+    reason this test can claim what its name claims.** Review measured the
+    gap: with only one holding per portfolio, deleting
+    `Holding.instrument_id == instrument_id` from the locked read left all 39
+    tests in this file green, because `session.scalar` never had a second row
+    to pick the wrong one from -- only `test_invariants.py` caught it. One
+    extra holding turns the instrument filter from an unpinned claim into a
+    checked one, at the unit level where the applier lives.
     """
     clock = FakeClock(NOW)
     mine = await make_portfolio(db_session, "mine@example.com")
@@ -903,6 +913,7 @@ async def test_only_this_portfolio_and_this_instrument_are_touched(
     instrument = await make_instrument(db_session, symbol="SCOPE1", isin="INESCOPE1AB")
     other = await make_instrument(db_session, symbol="SCOPE2", isin="INESCOPE2AB")
     my_holding = await make_holding(db_session, mine.id, instrument.id)
+    my_other_holding = await make_holding(db_session, mine.id, other.id)
     their_holding = await make_holding(db_session, theirs.id, instrument.id)
     their_order = await _pending_order(
         db_session,
@@ -935,6 +946,13 @@ async def test_only_this_portfolio_and_this_instrument_are_touched(
     # section: an empty `cancelled_order_ids` is the weakest of the facts
     # here, and failing on it first would make it the only one reported.
     assert await _stored(db_session, my_holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+    # The same portfolio's own other position, on an instrument this action
+    # says nothing about. Without the instrument filter the locked read can
+    # return this row instead, and then the applier doubles the wrong stock.
+    assert await _stored(db_session, my_other_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
     assert await _stored(db_session, their_holding) == (
         Decimal("100.00000000"),
         Decimal("1250.0000"),
@@ -1153,6 +1171,208 @@ async def test_the_adjustment_uses_a_concurrent_fills_committed_quantity(
 
     # 200 shares doubled, not the 100 session A still had in hand.
     assert await _stored(db_session, holding) == (Decimal("400.00000000"), Decimal("625.0000"))
+
+
+async def test_the_adjustment_uses_a_concurrent_plan_edits_committed_figures(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The sibling of the probe above, for the `ExitPlan` row -- and the one
+    that pins the argument this applier won against Ruling 9.
+
+    Ruling 9 said a `FOR UPDATE` on the plan row did not belong inside this
+    already-locked transaction. The reason it does is that **`set_plan` takes
+    no portfolio lock at all** -- `put_exit_plan` (`routes.py`) reaches it
+    through `get_portfolio` and `_holding_or_404`, both unlocked reads -- so
+    the portfolio lock this applier holds does *not* serialise a concurrent
+    `PUT /exit-plan` against it. The plan lock plus `populate_existing` is
+    doing work no other lock in the chain can do.
+
+    Review measured that neither half had any cover: removing
+    `populate_existing` from the plan read left **103 tests green** across
+    `test_corporate_actions.py`, `test_invariants.py`, `test_exit_plans.py`
+    and `test_triggers.py`. This is that gap closed, on the same shape as the
+    holding probe: session A has the plan in its identity map, session B
+    commits the user's new figures, and A must adjust the **new** stop and
+    target rather than a scaled copy of the ones it still had in hand.
+
+    Stale would be far worse than wrong-by-a-rounding. The user moved their
+    stop from ₹1,200 to ₹1,000 and would end up protected at **₹400.00**
+    (₹1,200 x 1/3, aligned) instead of **₹333.30** (₹1,000 x 1/3, aligned) --
+    a stop 20% higher than they asked for, on a position that just tripled,
+    firing on an ordinary day's move.
+
+    **The residual this probe cannot close, stated rather than left to be
+    discovered.** The lock serialises a concurrent *update* of an existing
+    plan row, because that is a row to lock. It cannot serialise a concurrent
+    `set_plan` **INSERT** when the holding has no plan at read time: there is
+    no row, `FOR UPDATE` locks nothing, and the unique constraint on
+    `holding_id` settles the race afterwards. That case is benign -- the
+    plan the user creates is written against the post-split price they are
+    looking at, so it needs no adjustment -- but it is the boundary of the
+    guarantee, not part of it.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "staleplan@example.com")
+    instrument = await make_instrument(db_session, symbol="STPLAN1", isin="INESTPLN1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    plan = await _plan_on(
+        db_session, holding, stop_loss=Decimal("1200.0000"), target=Decimal("1600.0000")
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 2:1",
+        price_factor=Decimal("0.3333333333"),
+    )
+    await db_session.commit()
+
+    # Session A's pre-lock read of the plan: this is what puts the row in A's
+    # identity map at the old figures and makes the staleness reachable.
+    cached = await exit_plans.get_plan(db_session, holding_id=holding.id)
+    assert cached is not None
+    assert (cached.stop_loss, cached.target) == (Decimal("1200.0000"), Decimal("1600.0000"))
+
+    # Session B: the user moves their stop and target through
+    # `PUT /exit-plan`, which holds no portfolio lock and so is not blocked by
+    # the one this applier is about to take.
+    async with db_sessionmaker() as other:
+        await other.execute(
+            update(ExitPlan)
+            .where(ExitPlan.id == plan.id)
+            .values(stop_loss=Decimal("1000.0000"), target=Decimal("1400.0000"))
+        )
+        await other.commit()
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    # 1000.0000 x 1/3 = 333.3333 (4dp) -> DOWN to the tick -> 333.30.
+    # 1400.0000 x 1/3 = 466.6667 (4dp) -> UP   to the tick -> 466.70.
+    # The stale pair would be 400.0000 / 533.3500, neither of which is a
+    # figure the user ever chose.
+    assert await _stored_plan(db_session, plan) == (Decimal("333.3000"), Decimal("466.7000"))
+
+
+async def test_the_plan_row_is_locked_against_a_concurrent_edit(
+    db_session, db_sessionmaker, redis_client
+) -> None:
+    """The other half of the plan read: the lock itself, not the refresh.
+
+    `populate_existing` is what makes an *already committed* edit visible;
+    the `FOR UPDATE` is what stops an edit that is still **in flight** from
+    interleaving. `set_plan` takes its own `FOR UPDATE` on this row, so with
+    both locks in place the two serialise -- and with this applier's lock
+    removed, nothing does, because the portfolio lock does not cover
+    `set_plan` at all.
+
+    Proved with Postgres's own `lock_timeout` rather than by cancelling a
+    task: session B holds the plan row locked and uncommitted, and session A
+    is given 250ms to acquire it. A statement-level timeout is deterministic
+    and leaves the session in the ordinary "statement failed, roll back"
+    state; cancelling an in-flight asyncpg operation does not. The error
+    raised is asyncpg's `LockNotAvailableError`, which SQLAlchemy's asyncpg
+    dialect wraps as a plain `DBAPIError` rather than `OperationalError`, and
+    it names the blocked statement -- `SELECT ... FROM exit_plans WHERE
+    holding_id = $1 FOR UPDATE` -- so the failure identifies the row it
+    waited on rather than merely reporting that something timed out.
+
+    Remove `.with_for_update()` from the plan read and this test fails with
+    `DID NOT RAISE` -- the applier sails past a row another transaction is
+    holding and writes its own figures over the top.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "planlock@example.com")
+    instrument = await make_instrument(db_session, symbol="PLOCK1", isin="INEPLOCK1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    plan = await _plan_on(
+        db_session, holding, stop_loss=Decimal("1200.0000"), target=Decimal("1600.0000")
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+    await db_session.commit()
+
+    async with db_sessionmaker() as blocker:
+        # Only the plan row, deliberately: the portfolio and the holding are
+        # left free, so the single row session A can block on is this one.
+        await blocker.execute(select(ExitPlan.id).where(ExitPlan.id == plan.id).with_for_update())
+        await db_session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+        with pytest.raises(DBAPIError, match="lock timeout"):
+            await apply_to_portfolio(
+                db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+            )
+        await db_session.rollback()
+        await blocker.rollback()
+
+
+async def test_two_pending_limit_orders_are_both_cancelled(db_session, redis_client) -> None:
+    """The cancellation loop with more than one order in it, which every other
+    test in this file leaves unexercised.
+
+    With one order the loop body runs exactly once, so nothing covers a
+    `break` written where `continue` belongs, a loop that stops after the
+    first cancellation, or the `except OrderNotCancellable: continue` arm's
+    position in it. Two orders is the cheapest shape that does.
+
+    It is also the shape the forced commit is least tidy in: `cancel_order`
+    commits per call, so these two cancellations land in *two* transactions,
+    and a failure between them leaves the first cancelled and the second
+    pending with its cash still reserved. That is a real partial state (it is
+    written up in `apply_to_portfolio`'s docstring); what this test pins is
+    that the ordinary path gets through all of them.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "twoorders@example.com")
+    instrument = await make_instrument(db_session, symbol="TWO1", isin="INETWO1ABCD")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    first = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("10050.00"),
+    )
+    second = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+        reserved=Decimal("20100.00"),
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    applied = await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    statuses = list(
+        await db_session.scalars(
+            select(Order.status).where(Order.id.in_([first.id, second.id])).order_by(Order.id)
+        )
+    )
+    assert statuses == [OrderStatus.CANCELLED, OrderStatus.CANCELLED]
+    # Both reservations back, not just the first -- the fact a loop that
+    # stopped early would get wrong in the one place a user can see it.
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+    # In id order, which is what `.order_by(Order.id)` on the batch read is
+    # for: oldest order cancelled first, as `reset_portfolio` does it.
+    assert applied.cancelled_order_ids == (first.id, second.id)
 
 
 async def test_a_bonus_makes_a_fractional_position_that_still_exits_in_full(
