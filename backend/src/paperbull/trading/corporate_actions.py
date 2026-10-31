@@ -322,10 +322,13 @@ async def _record_application(
     `rowcount == 1` rather than `bool(rowcount)`: this inserts exactly one row
     and Postgres reports `INSERT 0 0` for a skipped conflict, so the only two
     honest answers are 1 and 0. A driver that reported `-1` for "unknown"
-    would make this return `False` forever -- every application skipped, every
-    test red -- where `bool(-1)` would make it return `True` forever and
-    silently apply everything twice. The comparison fails loudly in the one
-    direction that can be wrong.
+    would make this take the conflict path forever -- `first=False` on every
+    application, so every one of them skipped and every test red -- where
+    `bool(-1)` would make it claim forever and silently apply everything
+    twice. The comparison fails loudly in the one direction that can be
+    wrong. (The `-1` case is red rather than merely skipped because the
+    read-back below then finds this transaction's *own* uncommitted insert,
+    so it returns a `_Claim` whose time is right and whose `first` is not.)
 
     **Concurrency, measured rather than argued** (see
     `test_the_gate_itself_serialises_two_uncommitted_claimers`, which calls
@@ -373,7 +376,20 @@ async def _record_application(
     # statements, and the portfolio lock rules out the portfolio side. Failing
     # loudly beats the alternative, which would be falling back to `now` and
     # silently cancelling orders placed long after the application.
-    assert existing is not None
+    #
+    # A `raise` rather than this module's usual `assert`, and deliberately so
+    # even though it departs from a 16-site house pattern: with assertions
+    # stripped (`-O` / `PYTHONOPTIMIZE`, which nothing here sets today) every
+    # other such site fails loudly a line later, whereas this one would hand
+    # `None` to the fence, where `placed_at <= NULL` matches nothing and the
+    # cancellation **quietly does nothing** -- the exact silent failure the
+    # comment above claims to be avoiding.
+    if existing is None:  # pragma: no cover - requires a CASCADE mid-statement
+        raise RuntimeError(
+            "corporate_action_applications: the unique constraint refused an "
+            "insert but no conflicting row is visible "
+            f"(action={corporate_action_id}, portfolio={portfolio_id})"
+        )
     return _Claim(first=False, applied_at=existing)
 
 
@@ -538,8 +554,9 @@ async def _cancel_pending_limit_orders(
                 Order.instrument_id == instrument_id,
                 Order.status == OrderStatus.PENDING,
                 Order.type == OrderType.LIMIT,
-                # The fence. Last of the four filters so a reader meets the
-                # §3.4 conditions first and this one as the qualifier it is.
+                # The fence, and the fifth filter -- last of the five so a
+                # reader meets §3.4's four conditions first and this one as
+                # the qualifier it is.
                 Order.placed_at <= applied_at,
             )
             # Locked, matching `reset_portfolio`'s bulk-cancel loop, which is

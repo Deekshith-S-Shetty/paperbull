@@ -64,21 +64,40 @@ def upgrade() -> None:
         # impossible rather than merely unlikely. Action first because that is
         # the way the sweep reads it back ("which portfolios has this action
         # reached?"); the gate supplies both columns and does not care.
-        # **No index leads with `portfolio_id`, and that is a choice.** The
-        # unique index above does not serve a per-portfolio read, so a
-        # portfolio-first reconciliation and every `DELETE FROM portfolios`
-        # cascade will sequential-scan this table. That matches the house
-        # convention -- `cash_ledger.portfolio_id` and `holdings.portfolio_id`
-        # carry no index either -- and it is free while the table is small,
-        # but the row count here is one per (action, portfolio) pair the sweep
-        # *visits*, which is the sweep's selection to bound and not this
-        # table's. Add `ix_corporate_action_applications_portfolio` the day a
-        # portfolio-first reader exists or a cascade delete gets slow.
+        # The unique index above leads with the action, so it does **not**
+        # serve a portfolio-first read -- hence the second index created
+        # below. An earlier version of this comment deferred that index and
+        # justified it as the house convention, claiming
+        # `cash_ledger.portfolio_id` and `holdings.portfolio_id` carry no
+        # index either. **That was exactly backwards**, and measuring it is
+        # what settled the question. Every other table in this schema that
+        # carries a `portfolio_id` indexes it *first*:
+        #
+        #     cash_ledger          btree (portfolio_id, id)
+        #     holdings             btree (portfolio_id, instrument_id)
+        #     orders               btree (portfolio_id, status)
+        #     portfolio_snapshots  btree (portfolio_id, snapshot_date)
+        #
+        # Four of four. So omitting it here would have made this table the
+        # sole exception, and *uniquely* exposed to the harm rather than
+        # conventionally so -- the opposite of what the deferral claimed.
         sa.UniqueConstraint(
             "corporate_action_id",
             "portfolio_id",
             name="uq_corporate_action_applications_action_portfolio",
         ),
+    )
+    # The portfolio-first index the measurement above argues for. It serves
+    # two readers the unique index cannot: a per-portfolio reconciliation
+    # (which §4.7's replay wants, once it moves off the global `applied_at`
+    # stamp onto this table), and every `DELETE FROM portfolios` cascade --
+    # `users.id` cascades to `portfolios`, which cascades here, so account
+    # deletion would otherwise sequential-scan a table that grows one row per
+    # (action, portfolio) pair the sweep visits and is never pruned.
+    op.create_index(
+        "ix_corporate_action_applications_portfolio",
+        "corporate_action_applications",
+        ["portfolio_id"],
     )
 
 

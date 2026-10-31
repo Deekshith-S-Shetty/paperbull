@@ -280,8 +280,16 @@ async def _seed_action(
     applied_at: datetime | None = None,
     ex_date: date = _EX_DATE,
 ) -> CorporateAction:
-    """One `corporate_actions` row, shaped the way `parser.py` really writes
-    them: a factor or a dividend amount, never both and never neither.
+    """One `corporate_actions` row.
+
+    `parser.py` writes a factor **or** a dividend amount, never both -- but
+    this helper deliberately does not enforce that, because two kinds of
+    caller here need the shapes the parser never produces: the `OTHER` tests
+    pass **neither** (which the parser does write, in four of its six return
+    paths), and the both-columns test passes **both**, to prove the applier
+    raises on a row only a broken ingest could create. An earlier version of
+    this docstring claimed "never both and never neither", which was already
+    false of the `OTHER` callers when it was written.
     """
     action = CorporateAction(
         instrument_id=instrument.id,
@@ -2143,7 +2151,7 @@ async def test_an_order_placed_after_the_application_survives_a_re_run(
 
 
 async def test_the_gate_itself_serialises_two_uncommitted_claimers(
-    db_session, db_sessionmaker, redis_client
+    db_session, db_sessionmaker
 ) -> None:
     """The gate's own concurrency claim, which neither of this file's other
     two-session tests reaches.
@@ -2183,9 +2191,18 @@ async def test_the_gate_itself_serialises_two_uncommitted_claimers(
         )
         assert mine.first is True
 
+        # The second claimer runs on a clock two days later, and that is the
+        # only thing that makes the `applied_at` assertion below mean what its
+        # comment says. Sharing one frozen `FakeClock` made the two instants
+        # identical, so the assertion passed just as happily against the
+        # claimer's own `now` as against the recorded row -- measured: the
+        # sabotage that makes `_record_application` return `now` on the
+        # conflict path left this probe green. Same shape as the fence's own
+        # first sabotage, one level down and inside the remedy for it.
+        later = FakeClock(NOW + timedelta(days=2))
         theirs = asyncio.create_task(
             corporate_actions._record_application(
-                other, clock, corporate_action_id=action_id, portfolio_id=portfolio_id
+                other, later, corporate_action_id=action_id, portfolio_id=portfolio_id
             )
         )
         # Half a second is not a timing guess about how long a claim takes --
@@ -2200,14 +2217,14 @@ async def test_the_gate_itself_serialises_two_uncommitted_claimers(
 
     assert settled.first is False
     # And it learned *when* the first application happened, not when it
-    # itself ran -- which is what the cancellation fence depends on.
+    # itself ran -- which is what the cancellation fence depends on. `later`
+    # is two days past `clock`, so this distinguishes the two.
     assert settled.applied_at == clock.now()
+    assert settled.applied_at != later.now()
     assert await _applications(db_session, action) == [portfolio_id]
 
 
-async def test_a_rolled_back_claim_leaves_the_pair_claimable(
-    db_session, db_sessionmaker, redis_client
-) -> None:
+async def test_a_rolled_back_claim_leaves_the_pair_claimable(db_session, db_sessionmaker) -> None:
     """The other half of the gate's concurrency: a claimer that dies does not
     poison the pair.
 
