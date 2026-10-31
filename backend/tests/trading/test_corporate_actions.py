@@ -2913,6 +2913,16 @@ async def test_a_mid_sweep_failure_leaves_the_action_unstamped_and_a_rerun_compl
         )
     ) is None
     assert await ledger.balance(db_session, portfolio_id) == STARTING_CAPITAL
+    # **This assertion is what catches a missing per-portfolio `rollback()`,
+    # and it catches it here rather than on the retry below.** The failed pass
+    # has already executed the gate's `INSERT`; without the rollback that row
+    # is still pending in *this* session, so an ordinary
+    # read-your-own-uncommitted-write finds it immediately -- no second call
+    # and no sibling commit is involved. Worth stating because the obvious
+    # reading is that a later call "lands" the dangling claim, and that is not
+    # the mechanism: contrast the isolation test above, whose `assert 2 is
+    # None` genuinely does need a sibling's commit to make the row durable and
+    # reads it back through a *fresh* session to prove it.
     assert (
         await db_session.scalar(
             select(CorporateActionApplication.id).where(
