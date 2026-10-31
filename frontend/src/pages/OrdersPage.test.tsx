@@ -29,6 +29,7 @@ const order = {
   status: "pending",
   reserved_amount: "12074.25",
   rejection_reason: null,
+  cancel_reason: null,
   placed_at: "2026-09-28T05:00:00Z",
   expires_at: "2026-09-28T10:00:00Z",
 };
