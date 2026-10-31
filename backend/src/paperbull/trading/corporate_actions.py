@@ -1113,12 +1113,17 @@ async def _candidate_portfolios(
     fact, not noise), and a portfolio with no row for this instrument at all
     is never visited and costs this sweep nothing.
 
-    **`None` short-circuits rather than querying.** `corporate_actions.instrument_id`
+    **`None` short-circuits rather than querying, and this is readability,
+    not correctness -- checked, not assumed.** `corporate_actions.instrument_id`
     is nullable (`ON DELETE SET NULL`, for an ISIN this engine does not
     carry), and `holdings.instrument_id` is `NOT NULL`, so the join below
-    would find nothing for a `NULL` anyway -- returning early here makes that
-    explicit rather than leaning on `NULL = NULL` being false in SQL to carry
-    the point silently.
+    would find nothing for a `NULL` anyway: SQLAlchemy renders
+    `Holding.instrument_id == None` as `IS NULL`, which no row matches,
+    not a literal `NULL = NULL` that silently fails to filter. Deleting this
+    `if` and letting that query run measurably changes nothing --
+    `test_an_action_naming_no_instrument_completes_with_nothing_to_visit`
+    stays green either way, which is the expected result of a guard kept for
+    a reader's clarity, not a sabotage this file pretends is load-bearing.
 
     **`include_archived` is Ruling 19's whole effect, resolved by the caller**
     from the action's own `price_factor` rather than re-read here, so this

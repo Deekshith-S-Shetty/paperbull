@@ -2563,6 +2563,36 @@ async def test_a_future_ex_date_is_not_swept_yet(db_session, redis_client) -> No
     assert await _applied_at(db_session, action) is None
 
 
+async def test_an_action_naming_no_instrument_completes_with_nothing_to_visit(
+    db_session, redis_client
+) -> None:
+    """`corporate_actions.instrument_id` is nullable (`ON DELETE SET NULL`),
+    and a row naming none has no portfolio it could ever apply to --
+    `_candidate_portfolios` returns no candidates for it, so
+    `apply_to_portfolio` (which would raise on this same row if a caller
+    reached it directly, per `test_an_action_linked_to_no_instrument_is_refused`
+    above) is never even called. The sweep still completes: zero eligible
+    candidates is not a failure.
+    """
+    clock = FakeClock(NOW)
+    instrument = await make_instrument(db_session, symbol="UNLINK2", isin="INEUNLINK2AB")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+    action.instrument_id = None
+    await db_session.flush()
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) is not None
+
+
 async def test_one_portfolios_failure_during_the_sweep_leaves_the_others_committed(
     db_session, db_sessionmaker, redis_client, monkeypatch, caplog
 ) -> None:
