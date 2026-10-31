@@ -24,6 +24,28 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.instrument_details_sync",
         "schedule": crontab(minute=20, hour=8),
     },
+    # 08:45 IST (M2e Task 7, spec sec 3.4): after the 07:30 ingest above,
+    # whose rows this sweep reads ("corporate-actions-daily"), and after
+    # both instrument syncs at 08:00 and 08:20 so nothing this sweep
+    # touches is mid-rewrite. Clear of 09:17's "session-open-fills" by 32
+    # minutes -- the boundary that actually matters, not a round number:
+    # that job evaluates every stop/target against the day's opening price
+    # *before* filling queued orders (sec 4.3's gap rule, which exists so a
+    # stop that gapped overnight sells before a queued buy adds to the
+    # position), and a split's price gap is not a real gap. An applier
+    # running after that pass would fire every stop on the instrument on
+    # the strength of its own adjustment, not a real overnight move.
+    #
+    # Not moved earlier: "link_instruments" runs inside the 07:30 ingest
+    # itself, before the 08:00 instrument sync, so an action naming an
+    # instrument that only arrives at 08:00 is not linked until the next
+    # day regardless -- pre-existing, not this entry's to fix, and moving
+    # earlier would buy nothing against it while costing headroom against
+    # 09:17.
+    "corporate-actions-apply": {
+        "task": "paperbull.corporate_actions_apply",
+        "schedule": crontab(minute=45, hour=8),
+    },
     "eod-ingest-1830": {"task": "paperbull.eod_ingest", "schedule": crontab(minute=30, hour=18)},
     "eod-ingest-retries": {
         "task": "paperbull.eod_ingest",
