@@ -2567,16 +2567,44 @@ async def test_a_future_ex_date_is_not_swept_yet(db_session, redis_client) -> No
     assert await _applied_at(db_session, action) is None
 
 
-async def test_an_action_naming_no_instrument_completes_with_nothing_to_visit(
-    db_session, redis_client
+async def test_an_action_naming_no_instrument_is_not_yet_due(
+    db_session, redis_client, caplog
 ) -> None:
-    """`corporate_actions.instrument_id` is nullable (`ON DELETE SET NULL`),
-    and a row naming none has no portfolio it could ever apply to --
-    `_candidate_portfolios` returns no candidates for it, so
-    `apply_to_portfolio` (which would raise on this same row if a caller
-    reached it directly, per `test_an_action_linked_to_no_instrument_is_refused`
-    above) is never even called. The sweep still completes: zero eligible
-    candidates is not a failure.
+    """A real bug this test used to pin as correct, found by Task 7's review.
+
+    `corporate_actions.instrument_id` is nullable (`ON DELETE SET NULL`, and
+    the 07:30 ingest leaves it `NULL` whenever the ISIN is not yet in
+    `instruments` -- a same-day new listing, or a morning where the later
+    instrument-linking sync failed or ran late). `_candidate_portfolios`
+    correctly returns no candidates for such a row, but the *old* `due`
+    selection had no filter excluding it either, so `completed` -- initialised
+    `True` before the (empty) candidate loop and only ever set `False` inside
+    it -- stayed `True` with nothing to set it otherwise, and this function
+    stamped `applied_at` on an action it had never actually resolved to an
+    instrument. Measured as the real consequence: a genuine holder's
+    dividend, silently and permanently lost, with `claimed=0` -- identical to
+    an ordinary quiet day -- and no error, no warning, anywhere.
+
+    **The fix, and why it is this shape rather than a candidate-side one.**
+    `due` now also requires `CorporateAction.instrument_id.is_not(None)`, so
+    an unlinked action is simply **not yet due** -- it is not selected at
+    all, `applied_at` stays `NULL`, and the next sweep re-selects it the
+    moment the link lands, with no special recovery path (see
+    `test_a_dividend_waiting_on_instrument_linking_is_applied_once_the_link_lands`
+    below for that full story with a real holder). This is the same
+    reasoning F4 already accepted for a permanently-malformed action: an
+    action you cannot resolve to an instrument is not one you have applied,
+    and stamping it asserts otherwise -- so it is excluded at *selection*,
+    the same layer the malformed-row decision lives at, rather than papering
+    over it with a candidate-side skip that would still let `completed`
+    default `True`.
+
+    That also means an ISIN this engine's `instruments` table will *never*
+    carry (not merely "not yet") retries forever too, logging the warning
+    below once per sweep, every day, until someone notices or corrects it --
+    accepted for the identical reason F4's daily traceback was: the quieter
+    alternative (stamp anyway) is irreversible at this function's own
+    selection, and a loud, recoverable cost beats a silent, permanent one.
     """
     clock = FakeClock(NOW)
     instrument = await make_instrument(db_session, symbol="UNLINK2", isin="INEUNLINK2AB")
@@ -2590,10 +2618,67 @@ async def test_an_action_naming_no_instrument_completes_with_nothing_to_visit(
     action.instrument_id = None
     await db_session.flush()
 
-    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+    with caplog.at_level(logging.WARNING):
+        claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
     assert claimed == 0
     assert await _applications(db_session, action) == []
+    # Not stamped: this action was never resolved to an instrument, so the
+    # sweep has not applied it -- it has not even been offered the chance.
+    assert await _applied_at(db_session, action) is None
+    assert any(
+        "no instrument_id" in r.message and str(action.id) in r.message for r in caplog.records
+    )
+
+
+async def test_a_dividend_waiting_on_instrument_linking_is_applied_once_the_link_lands(
+    db_session, redis_client, caplog
+) -> None:
+    """The full recovery story the bug above would have made impossible.
+
+    A real holder (`qty=100`), a dividend ingested with `instrument_id`
+    still `NULL` (exactly the 07:30-ingest-before-the-linking-sync window),
+    and a sweep run before the link lands: nothing is credited, nothing is
+    recorded, and `applied_at` stays `NULL` -- not the old behaviour, which
+    stamped it and made the loss permanent. Linking the instrument afterwards
+    (what `market_data`'s own sync does to the real column) and sweeping
+    again now finds the action due, credits it once, and stamps it. Before
+    the fix this second call found `applied_at` already set and changed
+    nothing -- the dividend was gone, measured, before this test existed to
+    catch it.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "waiting-on-link@example.com")
+    instrument = await make_instrument(db_session, symbol="WAITLINK1", isin="INEWAITLNK1A")
+    await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    action.instrument_id = None
+    await db_session.flush()
+
+    with caplog.at_level(logging.WARNING):
+        first_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert first_pass == 0
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) is None
+
+    # The link lands -- what `market_data`'s instrument-linking sync does to
+    # the real column, reproduced directly rather than through that sync.
+    action.instrument_id = instrument.id
+    await db_session.flush()
+
+    second_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert second_pass == 1
+    assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL + Decimal("1250.00")
+    assert await _applications(db_session, action) == [portfolio.id]
     assert await _applied_at(db_session, action) is not None
 
 

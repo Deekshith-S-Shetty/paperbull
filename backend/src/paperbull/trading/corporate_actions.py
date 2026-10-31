@@ -1411,10 +1411,60 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     the number of candidates merely visited.
     """
     today = clock.now().astimezone(IST).date()
+    # Logged *before* the selection below excludes these rows, because that
+    # exclusion would otherwise be perfectly silent -- the only other
+    # `WARNING` in this function is the per-portfolio one inside the loop,
+    # which an unlinked action never reaches. `instrument_id` is nullable
+    # until whatever market-data job resolves the ISIN against `instruments`
+    # (not the 07:30 ingest itself, which only sets it when the ISIN is
+    # already in that table) links it, and the window between an ex-date
+    # landing and that link resolving is exactly the case this would
+    # otherwise desynchronise silently -- see the selection's own comment
+    # below for why "not yet due" and not "applied" is the right reading of
+    # it. `WARNING`, not `INFO`: a per-portfolio application failure is
+    # already `WARNING` at this same call site, and an operator needs to
+    # see this one without having to notice a missing dividend months later,
+    # which is exactly how it was found.
+    for unlinked_id in await session.scalars(
+        select(CorporateAction.id).where(
+            CorporateAction.applied_at.is_(None),
+            CorporateAction.ex_date <= today,
+            CorporateAction.instrument_id.is_(None),
+        )
+    ):
+        log.warning(
+            "apply_due_corporate_actions: action %s is due (ex_date <= %s) but has no "
+            "instrument_id yet; treating it as not yet due rather than stamping an "
+            "action nothing has been resolved against -- a later sweep will pick it "
+            "up once the instrument is linked",
+            unlinked_id,
+            today,
+        )
     due = list(
         await session.execute(
             select(CorporateAction.id, CorporateAction.instrument_id, CorporateAction.price_factor)
-            .where(CorporateAction.applied_at.is_(None), CorporateAction.ex_date <= today)
+            .where(
+                CorporateAction.applied_at.is_(None),
+                CorporateAction.ex_date <= today,
+                # **Load-bearing, not defensive.** `_candidate_portfolios`
+                # already returns `[]` for a `NULL` instrument_id, but with
+                # zero candidates the loop below never runs and `completed`
+                # (initialised `True` above it, only ever set `False` inside
+                # it) stays `True` -- so without this filter, an action this
+                # sweep could not resolve to any instrument still gets
+                # `applied_at` stamped, which is irreversible at this
+                # function's own selection: `due`'s own `applied_at IS NULL`
+                # excludes it from every later sweep, forever, with the
+                # action's real effect never applied. A real holder's
+                # dividend was measured lost exactly this way before this
+                # filter existed -- "not yet due" is the correct reading of
+                # an unresolved instrument, not "applied", for the same
+                # reason a permanently-malformed (both-columns) action is
+                # left unstamped rather than stamped to quiet its own daily
+                # warning: an action this function cannot resolve is not one
+                # it has applied, and stamping it asserts otherwise.
+                CorporateAction.instrument_id.is_not(None),
+            )
             .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
         )
     )
