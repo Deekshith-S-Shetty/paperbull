@@ -36,12 +36,19 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     # running after that pass would fire every stop on the instrument on
     # the strength of its own adjustment, not a real overnight move.
     #
-    # Not moved earlier: "link_instruments" runs inside the 07:30 ingest
-    # itself, before the 08:00 instrument sync, so an action naming an
-    # instrument that only arrives at 08:00 is not linked until the next
-    # day regardless -- pre-existing, not this entry's to fix, and moving
-    # earlier would buy nothing against it while costing headroom against
-    # 09:17.
+    # **Not moved earlier, and the reason is stronger than "headroom".**
+    # `link_instruments()` runs in `sync_instruments` (08:00) and in
+    # `eod_ingest`, *not* in the 07:30 ingest -- an earlier version of this
+    # comment said the opposite, and the mistake came from this task's own
+    # brief. The 07:30 ingest resolves `instrument_id` directly for an ISIN
+    # the master already knows, so it is NULL only for an instrument the
+    # master does not yet have: a same-day listing, or a morning where the
+    # 08:00 sync failed or ran late.
+    #
+    # So 08:00 is this sweep's **only same-morning chance** to have that gap
+    # backfilled, which makes "after 08:00" a real dependency rather than
+    # tidiness. Running earlier would shrink the protection, not merely fail
+    # to add any.
     "corporate-actions-apply": {
         "task": "paperbull.corporate_actions_apply",
         "schedule": crontab(minute=45, hour=8),

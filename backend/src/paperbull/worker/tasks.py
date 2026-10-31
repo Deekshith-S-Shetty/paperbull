@@ -73,15 +73,30 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     there is no live session to race a split against -- and it gets ahead
     of Monday's open rather than waiting for it.
 
-    **An action not yet ingested is simply not a candidate yet.** If the
-    07:30 ingest has failed, or `link_instruments` has not reached this
-    instrument yet (both pre-existing, not this job's to fix), there is no
-    `corporate_actions` row for `apply_due_corporate_actions`'s `due`
-    query to find, so this call returns the same `claimed=0` a day with
-    nothing due produces. The next day's 08:45 tick picks it up once the
-    row exists -- there is no same-day retry entry here, matching the
-    ingest's own: a job that only ever fires once a day has nothing a
-    second same-day tick could usefully retry.
+    **`claimed=0` has more than one cause, and an earlier version of this
+    docstring conflated two of them.**
+
+    *If the 07:30 ingest has not run or failed*, there is no
+    `corporate_actions` row for `apply_due_corporate_actions`'s `due` query
+    to find, so this returns the same `claimed=0` a day with nothing due
+    produces, and the next day's 08:45 tick picks it up once the row exists.
+    There is no same-day retry here, matching the ingest's own: a job that
+    fires once a day has nothing a second same-day tick could usefully
+    retry.
+
+    *If the row exists but `instrument_id` is still NULL* -- an instrument
+    the master did not yet know at 07:30, whose link `sync_instruments`
+    (08:00) would normally backfill -- that is **not** the same case. The row
+    **is** found by `due`. This docstring previously claimed there was
+    nothing to find, which was false, and the difference is not cosmetic: an
+    unlinked action yields no candidates, and a sweep that treats "no
+    candidates" as "completed" stamps `applied_at` and so excludes the action
+    from every later sweep **even once the link lands**. That is a permanent
+    silent loss, not a day's delay, and whether this job's `claimed=0` means
+    the one or the other is decided entirely in
+    `apply_due_corporate_actions`'s selection -- see its own docstring for
+    what it does with an unlinked action and why. Nothing in this wrapper can
+    tell the two apart, which is the point worth knowing here.
 
     **The return value counts claimed (action, portfolio) pairs, never
     "actions applied"** -- `apply_due_corporate_actions`'s own docstring is
