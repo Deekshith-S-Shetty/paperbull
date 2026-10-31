@@ -16,6 +16,7 @@ from paperbull.platform.clock import FakeClock
 from paperbull.trading import exit_plans as exit_plans_module
 from paperbull.trading import ledger
 from paperbull.trading.enums import (
+    CancelReason,
     DataQuality,
     LedgerType,
     OrderSide,
@@ -501,7 +502,53 @@ async def test_cancelling_a_pending_order_releases_its_reservation(
 
     cancelled = await cancel_order(db_session, clock, order=placed.order, redis=redis_client)
     assert cancelled.status == OrderStatus.CANCELLED
+    # No `reason` was passed -- a trader's own cancel route never passes one
+    # -- so this must stay unattributed. `trading/routes.py`'s cancel route
+    # relies on exactly this default.
+    assert cancelled.cancel_reason is None
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
+
+
+async def test_cancelling_an_order_with_a_reason_records_it(db_session, redis_client) -> None:
+    """The one caller that is not a trader's own action -- M2e's corporate
+
+    actions applier -- names *why* it cancelled, through this parameter
+    rather than a second copy of `cancel_order`'s own write. Nothing in this
+    repo's production code passes a value other than
+    `CancelReason.CORPORATE_ACTION` today, but the parameter itself is
+    generic, so this is pinned against the engine's own constant rather than
+    a hand-typed string that could drift from it.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=OrderRequest(
+            instrument_id=inst.id,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            qty=Decimal("10"),
+            limit_price=Decimal("1000.00"),
+            validity=Validity.DAY,
+        ),
+        sessions=sessions(),
+    )
+
+    cancelled = await cancel_order(
+        db_session,
+        clock,
+        order=placed.order,
+        redis=redis_client,
+        reason=CancelReason.CORPORATE_ACTION,
+    )
+    assert cancelled.cancel_reason == CancelReason.CORPORATE_ACTION
 
 
 async def test_cancelling_the_only_pending_limit_order_unwatches_its_instrument(

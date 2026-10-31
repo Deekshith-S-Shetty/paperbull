@@ -48,6 +48,7 @@ from paperbull.trading.corporate_actions import (
     apply_to_portfolio,
 )
 from paperbull.trading.enums import (
+    CancelReason,
     DataQuality,
     LedgerType,
     OrderSide,
@@ -867,6 +868,101 @@ async def test_a_pending_limit_order_is_cancelled_and_its_reservation_released(
     # The whole reservation is back, which is the fact a user can see.
     assert await ledger.balance(db_session, portfolio.id) == STARTING_CAPITAL
     assert applied.cancelled_order_ids == (order.id,)
+
+
+async def test_the_cancelled_order_names_the_corporate_action_as_its_reason(
+    db_session, redis_client
+) -> None:
+    """§3.4 row 1's "with a notification" needs attribution, not just a status
+
+    change: `status == cancelled` is what a trader's own DELETE
+    /orders/{id} and `reset_portfolio`'s bulk cancel both produce too, and
+    is therefore not itself a notification of anything. `cancel_reason`
+    is the field that tells those apart -- `None` for the other two,
+    `CancelReason.CORPORATE_ACTION` only for this path.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "attributed@example.com")
+    instrument = await make_instrument(db_session, symbol="ATTR1", isin="INEATTR1ABC")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+
+    stored = await db_session.scalar(select(Order.cancel_reason).where(Order.id == order.id))
+    assert stored == CancelReason.CORPORATE_ACTION
+
+
+async def test_the_cancellation_reason_is_committed_before_it_is_published(
+    db_session, db_sessionmaker, redis_client, monkeypatch
+) -> None:
+    """Step 4's requirement, measured rather than read off the source.
+
+    `cancel_order` publishes through `events.publish_order_update`, whose
+    last act is `redis.publish` -- patched here to open an *independent*
+    session (`db_sessionmaker`, its own connection, no shared transaction)
+    and read the order back before letting the real publish run. Postgres
+    never shows an uncommitted write across connections, so the only way
+    this second session can see `CANCELLED` with `cancel_reason` already
+    set is if `cancel_order`'s commit had already landed -- exactly the
+    "strictly after the commit" property `publish_order_update`'s docstring
+    claims and `cancel_order`'s own ordering (commit, then publish) is
+    supposed to guarantee.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "probe2@example.com")
+    instrument = await make_instrument(db_session, symbol="PROBE2", isin="INEPROBE2AB")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    seen: dict[str, object] = {}
+    real_publish = redis_client.publish
+
+    async def spy_publish(channel: str, message: str) -> object:
+        async with db_sessionmaker() as other:
+            fresh = await other.get(Order, order.id)
+            assert fresh is not None
+            seen["status"] = fresh.status
+            seen["cancel_reason"] = fresh.cancel_reason
+        return await real_publish(channel, message)
+
+    monkeypatch.setattr(redis_client, "publish", spy_publish)
+
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+
+    assert seen == {"status": OrderStatus.CANCELLED, "cancel_reason": CancelReason.CORPORATE_ACTION}
 
 
 async def test_a_pending_market_order_on_the_instrument_is_left_alone(
@@ -1818,11 +1914,11 @@ async def test_a_re_run_repairs_the_order_a_partial_application_left_pending(
     real_cancel = corporate_actions.cancel_order
     calls: list[int] = []
 
-    async def flaky_cancel(session, clock_, *, order, redis):
+    async def flaky_cancel(session, clock_, *, order, redis, reason=None):
         calls.append(order.id)
         if len(calls) > 1:
             raise _CancellationFailed(f"injected failure cancelling order {order.id}")
-        return await real_cancel(session, clock_, order=order, redis=redis)
+        return await real_cancel(session, clock_, order=order, redis=redis, reason=reason)
 
     # Patched on the module attribute the applier resolves at call time, not
     # on a statement count inside `_cancel_pending_limit_orders`: this stays
@@ -1936,8 +2032,8 @@ async def test_the_record_outlives_the_commit_the_cancellation_forces(
     real_cancel = corporate_actions.cancel_order
     second: dict[str, Application] = {}
 
-    async def cancel_then_let_the_second_applier_in(session, clock_, *, order, redis):
-        cancelled = await real_cancel(session, clock_, order=order, redis=redis)
+    async def cancel_then_let_the_second_applier_in(session, clock_, *, order, redis, reason=None):
+        cancelled = await real_cancel(session, clock_, order=order, redis=redis, reason=reason)
         async with db_sessionmaker() as other:
             await other.execute(text("SET LOCAL lock_timeout = '250ms'"))
             mine = await other.get(CorporateAction, action.id)

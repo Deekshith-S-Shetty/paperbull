@@ -31,6 +31,7 @@ from redis.exceptions import RedisError
 from paperbull.market_data.live.store import TickStore
 from paperbull.platform.clock import FakeClock
 from paperbull.trading.enums import (
+    CancelReason,
     DataQuality,
     OrderSide,
     OrderStatus,
@@ -68,6 +69,7 @@ def _order(**overrides: object) -> Order:
         "reserved_amount": None,
         "trigger_reason": None,
         "rejection_reason": None,
+        "cancel_reason": None,
         "placed_at": NOW,
         "expires_at": None,
     }
@@ -316,6 +318,49 @@ async def test_cancelling_an_order_publishes_an_order_update(
     assert received["user_id"] == str(portfolio.user_id)
     assert received["order"]["id"] == cancelled.id
     assert received["order"]["status"] == OrderStatus.CANCELLED
+    # No `reason` was passed, matching a trader's own cancel route -- so the
+    # event must not claim an attribution this call never made.
+    assert received["order"]["cancel_reason"] is None
+
+
+async def test_cancelling_an_order_for_a_corporate_action_names_the_reason(
+    db_session, redis_client: Redis
+) -> None:
+    """The event carries the same attribution `cancel_order` just stored --
+
+    not a second, independently-computed copy of it. `events.py`'s
+    `_order_json` reads `order.cancel_reason` off the same `fresh` row
+    `cancel_order` wrote and committed, so this is the one notification
+    §3.4 row 1 asks for, naming the cause rather than only the new status.
+    """
+    clock = FakeClock(OPEN)
+    portfolio = await make_portfolio(db_session)
+    inst = await make_instrument(db_session)
+    store = TickStore(redis_client, clock)
+    await seed_price(db_session, store, inst, "1250.00")
+    placed = await place_order(
+        db_session,
+        clock,
+        store,
+        portfolio=portfolio,
+        request=limit_buy(inst, "1200.00"),
+        sessions=sessions(),
+    )
+
+    pubsub = await _subscribed(redis_client)
+    cancelled = await cancel_order(
+        db_session,
+        clock,
+        order=placed.order,
+        redis=redis_client,
+        reason=CancelReason.CORPORATE_ACTION,
+    )
+    assert cancelled.status == OrderStatus.CANCELLED
+
+    received = await _next(pubsub)
+    await pubsub.aclose()
+    assert received is not None
+    assert received["order"]["cancel_reason"] == CancelReason.CORPORATE_ACTION
 
 
 async def test_firing_a_trigger_publishes_a_fill_and_a_trigger_fired_event(

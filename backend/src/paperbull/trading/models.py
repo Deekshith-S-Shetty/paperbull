@@ -84,6 +84,13 @@ class Order(Base):
     )
     recommendation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Why the *engine* cancelled this order, as opposed to the trader who
+    # placed it -- `None` covers both a trader's own cancel and
+    # `reset_portfolio`'s bulk cancel, which have never needed telling
+    # apart. String(16) matches `trigger_reason`'s own column;
+    # `CancelReason.CORPORATE_ACTION` ("corporate_action", enums.py) is
+    # exactly 16 characters, checked.
+    cancel_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

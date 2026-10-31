@@ -159,6 +159,7 @@ from paperbull.platform.clock import IST, Clock
 from paperbull.platform.errors import DomainError
 from paperbull.trading import ledger
 from paperbull.trading.enums import (
+    CancelReason,
     LedgerType,
     OrderStatus,
     OrderType,
@@ -571,6 +572,16 @@ async def _cancel_pending_limit_orders(
     this must not own a second copy of. The consequence a caller has to know
     is in `apply_to_portfolio`'s own docstring.
 
+    **`reason=CancelReason.CORPORATE_ACTION` is the notification's actual
+    content, not the event alone.** A status change to `cancelled` is also
+    what a trader's own cancel and `reset_portfolio`'s bulk cancel produce,
+    so it tells a trader nothing about *why* -- Task 8's finding was that the
+    `order_update` event already existed (M2d) and the missing half was
+    attribution, not delivery. `cancel_order` stores this on `fresh` in the
+    same transaction it sets `status`, so it reaches the stored row (`GET
+    .../orders`'s `OrderOut`, for a trader who was not connected when this
+    ran) and the event (`_order_json`, `events.py`) from one write, not two.
+
     `OrderNotCancellable` is caught per order, and only because
     `cancel_order`'s own commit is what makes it reachable: that commit drops
     the portfolio lock taken above, so between the first cancellation and the
@@ -616,7 +627,9 @@ async def _cancel_pending_limit_orders(
     cancelled: list[int] = []
     for order in pending:
         try:
-            await cancel_order(session, clock, order=order, redis=redis)
+            await cancel_order(
+                session, clock, order=order, redis=redis, reason=CancelReason.CORPORATE_ACTION
+            )
         except OrderNotCancellable:
             log.info(
                 "corporate action %s: order %s stopped being pending before it could be "

@@ -413,6 +413,11 @@ async def test_a_pending_order_can_be_cancelled_and_returns_the_cash(
     )
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
+    # A trader's own cancel route passes no reason, and `OrderOut` must
+    # actually carry the field for a disconnected or later-reconnecting
+    # trader to read -- unlike `trigger_reason`, which M2d found absent
+    # from this same schema (deferred item 21).
+    assert cancelled.json()["cancel_reason"] is None
     assert (await api.client.get(f"/api/v1/portfolios/{portfolio['id']}")).json()[
         "cash"
     ] == "1000000.00"

@@ -70,3 +70,15 @@ class TriggerReason:
     STOP_LOSS = "stop_loss"
     TARGET = "target"
     EXIT_DATE = "exit_date"
+
+
+class CancelReason:
+    """Why an existing order was cancelled by the engine rather than by the
+
+    trader who placed it. `Order.cancel_reason` is `None` for a trader's own
+    `POST /orders/{id}/cancel` and for `reset_portfolio`'s bulk cancel --
+    neither has ever needed telling apart from the other, so neither gets a
+    member here; only the one caller §3.4 requires a notification for does.
+    """
+
+    CORPORATE_ACTION = "corporate_action"
