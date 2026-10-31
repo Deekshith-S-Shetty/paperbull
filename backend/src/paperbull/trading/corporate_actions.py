@@ -1,8 +1,11 @@
-"""What one corporate action does to one portfolio: the arithmetic, then the
+"""What one corporate action does to one portfolio, and then to every
 
-plumbing. Spec §3.4's two portfolio rows live here.
+portfolio: the arithmetic, the plumbing, then the sweep. Spec §3.4's two
+portfolio rows live here, and Task 6's caller that drives them over the
+whole system.
 
-**Two layers, deliberately in one file, and the line between them matters.**
+**Three layers, deliberately in one file, and the lines between them
+matter.**
 
 * `adjust()` and everything above it is **pure arithmetic** -- no session, no
   I/O, no clock, plain `Decimal`s in and out. That is not a historical
@@ -10,16 +13,23 @@ plumbing. Spec §3.4's two portfolio rows live here.
   the engine's numbers against a function it can call with no database at
   all, and what keeps the one genuinely subtle thing in this module (the
   reciprocal factor, below) testable in isolation.
-* `apply_to_portfolio()` and everything below it is **the application** --
-  locks, a holding, an exit plan, pending orders, the cash ledger. It calls
-  `adjust()`; `adjust()` knows nothing about it.
+* `apply_to_portfolio()` and everything below it up to `_candidate_portfolios`
+  is **the application** -- locks, a holding, an exit plan, pending orders,
+  the cash ledger, for one action and one portfolio. It calls `adjust()`;
+  `adjust()` knows nothing about it.
+* `apply_due_corporate_actions()` and `_candidate_portfolios` are **the
+  sweep** -- every unapplied, due action, across every portfolio worth
+  visiting for it. It calls `apply_to_portfolio()` once per (action,
+  portfolio) pair and commits once per call; neither of the first two layers
+  knows this one exists.
 
-They share a file because splitting them would put ~50 lines of arithmetic
-in one module and its only caller in another, and the two change together.
-An earlier version of this docstring said "No session, no I/O" of the whole
-module, which stopped being true the moment the second layer arrived --
-rewritten rather than left, because a docstring is the claim a reader checks
-a file against and the most-read line in it should not be false.
+They share a file because splitting them would scatter ~50 lines of
+arithmetic, its only caller, and that caller's own only caller across three
+modules that all change together. An earlier version of this docstring said
+"No session, no I/O" of the whole module, which stopped being true the
+moment the second layer arrived -- rewritten rather than left, because a
+docstring is the claim a reader checks a file against and the most-read line
+in it should not be false.
 
 **Tick alignment belongs to the second layer for a reason** (see
 `_aligned_plan_figures`): the tick size is a column on `instruments`, so
@@ -140,13 +150,21 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.platform.clock import Clock
+from paperbull.platform.clock import IST, Clock
+from paperbull.platform.errors import DomainError
 from paperbull.trading import ledger
-from paperbull.trading.enums import LedgerType, OrderStatus, OrderType
+from paperbull.trading.enums import (
+    LedgerType,
+    OrderStatus,
+    OrderType,
+    PortfolioKind,
+    PortfolioStatus,
+)
 from paperbull.trading.errors import OrderNotCancellable
 from paperbull.trading.models import (
     CorporateActionApplication,
@@ -1068,3 +1086,216 @@ async def _credit_dividend(
         ref_id=action.id,
     )
     return Application(dividend=credit)
+
+
+# --- The sweep: every unapplied, due action, across every portfolio -------
+#
+# Task 6. Everything above this line applies one action to one portfolio;
+# this is the caller that drives it over the whole system.
+
+
+async def _candidate_portfolios(
+    session: AsyncSession, *, instrument_id: int | None, include_archived: bool
+) -> list[int]:
+    """Which portfolios `apply_due_corporate_actions` is worth visiting for
+
+    one action -- narrowed by Ruling 19, not visited indiscriminately.
+
+    **Narrowed to holders, not every portfolio.** `corporate_action_applications`
+    gets a row for every (action, portfolio) pair *visited*, whether or not
+    there was anything to adjust, and that table is never pruned -- so a
+    selection that visited every portfolio for every action would be correct
+    and would grow that table by the full portfolio count on every row this
+    system ever ingests. Narrowed to `holdings.instrument_id ==
+    action.instrument_id`, it grows only by the portfolios that have ever
+    actually held the instrument -- a holding at `qty == 0` counts (M2b
+    keeps the row after a position closes, so it is a real "has held this"
+    fact, not noise), and a portfolio with no row for this instrument at all
+    is never visited and costs this sweep nothing.
+
+    **`None` short-circuits rather than querying.** `corporate_actions.instrument_id`
+    is nullable (`ON DELETE SET NULL`, for an ISIN this engine does not
+    carry), and `holdings.instrument_id` is `NOT NULL`, so the join below
+    would find nothing for a `NULL` anyway -- returning early here makes that
+    explicit rather than leaning on `NULL = NULL` being false in SQL to carry
+    the point silently.
+
+    **`include_archived` is Ruling 19's whole effect, resolved by the caller**
+    from the action's own `price_factor` rather than re-read here, so this
+    stays a plain filter and the ruling lives in one place
+    (`apply_due_corporate_actions`). A split or bonus is value-neutral -- the
+    factor cancels, so the position is worth exactly what it was in a
+    different number of shares -- and `apply_to_portfolio` applies it with no
+    `Portfolio.status` check of its own, so an archived holding left out here
+    would make §4.7's invariant false for that portfolio forever, silently.
+    A dividend is value-additive, and crediting one into an archived
+    portfolio would move its equity curve *after* the read-only archival that
+    exists to freeze it -- so those pairs are narrowed out **here**, before
+    `apply_to_portfolio` is ever called, which is what keeps a decline
+    unrecorded (Ruling 19's reversibility) rather than recorded as one.
+
+    **Only `kind = user`.** §4.6 model portfolios are out of M2e's scope
+    (blocked on §5's Strategy Arena) but are ordinary rows with ordinary
+    holdings, so nothing upstream of this filter would otherwise notice them.
+    Excluding them here is this function's one job on their behalf;
+    `apply_to_portfolio` carries no kind check of its own, by design.
+    """
+    if instrument_id is None:
+        return []
+    statuses = (
+        (PortfolioStatus.ACTIVE, PortfolioStatus.ARCHIVED)
+        if include_archived
+        else (PortfolioStatus.ACTIVE,)
+    )
+    rows = list(
+        await session.scalars(
+            select(Holding.portfolio_id)
+            .join(Portfolio, Portfolio.id == Holding.portfolio_id)
+            .where(
+                Holding.instrument_id == instrument_id,
+                Portfolio.kind == PortfolioKind.USER,
+                Portfolio.status.in_(statuses),
+            )
+        )
+    )
+    return sorted(set(rows))
+
+
+async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, redis: Redis) -> int:
+    """§3.4's sweep: every unapplied, due action, across every portfolio
+
+    `_candidate_portfolios` says is worth visiting for it. The caller that
+    drives `apply_to_portfolio` (one action, one portfolio) over the whole
+    system -- the shape to copy for this is `fill_at_session_open`
+    (`sweeps.py`), and the reasons it is copied rather than reinvented are
+    all in `apply_to_portfolio`'s own docstring, which this one does not
+    repeat.
+
+    **Selection, in two stages.** The outer query is `applied_at IS NULL AND
+    ex_date <= today`: every action whose ex-date has arrived and whose
+    *sweep* -- this function, not any one portfolio's application -- has not
+    yet run to completion for it. For each such action,
+    `_candidate_portfolios` narrows to the portfolios actually worth
+    visiting; see that function's own docstring for Ruling 19's archived
+    split and the model-portfolio exclusion. A `price_factor` on an
+    instrument nobody holds, or a dividend every holder has sold to zero, are
+    both ordinary and both show up here as a cheap, empty candidate list --
+    not a bug.
+
+    **Per-portfolio commit, never one commit for the whole sweep.**
+    `cancel_order` commits internally (`apply_to_portfolio`'s own docstring,
+    consequence 2), so a sweep that batched several portfolios into one
+    transaction would let one portfolio's forced commit carry every other
+    open portfolio's half-finished work along with it -- not merely slower,
+    silently unsafe. `await session.commit()` sits inside the innermost loop,
+    once per (action, portfolio) pair that did not raise, exactly where
+    `fill_at_session_open`'s own per-portfolio commit sits.
+
+    **On a per-portfolio exception this rolls back and moves on to the next
+    portfolio, and the rollback is not optional -- not for "recovery", for a
+    sharper reason.** `apply_to_portfolio` can execute the gate's `INSERT`
+    and then raise later in the very same call (a corrupt `price_factor`
+    reaching `adjust()`, a database fault inside the plan read or the ledger
+    write) -- unlike `execute_fill`, it makes no "every raise precedes the
+    first write" guarantee, by its own docstring's admission. Left
+    uncommitted and un-rolled-back, that dangling insert would still be
+    sitting in this session's open transaction when the *next* portfolio's
+    call succeeds and this loop commits -- and a commit does not distinguish
+    the two, so the failed portfolio's gate row would land anyway, falsely
+    claiming an application that never happened and permanently refusing a
+    retry once the UNIQUE constraint has it. The rollback discards only
+    ever-*uncommitted* work: anything `cancel_order` already committed for an
+    *earlier* portfolio in this same loop is untouched, because a commit
+    ends that transaction outright and a later rollback has nothing of it
+    left to discard. This is "recovery is by detection, never by rollback"
+    (that docstring's consequence 1) read from the caller's side: the
+    rollback here is not how this sweep *recovers* anything -- it cannot;
+    `apply_to_portfolio` hands back no `Application` to recover from on an
+    exception -- it is what keeps a failed portfolio's leftovers from being
+    mistaken, by the next commit, for a sibling's.
+
+    **`CorporateAction.applied_at` is stamped only once every candidate for
+    that action got through this run without raising**, and the once-only
+    gate (`corporate_action_applications`, keyed per portfolio, not here) is
+    what makes a partially-completed action safe to leave unstamped: the
+    next sweep re-selects it (because `applied_at` is still `NULL`),
+    re-visits every candidate, and the gate silently declines the ones
+    already recorded while this loop's logic retries only the one that
+    failed. A crash mid-sweep is therefore invisible from the outside except
+    as a slower convergence to "every candidate recorded", never a lost or a
+    duplicated application -- see `apply_to_portfolio`'s own docstring for
+    why the cancellation half of a split additionally *repairs* across such a
+    retry rather than merely not-regressing.
+
+    **Only `CorporateAction.id`, `.instrument_id` and `.price_factor` are
+    carried across the per-portfolio loop below -- never the ORM row
+    itself.** `session.rollback()` (above) expires every object in the
+    identity map, not just the one involved in the failed statement, so an
+    action object held across a *sibling* portfolio's rollback would be
+    exactly as expired as that portfolio's own objects -- and a plain
+    attribute access on it afterwards (not an `await`) would raise under
+    asyncio rather than silently refetch. `apply_to_portfolio` is handed a
+    fresh `await session.get(CorporateAction, action_id)` every iteration
+    instead: an identity-map hit, not a query, whenever nothing upstream has
+    expired it, and a real but cheap re-fetch the one time something has.
+    The analogous hazard for `ExitPlan` is exactly why `fill_at_session_open`'s
+    own trigger pass re-fetches by id inside its loop rather than holding the
+    plan across a prior iteration's rollback.
+
+    **Suspended instruments are not filtered anywhere in this call chain.**
+    `apply_to_portfolio` already says why: a split does not stop because
+    trading did, and `is_suspended` governs whether a position can be
+    *traded*, not whether its share count is real.
+
+    Returns the number of (action, portfolio) pairs this call claimed for the
+    first time -- `application.already_applied is False` after a call that
+    did not raise. That is zero for a pair this sweep declines to visit at
+    all (an archived portfolio under a dividend, a model portfolio, a
+    non-holder) and zero again for a pair an earlier run already recorded;
+    it counts this call's own work, not the table's total row count.
+    """
+    today = clock.now().astimezone(IST).date()
+    due = list(
+        await session.execute(
+            select(CorporateAction.id, CorporateAction.instrument_id, CorporateAction.price_factor)
+            .where(CorporateAction.applied_at.is_(None), CorporateAction.ex_date <= today)
+            .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
+        )
+    )
+    claimed = 0
+    for action_id, instrument_id, price_factor in due:
+        candidates = await _candidate_portfolios(
+            session, instrument_id=instrument_id, include_archived=price_factor is not None
+        )
+        completed = True
+        for portfolio_id in candidates:
+            action = await session.get(CorporateAction, action_id)
+            # Nothing in this codebase deletes a `corporate_actions` row, and
+            # this is the same transaction that selected it moments ago --
+            # asserted rather than silently skipped, matching this module's
+            # own `assert instrument is not None` a few functions up.
+            assert action is not None
+            try:
+                application = await apply_to_portfolio(
+                    session, clock, action=action, portfolio_id=portfolio_id, redis=redis
+                )
+            except (ValueError, DomainError, SQLAlchemyError):
+                await session.rollback()
+                log.warning(
+                    "apply_due_corporate_actions: action %s's application to portfolio "
+                    "%s failed; leaving the action unstamped so a later sweep retries it",
+                    action_id,
+                    portfolio_id,
+                    exc_info=True,
+                )
+                completed = False
+                continue
+            await session.commit()
+            if not application.already_applied:
+                claimed += 1
+        if completed:
+            action = await session.get(CorporateAction, action_id)
+            assert action is not None
+            action.applied_at = clock.now()
+            await session.commit()
+    return claimed

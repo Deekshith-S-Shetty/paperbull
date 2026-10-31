@@ -29,24 +29,32 @@ columns they are for, the right way round and tick-aligned.
 """
 
 import asyncio
+import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import delete, select, text, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import corporate_actions, exit_plans, ledger
-from paperbull.trading.corporate_actions import Application, adjust, apply_to_portfolio
+from paperbull.trading.corporate_actions import (
+    Application,
+    adjust,
+    apply_due_corporate_actions,
+    apply_to_portfolio,
+)
 from paperbull.trading.enums import (
     DataQuality,
     LedgerType,
     OrderSide,
     OrderStatus,
     OrderType,
+    PortfolioKind,
+    PortfolioStatus,
     Validity,
 )
 from paperbull.trading.holdings import holding_for
@@ -2314,3 +2322,455 @@ async def test_an_action_carrying_both_a_factor_and_an_amount_is_refused(
     # Nothing moved and nothing was claimed, so a corrected row still applies.
     assert await _applications(db_session, action) == []
     assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+
+
+# --- apply_due_corporate_actions: the sweep over every affected portfolio -
+#
+# Task 6. `apply_to_portfolio` above applies one action to one portfolio;
+# these tests drive the caller that walks every unapplied, due action across
+# every portfolio worth visiting for it.
+
+
+async def _applied_at(db_session, action: CorporateAction) -> datetime | None:
+    return await db_session.scalar(
+        select(CorporateAction.applied_at).where(CorporateAction.id == action.id)
+    )
+
+
+async def _dividend_credit(db_session, portfolio_id: int) -> Decimal | None:
+    return await db_session.scalar(
+        select(CashLedgerEntry.amount).where(
+            CashLedgerEntry.portfolio_id == portfolio_id,
+            CashLedgerEntry.type == LedgerType.DIVIDEND,
+        )
+    )
+
+
+async def _make_model_portfolio(db_session) -> Portfolio:
+    """A `kind = model` portfolio, built directly.
+
+    §4.6 model portfolios are blocked on §5's Strategy Arena, so
+    `create_portfolio` -- which always writes `kind=user` -- has no path to
+    one; this is the same direct-construction approach `_seed_action` uses
+    for a shape its own normal callers never produce.
+    """
+    portfolio = Portfolio(
+        user_id=None,
+        kind=PortfolioKind.MODEL,
+        strategy_code="DEMO",
+        name="Demo Strategy",
+        starting_capital=Decimal("1000000.00"),
+        status=PortfolioStatus.ACTIVE,
+        created_at=NOW,
+    )
+    db_session.add(portfolio)
+    await db_session.flush()
+    return portfolio
+
+
+async def test_two_portfolios_holding_the_same_instrument_are_both_adjusted(
+    db_session, redis_client
+) -> None:
+    """The sweep's basic promise: every portfolio that holds the instrument
+    is actually scaled, not just the first one the loop reaches.
+    """
+    clock = FakeClock(NOW)
+    first = await make_portfolio(db_session, "sweep-first@example.com")
+    second = await make_portfolio(db_session, "sweep-second@example.com")
+    instrument = await make_instrument(db_session, symbol="SWEEP1", isin="INESWEEP1AB")
+    first_holding = await make_holding(db_session, first.id, instrument.id)
+    second_holding = await make_holding(db_session, second.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 2
+    assert await _stored(db_session, first_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    assert await _stored(db_session, second_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    assert await _applications(db_session, action) == sorted([first.id, second.id])
+    assert await _applied_at(db_session, action) == clock.now()
+
+    # Idempotent re-run: `applied_at` is set, so the action is no longer
+    # selected at all -- a second pass claims nothing and moves nothing.
+    again = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+    assert again == 0
+    assert await _stored(db_session, first_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+
+
+async def test_a_portfolio_not_holding_the_instrument_is_untouched(
+    db_session, redis_client
+) -> None:
+    """The selection narrows to holders, measured two ways: a portfolio that
+    holds a *different* instrument, and one that holds nothing at all.
+    Neither gets visited, and neither costs the gate a row.
+    """
+    clock = FakeClock(NOW)
+    holder = await make_portfolio(db_session, "holder@example.com")
+    other_holder = await make_portfolio(db_session, "other-holder@example.com")
+    bystander = await make_portfolio(db_session, "bystander@example.com")
+    other_instrument = await make_instrument(db_session, symbol="OTHERINST", isin="INEOTHRINST1")
+    instrument = await make_instrument(db_session, symbol="NARROW1", isin="INENARROW1AB")
+    holder_holding = await make_holding(db_session, holder.id, instrument.id)
+    await make_holding(db_session, other_holder.id, other_instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _stored(db_session, holder_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    # The measured cost of the selection: out of three portfolios, exactly
+    # one row -- for the one that actually held the instrument -- not three.
+    assert await _applications(db_session, action) == [holder.id]
+    assert bystander.id not in await _applications(db_session, action)
+
+
+async def test_a_split_still_adjusts_an_archived_portfolios_holding(
+    db_session, redis_client
+) -> None:
+    """Ruling 19, value-neutral half: a split or bonus applies to an
+    archived portfolio. The shares genuinely exist, and §4.7's replay has no
+    notion of `Portfolio.status` -- skipping it would make the invariant
+    false for this portfolio forever, silently.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "archived-split@example.com")
+    instrument = await make_instrument(db_session, symbol="ARCHSPLIT", isin="INEARCHSPLIT")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    portfolio.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applications(db_session, action) == [portfolio.id]
+    assert await _applied_at(db_session, action) is not None
+
+
+async def test_a_dividend_is_not_credited_or_recorded_for_an_archived_portfolio(
+    db_session, redis_client
+) -> None:
+    """Ruling 19, value-additive half: a dividend does not apply to an
+    archived portfolio, and the decline is not recorded at all -- not even
+    as a no-op -- which is what keeps the ruling reversible. The action
+    still completes: there was nothing eligible to visit.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "archived-div@example.com")
+    instrument = await make_instrument(db_session, symbol="ARCHDIV1", isin="INEARCHDIV1A")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    portfolio.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+    before = await ledger.balance(db_session, portfolio.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await ledger.balance(db_session, portfolio.id) == before
+    assert await _dividend_credit(db_session, portfolio.id) is None
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) is not None
+
+
+async def test_a_model_portfolios_holding_is_excluded(db_session, redis_client) -> None:
+    """§4.6 `kind = model` portfolios are out of M2e's scope (blocked on
+    §5's Strategy Arena). The selection excludes them explicitly -- see
+    `_candidate_portfolios` -- rather than leaving `apply_to_portfolio`
+    (which carries no kind check of its own) to start adjusting them
+    silently the day §5 ships one.
+    """
+    clock = FakeClock(NOW)
+    model_portfolio = await _make_model_portfolio(db_session)
+    instrument = await make_instrument(db_session, symbol="MODEL1", isin="INEMODEL1ABC")
+    holding = await make_holding(db_session, model_portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert await _applications(db_session, action) == []
+    # Still completes: a model portfolio is never a candidate, not a failure.
+    assert await _applied_at(db_session, action) is not None
+
+
+async def test_a_future_ex_date_is_not_swept_yet(db_session, redis_client) -> None:
+    """`ex_date <= today` is load-bearing: an action dated tomorrow is not
+    due, however unapplied it already is.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "future@example.com")
+    instrument = await make_instrument(db_session, symbol="FUTURE1", isin="INEFUTURE1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+        ex_date=_EX_DATE + timedelta(days=1),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) is None
+
+
+async def test_one_portfolios_failure_during_the_sweep_leaves_the_others_committed(
+    db_session, db_sessionmaker, redis_client, monkeypatch, caplog
+) -> None:
+    """The per-portfolio commit boundary, proven rather than asserted.
+
+    Three portfolios hold the same instrument under one dividend action.
+    The middle one's credit is made to fail with a database-shaped error;
+    the other two -- one processed before it, one after -- are read back
+    through a *fresh* session on its own connection, because the point is
+    what actually committed, not what this session's identity map believes.
+
+    The middle portfolio's own failure is asserted too, and the sharper
+    half of that claim is the gate row, not the missing credit: without the
+    per-portfolio rollback, the gate's `INSERT` for the middle pair -- already
+    executed, uncommitted, before the ledger write raises -- would still be
+    sitting in the transaction when the *stranger*'s commit lands, and that
+    commit cannot tell the two apart.
+    """
+    clock = FakeClock(NOW)
+    first = await make_portfolio(db_session, "iso-first@example.com")
+    middle = await make_portfolio(db_session, "iso-middle@example.com")
+    stranger = await make_portfolio(db_session, "iso-stranger@example.com")
+    # Every id this test needs after the sweep runs is captured here, as a
+    # plain int, and nothing below ever reads `.id` off `first`/`middle`/
+    # `stranger`/`action` again. `session.rollback()` -- inside the sweep's
+    # own per-portfolio catch, the moment the middle credit raises --
+    # expires *every* ORM object this session holds, not just the one
+    # involved; a bare `.id` read on any of them afterwards is a lazy load
+    # from a sync context, which fails with `MissingGreenlet` rather than a
+    # mismatched count. Measured, not assumed: this test failed exactly that
+    # way (inside the `flaky_append` closure below) before the capture was
+    # added -- the same hazard
+    # `test_a_re_run_repairs_the_order_a_partial_application_left_pending`
+    # already captures ids to avoid.
+    first_id, middle_id, stranger_id = first.id, middle.id, stranger.id
+    assert first_id < middle_id < stranger_id
+    instrument = await make_instrument(db_session, symbol="ISOLATE1", isin="INEISOLATE1A")
+    await make_holding(db_session, first_id, instrument.id)
+    await make_holding(db_session, middle_id, instrument.id)
+    await make_holding(db_session, stranger_id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    # Committed, not merely flushed, before the sweep ever runs -- matching
+    # production, where the ingest and the trading engine have already
+    # committed the action and the holdings in transactions of their own
+    # long before any sweep reads them. Skipping this would leave the
+    # instrument, the holdings and the action itself sitting *uncommitted*
+    # in the same transaction the sweep opens, so `middle`'s own rollback
+    # below would discard them along with its failed claim -- which a
+    # successful sibling processed first happens to paper over (its own
+    # commit absorbs the pending fixture rows too) but a test must not rely
+    # on that ordering accident, the next test down proves it is one.
+    await db_session.commit()
+    action_id = action.id
+
+    real_append = ledger.append
+
+    async def flaky_append(
+        session, *, portfolio_id, amount, kind, clock, ref_type=None, ref_id=None
+    ):
+        if portfolio_id == middle_id:
+            raise SQLAlchemyError("simulated ledger failure")
+        return await real_append(
+            session,
+            portfolio_id=portfolio_id,
+            amount=amount,
+            kind=kind,
+            clock=clock,
+            ref_type=ref_type,
+            ref_id=ref_id,
+        )
+
+    # Patched on the module attribute `corporate_actions.py` resolves at call
+    # time (`from paperbull.trading import ledger`; it calls `ledger.append`),
+    # matching this file's own `cancel_order` monkeypatch convention.
+    monkeypatch.setattr(ledger, "append", flaky_append)
+    with caplog.at_level(logging.WARNING):
+        claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+    monkeypatch.undo()
+
+    assert claimed == 2  # first and stranger; middle raised and was skipped
+    assert any(
+        "application to portfolio" in r.message and "failed" in r.message for r in caplog.records
+    )
+
+    async with db_sessionmaker() as fresh:
+        for portfolio_id in (first_id, stranger_id):
+            credit = await fresh.scalar(
+                select(CashLedgerEntry.amount).where(
+                    CashLedgerEntry.portfolio_id == portfolio_id,
+                    CashLedgerEntry.type == LedgerType.DIVIDEND,
+                )
+            )
+            assert credit == Decimal("1250.00")
+            recorded = await fresh.scalar(
+                select(CorporateActionApplication.portfolio_id).where(
+                    CorporateActionApplication.corporate_action_id == action_id,
+                    CorporateActionApplication.portfolio_id == portfolio_id,
+                )
+            )
+            assert recorded == portfolio_id
+
+        middle_credit = await fresh.scalar(
+            select(CashLedgerEntry.id).where(
+                CashLedgerEntry.portfolio_id == middle_id,
+                CashLedgerEntry.type == LedgerType.DIVIDEND,
+            )
+        )
+        assert middle_credit is None
+        middle_recorded = await fresh.scalar(
+            select(CorporateActionApplication.id).where(
+                CorporateActionApplication.corporate_action_id == action_id,
+                CorporateActionApplication.portfolio_id == middle_id,
+            )
+        )
+        assert middle_recorded is None
+
+        # One candidate failed, so the sweep did not run to completion for
+        # this action -- the global stamp stays unset.
+        applied_at = await fresh.scalar(
+            select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
+        )
+        assert applied_at is None
+
+
+async def test_a_mid_sweep_failure_leaves_the_action_unstamped_and_a_rerun_completes_it(
+    db_session, redis_client, monkeypatch
+) -> None:
+    """Mid-sweep crash recovery: a transient failure leaves the action
+    retryable -- never half-credited, and never double-credited once the
+    fault clears and the sweep is simply run again.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "recover@example.com")
+    instrument = await make_instrument(db_session, symbol="RECOVER1", isin="INERECOVER1A")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    # Committed before the first (failing) pass -- this is the *only*
+    # candidate in this test, so there is no earlier successful sibling
+    # whose own commit would durably carry these fixture rows along with it
+    # (contrast the isolation test above, which has one and must not rely on
+    # it either). Without this, the first pass's rollback below discards the
+    # instrument, the holding and the action itself as uncommitted work,
+    # leaving the second pass nothing to find -- measured: this test failed
+    # `assert 0 == 1` on `second_pass` before this commit was added.
+    await db_session.commit()
+    # And captured as plain ints for the same reason as the isolation test
+    # above: `session.rollback()` expires every object in the identity map,
+    # so a `.id` read on `portfolio`/`action` after the first pass would be a
+    # lazy load from a sync context (`MissingGreenlet`), not a clean read.
+    portfolio_id, action_id = portfolio.id, action.id
+
+    async def always_fails(*args, **kwargs):
+        raise SQLAlchemyError("simulated transient failure")
+
+    monkeypatch.setattr(ledger, "append", always_fails)
+    first_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+    monkeypatch.undo()
+
+    assert first_pass == 0
+    assert (
+        await db_session.scalar(
+            select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
+        )
+    ) is None
+    assert await ledger.balance(db_session, portfolio_id) == STARTING_CAPITAL
+    assert (
+        await db_session.scalar(
+            select(CorporateActionApplication.id).where(
+                CorporateActionApplication.corporate_action_id == action_id
+            )
+        )
+    ) is None
+
+    # The fault has cleared -- an ordinary re-run, not a special recovery path.
+    second_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert second_pass == 1
+    assert await ledger.balance(db_session, portfolio_id) == STARTING_CAPITAL + Decimal("1250.00")
+    credits = list(
+        await db_session.scalars(
+            select(CashLedgerEntry.amount).where(
+                CashLedgerEntry.portfolio_id == portfolio_id,
+                CashLedgerEntry.type == LedgerType.DIVIDEND,
+            )
+        )
+    )
+    assert credits == [Decimal("1250.00")]
+    assert list(
+        await db_session.scalars(
+            select(CorporateActionApplication.portfolio_id).where(
+                CorporateActionApplication.corporate_action_id == action_id
+            )
+        )
+    ) == [portfolio_id]
+    assert (
+        await db_session.scalar(
+            select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
+        )
+    ) is not None
