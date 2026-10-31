@@ -912,6 +912,17 @@
       },
       "OrderOut": {
         "properties": {
+          "cancel_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancel Reason"
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -1010,6 +1021,7 @@
           "status",
           "reserved_amount",
           "rejection_reason",
+          "cancel_reason",
           "placed_at",
           "expires_at"
         ],
