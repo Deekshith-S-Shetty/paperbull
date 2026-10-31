@@ -271,6 +271,22 @@ class Application:
     was due" from "this was done already". `cancelled_order_ids` can still be
     non-empty alongside it; see `apply_to_portfolio` on why cancellation sits
     outside the gate.
+
+    `attempted` is `False` in exactly the two cases where the gate was never
+    even *offered* this pair: a row with neither `price_factor` nor
+    `dividend_amount` (`ActionKind.OTHER`, no §3.4 effect for any portfolio),
+    and a portfolio that no longer exists by the time this ran. Both return
+    bare `Application()` -- `attempted` defaults `True`, so every one of
+    this dataclass's other construction sites (every real application,
+    including one that claimed the gate and then found nothing to credit or
+    adjust) is `attempted=True` without having to say so. **This is not the
+    same distinction as `already_applied`, and a caller counting
+    "newly applied" pairs needs both**: `already_applied=True` means the
+    gate ran and found a *conflicting* row (something else already claimed
+    it); `attempted=False` means the gate never ran *at all*. A sweep that
+    counts every pair with `already_applied is False` is counting these two
+    in with every genuine first claim -- measured and corrected in Task 6,
+    see `apply_due_corporate_actions`'s own docstring.
     """
 
     adjusted: AdjustedPosition | None = None
@@ -278,6 +294,7 @@ class Application:
     dividend: Decimal | None = None
     cancelled_order_ids: tuple[int, ...] = ()
     already_applied: bool = False
+    attempted: bool = True
 
 
 @dataclass(frozen=True)
@@ -817,7 +834,12 @@ async def apply_to_portfolio(
         # The no-op is also uniform across every portfolio -- there is nothing
         # an instrument's holdings could differ on -- so skipping it cannot
         # desynchronise the global stamp from the holdings it covers.
-        return Application()
+        #
+        # `attempted=False`: the gate below is never even reached, which is
+        # the fact a caller counting newly-claimed pairs needs and
+        # `already_applied`'s own default cannot supply -- see `Application`'s
+        # docstring.
+        return Application(attempted=False)
 
     if action.price_factor is not None and action.dividend_amount is not None:
         # A row carrying **both** columns, which `parser.py` never writes (it
@@ -855,7 +877,10 @@ async def apply_to_portfolio(
         # rather than raising on a tick path. Before the gate, deliberately:
         # the record's foreign key would refuse the row anyway, and refusing
         # it here keeps that an exit rather than an `IntegrityError`.
-        return Application()
+        #
+        # `attempted=False`, same reason as the `ActionKind.OTHER` exit
+        # above: the gate never ran for this pair at all.
+        return Application(attempted=False)
 
     # The gate. Everything below this line is conditional on it.
     claim = await _record_application(
@@ -1128,22 +1153,109 @@ async def _candidate_portfolios(
     **`include_archived` is Ruling 19's whole effect, resolved by the caller**
     from the action's own `price_factor` rather than re-read here, so this
     stays a plain filter and the ruling lives in one place
-    (`apply_due_corporate_actions`). A split or bonus is value-neutral -- the
-    factor cancels, so the position is worth exactly what it was in a
-    different number of shares -- and `apply_to_portfolio` applies it with no
-    `Portfolio.status` check of its own, so an archived holding left out here
-    would make §4.7's invariant false for that portfolio forever, silently.
-    A dividend is value-additive, and crediting one into an archived
-    portfolio would move its equity curve *after* the read-only archival that
-    exists to freeze it -- so those pairs are narrowed out **here**, before
+    (`apply_due_corporate_actions`).
+
+    **A split or bonus must apply to an archived portfolio, and the reason
+    is correctness, not harmlessness.** The live price feed is
+    exchange-adjusted from the ex-date on, so a holding left unscaled is
+    wrong by the whole factor against every later price this system reads
+    -- and `apply_to_portfolio` applies with no `Portfolio.status` check of
+    its own, so an archived holding skipped here would make §4.7's
+    invariant 2 false for that portfolio **forever**, silently, because
+    `Portfolio.status` has no notion in that invariant to ever correct it.
+    (An earlier version of this docstring argued this from "it does not
+    move an equity curve nothing is still writing" -- true but beside the
+    point, and the *dividend* paragraph below is where that framing
+    actually belongs, correctly this time.)
+
+    **A dividend does not, and this is a free choice, not a forced one.**
+    Cash is derived by summing `cash_ledger` and never stored, so there is
+    no cash invariant on either side of this decision -- crediting or not
+    crediting a dividend is equally "correct" by any invariant this engine
+    checks. The reason to decline is §4.5: an archived portfolio is
+    read-only, `ledger.append` is a write, and a closed book gets no new
+    entries. (This also closes the objection the equity-curve framing
+    invited: NSE marks a stock down by the dividend on the ex-date, so a
+    *held* dividend is what keeps total equity conserved for a holder who
+    is still being valued -- `worker/tasks.py`'s snapshot job already
+    selects `ACTIVE` portfolios only, so no curve is being written for an
+    archived one either way, and the point was never that crediting would
+    move one.)
+
+    Either way, those pairs are narrowed out **here**, before
     `apply_to_portfolio` is ever called, which is what keeps a decline
-    unrecorded (Ruling 19's reversibility) rather than recorded as one.
+    unrecorded (Ruling 19's reversibility) rather than recorded as one --
+    confirmed by `test_a_dividend_is_not_credited_or_recorded_for_an_archived_portfolio`,
+    which also pins something stronger than "unrecorded": the action's
+    `applied_at` **is** stamped once its only candidate is declined, so a
+    declined pair is not silently re-tried forever either -- it is a
+    *settled*, reversible no-op. **Reversing this ruling later therefore
+    needs `UPDATE corporate_actions SET applied_at = NULL WHERE ...` for
+    every action whose only holders were declined, not just a code
+    change** -- the global stamp already claims those actions are done, and
+    a future implementer who only edits this function will find the
+    corrected code never runs against the rows it was meant to fix.
+
+    **This filter reads `Portfolio.status` unlocked**, the same way the
+    outer sweep's whole candidate query runs with no lock at all -- a
+    portfolio `ACTIVE` here that is archived by the time
+    `apply_to_portfolio` takes its own lock a moment later still gets its
+    dividend credited, because that function never re-checks status either
+    (by design; Ruling 19 lives entirely in selection). Narrow, and the same
+    class of race this codebase already accepts elsewhere (the
+    quote-versus-application race in `_cancel_pending_limit_orders`'s own
+    docstring) -- worth naming here specifically because `status` is this
+    milestone's most contested decision input, not because it is worse than
+    those other accepted races.
 
     **Only `kind = user`.** §4.6 model portfolios are out of M2e's scope
     (blocked on §5's Strategy Arena) but are ordinary rows with ordinary
     holdings, so nothing upstream of this filter would otherwise notice them.
     Excluding them here is this function's one job on their behalf;
     `apply_to_portfolio` carries no kind check of its own, by design.
+
+    **Suspended instruments are not filtered here either, and that absence
+    is deliberate and tested at this level, not just at the applier's.** A
+    split does not stop because trading did (`apply_to_portfolio`'s own
+    docstring); `test_a_suspended_instruments_holding_is_still_swept` pins
+    it through this function specifically, because a sweep "written by
+    analogy to `fire_trigger`" is exactly where a `is_suspended` filter
+    would plausibly, wrongly, land.
+
+    **Read cost, measured rather than assumed -- and the first measurement
+    of this was a toy-scale artefact, corrected by a second one.** `0019`
+    added `ix_corporate_action_applications_portfolio` because every
+    sibling table in this codebase indexes `portfolio_id` first and that
+    one did not; this query runs the other way, keyed on `instrument_id`,
+    which leads no index on `holdings` (alembic `0014` gives only
+    `btree (portfolio_id, instrument_id)`). `EXPLAIN` against a handful of
+    rows initially showed an efficient plan driven from `portfolios` -- a
+    result of there being almost nothing to scan either side, not of a
+    real access path. Re-run against 2,000 portfolios and ~6,000 holdings
+    spread over 20 instruments (50 of them on the target one), the plan is:
+
+        Nested Loop
+          ->  Index Only Scan using uq_holdings_portfolio_instrument on holdings
+                Index Cond: (instrument_id = 1)
+          ->  Index Scan using portfolios_pkey on portfolios
+                Index Cond: (id = holdings.portfolio_id)
+                Filter: (kind = 'user' AND status = 'active')
+
+    Postgres uses the existing unique index as an **index-only scan over
+    its trailing column** -- every entry is still visited (there is no
+    index leading with `instrument_id` to narrow the range), it just never
+    touches the heap to do it. So the cost scales with the *total* number
+    of `holdings` rows across every instrument and every portfolio, once
+    per due action this sweep processes, not with how many of them hold
+    the one instrument an action names -- the same shape `0019`'s own
+    comment already names for a different table and the opposite
+    direction. Not fixed here: unlike `0019`, this is one new caller
+    rather than every sibling converging on the same gap, and a 6,050-row
+    index-only scan costs single-digit milliseconds, not seconds, at this
+    milestone's expected scale. An index is one line
+    (`CREATE INDEX ... ON holdings (instrument_id)`) if production volumes
+    ever make the scan worth avoiding; recorded, measured twice, and not
+    added, because the case for it is not yet as clear as `0019`'s was.
     """
     if instrument_id is None:
         return []
@@ -1217,7 +1329,36 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     rollback here is not how this sweep *recovers* anything -- it cannot;
     `apply_to_portfolio` hands back no `Application` to recover from on an
     exception -- it is what keeps a failed portfolio's leftovers from being
-    mistaken, by the next commit, for a sibling's.
+    mistaken, by the next commit, for a sibling's. Measured by deleting just
+    this `rollback()` (commit kept): it fires on two tests, not one -- the
+    isolation test's own "nothing recorded for the failed portfolio"
+    assertion, *and* separately the mid-sweep-recovery test, because the
+    same false gate row also makes a later retry decline a pair it was
+    never actually granted.
+
+    **A permanently-malformed action (both `price_factor` and
+    `dividend_amount` set) retries forever, and that is accepted rather than
+    bounded.** Every candidate raises the same `ValueError` every day --
+    `completed` never becomes `True`, `applied_at` never gets stamped, one
+    `exc_info=True` traceback per holder lands in the log daily until a human
+    corrects the row. A narrower catch (stamp on a data-shape `ValueError`,
+    never on a `SQLAlchemyError`) would quiet that, but it would reintroduce
+    the exact hazard `test_a_corrected_action_can_still_be_applied` exists
+    to rule out one layer up: once `applied_at` is set, this function's own
+    `due` query excludes the action forever, so a later manual fix
+    (clearing one of the two columns) would never be re-offered to the
+    sweep at all -- correct at the applier, silently dead at the selection
+    that feeds it. Left as daily, loud, and fully recoverable, which is the
+    safer direction to be wrong in.
+
+    **This function cannot tell "nothing was due" from "every candidate
+    failed"; both return `0`.** `fill_at_session_open` has the identical
+    property for the identical reason (a count, not a status), so this is
+    not a gap Task 6 introduced -- worth naming because `claimed == 0` is
+    now also what a fully quiet, successful day looks like, and whoever
+    wires this into a scheduled job (Task 7) should read the log line this
+    function emits per failure, not just the return value, to tell the two
+    apart.
 
     **`CorporateAction.applied_at` is stamped only once every candidate for
     that action got through this run without raising**, and the once-only
@@ -1252,12 +1393,22 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     trading did, and `is_suspended` governs whether a position can be
     *traded*, not whether its share count is real.
 
-    Returns the number of (action, portfolio) pairs this call claimed for the
-    first time -- `application.already_applied is False` after a call that
-    did not raise. That is zero for a pair this sweep declines to visit at
-    all (an archived portfolio under a dividend, a model portfolio, a
-    non-holder) and zero again for a pair an earlier run already recorded;
-    it counts this call's own work, not the table's total row count.
+    **Returns the number of (action, portfolio) pairs this call claimed for
+    the first time -- `application.attempted and not
+    application.already_applied`, not `not application.already_applied`
+    alone.** The weaker condition over-counts: an `ActionKind.OTHER` action
+    (no §3.4 effect for anyone) and a portfolio deleted out from under the
+    call both return a bare `Application()`, whose `already_applied`
+    defaults `False` exactly like a genuine first claim's does --
+    `attempted` is the field that tells them apart (see `Application`'s own
+    docstring), and without it this count would report, say, `2` for an
+    `OTHER`-kind action with two holders that moved nothing and recorded
+    nothing. Zero for a pair this sweep declines to visit at all (an
+    archived portfolio under a dividend, a model portfolio, a non-holder),
+    zero again for a pair an earlier run already recorded, and zero for a
+    pair that was never offered to the gate at all -- this counts this
+    call's own newly-claimed work, not the table's total row count and not
+    the number of candidates merely visited.
     """
     today = clock.now().astimezone(IST).date()
     due = list(
@@ -1296,7 +1447,14 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
                 completed = False
                 continue
             await session.commit()
-            if not application.already_applied:
+            # `attempted and not already_applied` is `claim.first is True`
+            # read from the outside: `attempted=False` is the `OTHER`/
+            # deleted-portfolio exits, which reach neither the gate nor a
+            # write, and `already_applied=True` is a pair the gate found
+            # already recorded. Neither is new work this call did -- see
+            # `Application`'s own docstring and this function's for why
+            # `not application.already_applied` alone over-counts both.
+            if application.attempted and not application.already_applied:
                 claimed += 1
         if completed:
             action = await session.get(CorporateAction, action_id)

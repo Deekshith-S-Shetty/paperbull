@@ -1994,7 +1994,9 @@ async def test_an_action_nothing_can_act_on_records_no_application(
 
     assert await _applications(db_session, action) == []
     assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
-    assert applied == Application()
+    # `attempted=False`: the gate below is never even reached for a row with
+    # neither a factor nor an amount -- see `Application`'s docstring.
+    assert applied == Application(attempted=False)
 
 
 async def test_a_corrected_action_can_still_be_applied(db_session, redis_client) -> None:
@@ -2070,7 +2072,9 @@ async def test_a_deleted_portfolio_records_no_application(db_session, redis_clie
     )
     await db_session.commit()
 
-    assert applied == Application()
+    # `attempted=False`: the gate below is never even reached for a
+    # portfolio that no longer exists -- see `Application`'s docstring.
+    assert applied == Application(attempted=False)
     assert await _applications(db_session, action) == []
 
 
@@ -2591,6 +2595,145 @@ async def test_an_action_naming_no_instrument_completes_with_nothing_to_visit(
     assert claimed == 0
     assert await _applications(db_session, action) == []
     assert await _applied_at(db_session, action) is not None
+
+
+async def test_a_suspended_instruments_holding_is_still_swept(db_session, redis_client) -> None:
+    """F3: the suspended-instrument rule, pinned at the sweep's own
+    selection, not just at `apply_to_portfolio`'s.
+
+    `fire_trigger` and `fill_at_session_open` both return a quiet no-op on
+    `instrument.is_suspended`, and a sweep "written by analogy" to them is
+    exactly where that filter would plausibly, wrongly, land --
+    `_candidate_portfolios` has no such filter, and this pins that through
+    the actual entry point rather than only through `apply_to_portfolio`
+    (`test_a_suspended_instruments_holding_is_still_adjusted`, above).
+    Measured: adding `Instrument.is_suspended.is_(False)` to the candidate
+    query passed 394/394 trading tests before this test existed to catch it.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "suspended-sweep@example.com")
+    instrument = await make_instrument(db_session, symbol="SUSPSWP1", isin="INESUSPSWP1A")
+    instrument.is_suspended = True
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _stored(db_session, holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+    assert await _applications(db_session, action) == [portfolio.id]
+
+
+async def test_an_other_kind_actions_sweep_count_is_zero_even_with_holders(
+    db_session, redis_client
+) -> None:
+    """F2: `claimed` must not count a pair where nothing was applied and
+
+    nothing was recorded. An `ActionKind.OTHER` row (no factor, no amount,
+    no §3.4 effect for anyone) is visited for both of its two holders --
+    `_candidate_portfolios` has no reason to exclude either -- and
+    `apply_to_portfolio` returns a bare `Application()` for each, whose
+    `already_applied` defaults `False` exactly like a genuine first claim's
+    would. Before `Application.attempted` existed to tell the two apart,
+    this returned `2`; replacing
+    `if application.attempted and not application.already_applied` with
+    `if not application.already_applied` reproduces that regression
+    exactly (measured while fixing this, not merely asserted).
+    """
+    clock = FakeClock(NOW)
+    first = await make_portfolio(db_session, "other-count-first@example.com")
+    second = await make_portfolio(db_session, "other-count-second@example.com")
+    instrument = await make_instrument(db_session, symbol="OTHCNT1", isin="INEOTHCNT1AB")
+    first_holding = await make_holding(db_session, first.id, instrument.id)
+    second_holding = await make_holding(db_session, second.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.OTHER,
+        subject="Scheme of Arrangement",
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _applications(db_session, action) == []
+    assert await _stored(db_session, first_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
+    assert await _stored(db_session, second_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
+    assert await _applied_at(db_session, action) is not None
+
+
+async def test_a_rerun_after_a_partial_sweep_counts_only_the_newly_applied_pair(
+    db_session, redis_client, monkeypatch
+) -> None:
+    """F2's second gap: `not application.already_applied` alone is untested
+
+    on the one case where it is actually right -- a pair an *earlier* run
+    already recorded. Two portfolios hold the same instrument under one
+    dividend action; the second one's credit fails on the first pass, so
+    only the first is claimed (`claimed == 1`, not `2`). The fault clears
+    and the sweep runs again: the first portfolio is now `already_applied`
+    and must not be re-counted, so the second pass's count must be exactly
+    `1` -- the one pair genuinely newly claimed this call, not `2`.
+    Measured: replacing the guarded increment with a bare
+    `claimed += 1` passes every other test in this file but fails this one,
+    which is the gap F2 named.
+    """
+    clock = FakeClock(NOW)
+    first = await make_portfolio(db_session, "partial-count-first@example.com")
+    second = await make_portfolio(db_session, "partial-count-second@example.com")
+    instrument = await make_instrument(db_session, symbol="PARTCNT1", isin="INEPARTCNT1A")
+    await make_holding(db_session, first.id, instrument.id)
+    await make_holding(db_session, second.id, instrument.id)
+    await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    await db_session.commit()
+    second_id = second.id
+
+    real_append = ledger.append
+
+    async def flaky_append(
+        session, *, portfolio_id, amount, kind, clock, ref_type=None, ref_id=None
+    ):
+        if portfolio_id == second_id:
+            raise SQLAlchemyError("simulated ledger failure")
+        return await real_append(
+            session,
+            portfolio_id=portfolio_id,
+            amount=amount,
+            kind=kind,
+            clock=clock,
+            ref_type=ref_type,
+            ref_id=ref_id,
+        )
+
+    monkeypatch.setattr(ledger, "append", flaky_append)
+    first_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+    monkeypatch.undo()
+
+    assert first_pass == 1  # first only; second raised
+
+    second_pass = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    # Exactly the pair newly claimed by *this* call -- not 2, which is what
+    # `claimed += 1` unconditionally would report by re-counting `first`.
+    assert second_pass == 1
 
 
 async def test_one_portfolios_failure_during_the_sweep_leaves_the_others_committed(
