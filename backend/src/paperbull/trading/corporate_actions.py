@@ -1138,17 +1138,31 @@ async def _candidate_portfolios(
     fact, not noise), and a portfolio with no row for this instrument at all
     is never visited and costs this sweep nothing.
 
-    **`None` short-circuits rather than querying, and this is readability,
-    not correctness -- checked, not assumed.** `corporate_actions.instrument_id`
-    is nullable (`ON DELETE SET NULL`, for an ISIN this engine does not
-    carry), and `holdings.instrument_id` is `NOT NULL`, so the join below
-    would find nothing for a `NULL` anyway: SQLAlchemy renders
-    `Holding.instrument_id == None` as `IS NULL`, which no row matches,
-    not a literal `NULL = NULL` that silently fails to filter. Deleting this
-    `if` and letting that query run measurably changes nothing --
-    `test_an_action_naming_no_instrument_completes_with_nothing_to_visit`
-    stays green either way, which is the expected result of a guard kept for
-    a reader's clarity, not a sabotage this file pretends is load-bearing.
+    **The `None` short-circuit is now unreachable from the only caller, and
+    is kept deliberately.** `corporate_actions.instrument_id` is nullable
+    (`ON DELETE SET NULL`, for an ISIN this engine does not carry), and this
+    guard originally existed because the query below would find nothing for a
+    `NULL` anyway: SQLAlchemy renders `Holding.instrument_id == None` as
+    `IS NULL`, which no row matches, rather than a literal `NULL = NULL` that
+    would silently fail to filter.
+
+    What changed is upstream. `apply_due_corporate_actions` is the sole call
+    site in `src/`, and its `due` selection now filters
+    `instrument_id IS NOT NULL` — because treating an unlinked action as
+    "nothing to visit" let the sweep stamp `applied_at` on it and lose a real
+    holder's dividend permanently. So this branch can no longer be reached in
+    production, which is a stronger statement than the "reached but
+    non-load-bearing" one an earlier version of this paragraph made (it also
+    cited a test by a name that no longer exists: that test was rewritten to
+    assert the opposite behaviour, and renamed
+    `test_an_action_naming_no_instrument_is_not_yet_due`).
+
+    It stays because a second caller is plausible and would not inherit the
+    upstream filter, and because a function that answers "which portfolios
+    hold this instrument" should return an empty set for "no instrument"
+    rather than depend on its caller having excluded that case. Do not read
+    it as load-bearing today, and do not delete it on the grounds that
+    nothing fails.
 
     **`include_archived` is Ruling 19's whole effect, resolved by the caller**
     from the action's own `price_factor` rather than re-read here, so this
