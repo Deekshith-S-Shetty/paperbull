@@ -254,7 +254,7 @@ from paperbull.trading.errors import (
     OrderRejected,
 )
 from paperbull.trading.holdings import holding_for, holding_qty
-from paperbull.trading.models import Fill, Holding, Order
+from paperbull.trading.models import CorporateActionApplication, Fill, Holding, Order
 from paperbull.trading.orders import cancel_order, place_order
 from paperbull.trading.portfolios import STARTING_CAPITAL
 from paperbull.trading.sweeps import fill_at_session_open
@@ -1360,16 +1360,38 @@ async def _qty_rebuilt_from_fills_and_actions(
     deterministic order for the harmless case and a loud failure for one of the
     two harmful ones; the post-stamp advance is what keeps either from arising.
 
-    **Scope: `applied_at` is global, not per portfolio.** This fold reads it
-    as "applied to every holding of this instrument", which is what Task 6's
-    sweep must make true. §4.5 makes an archived portfolio read-only, so a
-    sweep that skips archived portfolios while still stamping `applied_at`
-    would leave their holdings unadjusted and this reconciliation wrong for
-    them. Every example here applies while its own portfolio is still ACTIVE
-    and archives only after asserting, so the question does not arise in this
-    file -- but it is a real constraint on Task 6, and the alternative
-    (recording the application per portfolio) is a schema decision that task
-    owns.
+    **Scope: this reads `corporate_action_applications`, per portfolio, and
+    not `corporate_actions.applied_at`.** An earlier version read the global
+    stamp as "applied to every holding of this instrument". That was never
+    quite the same question this fold asks -- it rebuilds **one** portfolio's
+    quantity -- and once Task 6's sweep existed it became measurably false.
+
+    The sweep stamps the global `applied_at` only once **every** candidate
+    portfolio has succeeded, which is what makes it safe to re-run. So a NULL
+    stamp means "unapplied **somewhere**", not "unapplied everywhere", and for
+    a portfolio on the applied side of that boundary the global stamp gives
+    the wrong answer by the whole factor. It needs no exception to reach: the
+    sweep is a Celery job, so a worker restart between two portfolios' commits
+    leaves exactly that state with nothing having failed. See
+    `test_the_replay_is_true_for_a_portfolio_applied_before_the_sweep_stamped`,
+    which fails with `100.00000000 != 200.00000000` against the old source.
+
+    Reading the per-portfolio row also makes this check **stronger** rather
+    than merely correct: the global stamp cannot distinguish a sweep that
+    stamped from one that actually applied, and this can. Deleting the gate's
+    `INSERT` in `_record_application` now falsifies this fold's ordinary
+    examples; against the global stamp it did not, because the fixture set
+    that stamp regardless.
+
+    **Deliberately not a union of the two sources.** A global stamp with no
+    row for this portfolio means the portfolio was *excluded* -- archived with
+    a dividend, a non-holder, or (once §5 exists) a model portfolio -- and an
+    excluded holding must not be folded. Accepting "stamp OR row" would
+    reintroduce the same falsity in the opposite direction.
+
+    `price_factor` still comes from `corporate_actions` and is still required
+    non-NULL: a dividend has an application row too, and it moves cash rather
+    than quantity, so it has no business in a quantity fold.
     """
     fills = (
         await db_session.execute(
@@ -1381,9 +1403,15 @@ async def _qty_rebuilt_from_fills_and_actions(
     ).all()
     adjustments = (
         await db_session.execute(
-            select(CorporateAction.applied_at, CorporateAction.price_factor).where(
+            select(CorporateActionApplication.applied_at, CorporateAction.price_factor)
+            .select_from(CorporateActionApplication)
+            .join(
+                CorporateAction,
+                CorporateAction.id == CorporateActionApplication.corporate_action_id,
+            )
+            .where(
+                CorporateActionApplication.portfolio_id == portfolio_id,
                 CorporateAction.instrument_id == instrument_id,
-                CorporateAction.applied_at.is_not(None),
                 CorporateAction.price_factor.is_not(None),
             )
         )
@@ -2275,6 +2303,66 @@ async def test_a_fill_after_an_action_makes_the_factor_quotient_false(
     ) == Decimal("250.00000000")
 
 
+async def test_the_replay_is_true_for_a_portfolio_applied_before_the_sweep_stamped(
+    db_session, redis_client
+) -> None:
+    """A partial sweep: this portfolio **was** applied and the action's global
+    `applied_at` is still NULL. Invariant 2 must hold for it anyway.
+
+    This is the state Task 6's sweep deliberately makes survivable. It stamps
+    `corporate_actions.applied_at` only once **every** candidate portfolio has
+    succeeded, which is what lets the sweep be re-run -- and the consequence
+    is that a NULL stamp means "unapplied **somewhere**", not "unapplied
+    everywhere". For a portfolio on the applied side of that boundary the
+    global stamp is simply the wrong question.
+
+    **It takes no exception to reach.** The sweep runs as a Celery job, so a
+    worker restart after one portfolio's commit leaves exactly this state with
+    nothing having failed. A sibling portfolio failing does the same; the
+    sibling is only the *reason* the stamp is NULL, never part of the
+    mechanism, which is why this test needs one portfolio rather than two.
+
+    Before the replay read `corporate_action_applications`, this failed with
+    `100.00000000 != 200.00000000` -- the engine's quantity was right and the
+    invariant that states what it must equal was wrong by the whole factor.
+    """
+    clock, portfolio, instrument, buy = await _bought_position(
+        db_session, redis_client, email="partial@example.com", symbol="PART1", isin="INEPART1ABC"
+    )
+    await buy("100")
+
+    action = await db_session.scalar(
+        select(CorporateAction)
+        .where(
+            CorporateAction.instrument_id == instrument.id,
+            CorporateAction.applied_at.is_(None),
+            CorporateAction.price_factor.is_not(None),
+        )
+        .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
+        .limit(1)
+    )
+    assert action is not None
+    clock.advance(timedelta(seconds=1))
+    await apply_to_portfolio(
+        db_session, clock, action=action, portfolio_id=portfolio.id, redis=redis_client
+    )
+    await db_session.commit()
+    clock.advance(timedelta(seconds=1))
+
+    # The sweep's own stamp is deliberately NOT written: that is the whole
+    # premise. Asserted rather than assumed, so the test cannot quietly stop
+    # testing a partial sweep if a future applier starts stamping.
+    await db_session.refresh(action)
+    assert action.applied_at is None
+
+    holding = await holding_for(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
+    assert holding is not None
+    assert holding.qty == Decimal("200.00000000")
+    assert await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    ) == Decimal("200.00000000")
+
+
 async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_client) -> None:
     """The replay's rounding **mode** is pinned, not just the fact that it
     rounds, and this test exists because the property suite could not pin it.
@@ -2353,9 +2441,13 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
         dividend_amount=None,
         subject="Bonus 1:4",
         created_at=OPEN,
-        # Strictly after the fill, so the replay folds the bonus onto it
-        # rather than the other way round.
-        applied_at=OPEN + timedelta(seconds=1),
+        # Left NULL: the applier below establishes the application, and the
+        # replay now reads `corporate_action_applications` rather than this
+        # column. An earlier version set this by hand to `OPEN + 1s` to put
+        # the adjustment strictly after the fill; that ordering is now carried
+        # by the clock the applier is given, which is the same instant and is
+        # the real mechanism rather than a simulation of it.
+        applied_at=None,
     )
     db_session.add(action)
     # The position the fill above would have left behind, written directly for
@@ -2375,18 +2467,13 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
 
     # The tie is real: the exact quotient sits dead between the two
     # representable neighbours, so this test cannot quietly stop testing the
-    # rounding mode the way an off-tie figure would.
+    # rounding mode the way an off-tie figure would. Asserted on the
+    # pre-adjustment quantity, before the applier runs.
     assert qty / factor == Decimal("125.000000025")
-    replayed = await _qty_rebuilt_from_fills_and_actions(
-        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
-    )
-    assert replayed == Decimal("125.00000003")
-    assert replayed == adjust(qty=qty, avg_cost=PRICES[BIG], factor=factor).qty
 
-    # And the engine's own applier, against `holdings.qty` as Postgres holds
-    # it -- read back as a scalar column rather than off the ORM object, so an
-    # in-memory Decimal the column would have rounded differently on its way
-    # in cannot pass for the stored one.
+    # The engine's own applier establishes the application -- the scaled
+    # holding *and* the `corporate_action_applications` row the replay reads,
+    # stamped one second after the fill so the fold orders the two correctly.
     await apply_to_portfolio(
         db_session,
         FakeClock(OPEN + timedelta(seconds=1)),
@@ -2395,5 +2482,16 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
         redis=redis_client,
     )
     await db_session.commit()
+
+    replayed = await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    )
+    assert replayed == Decimal("125.00000003")
+    assert replayed == adjust(qty=qty, avg_cost=PRICES[BIG], factor=factor).qty
+
+    # And against `holdings.qty` as Postgres holds it -- read back as a scalar
+    # column rather than off the ORM object, so an in-memory Decimal the
+    # column would have rounded differently on its way in cannot pass for the
+    # stored one. All three must round identically; that is the real property.
     stored = await db_session.scalar(select(Holding.qty).where(Holding.id == holding.id))
     assert stored == Decimal("125.00000003")
