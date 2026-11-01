@@ -86,17 +86,34 @@ class CorporateActionsService:
         # adjusted by the old one. The holdings themselves are not re-scaled by
         # anything; only the arithmetic that checks them moves.
         #
-        # Not guarded here, and the reason is that the honest guard is not
-        # expressible in this statement. "Has this action been applied to
-        # anyone" is a row in `corporate_action_applications`, and Postgres
-        # forbids a sub-select in an ON CONFLICT DO UPDATE clause; the column
-        # that *is* reachable, `applied_at`, means only "the sweep ran to
-        # completion", so it is NULL during exactly the partially-applied
-        # window this hazard is worst in. Freezing the factor on
-        # `applied_at IS NOT NULL` alone would therefore be a guard that
-        # looked complete and was not -- recorded in the M2e deferred note
-        # instead, where the fix (freeze the factor per application, or carry
-        # the applied factor on the application row) can be chosen whole.
+        # Not guarded here. **An earlier version of this comment said Postgres
+        # forbids a sub-select in an `ON CONFLICT DO UPDATE` clause. That is
+        # false** -- measured on this project's own image (PostgreSQL 16.15),
+        # where the correlated form is accepted and does exactly the right
+        # thing:
+        #
+        #     ON CONFLICT (isin) DO UPDATE SET price_factor = CASE
+        #       WHEN EXISTS (SELECT 1 FROM corporate_action_applications a
+        #                    WHERE a.corporate_action_id = corporate_actions.id)
+        #       THEN corporate_actions.price_factor      -- applied: freeze it
+        #       ELSE excluded.price_factor END           -- not yet: take NSE's
+        #
+        # (Probed with two rows, one with an application row and one without:
+        # the first kept its stored factor, the second took the incoming one.)
+        # The real obstacle is narrower and cosmetic: SQLAlchemy's
+        # `select(...).exists()` will not auto-correlate against the INSERT
+        # target here -- `correlate` and `correlate_except` both leave
+        # `corporate_actions` in the subquery's FROM -- so expressing it needs
+        # a `text()` fragment in the middle of an otherwise typed statement.
+        #
+        # What remains true, and is the actual reason this is deferred rather
+        # than patched: the column that is *cheapest* to reach, `applied_at`,
+        # means only "the sweep ran to completion", so it is NULL during
+        # exactly the partially-applied window the hazard is worst in.
+        # Freezing on `applied_at IS NOT NULL` alone would be a guard that
+        # looked complete and was not. Recorded in the M2e deferred note with
+        # three options -- the `CASE` above being the cheapest -- so the fix
+        # can be chosen whole rather than half-applied here.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_corporate_actions_isin_ex_subject",
             set_={

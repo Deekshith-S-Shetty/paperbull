@@ -244,6 +244,29 @@ depends on them.
   `ex_date < today`, i.e. on a retry, an unlinked action resolved late, a day
   the worker was down, or an NSE row published with a past ex-date.
 
+- **The fence's `scaled_since` exemption is sound for the factor half and
+  credits cash without a claim on the dividend half.** Raised by the fix
+  wave's own re-review, and it is the one corner where F2's money bug is
+  still live. `_opened_after_the_ex_date` stops excluding a candidate once a
+  **factor-bearing** application has landed inside the ex-date window, on the
+  stated reasoning "behave as the old code did, never skip a real holder".
+  That is *factor-half* reasoning: scaling a position whose shares were
+  already adjusted is wrong but recoverable, and skipping a genuine holder
+  would make §4.7's invariant 2 false for it forever, so erring toward
+  include is right there. **On the dividend half, "behave as the old code
+  did" means credit cash to a portfolio that has no claim to it** — F2's
+  original bug, in a narrower corner.
+
+  Reachable only through a conjunction: a dividend with ex-date D1 swept
+  late, *and* a split or bonus with ex-date ≥ D1 applied to the same
+  portfolio and instrument at or after D1's boundary, *and* the portfolio's
+  whole position bought after D1. Bounded and unlikely, but it is money, and
+  the function docstring's rationale does not transfer to it — which is why
+  it is recorded here rather than left to a reader of that docstring to
+  notice. The cheap fix is the same one deferred above: compute the
+  dividend's quantity as `holdings.qty − Σ fills since the boundary` instead
+  of exempting on `scaled_since` at all for the dividend branch.
+
 - **A portfolio whose whole position post-dates a late action's ex-date keeps
   its stale pending limit order.** The other side of the same fence. §3.4 row
   1's two halves want opposite answers for that one portfolio: its holding
@@ -380,20 +403,41 @@ depends on them.
   adjusted. No holding is re-scaled by anything; only the arithmetic that
   checks them moves.
 
-  **Not guarded, because the honest guard is not expressible in that
-  statement**, and a guard that looked complete and was not would be worse
-  than this note. "Has this action been applied to anyone" is a row in
-  `corporate_action_applications`, and Postgres forbids a sub-select in an
-  `ON CONFLICT DO UPDATE` clause; the column that *is* reachable there,
-  `applied_at`, means only "the sweep ran to completion", so it is NULL during
-  exactly the partially-applied window the hazard is worst in. The two whole
-  fixes: carry the applied factor on the *application* row (one column on
-  `0019`'s table, written by `_record_application`, which makes the replay read
-  only immutable history), or freeze `corporate_actions.price_factor` once any
-  application exists (a trigger or a two-statement upsert). The first is the
-  better shape -- it is also what a future "explain this adjustment" screen
-  would want, per the first item in this note. Commented at the upsert itself
-  in the meantime.
+  **Not guarded, and an earlier draft of this item gave a false reason for
+  that.** It said Postgres forbids a sub-select in an
+  `ON CONFLICT DO UPDATE` clause. **It does not** — measured on this
+  project's own image (PostgreSQL 16.15), where the correlated form is
+  accepted and does exactly the right thing:
+
+  ```sql
+  ON CONFLICT (isin) DO UPDATE SET price_factor = CASE
+    WHEN EXISTS (SELECT 1 FROM corporate_action_applications a
+                 WHERE a.corporate_action_id = corporate_actions.id)
+    THEN corporate_actions.price_factor   -- already applied: freeze it
+    ELSE excluded.price_factor END        -- not yet applied: take NSE's
+  ```
+
+  Probed with two rows, one carrying an application row and one not: the
+  first kept its stored factor, the second took the incoming one. The real
+  obstacle is narrower and cosmetic — SQLAlchemy's `select(...).exists()`
+  will not auto-correlate against the INSERT target here (`correlate` and
+  `correlate_except` both leave `corporate_actions` in the subquery's FROM),
+  so it needs a `text()` fragment inside an otherwise typed statement.
+
+  What *is* true, and is the real reason this is deferred rather than
+  patched: the cheapest column to reach, `applied_at`, means only "the sweep
+  ran to completion", so it is NULL during exactly the partially-applied
+  window the hazard is worst in — freezing on `applied_at IS NOT NULL` alone
+  would be a guard that looked complete and was not.
+
+  **Three options, cheapest first.** (1) The `CASE` above, one statement, no
+  schema. (2) Freeze `corporate_actions.price_factor` once any application
+  exists, via a trigger. (3) Carry the applied factor on the *application*
+  row — one column on `0019`'s table, written by `_record_application`, which
+  makes the replay read only immutable history. **(3) is the best shape** and
+  is also what a future "explain this adjustment" screen would want, per the
+  first item in this note; (1) is what to reach for if the hazard ever
+  becomes urgent before that screen exists.
 
 - **The project's published lock order (portfolio → holding → order) does
   not describe what actually rules out a deadlock, and this milestone made
@@ -449,6 +493,16 @@ depends on them.
   milestone-level observability gap rather than this job's alone. Whoever
   adds operator alerting should distinguish these at the sweep, not the
   wrapper.
+
+  **And a non-zero `claimed` now counts more pairs than it did**, because the
+  2026-11-02 fix wave made §3.4's cancellation reach portfolios that hold
+  *nothing* in the instrument but have a pending limit order on it (F1). Those
+  are genuine §3.4 work and genuinely claimed, but it means **the number on
+  `/system/status` moves for identical market data** across that fix — so do
+  not read it as a holder count, and do not compare it across the fix wave
+  boundary. It is "(action, portfolio) pairs the gate claimed", which is what
+  `apply_due_corporate_actions`' own docstring has always said and is now
+  worth re-reading.
 
 ### A design fact worth keeping, not a defect
 
