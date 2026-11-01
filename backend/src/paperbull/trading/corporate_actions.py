@@ -141,13 +141,14 @@ module rounds. The deviation is accepted, not eliminated, because at the
 """
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
@@ -161,6 +162,7 @@ from paperbull.trading import ledger
 from paperbull.trading.enums import (
     CancelReason,
     LedgerType,
+    OrderSide,
     OrderStatus,
     OrderType,
     PortfolioKind,
@@ -170,6 +172,7 @@ from paperbull.trading.errors import OrderNotCancellable
 from paperbull.trading.models import (
     CorporateActionApplication,
     ExitPlan,
+    Fill,
     Holding,
     Order,
     Portfolio,
@@ -783,6 +786,21 @@ async def apply_to_portfolio(
     settles. Running it after the open would read a quantity the ex-date's own
     trading had already changed.
 
+    **That holds for an action applied *on* its ex-date, which is not every
+    action, and the difference is the caller's to police rather than this
+    function's.** `apply_due_corporate_actions` selects `ex_date <= today`, so
+    an action can reach here days late -- an instrument link that landed
+    later, an earlier per-portfolio failure, a day the worker was down, an NSE
+    row published with a past ex-date. On that path "the current qty" and "the
+    qty held at the ex-date" are different numbers, and this function cannot
+    tell: it is handed one portfolio and asked to apply. The sweep's third
+    selection stage (`_opened_after_the_ex_date`) is what keeps a position
+    bought *after* the ex-date from ever being offered here, and that is
+    deliberately a selection and not a check inside this function -- the gate
+    row is written above both §3.4 branches, so a fence here could only
+    produce "recorded but not applied", which is exactly the state that makes
+    §4.7's invariant 2 false for that portfolio forever.
+
     **Commits: this function does not, *except* through `cancel_order`.**
     With no pending limit order to cancel -- every dividend, and every split
     on a portfolio with a clean order book -- every write here belongs to the
@@ -1133,23 +1151,64 @@ async def _credit_dividend(
 
 
 async def _candidate_portfolios(
-    session: AsyncSession, *, instrument_id: int | None, include_archived: bool
+    session: AsyncSession,
+    *,
+    instrument_id: int | None,
+    include_archived: bool,
+    include_pending_limit_orders: bool,
 ) -> list[int]:
     """Which portfolios `apply_due_corporate_actions` is worth visiting for
 
     one action -- narrowed by Ruling 19, not visited indiscriminately.
 
-    **Narrowed to holders, not every portfolio.** `corporate_action_applications`
+    **Narrowed to holders *and* to portfolios with a pending limit order on
+    the instrument, not to every portfolio.** `corporate_action_applications`
     gets a row for every (action, portfolio) pair *visited*, whether or not
     there was anything to adjust, and that table is never pruned -- so a
     selection that visited every portfolio for every action would be correct
     and would grow that table by the full portfolio count on every row this
-    system ever ingests. Narrowed to `holdings.instrument_id ==
-    action.instrument_id`, it grows only by the portfolios that have ever
-    actually held the instrument -- a holding at `qty == 0` counts (M2b
+    system ever ingests. Narrowed to the two arms below, it grows only by the
+    portfolios §3.4 actually names -- a holding at `qty == 0` counts (M2b
     keeps the row after a position closes, so it is a real "has held this"
-    fact, not noise), and a portfolio with no row for this instrument at all
-    is never visited and costs this sweep nothing.
+    fact, not noise), and a portfolio with neither a holding nor a pending
+    limit order on this instrument is never visited and costs this sweep
+    nothing.
+
+    **The order arm is not a nicety: without it §3.4 row 1's cancellation
+    never reaches the commonest pending limit order there is.** This was the
+    whole-branch review's blocker (F1). §3.4 cancels pending limit orders on
+    the instrument *unconditionally*, with no reference to a holding, and
+    `holdings` rows are written only by `fills.py` -- **a pending order
+    creates none**. So a holder-only selection never visits a portfolio whose
+    pending limit *buy* is how it was about to open a position, which is the
+    ordinary shape of a pending limit order. `apply_to_portfolio` handles that
+    pair correctly and deliberately already (`_apply_factor` cancels
+    "Independent of whether anything was held"); this selection was what
+    never offered it the pair. Measured before the fix: a split's sweep
+    reported `claimed=1`, the order-only portfolio's order stayed `pending`,
+    and `applied_at` was stamped -- which made it permanent, since `due`
+    filters `applied_at IS NULL`. GTC orders live 30 days (`orders.py`), so
+    they survive overnight to meet the 08:45 sweep; so does a DAY order
+    placed the same morning.
+
+    **`include_pending_limit_orders` is `price_factor is not None`, resolved
+    by the caller for the same reason `include_archived` is.** A dividend
+    cancels nothing (`test_a_dividend_cancels_nothing`), so admitting a
+    portfolio that merely has a pending order would write a gate row for a
+    pair with nothing whatever to do -- the exact cost the narrowing above
+    exists to avoid.
+
+    **Two statements, not one SQL `UNION`.** The de-duplication is
+    `sorted(set(...))`, which this function already did for the holder arm
+    alone (a portfolio can hold an instrument once, but it can have several
+    pending limit orders on it). Keeping them apart lets each arm drive from
+    its own index -- the holder arm from `uq_holdings_portfolio_instrument`,
+    the order arm from `ix_orders_open (status, instrument_id)`, which is an
+    exact match for its two filters -- rather than hoping one plan serves
+    both. The `kind`/`status` predicate is built **once** and spread into both
+    arms, so the two cannot drift apart: a `kind = user` filter or Ruling 19's
+    archived behaviour that held on only one arm would be a silent hole in
+    whichever arm lost it.
 
     **The `None` short-circuit is now unreachable from the only caller, and
     is kept deliberately.** `corporate_actions.instrument_id` is nullable
@@ -1283,6 +1342,12 @@ async def _candidate_portfolios(
     (`CREATE INDEX ... ON holdings (instrument_id)`) if production volumes
     ever make the scan worth avoiding; recorded, measured twice, and not
     added, because the case for it is not yet as clear as `0019`'s was.
+
+    The order arm added for F1 has no such gap: `ix_orders_open` leads with
+    `status` and carries `instrument_id` second (alembic `0014`), which is
+    exactly that arm's two filters, so it is an index range scan over
+    pending orders on the one instrument rather than a scan whose cost
+    tracks the whole table.
     """
     if instrument_id is None:
         return []
@@ -1291,18 +1356,206 @@ async def _candidate_portfolios(
         if include_archived
         else (PortfolioStatus.ACTIVE,)
     )
+    # Built once, spread into both arms below. See the docstring: an arm that
+    # lost either of these would be a silent hole in exactly one half of
+    # §3.4 row 1.
+    eligible = (Portfolio.kind == PortfolioKind.USER, Portfolio.status.in_(statuses))
     rows = list(
         await session.scalars(
             select(Holding.portfolio_id)
             .join(Portfolio, Portfolio.id == Holding.portfolio_id)
+            .where(Holding.instrument_id == instrument_id, *eligible)
+        )
+    )
+    if include_pending_limit_orders:
+        rows += list(
+            await session.scalars(
+                select(Order.portfolio_id)
+                .join(Portfolio, Portfolio.id == Order.portfolio_id)
+                .where(
+                    Order.instrument_id == instrument_id,
+                    # The same four §3.4 filters `_cancel_pending_limit_orders`
+                    # applies to the orders themselves, minus its `applied_at`
+                    # fence -- which cannot be evaluated here, because the
+                    # application that defines it has not happened yet. A
+                    # portfolio admitted by this arm whose only pending order
+                    # was placed after the application is visited, claims a
+                    # gate row and cancels nothing: the same harmless no-op a
+                    # holder at `qty == 0` already produces.
+                    Order.status == OrderStatus.PENDING,
+                    Order.type == OrderType.LIMIT,
+                    *eligible,
+                )
+            )
+        )
+    return sorted(set(rows))
+
+
+def _ex_date_boundary(ex_date: date) -> datetime:
+    """Midnight IST at the start of the ex-date -- the instant "qty held at
+    ex-date" is measured at.
+
+    §3.4 says *"qty held at ex-date"*, and the sweep's 08:45 IST schedule is
+    what has stood in for that so far: at 08:45 on the ex-date the market has
+    not opened, so `holdings.qty` is exactly the quantity carried into the
+    ex-date and nothing since. This is that same instant written down, for
+    the one path where the schedule no longer supplies it (`ex_date < today`).
+
+    It is also NSE's own entitlement rule rather than a convenience: a buyer
+    who trades *on* the ex-date does not receive the dividend or the bonus, so
+    a fill at any time on the ex-date itself is on the wrong side of this
+    boundary -- which is what `>=` means at the two call sites below.
+    `datetime.combine(day, time.min, tzinfo=IST)` is this codebase's own
+    idiom for an IST day boundary (`market_data/routes.py`,
+    `market_data/last_known.py`); trading-day boundaries are judged in IST
+    (§2.4), never UTC.
+    """
+    return datetime.combine(ex_date, time.min, tzinfo=IST).astimezone(UTC)
+
+
+async def _opened_after_the_ex_date(
+    session: AsyncSession,
+    *,
+    instrument_id: int,
+    portfolio_ids: Sequence[int],
+    boundary: datetime,
+) -> set[int]:
+    """Of `portfolio_ids`, the ones holding **nothing but** shares bought at
+    or after the ex-date -- which §3.4's action must not touch.
+
+    **Why this exists: a retry widens the candidate set.** This was the
+    whole-branch review's F2. Leaving `applied_at` NULL when one candidate
+    fails is the correct, documented recovery path, and `due` selects on
+    `ex_date <= today` for four deliberate reasons (an unlinked action whose
+    instrument link landed later, a per-portfolio failure, a day the worker
+    was down, an NSE row published with a past ex-date -- the e2e spec seeds
+    exactly that last shape). But `_candidate_portfolios` is recomputed on
+    every sweep, so a portfolio that acquired its position *between* the
+    ex-date and the retry becomes a candidate and gets scaled -- at prices
+    that were already exchange-adjusted when it bought. Reproduced: a buyer
+    who opened on 09-29 against an `ex_date` of 09-28 went
+    `100.00000000/1250.0000` to `200.00000000/625.0000`, handed 100 shares it
+    never owned.
+
+    Two things make that worse than it looks, and both are reasons to fix it
+    at the *selection* rather than inside the applier. **`invested` is
+    preserved** (200 x 625 == 100 x 1250), so nothing looks wrong on a cost
+    basis while the market position doubles against an already-adjusted
+    price. And **§4.7's invariant 2 cannot catch it**: the replay folds the
+    application row in and agrees with the engine, by design. That second
+    point cuts both ways, which is what settles *where* the fence goes -- a
+    portfolio excluded here records no application row, so the replay folds
+    no factor and still agrees; a portfolio visited and recorded but *not*
+    scaled would make invariant 2 false for it, permanently and silently.
+    There is no third option: the gate row is written before either §3.4
+    branch runs, so "recorded but not scaled" is the only shape an
+    applier-side fence could take.
+
+    **The test, and why it is this one.** A portfolio is excluded when it
+    holds a positive quantity now and the signed sum of its fills on this
+    instrument at or after the ex-date boundary already accounts for all of
+    it -- *everything it holds, it bought on or after the ex-date*. That
+    covers both shapes of the bug with one predicate:
+
+    * it never held the instrument and bought in after the ex-date (the
+      reproduction above), and
+    * it held the instrument, sold out to zero before the ex-date and
+      re-bought after -- which a "first fill post-dates the ex-date" test
+      misses entirely, because M2b deliberately keeps the `holdings` row
+      after a position closes and reuses it on the re-buy, so its first fill
+      is old and its position is new.
+
+    **Where the predicate stops, stated rather than left to be found.** A
+    portfolio that held some at the ex-date and *added* to the position
+    afterwards is **not** excluded, and the whole of its position -- the
+    post-ex-date tranche included -- is still scaled. Scaling only the part
+    held at the ex-date is a different and much larger piece of work: the
+    position would have to be re-derived at a past instant and `avg_cost`
+    re-blended across two tranches at two different bases, which is the
+    applier re-implementing a replay. Recorded in the deferred note instead,
+    with its shape, rather than half-fixed here.
+
+    **Two guards against being wrong in the dangerous direction.** Excluding
+    a portfolio that *did* hold at the ex-date is the harmful mistake -- it
+    leaves a real position unscaled against an exchange-adjusted price feed
+    forever (the same argument that makes Ruling 19 apply a split to an
+    archived portfolio). So:
+
+    * **The fills join is an inner join.** A portfolio with no fill at or
+      after the boundary produces no row and is never excluded. That is not
+      only cheap, it is what keeps the predicate honest about evidence it
+      does not have: the fills log is the only record of *when* a position
+      was acquired, and a holding with no fills behind it (every direct test
+      fixture, and the e2e spec's seeded holding) has nothing that could
+      contradict the holding row. In production `fills.py` is the only writer
+      of `holdings`, so the evidence is always there.
+    * **A factor applied inside the window suspends the exclusion.** The
+      signed fill sum is only comparable with `holdings.qty` while no
+      corporate action has scaled that quantity in between; a *reverse* split
+      (`price_factor > 1`, an NSE consolidation) applied after the boundary
+      shrinks the holding while the fill sum keeps its full magnitude, which
+      could make a genuine holder look like a latecomer. The `NOT EXISTS`
+      below drops any portfolio with a factor-bearing application on this
+      instrument at or after the boundary out of the *exclusion* set, so such
+      a portfolio is treated exactly as it was before this fence existed.
+      Both unsound directions are therefore "behave as the old code did",
+      never "skip a real holder".
+    """
+    if not portfolio_ids:
+        return set()
+    # One signed sum per candidate, over this instrument's fills from the
+    # ex-date boundary on. `Order.side` is where a fill's direction lives --
+    # `fills` carries no side of its own -- exactly as §4.7's own replay
+    # reads it (`_qty_rebuilt_from_fills_and_actions`).
+    bought_since = (
+        select(
+            Order.portfolio_id.label("portfolio_id"),
+            func.sum(case((Order.side == OrderSide.SELL, -Fill.qty), else_=Fill.qty)).label("net"),
+        )
+        .select_from(Order)
+        .join(Fill, Fill.order_id == Order.id)
+        .where(
+            Order.portfolio_id.in_(portfolio_ids),
+            Order.instrument_id == instrument_id,
+            Fill.filled_at >= boundary,
+        )
+        .group_by(Order.portfolio_id)
+        .subquery()
+    )
+    scaled_since = (
+        select(CorporateActionApplication.id)
+        .join(
+            CorporateAction,
+            CorporateAction.id == CorporateActionApplication.corporate_action_id,
+        )
+        .where(
+            # Correlated on the outer `holdings` row, so this is "has *this*
+            # portfolio had a factor applied to *this* instrument since the
+            # boundary", not "has anyone".
+            CorporateActionApplication.portfolio_id == Holding.portfolio_id,
+            CorporateActionApplication.applied_at >= boundary,
+            CorporateAction.instrument_id == instrument_id,
+            CorporateAction.price_factor.is_not(None),
+        )
+        .exists()
+    )
+    return set(
+        await session.scalars(
+            select(Holding.portfolio_id)
+            .join(bought_since, bought_since.c.portfolio_id == Holding.portfolio_id)
             .where(
                 Holding.instrument_id == instrument_id,
-                Portfolio.kind == PortfolioKind.USER,
-                Portfolio.status.in_(statuses),
+                Holding.portfolio_id.in_(portfolio_ids),
+                # `qty > 0` is load-bearing twice over: a holding at zero has
+                # nothing to scale wrongly (so excluding it would only lose
+                # §3.4's cancellation for no gain), and `net >= qty` would be
+                # true of every zero holding whose window contains a net sale.
+                Holding.qty > 0,
+                bought_since.c.net >= Holding.qty,
+                ~scaled_since,
             )
         )
     )
-    return sorted(set(rows))
 
 
 async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, redis: Redis) -> int:
@@ -1315,16 +1568,30 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     all in `apply_to_portfolio`'s own docstring, which this one does not
     repeat.
 
-    **Selection, in two stages.** The outer query is `applied_at IS NULL AND
+    **Selection, in three stages.** The outer query is `applied_at IS NULL AND
     ex_date <= today`: every action whose ex-date has arrived and whose
     *sweep* -- this function, not any one portfolio's application -- has not
     yet run to completion for it. For each such action,
     `_candidate_portfolios` narrows to the portfolios actually worth
-    visiting; see that function's own docstring for Ruling 19's archived
-    split and the model-portfolio exclusion. A `price_factor` on an
-    instrument nobody holds, or a dividend every holder has sold to zero, are
+    visiting -- holders, plus (for a factor-bearing action only) portfolios
+    with a pending limit order on the instrument, which §3.4 row 1 names
+    without reference to a holding; see that function's own docstring for
+    that arm, for Ruling 19's archived split and for the model-portfolio
+    exclusion. A `price_factor` on an instrument nobody holds and has no
+    pending limit order on, or a dividend every holder has sold to zero, are
     both ordinary and both show up here as a cheap, empty candidate list --
     not a bug.
+
+    The third stage applies **only when `ex_date < today`**, which is the
+    retry path (`ex_date == today` is every ordinary 08:45 run and is
+    untouched by it): `_opened_after_the_ex_date` drops any candidate whose
+    entire current position was bought at or after the ex-date. Without it a
+    retry *widens* the candidate set -- a portfolio that opened a position in
+    the window between the ex-date and this sweep would be scaled, or
+    credited, for shares it never owned when the action was declared. Its own
+    docstring carries the reproduction, the two directions the predicate is
+    deliberately conservative in, and the partial-position case it does not
+    reach.
 
     **Per-portfolio commit, never one commit for the whole sweep.**
     `cancel_order` commits internally (`apply_to_portfolio`'s own docstring,
@@ -1431,11 +1698,16 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     docstring), and without it this count would report, say, `2` for an
     `OTHER`-kind action with two holders that moved nothing and recorded
     nothing. Zero for a pair this sweep declines to visit at all (an
-    archived portfolio under a dividend, a model portfolio, a non-holder),
-    zero again for a pair an earlier run already recorded, and zero for a
-    pair that was never offered to the gate at all -- this counts this
+    archived portfolio under a dividend, a model portfolio, a portfolio with
+    neither a holding nor -- for a factor-bearing action -- a pending limit
+    order, a portfolio whose whole position post-dates a late action's
+    ex-date), zero again for a pair an earlier run already recorded, and zero
+    for a pair that was never offered to the gate at all -- this counts this
     call's own newly-claimed work, not the table's total row count and not
-    the number of candidates merely visited.
+    the number of candidates merely visited. **One for a portfolio that held
+    nothing and only had its pending limit order cancelled**: that pair is
+    real §3.4 work and a real gate row, which is why F1's order arm moves this
+    count as well as the orders.
     """
     today = clock.now().astimezone(IST).date()
     # Logged *before* the selection below excludes these rows, because that
@@ -1469,7 +1741,12 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
         )
     due = list(
         await session.execute(
-            select(CorporateAction.id, CorporateAction.instrument_id, CorporateAction.price_factor)
+            select(
+                CorporateAction.id,
+                CorporateAction.instrument_id,
+                CorporateAction.price_factor,
+                CorporateAction.ex_date,
+            )
             .where(
                 CorporateAction.applied_at.is_(None),
                 CorporateAction.ex_date <= today,
@@ -1492,14 +1769,66 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
                 # it has applied, and stamping it asserts otherwise.
                 CorporateAction.instrument_id.is_not(None),
             )
-            .order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
+            .order_by(
+                CorporateAction.ex_date.asc(),
+                # **A dividend sharing an ex-date with a split or bonus is
+                # applied first, and the order is arithmetic, not taste.**
+                # `price_factor IS NOT NULL` is `False` for a dividend (and
+                # for an `ActionKind.OTHER` row, harmlessly), and `False`
+                # sorts first, so every factorless row on a given ex-date is
+                # applied before any row that scales a quantity on it. A
+                # dividend's entitlement is `amount per share x qty held at
+                # the ex-date`, and the per-share amount was declared against
+                # the *pre*-bonus share count, so crediting after the bonus
+                # pays it on a quantity that did not exist when it was
+                # declared. Ordered only by `ex_date, id` -- as this was
+                # before the fix wave -- a bonus ingested first simply won
+                # that race and doubled the dividend. A company announcing
+                # both with one ex-date is ordinary; `id` is ingest order and
+                # carries no meaning at all here.
+                CorporateAction.price_factor.is_not(None).asc(),
+                CorporateAction.id.asc(),
+            )
         )
     )
     claimed = 0
-    for action_id, instrument_id, price_factor in due:
+    for action_id, instrument_id, price_factor, ex_date in due:
         candidates = await _candidate_portfolios(
-            session, instrument_id=instrument_id, include_archived=price_factor is not None
+            session,
+            instrument_id=instrument_id,
+            include_archived=price_factor is not None,
+            # Both resolved from the same fact, and deliberately passed as two
+            # parameters rather than one: Ruling 19 is about *whose* holdings a
+            # factor reaches, and F1's order arm is about §3.4 row 1's second
+            # half reaching a portfolio that holds nothing at all. A dividend
+            # wants neither.
+            include_pending_limit_orders=price_factor is not None,
         )
+        if ex_date < today:
+            # The retry path, and only it. For `ex_date == today` the 08:45
+            # schedule already makes `holdings.qty` the quantity held at the
+            # ex-date (no fill can have landed: the market has not opened), so
+            # this costs nothing on the ordinary path and changes nothing about
+            # it. See `_opened_after_the_ex_date` for what it excludes and why
+            # the fence belongs here rather than inside the applier.
+            assert instrument_id is not None  # `due` filters IS NOT NULL
+            latecomers = await _opened_after_the_ex_date(
+                session,
+                instrument_id=instrument_id,
+                portfolio_ids=candidates,
+                boundary=_ex_date_boundary(ex_date),
+            )
+            if latecomers:
+                log.info(
+                    "apply_due_corporate_actions: action %s (ex_date %s, applied late) skips "
+                    "portfolios %s, which hold nothing they owned at the ex-date",
+                    action_id,
+                    ex_date,
+                    sorted(latecomers),
+                )
+                candidates = [
+                    portfolio_id for portfolio_id in candidates if portfolio_id not in latecomers
+                ]
         completed = True
         for portfolio_id in candidates:
             action = await session.get(CorporateAction, action_id)

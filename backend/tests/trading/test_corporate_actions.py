@@ -63,6 +63,7 @@ from paperbull.trading.models import (
     CashLedgerEntry,
     CorporateActionApplication,
     ExitPlan,
+    Fill,
     Holding,
     Order,
     Portfolio,
@@ -2512,21 +2513,55 @@ async def test_two_portfolios_holding_the_same_instrument_are_both_adjusted(
     )
 
 
-async def test_a_portfolio_not_holding_the_instrument_is_untouched(
+async def test_a_portfolio_with_neither_a_holding_nor_an_order_is_untouched(
     db_session, redis_client
 ) -> None:
-    """The selection narrows to holders, measured two ways: a portfolio that
-    holds a *different* instrument, and one that holds nothing at all.
-    Neither gets visited, and neither costs the gate a row.
+    """What the sweep's selection narrows to, and what it must not narrow
+    past. **This test used to assert the narrowing itself was right, under the
+    name `test_a_portfolio_not_holding_the_instrument_is_untouched`, and in
+    doing so it pinned the whole-branch review's blocker (F1) as intended
+    behaviour.** §3.4 row 1 cancels pending limit orders on the instrument
+    with no reference to a holding, and `holdings` rows are written only by
+    `fills.py` -- a *pending* order creates none -- so a holder-only
+    selection never visits the portfolio whose pending limit **buy** is how
+    it was about to open a position. That is the commonest pending limit
+    order there is, and under the old selection its order survived the sweep
+    while `applied_at` was stamped, which made the loss permanent (`due`
+    filters `applied_at IS NULL`).
+
+    So this now measures four portfolios against one split:
+
+    * `holder` holds the instrument: scaled, as before.
+    * `order_only` holds **nothing** and has a pending limit order on it: it
+      is visited, its order is cancelled and its reservation released, and it
+      costs the gate a row. This is the case that was broken.
+    * `other_holder` holds a *different* instrument, and `bystander` holds
+      nothing and has ordered nothing: neither is visited, and neither costs
+      the gate a row -- which is the half of the original assertion that was
+      always right, and the reason the narrowing exists at all
+      (`corporate_action_applications` is never pruned).
     """
     clock = FakeClock(NOW)
     holder = await make_portfolio(db_session, "holder@example.com")
+    order_only = await make_portfolio(db_session, "order-only@example.com")
     other_holder = await make_portfolio(db_session, "other-holder@example.com")
     bystander = await make_portfolio(db_session, "bystander@example.com")
     other_instrument = await make_instrument(db_session, symbol="OTHERINST", isin="INEOTHRINST1")
     instrument = await make_instrument(db_session, symbol="NARROW1", isin="INENARROW1AB")
     holder_holding = await make_holding(db_session, holder.id, instrument.id)
     await make_holding(db_session, other_holder.id, other_instrument.id)
+    # No holding for this one, deliberately -- a pending limit buy is how a
+    # position is opened, so there is nothing in `holdings` yet to find it by.
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=order_only.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    assert await ledger.balance(db_session, order_only.id) == STARTING_CAPITAL - Decimal(
+        "100500.00"
+    )
     action = await _seed_action(
         db_session,
         instrument,
@@ -2537,15 +2572,73 @@ async def test_a_portfolio_not_holding_the_instrument_is_untouched(
 
     claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
-    assert claimed == 1
+    assert claimed == 2  # the holder and the order-only portfolio
     assert await _stored(db_session, holder_holding) == (
         Decimal("500.00000000"),
         Decimal("250.0000"),
     )
-    # The measured cost of the selection: out of three portfolios, exactly
-    # one row -- for the one that actually held the instrument -- not three.
-    assert await _applications(db_session, action) == [holder.id]
+    # The order-only portfolio's whole effect: a ₹1,000 limit buy on a stock
+    # that just went from ₹1,250 to ₹250 would otherwise fill instantly for a
+    # fifth of the intended exposure.
+    stored_status, stored_reserved = (
+        await db_session.execute(
+            select(Order.status, Order.reserved_amount).where(Order.id == order.id)
+        )
+    ).one()
+    assert stored_status == OrderStatus.CANCELLED
+    assert stored_reserved is None
+    assert await ledger.balance(db_session, order_only.id) == STARTING_CAPITAL
+    # The measured cost of the selection: out of four portfolios, exactly the
+    # two §3.4 names -- not four, and not one.
+    assert await _applications(db_session, action) == sorted([holder.id, order_only.id])
     assert bystander.id not in await _applications(db_session, action)
+    assert other_holder.id not in await _applications(db_session, action)
+
+
+async def test_a_dividend_does_not_visit_a_portfolio_that_only_has_an_order(
+    db_session, redis_client
+) -> None:
+    """The order arm is factor-bearing actions only, and this is what that
+    costs if it is not.
+
+    A dividend cancels nothing (`test_a_dividend_cancels_nothing`), so a
+    portfolio admitted for having a pending limit order would be visited,
+    claim a `corporate_action_applications` row and do precisely nothing with
+    it -- the exact cost the selection's narrowing exists to avoid, on a
+    table that is never pruned. The holder beside it is what proves the
+    sweep ran at all rather than finding nothing due.
+    """
+    clock = FakeClock(NOW)
+    holder = await make_portfolio(db_session, "div-holder@example.com")
+    order_only = await make_portfolio(db_session, "div-order-only@example.com")
+    instrument = await make_instrument(db_session, symbol="DIVARM1", isin="INEDIVARM1AB")
+    await make_holding(db_session, holder.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=order_only.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _dividend_credit(db_session, holder.id) == Decimal("1250.00")
+    assert await _applications(db_session, action) == [holder.id]
+    # Still pending: a dividend does not reprice anything, so nothing about
+    # this order became stale.
+    assert (
+        await db_session.scalar(select(Order.status).where(Order.id == order.id))
+        == OrderStatus.PENDING
+    )
 
 
 async def test_a_split_still_adjusts_an_archived_portfolios_holding(
@@ -3138,3 +3231,309 @@ async def test_a_mid_sweep_failure_leaves_the_action_unstamped_and_a_rerun_compl
             select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
         )
     ) is not None
+
+
+# --- A late ex-date: the retry path must not widen the candidate set ------
+#
+# The whole-branch review's F2. `due` selects `ex_date <= today`, so an action
+# can reach the sweep days after its ex-date -- an instrument link that landed
+# late, an earlier per-portfolio failure, a day the worker was down, an NSE row
+# published with a past ex-date (the shape `frontend/e2e/corporate-actions.spec.ts`
+# seeds). On that path the candidate set is recomputed, so a portfolio that
+# opened a position *after* the ex-date became a candidate and was scaled, or
+# credited, for shares it never owned. `NOW` is 09:30 IST on 2026-09-28 and
+# `_EX_DATE` is that same day, so every test above runs the ordinary
+# `ex_date == today` path; these push the clock a day on to reach the other one.
+
+
+_NEXT_DAY = NOW + timedelta(days=1)
+
+
+async def _filled_buy(
+    db_session,
+    *,
+    portfolio_id: int,
+    instrument_id: int,
+    at: datetime,
+    qty: Decimal = Decimal("100"),
+    price: Decimal = Decimal("1250.0000"),
+) -> Fill:
+    """A filled buy order and its fill -- the only record this engine keeps of
+    *when* a position was acquired.
+
+    `make_holding` writes a `holdings` row with no fill behind it, which is
+    right for every test about the arithmetic and useless for these: "when did
+    these shares arrive" is answerable only from `fills`, through its order's
+    side (`fills` carries no side of its own). Written directly rather than
+    through `execute_fill`, which would need a quote, a candle, a tick store
+    and a cash check to reach the same two rows -- what is under test is the
+    sweep's reading of the fills log, not how a fill comes to exist.
+    """
+    order = Order(
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        side=OrderSide.BUY,
+        type=OrderType.MARKET,
+        qty=qty,
+        limit_price=None,
+        validity=Validity.DAY,
+        status=OrderStatus.FILLED,
+        reserved_amount=None,
+        placed_at=at,
+    )
+    db_session.add(order)
+    await db_session.flush()
+    fill = Fill(
+        order_id=order.id,
+        qty=qty,
+        price=price,
+        charges={},
+        charges_total=Decimal("0.00"),
+        data_quality=DataQuality.LIVE,
+        filled_at=at,
+    )
+    db_session.add(fill)
+    await db_session.flush()
+    return fill
+
+
+async def test_a_position_bought_after_a_late_actions_ex_date_is_not_adjusted(
+    db_session, redis_client
+) -> None:
+    """F2, reproduced then fixed: the retry that scaled a portfolio which
+    bought *after* the ex-date.
+
+    Both portfolios hold 100 shares at ₹1,250 when the sweep runs on 09-29
+    against an `ex_date` of 09-28. The difference is in `fills`, which is the
+    only place the difference exists: `holder` bought on 09-27 and is
+    genuinely entitled to the bonus; `newcomer` bought on 09-29, at prices
+    the exchange had already adjusted, and owned nothing at the ex-date.
+
+    Before the fix `newcomer` went `100.00000000/1250.0000` ->
+    `200.00000000/625.0000` -- handed 100 shares it never owned. Two things
+    hid that: `invested` is preserved (200 x 625 == 100 x 1250), so a cost
+    basis looks untouched while the market position doubles against an
+    already-adjusted price; and §4.7's invariant 2 cannot catch it, because
+    the replay folds the application row in and agrees with the engine by
+    design. Which is also why the fix is a *selection* fence: `newcomer`
+    records no application row, so the replay folds no factor for it and
+    still agrees.
+    """
+    clock = FakeClock(_NEXT_DAY)
+    holder = await make_portfolio(db_session, "ex-holder@example.com")
+    newcomer = await make_portfolio(db_session, "ex-newcomer@example.com")
+    instrument = await make_instrument(db_session, symbol="LATEEX1", isin="INELATEEX1AB")
+    holder_holding = await make_holding(db_session, holder.id, instrument.id)
+    newcomer_holding = await make_holding(db_session, newcomer.id, instrument.id)
+    await _filled_buy(
+        db_session,
+        portfolio_id=holder.id,
+        instrument_id=instrument.id,
+        at=NOW - timedelta(days=1),  # 09-27, before the 09-28 ex-date
+    )
+    await _filled_buy(
+        db_session,
+        portfolio_id=newcomer.id,
+        instrument_id=instrument.id,
+        at=_NEXT_DAY,  # 09-29, after it
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _stored(db_session, holder_holding) == (
+        Decimal("200.00000000"),
+        Decimal("625.0000"),
+    )
+    assert await _stored(db_session, newcomer_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
+    # Not recorded either, which is what keeps §4.7's replay true for it: a
+    # gate row with no adjustment behind it would make invariant 2 false for
+    # this portfolio permanently and silently.
+    assert await _applications(db_session, action) == [holder.id]
+    # The action still completes -- `newcomer` was never a candidate, so
+    # nothing failed and there is nothing to retry.
+    assert await _applied_at(db_session, action) == clock.now()
+
+
+async def test_a_dividend_is_not_credited_on_a_position_bought_after_a_late_ex_date(
+    db_session, redis_client
+) -> None:
+    """F2's other half: §3.4 row 2 says *"qty held at ex-date"*, and on the
+    retry path the current qty is not that.
+
+    Same two portfolios, same 09-28 ex-date, swept on 09-29, under a dividend
+    instead of a bonus. `newcomer` bought on 09-29 and is entitled to
+    nothing: an NSE dividend belongs to whoever held the shares going into
+    the ex-date, and the stock was marked down by it on that date, which is
+    the whole reason a later buyer paying the lower price has no claim on it.
+    """
+    clock = FakeClock(_NEXT_DAY)
+    holder = await make_portfolio(db_session, "div-ex-holder@example.com")
+    newcomer = await make_portfolio(db_session, "div-ex-newcomer@example.com")
+    instrument = await make_instrument(db_session, symbol="LATEDIV1", isin="INELATEDIV1A")
+    await make_holding(db_session, holder.id, instrument.id)
+    await make_holding(db_session, newcomer.id, instrument.id)
+    await _filled_buy(
+        db_session,
+        portfolio_id=holder.id,
+        instrument_id=instrument.id,
+        at=NOW - timedelta(days=1),
+    )
+    await _filled_buy(
+        db_session, portfolio_id=newcomer.id, instrument_id=instrument.id, at=_NEXT_DAY
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 1
+    assert await _dividend_credit(db_session, holder.id) == Decimal("1250.00")
+    assert await _dividend_credit(db_session, newcomer.id) is None
+    assert await ledger.balance(db_session, newcomer.id) == STARTING_CAPITAL
+    assert await _applications(db_session, action) == [holder.id]
+
+
+async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date(
+    db_session, redis_client
+) -> None:
+    """The direction the ex-date fence is deliberately conservative in, and
+    the two shapes that reach it.
+
+    Excluding a portfolio that *did* hold at the ex-date is the harmful
+    mistake: it leaves a real position unscaled against an exchange-adjusted
+    price feed forever, which is the same argument that makes Ruling 19 apply
+    a split to an *archived* portfolio. So the fence acts only on evidence it
+    actually has, and both arms of that are measured here against one 09-28
+    bonus swept on 09-29:
+
+    * **`undated` holds 100 shares with no fill behind them at all.** The
+      fills join is an inner join, so there is no row to exclude it by and it
+      is scaled exactly as it would have been before the fence existed. In
+      production `fills.py` is the only writer of `holdings`, so this shape
+      does not arise there -- but it is every direct test fixture and the e2e
+      spec's own seeded holding, and the point is which way the fence errs
+      when the log cannot date a position.
+    * **`rescaled` bought its whole position on 09-29 *and* already has a
+      factor-bearing application recorded inside the window** (an
+      earlier-ex-date bonus, itself applied late, on this same instrument).
+      That suspends the exclusion, because the comparison the fence makes --
+      "the fills since the ex-date already account for everything held" -- is
+      only valid while nothing but fills has moved that quantity. A
+      consolidation (`price_factor > 1`) applied inside the window shrinks a
+      holding while the fill sum keeps its full magnitude, which could make a
+      genuine holder look like a latecomer; rather than reason about which
+      factors can do that, any factor in the window returns this portfolio to
+      the pre-fence behaviour. It is therefore scaled -- which for this
+      particular portfolio is the imprecision recorded in the deferred note,
+      chosen over silently skipping a real holder.
+    """
+    clock = FakeClock(_NEXT_DAY)
+    undated = await make_portfolio(db_session, "ex-undated@example.com")
+    rescaled = await make_portfolio(db_session, "ex-rescaled@example.com")
+    instrument = await make_instrument(db_session, symbol="LATEEV1", isin="INELATEEV1AB")
+    undated_holding = await make_holding(db_session, undated.id, instrument.id)
+    rescaled_holding = await make_holding(db_session, rescaled.id, instrument.id)
+    await _filled_buy(
+        db_session, portfolio_id=rescaled.id, instrument_id=instrument.id, at=_NEXT_DAY
+    )
+    # The earlier action, already applied to `rescaled` inside the window --
+    # written directly, because what matters is only that the gate row exists
+    # with a factor behind it and a time inside the window.
+    earlier = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 5/- Per Share",
+        price_factor=Decimal("0.5"),
+        ex_date=_EX_DATE - timedelta(days=1),
+        applied_at=_NEXT_DAY,
+    )
+    db_session.add(
+        CorporateActionApplication(
+            corporate_action_id=earlier.id, portfolio_id=rescaled.id, applied_at=_NEXT_DAY
+        )
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 2
+    assert await _stored(db_session, undated_holding) == (
+        Decimal("200.00000000"),
+        Decimal("625.0000"),
+    )
+    assert await _stored(db_session, rescaled_holding) == (
+        Decimal("200.00000000"),
+        Decimal("625.0000"),
+    )
+    assert await _applications(db_session, action) == sorted([undated.id, rescaled.id])
+
+
+async def test_a_dividend_sharing_an_ex_date_with_a_bonus_is_credited_first(
+    db_session, redis_client
+) -> None:
+    """One ex-date, two actions, and the order of the two is arithmetic.
+
+    A company announcing a bonus and a dividend with the same ex-date is
+    ordinary. The dividend's per-share amount was declared against the
+    *pre*-bonus share count, so crediting it after the bonus pays it on a
+    quantity that did not exist when it was declared. `due` was ordered
+    `ex_date ASC, id ASC` -- pure ingest order within a day -- so whichever
+    row NSE's file listed first won that race: with the bonus first, 100
+    shares became 200 and ₹12.50 a share paid ₹2,500 instead of ₹1,250.
+
+    The bonus is seeded first here on purpose, so `id ASC` alone would still
+    put it first; the ordering under test is the `price_factor IS NOT NULL`
+    key between them. Both halves are asserted, because "the dividend was
+    right" and "the bonus still happened" are different facts and a sort key
+    that dropped one of the two rows would satisfy only the first.
+    """
+    clock = FakeClock(NOW)
+    portfolio = await make_portfolio(db_session, "same-ex-date@example.com")
+    instrument = await make_instrument(db_session, symbol="SAMEEX1", isin="INESAMEEX1AB")
+    holding = await make_holding(db_session, portfolio.id, instrument.id)
+    bonus = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+    )
+    dividend = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+    assert bonus.id < dividend.id
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 2
+    # 100 shares at ₹12.50, not 200: the quantity the dividend was declared
+    # against.
+    assert await _dividend_credit(db_session, portfolio.id) == Decimal("1250.00")
+    assert await _stored(db_session, holding) == (Decimal("200.00000000"), Decimal("625.0000"))
