@@ -461,3 +461,23 @@ depends on them.
   reach an order that did not exist yet. Neither is newly introduced: the
   pre-fence code cancelled strictly more. Recorded so a future reader does
   not mistake this for a bug to fix.
+
+  **The 2026-11-02 fix wave widened the first direction on the late path, and
+  there is a candidate fence that would close it.** On a sweep where
+  `ex_date < today`, every pending limit order placed *between* the ex-date
+  and the application satisfies `placed_at <= applied_at` and is cancelled --
+  even though the exchange had already adjusted the price when the user chose
+  that limit, so the order was never mispriced. The window used to be
+  sub-second (ordinary same-day application); on the late path it is a day or
+  more, and F1's order arm extends the reach to portfolios that hold nothing
+  at all. The fence that actually matches the stated intent is
+  `placed_at < ex_date 00:00 IST` -- "priced in pre-adjustment rupees" is a
+  property of the **ex-date**, not of when this engine got round to applying
+  the action -- and `_ex_date_boundary` now exists to express it. Not changed
+  in the fix wave: the two fences differ on the ordinary path too, for an
+  order placed pre-market on the ex-date itself (between 00:00 and 08:45 IST,
+  which `place_order` accepts and queues), and
+  `test_an_order_placed_after_the_application_survives_a_re_run` pins the
+  current one -- so swapping them is a scoped decision about which instant
+  §3.4 means, not a bug fix to slip into a cancellation that is otherwise
+  behaving as designed.
