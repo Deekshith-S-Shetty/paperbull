@@ -153,14 +153,25 @@ accident. Two measurements, both reproduced before anything was changed:
 
 So invariant 2 is asserted as a **time-ordered replay** of the only two logs
 that move a quantity -- `fills` (via its order's side) and the corporate
-actions that have been applied (`corporate_actions.applied_at IS NOT NULL`
-with a `price_factor`) -- folded in timestamp order:
+actions that have been applied *to this portfolio*
+(`corporate_action_applications` joined to `corporate_actions` for a
+`price_factor`) -- folded in timestamp order:
 `_qty_rebuilt_from_fills_and_actions`. Properties that made this the choice:
 
-* **It needs no new schema.** No column, no `0019`, no cumulative factor to
-  keep in step with the holding it describes. `fills.filled_at`,
-  `corporate_actions.applied_at` and `price_factor` all already exist; the
-  last two are M2e Task 1's column and `0006`'s.
+* **It needs no new table of its own, and it does read `0019`'s.** No column
+  on `holdings`, no cumulative factor to keep in step with the holding it
+  describes: `fills.filled_at`, `price_factor` and the per-portfolio
+  application record all already exist, the last two being `0006`'s column
+  and `0019`'s table. **An earlier version of this line read "It needs no new
+  schema. No column, no `0019`", and that was the load-bearing argument for
+  choosing this invariant shape at the time it was written** -- the fold then
+  read the global `corporate_actions.applied_at` stamp and genuinely touched
+  nothing new. It stopped being true when Task 6's sweep made that stamp
+  measurably false for one portfolio mid-sweep and the fold moved to
+  `corporate_action_applications` (see `_qty_rebuilt_from_fills_and_actions`
+  for that measurement). What survives of the argument is the half that
+  mattered: the replay adds no schema *of its own* and denormalises nothing,
+  which is what the two rejected shapes below both failed at.
 * **It stays exact, with no tolerance.** The replay quantises to
   `holdings.qty`'s own 8dp with explicit `ROUND_HALF_UP` at the same points
   the engine does, so it reproduces the engine's rounding by construction
@@ -178,8 +189,8 @@ with a `price_factor`) -- folded in timestamp order:
 
 What the two rejected shapes would have cost:
 
-* **A cumulative factor per holding** (a column, so `0019`): wrong, per the
-  300-vs-250 measurement above, unless the column were really a *per-fill*
+* **A cumulative factor per holding** (a new column on `holdings`): wrong, per
+  the 300-vs-250 measurement above, unless the column were really a *per-fill*
   factor product -- which is the replay again, precomputed, denormalised, and
   needing every fill revisited on every action.
 * **A fill-like row per adjustment**: the row's quantity would have to be
@@ -194,9 +205,14 @@ What the two rejected shapes would have cost:
   itself.
 
 **What this file deliberately does not model.** A CORPORATE_ACTION action
-adjusts the holding and its exit plan; it does **not** move the instrument's
-price, and it does not cancel pending orders on it (§3.4's other requirement,
-which is Task 4's). Prices are fixed per instrument per example and every
+adjusts the holding and its exit plan and -- since Task 4 landed and this
+file's stand-in applier was deleted in favour of the engine's own -- cancels
+this portfolio's pending limit orders on the instrument too, which
+`_cash_rebuilt_from_fills` already handles because a cancelled order is no
+longer `PENDING` and its reservation is no longer outstanding (see
+`_apply_corporate_action`, whose `redis` argument exists for exactly that).
+What it does **not** model is the other half: an action here does not move the
+instrument's **price**. Prices are fixed per instrument per example and every
 other action's arithmetic is calibrated against them -- the two cash-guard
 windows above are measured in rupees of those prices -- so a split that also
 divided the price would move every figure in this docstring. The consequence
@@ -208,14 +224,19 @@ above the strategy's own CORPORATE_ACTION branches. The candle-side half of the
 adjustment is `market_data/candles/queries.py::apply_price_factors`, already
 tested against real factors in `tests/market_data/test_corporate_actions.py`.
 
-**The application is a stand-in and Task 4 must replace it.**
-`_apply_corporate_action` writes what Task 2's `adjust()` returns and stamps
-`applied_at`; it takes no portfolio lock (one session, no concurrency here)
-and Task 4 owns the real applier, the lock order and the order cancellation.
-The assertion is written against `fills` and `corporate_actions`, not against
-the applier, so swapping the stand-in for the real function changes nothing
-about what is asserted -- which is the point: the fold is a specification
-Task 4 has to satisfy.
+**The stand-in applier is gone; this file drives the engine's own.**
+`_apply_corporate_action` once contained an applier of its own -- it wrote
+what Task 2's `adjust()` returned, took no portfolio lock and cancelled
+nothing -- and while it existed this file validated *that* code's arithmetic
+rather than the engine's, with the two free to diverge silently forever and
+the suite still green. Task 4 deleted it: this module imports
+`apply_to_portfolio` (below) and `_apply_corporate_action` is now only the
+driver around it -- the selection, the `applied_at` stamp the applier
+deliberately leaves to its caller, the clock advances either side of it, and
+the counters. What is unchanged is the thing that made the swap safe: the
+assertion is written against `fills` and the application record, never
+against the applier, so the fold is a specification the engine has to
+satisfy rather than a second copy of it.
 """
 
 import contextlib
@@ -644,10 +665,13 @@ _ACTIONS_PER_INSTRUMENT = 2
 # The dividend row seeded alongside them, and the reason it exists: without a
 # row carrying no `price_factor`, the `price_factor IS NOT NULL` filter in
 # `_qty_rebuilt_from_fills_and_actions` is dead code -- review caught that the
-# mutation removing it could not fire. Production has unapplied dividend rows
-# in this table constantly (§3.4 credits cash for them), so this is the
-# ordinary state of the table and not an edge case. The subject is the repo's
-# own fixture line, verified to parse to `kind=DIVIDEND, price_factor=None`.
+# mutation removing it could not fire. It takes a `corporate_action_applications`
+# row as well as the action row to reach that filter at all, because the fold
+# joins the two; `_seed_corporate_actions` writes both, and says why the second
+# one is written rather than earned. A dividend applied against a portfolio
+# that holds the stock is the ordinary state of these two tables, not an edge
+# case. The subject is the repo's own fixture line, verified to parse to
+# `kind=DIVIDEND, price_factor=None`.
 _DIVIDEND_SUBJECT = "Dividend - Rs 12 Per Share"
 _DIVIDEND_AMOUNT = Decimal("12.0000")
 
@@ -931,6 +955,7 @@ async def _seed_corporate_actions(
     db_session,
     clock: FakeClock,
     *,
+    portfolio_id: int,
     instrument: tuple[int, str, str],
     factor: tuple[Decimal, ActionKind, str],
 ) -> None:
@@ -964,29 +989,36 @@ async def _seed_corporate_actions(
     column's integer part holds.
 
     **Plus one dividend row, which is what makes the fold's
-    `price_factor IS NOT NULL` filter mean anything.** Review's reading was
-    that without it the mutation removing that filter cannot fire, and it was
-    right: a table containing only factor-bearing rows cannot tell a fold that
-    reads every row from one that reads only the rows that scale a quantity.
-    The dividend row carries no factor, so it compounds nothing and spends none
-    of the ceiling above -- which is why `_ACTIONS_PER_INSTRUMENT` counts only
-    the factor-bearing rows.
+    `price_factor IS NOT NULL` filter mean anything, and the row alone is not
+    enough to do it.** Review's reading was that without a factorless row the
+    mutation removing that filter cannot fire, and it was right: a table
+    containing only factor-bearing rows cannot tell a fold that reads every
+    row from one that reads only the rows that scale a quantity. The dividend
+    row carries no factor, so it compounds nothing and spends none of the
+    ceiling above -- which is why `_ACTIONS_PER_INSTRUMENT` counts only the
+    factor-bearing rows.
 
-    It is seeded **already applied**, which took a second measurement to get
-    right: left unapplied, it is thrown out by the fold's
-    `applied_at IS NOT NULL` filter before the factor filter is reached, and
-    the mutation removing the factor filter still passed seven green tests. An
-    *applied* row carrying no factor is the only shape that filter alone can
-    handle, and it is an ordinary one -- a dividend with an ex-date two days
-    back, settled the day before this session.
+    **It needs a `corporate_action_applications` row of its own, and this is
+    the fix wave's F3.** The dividend used to be seeded `applied_at`-stamped
+    and nothing else, which was exactly right while the fold's source was
+    `corporate_actions.applied_at IS NOT NULL` (commit `992215d`: left
+    unapplied instead, the stamp filter threw it out before the factor filter
+    was reached, and the mutation removing the factor filter still passed
+    seven green tests). Commit `63c5757` then changed the fold's source to a
+    join against `corporate_action_applications` -- and this row had no
+    application row, so the **join** discarded it and the factor filter was
+    dead again. Measured the second time around exactly as the first:
+    deleting that line left 8 passed. So the application row below is
+    inserted directly, which is what the fold actually reads.
 
-    What this file deliberately does **not** do is credit the cash. §3.4's
-    dividend credit is Task 4's, and writing one here would also mean teaching
-    `_cash_rebuilt_from_fills` about `cash_ledger` entries that have no fill
-    behind them -- i.e. reopening invariant 3 -- for no gain to the quantity
-    invariant, which is what this task owns. So this row says only "an action
-    was applied to this instrument and it moved no shares", which is exactly
-    the fact the replay has to respect.
+    What this file deliberately does **not** do is credit the cash, and the
+    direct insert is how both facts hold at once. Crediting would mean
+    teaching `_cash_rebuilt_from_fills` about `cash_ledger` entries that have
+    no fill behind them -- i.e. reopening invariant 3 -- for no gain to the
+    quantity invariant this file owns. The fold needs only the join to hit, so
+    the row is written rather than earned: it says "this dividend was applied
+    to this portfolio and it moved no shares", which is exactly the fact the
+    replay has to respect, and the only fact about it the replay reads.
     """
     price_factor, kind, subject = factor
     instrument_id, isin, symbol = instrument
@@ -1010,32 +1042,45 @@ async def _seed_corporate_actions(
                 applied_at=None,
             )
         )
+    settled = OPEN - timedelta(days=1)
+    dividend = CorporateAction(
+        instrument_id=instrument_id,
+        isin=isin,
+        symbol=symbol,
+        # Earlier than every factor-bearing row above, deliberately: if the
+        # driver's `order_by` ever stopped filtering it out, it would be
+        # the *first* row selected and would trip that function's own
+        # `price_factor is not None` assertion immediately, rather than
+        # lurking until some later example happened to reach it.
+        ex_date=TODAY - timedelta(days=_ACTIONS_PER_INSTRUMENT),
+        record_date=None,
+        kind=ActionKind.DIVIDEND.value,
+        price_factor=None,
+        dividend_amount=_DIVIDEND_AMOUNT,
+        subject=_DIVIDEND_SUBJECT,
+        created_at=clock.now(),
+        # **Seeded already applied**, unlike the rows above. This is no longer
+        # what the fold reads -- the application row below is -- but it is
+        # still what keeps `_apply_corporate_action`'s own `applied_at IS
+        # NULL` selection from ever handing this row to the applier, which
+        # would credit cash (see that function, and this docstring, on why
+        # that is not wanted here).
+        applied_at=settled,
+    )
+    db_session.add(dividend)
+    # Flushed for the id, which the application row needs. **This row is the
+    # only reason the fold's `price_factor IS NOT NULL` filter guards
+    # anything**: the fold joins `corporate_action_applications`, so an action
+    # with no application row for this portfolio never reaches that filter at
+    # all. Written directly rather than by applying the dividend, because
+    # applying it would credit cash and reopen invariant 3 -- see this
+    # function's own docstring. A dividend settled the day before this
+    # session, recorded against this portfolio, is the ordinary way the two
+    # tables hold one.
+    await db_session.flush()
     db_session.add(
-        CorporateAction(
-            instrument_id=instrument_id,
-            isin=isin,
-            symbol=symbol,
-            # Earlier than every factor-bearing row above, deliberately: if the
-            # stand-in's `order_by` ever stopped filtering it out, it would be
-            # the *first* row selected and would trip that function's own
-            # `price_factor is not None` assertion immediately, rather than
-            # lurking until some later example happened to reach it.
-            ex_date=TODAY - timedelta(days=_ACTIONS_PER_INSTRUMENT),
-            record_date=None,
-            kind=ActionKind.DIVIDEND.value,
-            price_factor=None,
-            dividend_amount=_DIVIDEND_AMOUNT,
-            subject=_DIVIDEND_SUBJECT,
-            created_at=clock.now(),
-            # **Seeded already applied**, unlike the rows above, and that is
-            # the whole point of it. An *unapplied* dividend is excluded from
-            # the replay by the `applied_at IS NOT NULL` filter before
-            # `price_factor IS NOT NULL` is ever consulted -- measured: with
-            # this row left unapplied, the mutation removing the factor filter
-            # still passed seven green tests. Applied and factorless is the
-            # state only that filter can handle, and a dividend settled a day
-            # before this session is the ordinary way the table holds one.
-            applied_at=OPEN - timedelta(days=1),
+        CorporateActionApplication(
+            corporate_action_id=dividend.id, portfolio_id=portfolio_id, applied_at=settled
         )
     )
 
@@ -1333,9 +1378,14 @@ async def _qty_rebuilt_from_fills_and_actions(
 
     Only actions carrying a `price_factor` take part. A dividend's row has
     none, and a dividend moves cash rather than shares -- and that predicate is
-    not theoretical here: `_seed_corporate_actions` puts an unapplied dividend
-    on every instrument of every example, so removing it folds a `None` factor
-    into a division.
+    not theoretical here: `_seed_corporate_actions` puts a dividend **and its
+    application row** on every instrument of every example, so removing it
+    folds a `None` factor into a division. The application row is the half
+    that matters, and it had to be added for this to be true (fix wave F3):
+    the join below is what reaches this filter, so a dividend with no
+    application row is discarded one clause earlier and the filter guards
+    nothing. Measured both before and after that fixture change by deleting
+    this line: 8 passed before, red after.
 
     **Ordering.** Fills commute with each other -- they are signed addition --
     so ties among them are harmless, and for those the tie-break below only
@@ -1390,8 +1440,10 @@ async def _qty_rebuilt_from_fills_and_actions(
     reintroduce the same falsity in the opposite direction.
 
     `price_factor` still comes from `corporate_actions` and is still required
-    non-NULL: a dividend has an application row too, and it moves cash rather
-    than quantity, so it has no business in a quantity fold.
+    non-NULL: a dividend has an application row too -- in production because
+    the sweep records every pair it visits, and in this file because
+    `_seed_corporate_actions` writes one -- and it moves cash rather than
+    quantity, so it has no business in a quantity fold.
     """
     fills = (
         await db_session.execute(
@@ -1670,12 +1722,15 @@ async def test_invariants_hold_for_any_sequence_of_orders(
     # `corporate_actions` is really in between the 07:30 ingest and whatever
     # applies them. Seeded for *both* instruments in every example, including
     # the ones that never draw a CORPORATE_ACTION, which is what gives
-    # `_qty_rebuilt_from_fills_and_actions`'s `applied_at IS NOT NULL` filter
-    # something to be wrong about.
+    # `_qty_rebuilt_from_fills_and_actions`'s join against
+    # `corporate_action_applications` something to be wrong about -- plus one
+    # already-applied dividend per instrument, which is what gives its
+    # `price_factor IS NOT NULL` filter the same.
     for which in (BIG, PENNY):
         await _seed_corporate_actions(
             db_session,
             clock,
+            portfolio_id=user_portfolio.id,
             instrument=(
                 instrument_ids[which],
                 big.isin if which == BIG else penny.isin,
@@ -2171,6 +2226,7 @@ async def _bought_position(db_session, redis_client, *, email: str, symbol: str,
     await _seed_corporate_actions(
         db_session,
         clock,
+        portfolio_id=portfolio.id,
         instrument=(instrument.id, instrument.isin, instrument.symbol),
         factor=ACTION_FACTORS[0],
     )
