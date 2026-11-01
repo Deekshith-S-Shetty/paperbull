@@ -1,0 +1,340 @@
+# M2e deferred items
+
+§3.4's two corporate-action rows had been ingested since M1 and never
+applied to a portfolio -- before this branch,
+`grep -rn "corporate_action" backend/src/paperbull/trading/` returned
+nothing. This milestone is the applier: `adjust()`'s arithmetic, the
+per-portfolio application and its once-only gate, the 08:45 IST sweep, and
+the order-cancellation notification.
+
+Every item below was carried forward from
+`.superpowers/sdd/2026-10-30-m2e-corporate-actions/carried-for-deferred-note.md`
+-- the working file ten tasks wrote into across the milestone -- and
+**re-verified against the code at `116d499`** (this branch's HEAD entering
+Task 10) **before being written here**, not copied forward blind. That file's
+own header asked for exactly this, because some entries were written
+mid-execution and a later task closed what an earlier one had recorded.
+**Two were closed** by the time of this check, both already struck inline in
+the carried file by the tasks that closed them and confirmed again here by
+reading the code directly rather than trusting the strikethrough; both are
+listed under "Closed before this note" below rather than silently dropped,
+because a reader who finds an item missing cannot tell whether it was closed
+or forgotten.
+
+Matches the shape of `2026-10-17-m2d-deferred.md`. This is for *unfinished*
+work; the decisions this milestone actually took, and why, are in
+`docs/superpowers/notes/2026-10-30-m2e-rulings.md`, written during execution
+rather than at the close because the live ledger this note was carried in is
+deleted with the rest of the worktree -- not duplicated here.
+
+---
+
+## The item the owner most needs to see
+
+**After a split or bonus, a user sees a changed position with nothing on
+screen explaining why.** The Orders half of §3.4's notification shipped --
+a pending limit order the engine cancelled renders "This order was cancelled
+because of a corporate action," distinct from a trader's own cancel. The
+Holdings half did not: a user who held 100 shares and now holds 200 (or
+whose average cost silently halved) sees the new figures with no badge, no
+note, nothing distinguishing "the engine adjusted this" from "you are
+misremembering what you bought." This is a **visible** gap, not an
+internal one.
+
+**Verified, not assumed.** No endpoint in this codebase exposes a corporate
+action at all -- `grep` over `api/`, `trading/routes.py` and the market-data
+routes returns nothing for `corporate_action` outside the engine and its
+tests -- and `HoldingOut` (`trading/routes.py`) carries no application data.
+Confirmed again at `116d499`: the fact pattern is unchanged by Task 10.
+Everything a follow-up needs is already in the database, per portfolio:
+`corporate_action_applications (corporate_action_id, portfolio_id,
+applied_at)` joined to `corporate_actions (kind, subject, ex_date,
+price_factor)`.
+
+**Why it is deferred rather than built.** It needs a new server read path,
+which is a different review surface from a screens task, and §3.4's table
+itself requires the *effects* (shipped) plus the cancellation notification
+(shipped), not a holdings explanation. **It must not be faked client-side**
+-- inferring "this must have been a bonus" from a quantity that is not a
+round multiple of what was bought is money arithmetic in TypeScript wearing
+a disguise, and guessing besides, which the project's own constraints
+forbid (no money arithmetic that is stored or sent may be computed in the
+browser; this would be worse, since it would be *displayed* as fact on the
+strength of a guess).
+
+**The precedent for how is already in this codebase.** `HoldingOut` carries
+a suspended/delisted field for exactly this reason, and its own comment
+states the principle: *"Without this field the browser cannot say **why**,
+so a user finds out by trying to sell."* The same shape applies here.
+
+**What a follow-up needs to return, precise enough to implement from:**
+
+- On `HoldingOut`, a list of the actions applied to **this** portfolio and
+  **this** instrument -- not instrument-wide, because the whole point of
+  `corporate_action_applications` is that application is per portfolio and a
+  global stamp was measured false mid-sweep (see "Closed before this note"
+  below).
+- Per entry: `kind` (`split` / `bonus` / `dividend`), `subject` (the NSE
+  string, e.g. `"Bonus 1:1"`, already human-readable and avoiding a client
+  that derives a ratio), `ex_date`, and the `applied_at` from the
+  *application* row -- **not** `price_factor`, which is the reciprocal of
+  §3.4's own ratio (see below) and would invite a client-side inversion bug
+  the moment someone tried to show it as a multiplier.
+- Ordered by `applied_at`, because the order is load-bearing for a reader
+  the same way it is for §4.7's replay: "buy then split" and "split then
+  buy" are different positions.
+- Scope the query the way the applier does, so the screen cannot over-claim
+  coverage a sweep never gave it.
+- A dividend belongs in the list too: it explains a `cash_ledger` credit the
+  user did not make, and the ledger row already carries
+  `ref_type="corporate_action"` to tie the two together.
+
+---
+
+## The one fact that would make a reimplementation of any of the above wrong
+
+`corporate_actions.price_factor` is the **reciprocal** of §3.4's ratio. The
+stored column is the factor the *price* is multiplied by: a `Bonus 1:1`
+stores `0.5` and **doubles** a position; a `Bonus 2:1` stores `1/3` and
+**triples** it; a ₹10→₹2 split stores `0.2` and multiplies by five.
+`holdings.qty` divides by the stored factor; `avg_cost`, `stop_loss` and
+`target` multiply by it. Implementing §3.4's wording literally against the
+stored column inverts all four fields -- see
+`trading/corporate_actions.py`'s module docstring and
+`docs/superpowers/notes/2026-10-30-m2e-rulings.md` for the full derivation.
+
+---
+
+## §3.4 and §4.7, walked against the code at `116d499`
+
+### §3.4 -- Corporate actions
+
+| Row | Status |
+|---|---|
+| Split / bonus: qty × r; avg cost, stop-loss, target ÷ r; pending limit orders cancelled with a notification | **Implemented.** `adjust()` + `apply_to_portfolio` (`trading/corporate_actions.py`); the cancellation notification is `Order.cancel_reason` (migration `0020`) rendered via `cancelReasonLabel` (`frontend/src/lib/orderCopy.ts`). Scope note, not a gap: only a *limit* order placed **at or before** the application's own recorded time is cancelled -- a market order fills at the already-adjusted open, and a limit order placed afterward was never mispriced. |
+| Dividend: cash credit = amount per share × qty held at ex-date, ledger entry `dividend` | **Implemented.** `_credit_dividend` (`trading/corporate_actions.py`); `LedgerType.DIVIDEND` has existed since M2a with no writer until this milestone. |
+| Price history: raw candles never modified; adjustment factors derived from `corporate_actions`; charts and models read the adjusted view | **Implemented, pre-existing.** `market_data/candles/queries.py::apply_price_factors`, called from `load_candles`, which `market_data/routes.py`'s chart endpoint calls with `adjusted=` -- not built by this milestone, confirmed still wired at `116d499`. "Models" (§5) do not exist yet, so that half of the clause is moot until §5 lands. |
+| "Applied once, tracked by `applied_at`" (the section header) | **Implemented**, by `corporate_action_applications` (migration `0019`) rather than by `corporate_actions.applied_at` alone -- see the rulings log for why a single global stamp cannot be the gate. Proven by a two-session probe (`test_a_second_portfolio_is_not_blocked_by_the_first_portfolios_application`, `test_the_record_outlives_the_commit_the_cancellation_forces`). |
+
+Every §3.4 row is implemented. The residuals below are about **precision,
+observability and schema guardrails** around that implementation, not an
+unbuilt requirement.
+
+### §4.7 -- Invariants
+
+| # | Invariant | Status |
+|---|---|---|
+| 1 | Cash never negative | **Unaffected.** M2e's two cash-moving effects (a dividend credit, a cancellation's reservation release) only ever add cash; the property suite's existing cash guards still run with M2e's actions among the generated sequence (reach counted, not merely assumed, in the rulings log). |
+| 2 | Holding qty = Σ buy − Σ sell fill qty, **adjusted for corporate actions** | **Closed by this milestone.** Previously the true invariant was the *unadjusted* form (`market_data/corporate_actions/service.py` touched no `Holding` at all) -- recorded as open in M2d's deferred note and struck there by this note's Step 2. Now a time-ordered fold of fills and applied actions, reading `corporate_action_applications` per portfolio (`tests/trading/test_invariants.py`). |
+| 3 | Ledger sums to derived cash balance | **Unaffected**, by construction: both of M2e's cash effects are ordinary `ledger.append` calls; cash is never stored. |
+| 4 | No order filled twice; no holding closed twice | **Unaffected.** M2e cancels orders (never fills one) and scales holdings (never closes one). The milestone's own new, analogous invariant -- an *action* cannot apply twice -- is a different guarantee, proven separately (see the table above). |
+
+No §3.4 or §4.7 requirement is unimplemented and unrecorded. Per the Task
+10 brief's own gate: silence would be a failure; there is none to report.
+
+---
+
+## Carried items, verified against the code at `116d499`
+
+### Closed before this note
+
+- ~~**`corporate_action_applications` has no index leading with
+  `portfolio_id`.**~~ **Resolved during Task 5's own review**, not merely
+  deferred and later fixed: `ix_corporate_action_applications_portfolio` is
+  in migration `0019` itself. The carried file's "Added by Task 5" entry
+  recording this as open was superseded, in the same file, by Task 5's
+  review (measured: every other table carrying a `portfolio_id` indexes it
+  first -- `cash_ledger`, `holdings`, `orders`, `portfolio_snapshots` --
+  four of four, the opposite of the "house convention" the original
+  deferral cited). Re-verified directly against `alembic/versions/0019_*.py`
+  at `116d499`: the index is there.
+- ~~**§4.7's replay reads the global `applied_at` stamp instead of the
+  sharper per-portfolio `corporate_action_applications` record.**~~
+  **Closed**, once Task 6's sweep existed and made the global stamp's
+  weakness measurable rather than theoretical: a worker restart between two
+  portfolios' commits leaves a NULL stamp meaning "unapplied **somewhere**,"
+  which the old fold read as "unapplied **everywhere**," producing a false
+  invariant for the portfolio on the applied side.
+  `test_the_replay_is_true_for_a_portfolio_applied_before_the_sweep_stamped`
+  fails `100.00000000 != 200.00000000` against the old source and passes
+  against the new one; a sabotage reverting the fold to the global stamp
+  (run together with a second sabotage making the engine apply without
+  recording) turns 2 tests red where the old source caught neither,
+  including the property suite itself. Re-verified: `grep -n
+  "corporate_action_applications" tests/trading/test_invariants.py` returns
+  four hits at `116d499`, including the fold itself.
+
+### Still open -- precision
+
+- **An adjusted holding's cost basis drifts by up to `qty × 0.00005`, and it
+  is observable at `invested`'s own 4dp scale.** `avg_cost` is
+  `NUMERIC(14,4)` while `holdings.qty` is `NUMERIC(18,8)`, so
+  `qty × avg_cost` cannot in general equal the pre-adjustment basis after a
+  split or bonus. Measured: a `Bonus 2:1` on 300 shares at ₹100 leaves
+  ₹29,999.97 against ₹30,000.00 (3 paise); a 20,000-sample sweep across 11
+  ordinary ratios found 4dp-observable drift in 27-38% of cases (two
+  independent samplings), worst observed ~₹41 on an ordinary Indian retail
+  position (>1 million shares of a sub-₹10 stock). Re-verified by reading
+  `test_the_position_is_worth_the_same_within_the_scale_limit_on_the_worst_case`
+  at `116d499`: `adjust(qty=300, avg_cost=100.0000, factor=0.3333333333)`
+  returns `qty=900.00000009`, `avg_cost=33.3333`, whose product is
+  `29999.97` against the original `300 x 100.0000 == 30000.0000` -- the
+  3-paise figure, exactly.
+
+  **Not a rounding bug and not fixable by rounding** -- the shipped value is
+  already the optimal 4dp candidate; the neighbouring ones are 2x and 4x
+  worse. The only fixes are schema-level (store the cost basis alongside or
+  instead of the per-share average, or widen `avg_cost`). Matters beyond
+  `invested` because `realised_pnl` accumulates `(price − avg_cost) × qty`,
+  so a drifted average propagates into every later sale of that holding.
+
+- **`corporate_actions` has no CHECK constraint enforcing that
+  `price_factor` and `dividend_amount` are mutually exclusive.** Both are
+  plain nullable `NUMERIC`s in migration `0006` -- re-verified at `116d499`,
+  no CHECK exists. The guarantee that a row carries one or the other is
+  entirely `market_data/corporate_actions/parser.py`'s; a second ingest
+  source or a manual correction would not inherit it. `apply_to_portfolio`
+  **raises** on a row carrying both, before the once-only gate, so a bad
+  row is never recorded as applied and a correction can still apply later
+  (`test_an_action_carrying_both_a_factor_and_an_amount_is_refused`). The
+  CHECK is still the real fix -- a migration against another milestone's
+  table and against production data this milestone cannot inspect, so it
+  is recorded rather than added.
+
+### Still open -- test-suite shape
+
+- **The §4.7 property suite's prices are fixed per instrument and never
+  move with a generated split.** Re-verified: `PRICES = {BIG:
+  Decimal("1250.00"), PENNY: Decimal("2.00")}` in `test_invariants.py` is a
+  module-level constant, and every other figure in the file -- both
+  cash-guard windows included -- is calibrated in rupees of these fixed
+  prices. So a generated split there multiplies a position's *market
+  value* instead of preserving it, which is why generated applications are
+  forced onto the ₹1,250 instrument only (two applications at the deepest
+  factor on the ₹2 instrument would risk driving it below its own 5-paise
+  tick). A later task wanting applications on the cheap instrument too
+  must make the price follow the factor first, and will move every figure
+  in the file's docstring when it does.
+
+- **Exactly one test ties the replay's rounding mode to the engine's.**
+  Re-verified: `grep -c
+  "def test_the_replay_rounds_half_up_at_an_exact_tie"
+  tests/trading/test_invariants.py` returns `1`. The property suite cannot
+  do this job -- that is what M6 surviving with the wrong rounding mode
+  already proved. A second, independent tie at a different factor would be
+  cheap insurance if this area is touched again.
+
+- **The property suite asserts nothing about `stop_loss`, `target` or
+  `avg_cost`.** Re-verified by reading the full body of
+  `test_invariants_hold_for_any_sequence_of_orders` (lines 1605-1965 at
+  `116d499`): zero occurrences of any of the three. T2's own live
+  inverted-factor mutations sat in the tree through T3's entire run with the
+  suite staying green, which is the proof this gap is real rather than
+  theoretical. M2e closes it for the *application path itself* via T4's own
+  direct tests, but the property suite's green does not cover exit plans
+  and should not be read as though it does.
+
+- **Two rows of corporate actions per instrument per example is a measured
+  ceiling in the property suite, not a style preference.** `holdings.qty`
+  is `NUMERIC(18,8)` -- ten integer digits -- and ~500,000 shares of the ₹2
+  instrument compounded twice at factor 0.2 (25x) is already 1.25e7. A
+  third slot risks overflow.
+
+- **The property suite is `@given` over action tuples, not a Hypothesis
+  state machine, and that is deliberate.** Hypothesis's stateful rules are
+  synchronous while every action here is async against a function-scoped
+  fixture -- recorded so nobody "upgrades" it and discovers the
+  incompatibility the hard way.
+
+- **`except OrderNotCancellable: continue` in the cancellation loop is
+  genuinely reachable and genuinely untested.** The batch `FOR UPDATE` lock
+  used to find pending orders loses every lock the moment the first
+  `cancel_order` commits, so orders 2..N can be filled by a concurrent
+  session mid-loop. Driving that needs a third session committing a fill
+  *inside* the loop; the only clean hook found was monkeypatching a method
+  of the session under test, which breaks whenever that function gains a
+  statement. Judged: the brittleness costs more than the gap, since the
+  failure mode (a later order left pending after a rare race) is
+  self-healing on the next sweep. The non-brittle alternative nobody tried:
+  a SQLAlchemy `after_commit` event listener, which hooks the session's
+  lifecycle rather than the function's internals.
+
+- **A probe keyed on `DBAPIError.statement` is load-bearing in
+  `test_corporate_actions.py`.** Re-verified present at `116d499`
+  (`tests/trading/test_corporate_actions.py:1442`). It has to be: Postgres
+  takes a row lock at `UPDATE` time regardless of whether `SELECT ... FOR
+  UPDATE` ran first, so "the second session blocked" alone is not evidence
+  the lock worked -- the distinction matters because blocking at the UPDATE
+  means the applier already scaled a *stale* stop and is merely waiting to
+  overwrite the user's edit. Inherently fragile to SQL-generation changes;
+  whoever sees it break should know it pins *which* statement blocked, not
+  merely *that* one did.
+
+### Still open -- documentation / schema hazards found, not fixed
+
+- **The project's published lock order (portfolio → holding → order) does
+  not describe what actually rules out a deadlock, and this milestone made
+  that visible rather than caused it.** `sweeps.py` takes portfolio →
+  **order** → holding → exit plan; this milestone's applier takes
+  portfolio → holding → exit plan → order. Re-verified at `116d499`:
+  `sweeps.py`'s own comment (around line 257) still states the "global
+  portfolio -> holding -> order lock order" exactly as before. Neither path
+  deadlocks, because every path that touches more than one of these rows
+  takes the `Portfolio` lock first and holds it the whole time it holds any
+  of the others -- the portfolio row is the real mutex, not the
+  holding/order ordering. The risk is to a reader who takes the published
+  chain literally and "fixes" `sweeps.py`. Not corrected here: fixing it
+  means either restating the chain to say what actually provides the
+  safety, or making the two paths agree, and neither is this milestone's
+  call to make unilaterally in shared documentation.
+
+- **`ActionKind.OTHER` is a third state §3.4's two-row table does not
+  cover, and it is live in production data.** `parser.py` writes `OTHER`
+  with neither `price_factor` nor `dividend_amount` populated for NCRPS, a
+  capital reduction or buyback, and two fall-throughs. M2e's applier no-ops
+  on it uniformly (checked before the once-only gate, so nothing is
+  recorded and a later correction to the row can still apply). Safe today;
+  a future reader who assumes every action is a split/bonus or a dividend
+  is wrong.
+
+- **Nothing proves the SQLAlchemy ORM metadata and the Alembic migrations
+  agree**, and corporate actions re-confirmed this independently of M2d's
+  own finding (already its deferred item 5, with
+  `alembic.autogenerate.compare_metadata` as the concrete fix). Re-verified
+  at `116d499`: `grep -rn "compare_metadata" backend/` returns nothing.
+  Removing a column's ORM declaration while leaving its migration intact
+  would still leave `mypy --strict`, `ruff` and the migration round-trip
+  harness clean, because the harness checks raw SQL and never
+  `Base.metadata`. Carried forward rather than re-derived; still a strong
+  candidate for early M3.
+
+### Still open -- scheduling
+
+- **The applier job has no same-day retry.** `run_job`'s terminal-status
+  cache treats today's `claimed=0` as done for the day, so a 07:30 ingest
+  delayed past 08:45 is not applied until tomorrow. Consistent with the
+  ingest's own single daily attempt; accepted as a judgment call. This is a
+  *delay* only for "row not yet ingested" -- "row exists, `instrument_id`
+  NULL" was a permanent loss and was fixed during the milestone, not
+  deferred (it is why `apply_due_corporate_actions` logs an unlinked action
+  as "not yet due" rather than letting it fall out of the `due` selection
+  forever).
+
+- **`claimed=0` cannot distinguish "nothing was due," "everything was due
+  and every candidate failed," and "an action was selected and had no
+  candidates."** Shares this shape with `fill_at_session_open` -- a
+  milestone-level observability gap rather than this job's alone. Whoever
+  adds operator alerting should distinguish these at the sweep, not the
+  wrapper.
+
+### A design fact worth keeping, not a defect
+
+- **"Placed before the application" is a proxy for a price basis, not an
+  identity, and it is loose in both directions.** The cancellation fence
+  (`Order.placed_at <= applied_at`) over-reaches on an order placed before
+  the application but after the user last saw a quote, and under-reaches on
+  one placed after the application but priced off a stale pre-split quote.
+  The second case cannot be fixed by any applier timestamp -- no stamp can
+  reach an order that did not exist yet. Neither is newly introduced: the
+  pre-fence code cancelled strictly more. Recorded so a future reader does
+  not mistake this for a bug to fix.

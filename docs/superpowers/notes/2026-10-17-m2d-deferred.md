@@ -124,13 +124,29 @@ these sections completely.
   it. Already recorded in M2a's note; repeated here only because it is a
   §4.5 line and this walk is where a reader looks for one.
 
-- **§4.7 invariant 2 is still the unadjusted form.** The spec states it as
+- ~~**§4.7 invariant 2 is still the unadjusted form.** The spec states it as
   "Σ buy fill qty − Σ sell fill qty (**adjusted for corporate actions**)".
   Re-checked at `60aa461`: `market_data/corporate_actions/service.py`
   references no `Holding` at all, so no adjustment is applied to any
   position and the unadjusted equality is the true invariant. Recorded in
   M2a's note; it is still accurate, and it is the one §4.7 clause this
-  milestone's new property work did not touch.
+  milestone's new property work did not touch.~~ **Closed by M2e**, whose
+  entire purpose was this gap: before that milestone,
+  `grep -rn "corporate_action" backend/src/paperbull/trading/` returned
+  nothing. `trading/corporate_actions.py::apply_to_portfolio` now scales a
+  holding's `qty` on every split or bonus, and
+  `tests/trading/test_invariants.py`'s replay folds fills with applied
+  actions in timestamp order and asserts the adjusted equality exactly —
+  built in M2e's Task 3 as a time-ordered fold rather than a cumulative
+  quotient (a quotient is order-blind and the spec's parenthetical is not:
+  "buy 100, bonus, buy 50 more" and "buy 150, bonus" land on different true
+  quantities), then sharpened once Task 6's sweep existed to read the
+  per-portfolio `corporate_action_applications` table rather than
+  `corporate_actions`' own global `applied_at` stamp, which a multi-portfolio
+  sweep made measurably false mid-run. `test_the_replay_rounds_half_up_at_an_exact_tie`
+  ties the fold's rounding to the engine's at one exact tie, and the property
+  suite's own `@given(sequence=actions, gap_up=gaps, factors=factors)` reaches
+  an applied action on generated sequences. Re-verified at `116d499`.
 
 - **§4.6 model portfolios remain infrastructure only.** Nothing in
   `backend/src` constructs a `PortfolioKind.MODEL` portfolio — grep finds no
