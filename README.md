@@ -374,11 +374,25 @@ retry after a failed bhavcopy is safe. The snapshot's `cash` is the derived
 read back -- cash remains, everywhere, a sum rather than a column.
 
 **The Nifty 50 as a benchmark.** The index exists as an instrument with
-`asset_class = nse_index`, its daily levels fetched once a day from Yahoo's
-`^NSEI` at 18:35 IST -- ten minutes ahead of the snapshot job, so the
-benchmark's level for a day is on file before the snapshot that will be
-compared against it. The NSE cash bhavcopy is equity-only and never carries
-an index, which is why it comes from a different source.
+`asset_class = nse_index`, and its daily levels come from **NSE's own index
+close file**, ingested into `market_series` under `keys.NIFTY_50` by
+`sync_market_series` at **19:00 IST** (retried at 21:30). The NSE cash
+bhavcopy is equity-only and never carries an index, which is why it comes
+from a separate file rather than the same one as the equities.
+
+That series lands *after* the 18:45 snapshot job rather than before it, and
+needs no reordering: the two series are joined at **read** time by
+`GET /portfolios/{id}/snapshots`, not at write time, so a benchmark one day
+behind the portfolio curve between 18:45 and 19:00 draws a short gap at the
+right-hand edge rather than a wrong figure anywhere.
+
+*(This paragraph previously described the levels as fetched from Yahoo's
+`^NSEI` at 18:35, "ten minutes ahead of the snapshot job". All three parts
+went stale together when an M2d follow-up found `market_series` had been
+carrying the official NSE series since M1 and retired the duplicate Yahoo
+ingest — including the ordering rationale, which the change inverted. The
+live-polling keymap further down still builds Yahoo symbols for **equity**
+quotes; that is a different mechanism and still accurate.)*
 
 **An index is not tradeable, and that is enforced rather than assumed.** Four
 guard sites refuse it -- order validation, `execute_fill` (the backstop for
