@@ -3472,16 +3472,30 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
       the pre-fence behaviour. It is therefore scaled -- which for this
       particular portfolio is the imprecision recorded in the deferred note,
       chosen over silently skipping a real holder.
+
+    **`newcomer` is here to make that `NOT EXISTS` correlated rather than
+    merely present.** It is the same latecomer shape as `rescaled` -- a whole
+    position bought on 09-29 -- with no application row of its own, and it
+    must still be excluded. An uncorrelated `EXISTS` ("has *anyone* had a
+    factor applied to this instrument since the boundary") would be satisfied
+    by `rescaled`'s row and would exempt `newcomer` too, which is the
+    shadowed-predicate shape that has cost this project several non-firing
+    mutations. Measured: dropping the
+    `CorporateActionApplication.portfolio_id == Holding.portfolio_id` clause
+    fails this test on `newcomer`'s figures.
     """
     clock = FakeClock(_NEXT_DAY)
     undated = await make_portfolio(db_session, "ex-undated@example.com")
     rescaled = await make_portfolio(db_session, "ex-rescaled@example.com")
+    newcomer = await make_portfolio(db_session, "ex-plain-newcomer@example.com")
     instrument = await make_instrument(db_session, symbol="LATEEV1", isin="INELATEEV1AB")
     undated_holding = await make_holding(db_session, undated.id, instrument.id)
     rescaled_holding = await make_holding(db_session, rescaled.id, instrument.id)
-    await _filled_buy(
-        db_session, portfolio_id=rescaled.id, instrument_id=instrument.id, at=_NEXT_DAY
-    )
+    newcomer_holding = await make_holding(db_session, newcomer.id, instrument.id)
+    for portfolio_id in (rescaled.id, newcomer.id):
+        await _filled_buy(
+            db_session, portfolio_id=portfolio_id, instrument_id=instrument.id, at=_NEXT_DAY
+        )
     # The earlier action, already applied to `rescaled` inside the window --
     # written directly, because what matters is only that the gate row exists
     # with a factor behind it and a time inside the window.
@@ -3518,6 +3532,10 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
     assert await _stored(db_session, rescaled_holding) == (
         Decimal("200.00000000"),
         Decimal("625.0000"),
+    )
+    assert await _stored(db_session, newcomer_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
     )
     assert claimed == 2
     assert await _applications(db_session, action) == sorted([undated.id, rescaled.id])
@@ -3569,3 +3587,33 @@ async def test_a_dividend_sharing_an_ex_date_with_a_bonus_is_credited_first(
     # against.
     assert await _dividend_credit(db_session, portfolio.id) == Decimal("1250.00")
     assert await _stored(db_session, holding) == (Decimal("200.00000000"), Decimal("625.0000"))
+
+
+async def test_a_late_action_with_no_candidates_at_all_still_completes(
+    db_session, redis_client
+) -> None:
+    """A late action whose instrument nobody holds and nobody has an order on.
+
+    Ordinary, and the one path through the ex-date fence that has no candidate
+    to judge: a dividend ingested with a past ex-date (NSE publishes those) on
+    a stock none of this engine's portfolios has ever touched. The fence runs
+    its query against an empty candidate list -- `IN ()`, which SQLAlchemy
+    renders as a false predicate -- and the sweep completes rather than
+    leaving the action to be re-selected every day forever.
+    """
+    clock = FakeClock(_NEXT_DAY)
+    await make_portfolio(db_session, "no-candidates@example.com")
+    instrument = await make_instrument(db_session, symbol="NOCAND1", isin="INENOCAND1AB")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) == clock.now()

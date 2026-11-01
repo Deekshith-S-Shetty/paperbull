@@ -1500,9 +1500,16 @@ async def _opened_after_the_ex_date(
       a portfolio is treated exactly as it was before this fence existed.
       Both unsound directions are therefore "behave as the old code did",
       never "skip a real holder".
+
+    **No `if not portfolio_ids: return set()` short-circuit**, deliberately,
+    though one was written first. An empty candidate list is ordinary (a late
+    dividend on an instrument nobody holds) and SQLAlchemy renders `IN ()` as
+    a false predicate, so the query below answers it correctly for the cost of
+    one trivial round trip -- whereas the short-circuit was a branch no test
+    reached, which is the same shape as the dead predicate the fix wave's F3
+    was about. One query, always, and nothing to keep honest. Covered by
+    `test_a_late_action_with_no_candidates_at_all_still_completes`.
     """
-    if not portfolio_ids:
-        return set()
     # One signed sum per candidate, over this instrument's fills from the
     # ex-date boundary on. `Order.side` is where a fill's direction lives --
     # `fills` carries no side of its own -- exactly as §4.7's own replay
