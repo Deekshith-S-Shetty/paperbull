@@ -21,6 +21,15 @@ listed under "Closed before this note" below rather than silently dropped,
 because a reader who finds an item missing cannot tell whether it was closed
 or forgotten.
 
+**Updated 2026-11-02 by the branch's single fix wave**, after the
+whole-branch review. Three findings were fixed and are struck through under
+"Closed by the fix wave"; three new residues the fixes deliberately leave
+behind are under "Still open" (two in precision, one in documentation /
+schema hazards); and §3.4's table above, which said "Implemented." with no
+caveat for both portfolio rows, now says what is actually true of the
+late-application path. Everything else in this file still reads against
+`116d499` and was not re-verified by the fix wave.
+
 Matches the shape of `2026-10-17-m2d-deferred.md`. This is for *unfinished*
 work; the decisions this milestone actually took, and why, are in
 `docs/superpowers/notes/2026-10-30-m2e-rulings.md`, written during execution
@@ -111,14 +120,25 @@ stored column inverts all four fields -- see
 
 | Row | Status |
 |---|---|
-| Split / bonus: qty × r; avg cost, stop-loss, target ÷ r; pending limit orders cancelled with a notification | **Implemented.** `adjust()` + `apply_to_portfolio` (`trading/corporate_actions.py`); the cancellation notification is `Order.cancel_reason` (migration `0020`) rendered via `cancelReasonLabel` (`frontend/src/lib/orderCopy.ts`). Scope note, not a gap: only a *limit* order placed **at or before** the application's own recorded time is cancelled -- a market order fills at the already-adjusted open, and a limit order placed afterward was never mispriced. |
-| Dividend: cash credit = amount per share × qty held at ex-date, ledger entry `dividend` | **Implemented.** `_credit_dividend` (`trading/corporate_actions.py`); `LedgerType.DIVIDEND` has existed since M2a with no writer until this milestone. |
+| Split / bonus: qty × r; avg cost, stop-loss, target ÷ r; pending limit orders cancelled with a notification | **Implemented, with one residue below.** `adjust()` + `apply_to_portfolio` (`trading/corporate_actions.py`); the cancellation notification is `Order.cancel_reason` (migration `0020`) rendered via `cancelReasonLabel` (`frontend/src/lib/orderCopy.ts`). The cancellation reaches a portfolio holding **no** shares in the instrument as of the 2026-11-02 fix wave (F1) -- it did not before, which is the commonest shape of pending limit order there is; see "Closed by the fix wave" below. Scope note, not a gap: only a *limit* order placed **at or before** the application's own recorded time is cancelled -- a market order fills at the already-adjusted open, and a limit order placed afterward was never mispriced. Residue: **a portfolio whose whole position post-dates a late action's ex-date keeps its stale pending limit order** (see "Still open -- precision"). |
+| Dividend: cash credit = amount per share × qty held at ex-date, ledger entry `dividend` | **Implemented, with one residue below.** `_credit_dividend` (`trading/corporate_actions.py`); `LedgerType.DIVIDEND` has existed since M2a with no writer until this milestone. "Qty held at ex-date" is the *current* qty, which the 08:45 schedule makes true for an action applied on its own ex-date and which the fix wave's ex-date fence (F2) makes safe for one applied late. Residue: **a position topped up after a late action's ex-date is credited on the whole of it**, not on the part held at the ex-date (see "Still open -- precision"). |
 | Price history: raw candles never modified; adjustment factors derived from `corporate_actions`; charts and models read the adjusted view | **Implemented, pre-existing.** `market_data/candles/queries.py::apply_price_factors`, called from `load_candles`, which `market_data/routes.py`'s chart endpoint calls with `adjusted=` -- not built by this milestone, confirmed still wired at `116d499`. "Models" (§5) do not exist yet, so that half of the clause is moot until §5 lands. |
 | "Applied once, tracked by `applied_at`" (the section header) | **Implemented**, by `corporate_action_applications` (migration `0019`) rather than by `corporate_actions.applied_at` alone -- see the rulings log for why a single global stamp cannot be the gate. Proven by a two-session probe (`test_a_second_portfolio_is_not_blocked_by_the_first_portfolios_application`, `test_the_record_outlives_the_commit_the_cancellation_forces`). |
 
 Every §3.4 row is implemented. The residuals below are about **precision,
 observability and schema guardrails** around that implementation, not an
-unbuilt requirement.
+unbuilt requirement -- **with the two exceptions the 2026-11-02 fix wave
+added to the "precision" list**, both of which are genuine (small) departures
+from the table above on the late-application path and are written out there
+rather than left inside the word "Implemented".
+
+**This section read "Implemented." with no caveat for both portfolio rows
+until the fix wave.** That was wrong in one of the two cases outright: §3.4
+row 1's cancellation never reached a portfolio holding no shares in the
+instrument, which is how a position is opened and therefore the ordinary
+shape of a pending limit order. Recorded here as well as below, because a
+status table that over-claims is worse than a missing deferred item: the
+item at least invites a reader to look.
 
 ### §4.7 -- Invariants
 
@@ -135,6 +155,45 @@ No §3.4 or §4.7 requirement is unimplemented and unrecorded. Per the Task
 ---
 
 ## Carried items, verified against the code at `116d499`
+
+### Closed by the fix wave (2026-11-02, after the whole-branch review)
+
+Three findings from the whole-branch review of this milestone were fixed
+after this note was first written; they are listed here because this file is
+where a reader will look for the state of §3.4, and the table above now
+depends on them.
+
+- ~~**§3.4 row 1's cancellation never reached a portfolio holding no shares
+  in the instrument.**~~ **Fixed (review F1, the branch's one blocker).**
+  `_candidate_portfolios` selected `holdings.instrument_id = :id` only, and
+  `holdings` rows are written by `fills.py` alone -- a *pending* order
+  creates none -- so a pending limit **buy** on a stock the portfolio did not
+  yet hold was never visited, which is the commonest pending limit order
+  there is because it is how a position is opened. Reproduced: `claimed=1`,
+  the order-only portfolio's order still `pending`, the holder's `cancelled`,
+  and `applied_at` **stamped** -- permanent, since `due` filters `applied_at
+  IS NULL`. GTC orders live 30 days, so they survive overnight to meet the
+  08:45 sweep. The selection now unions in portfolios with a `PENDING`
+  `LIMIT` order on the instrument, for factor-bearing actions only (a
+  dividend cancels nothing), with `kind = user` and Ruling 19's archived
+  behaviour built once and spread into both arms.
+- ~~**A retry widened the candidate set and scaled a portfolio that bought
+  after the ex-date.**~~ **Fixed (review F2).** `due` selects `ex_date <=
+  today` and the candidate set is recomputed every sweep, so a portfolio that
+  opened a position between the ex-date and a retry became a candidate.
+  Reproduced: a buyer who opened on 09-29 against an `ex_date` of 09-28 went
+  `100.00000000/1250.0000` to `200.00000000/625.0000`. A third selection
+  stage, live only when `ex_date < today`, now drops candidates whose fills
+  since the ex-date boundary already account for everything they hold
+  (`_opened_after_the_ex_date`). Also in that family: `due` orders factorless
+  rows first within an ex-date, so a dividend sharing its ex-date with a
+  bonus is credited ₹1,250 on the quantity it was declared against rather
+  than ₹2,500 on the doubled one.
+- ~~**§4.7's replay carried a `price_factor IS NOT NULL` predicate that
+  guarded nothing.**~~ **Fixed (review F3).** The fixture's seeded dividend
+  had no `corporate_action_applications` row, so the fold's join discarded it
+  before the factor filter was reached; deleting the filter left 8 passed. The
+  fixture now writes that row directly, and the same deletion fails 4 tests.
 
 ### Closed before this note
 
@@ -165,6 +224,42 @@ No §3.4 or §4.7 requirement is unimplemented and unrecorded. Per the Task
   four hits at `116d499`, including the fold itself.
 
 ### Still open -- precision
+
+- **A position *topped up* after a late action's ex-date is adjusted, and
+  credited, on the whole of it.** Added by the 2026-11-02 fix wave, which is
+  where the late-application path was fenced at all. `_opened_after_the_ex_date`
+  excludes a candidate only when **everything** it holds was bought at or
+  after the ex-date; a portfolio that held 50 shares at the ex-date and bought
+  50 more before the retry is still a candidate and the whole 100 is scaled
+  (or paid a dividend). The exclusion is deliberately all-or-nothing because
+  the alternative is not a filter: scaling only the part held at the ex-date
+  means re-deriving the position at a past instant **and** re-blending
+  `avg_cost` across two tranches at two different bases, which is the applier
+  re-implementing §4.7's own replay inside itself. The dividend half alone
+  *is* cheaply exact (`holdings.qty − Σ fills since the boundary`, valid
+  whenever no factor has been applied inside the window -- which the fence
+  already checks), and it was left out on purpose: two mechanisms fixing one
+  bug is how a mutation stops firing, and the whole-position case -- the one
+  the review reproduced -- is covered by the fence alone. Reachable only when
+  `ex_date < today`, i.e. on a retry, an unlinked action resolved late, a day
+  the worker was down, or an NSE row published with a past ex-date.
+
+- **A portfolio whose whole position post-dates a late action's ex-date keeps
+  its stale pending limit order.** The other side of the same fence. §3.4 row
+  1's two halves want opposite answers for that one portfolio: its holding
+  must not be scaled (it never owned those shares at the ex-date) and its
+  pre-ex-date limit order should be cancelled (it really is priced in
+  pre-adjustment rupees). The fence excludes the portfolio outright, so the
+  order survives. Scaling is the half that was chosen because the other
+  shape -- visit, record, cancel, but skip the scaling -- writes a
+  `corporate_action_applications` row with no adjustment behind it, and
+  §4.7's invariant 2 reads exactly that row: it would be false for that
+  portfolio **forever**, silently, which is the same argument Ruling 19 uses
+  to apply a split to an archived portfolio. The gate row is written above
+  both §3.4 branches, so there is no third option without splitting the gate.
+  The intersection is narrow (a GTC limit order placed before the ex-date, a
+  first position opened after it, and a sweep that did not run on the
+  ex-date), and the harm is bounded by the order's own limit price.
 
 - **An adjusted holding's cost basis drifts by up to `qty × 0.00005`, and it
   is observable at `invested`'s own 4dp scale.** `avg_cost` is
@@ -271,6 +366,34 @@ No §3.4 or §4.7 requirement is unimplemented and unrecorded. Per the Task
   merely *that* one did.
 
 ### Still open -- documentation / schema hazards found, not fixed
+
+- **`price_factor` is now an input to a historical reconciliation, and the
+  07:30 ingest overwrites it.** Added by the 2026-11-02 fix wave (review F6).
+  `upsert_from_nse`'s `on_conflict_do_update` sets `price_factor` from the
+  incoming row (correctly leaving `applied_at` alone), and NSE's ingest window
+  re-sends every applied action daily for about a month. Since M2e, §4.7's
+  invariant 2 is checked as a replay joining `corporate_action_applications`
+  (what was applied, and when) to `corporate_actions` (by how much) -- so if a
+  stored factor ever changes after an application, say because `parser.py` is
+  corrected, the replay joins the **new** factor to the **old** application
+  and invariant 2 goes false retroactively for every portfolio the old one
+  adjusted. No holding is re-scaled by anything; only the arithmetic that
+  checks them moves.
+
+  **Not guarded, because the honest guard is not expressible in that
+  statement**, and a guard that looked complete and was not would be worse
+  than this note. "Has this action been applied to anyone" is a row in
+  `corporate_action_applications`, and Postgres forbids a sub-select in an
+  `ON CONFLICT DO UPDATE` clause; the column that *is* reachable there,
+  `applied_at`, means only "the sweep ran to completion", so it is NULL during
+  exactly the partially-applied window the hazard is worst in. The two whole
+  fixes: carry the applied factor on the *application* row (one column on
+  `0019`'s table, written by `_record_application`, which makes the replay read
+  only immutable history), or freeze `corporate_actions.price_factor` once any
+  application exists (a trigger or a two-statement upsert). The first is the
+  better shape -- it is also what a future "explain this adjustment" screen
+  would want, per the first item in this note. Commented at the upsert itself
+  in the meantime.
 
 - **The project's published lock order (portfolio → holding → order) does
   not describe what actually rules out a deadlock, and this milestone made
