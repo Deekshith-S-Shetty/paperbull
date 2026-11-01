@@ -79,4 +79,27 @@ describe("OrdersTable", () => {
     renderWithProviders(<OrdersTable orders={[]} />);
     expect(screen.getByText(/no orders/i)).toBeInTheDocument();
   });
+
+  it("explains a cancellation the trader did not make, on that order's own row", () => {
+    // Task 8 added Order.cancel_reason specifically so the engine's own
+    // cancellations (today, only the corporate-actions applier) stop being
+    // indistinguishable from a trader's own POST /orders/{id}/cancel.
+    renderWithProviders(
+      <OrdersTable
+        orders={[{ ...pending, status: "cancelled", cancel_reason: "corporate_action" }]}
+      />,
+    );
+    expect(
+      screen.getByText("This order was cancelled because of a corporate action."),
+    ).toBeInTheDocument();
+  });
+
+  it("explains nothing extra for a cancellation the trader made themselves", () => {
+    // cancel_reason is null for a trader's own cancel and for
+    // reset_portfolio's bulk cancel -- the explanation must not appear then.
+    renderWithProviders(
+      <OrdersTable orders={[{ ...pending, status: "cancelled", cancel_reason: null }]} />,
+    );
+    expect(screen.queryByText(/corporate action/i)).not.toBeInTheDocument();
+  });
 });

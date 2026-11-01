@@ -1,6 +1,7 @@
 import { Link } from "react-router";
 import type { Order, OrderStatus } from "../api/types";
 import { DASH, formatMoney, formatPrice, formatQty } from "../lib/money";
+import { cancelReasonLabel } from "../lib/orderCopy";
 
 // A pending order is *waiting*, not in flight: it fills at the next session's
 // open, or when a tick reaches its limit, so it reads neutral rather than
@@ -71,6 +72,19 @@ export function OrdersTable({
                   </span>
                   {order.rejection_reason !== null && (
                     <p className="mt-1 text-xs text-rose-700">{order.rejection_reason}</p>
+                  )}
+                  {/* Mirrors the block above structurally -- same place, same
+                      size, under the status pill -- but slate rather than
+                      rose, deliberately. A rejection is the engine refusing
+                      the trader's instruction; a `cancel_reason` is the
+                      engine reporting something that happened *to* a valid
+                      order, which is informational and reads wrong in an
+                      error colour. `cancelled`'s own pill is already muted
+                      for the same reason. */}
+                  {order.cancel_reason !== null && (
+                    <p className="mt-1 text-xs text-slate-600">
+                      {cancelReasonLabel(order.cancel_reason)}
+                    </p>
                   )}
                 </td>
                 <td className="py-2 text-right">

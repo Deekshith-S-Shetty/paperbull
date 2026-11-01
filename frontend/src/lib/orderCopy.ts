@@ -24,3 +24,44 @@ export const PENDING_ORDER_NOTICE =
   "An order that cannot fill immediately is accepted and left pending. A pending market " +
   "order fills at the next session's open, and a pending limit order fills as soon as a " +
   "tick reaches its price. Stop-loss and target triggers are evaluated on every tick.";
+
+const CORPORATE_ACTION = "corporate_action";
+
+/**
+ * A sentence explaining a cancellation the trader did not make.
+ *
+ * `Order.cancel_reason` is set **only** by the engine, never by a trader's own
+ * `POST /orders/{id}/cancel` -- which stays `null`, as does
+ * `reset_portfolio`'s bulk cancel. So a non-null value always means "something
+ * other than you did this", and that is the one thing every message here has
+ * to convey, whether or not this map recognises the specific reason.
+ *
+ * **The scope of the corporate-action message is load-bearing and narrower
+ * than it looks.** The applier cancels only pending *limit* orders on the
+ * affected instrument placed **at or before** the application's own recorded
+ * time -- it fences on `placed_at <= applied_at`, because §3.4's reason for
+ * cancelling is that the order's price was chosen against a share count that
+ * no longer exists. An order placed *after* the split survives. So "this
+ * order" is accurate while "all your pending orders" or "every order on this
+ * stock" would be false, which is why the test asserts the **absence** of
+ * `every` / `all your` and not only the presence of the sentence.
+ *
+ * An unrecognised reason is **named, not dropped and not printed raw**.
+ * `cancel_reason` is an enum with exactly one member today, so a value this
+ * map does not know means a later milestone added one without coming back
+ * here. Printing the raw token would put `some_new_reason` in front of a
+ * user; printing nothing would silently undo the point of storing it at all,
+ * which is the trap M2d's `trigger_reason` fell into -- stored, filterable,
+ * never displayed.
+ */
+export function cancelReasonLabel(reason: string): string {
+  if (reason === CORPORATE_ACTION) {
+    return "This order was cancelled because of a corporate action.";
+  }
+  const named = reason
+    .split("_")
+    .filter((word) => word.length > 0)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+  return `This order was cancelled automatically (${named}).`;
+}
