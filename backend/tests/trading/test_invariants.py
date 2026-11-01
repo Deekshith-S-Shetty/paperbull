@@ -964,13 +964,14 @@ async def _seed_corporate_actions(
     Seeded at setup rather than created by the action that applies them, and
     that ordering is deliberate: it is what `corporate_actions` really looks
     like between the 07:30 NSE ingest and the applier that comes after it, and
-    it is the only way the `applied_at IS NOT NULL` filter in
-    `_qty_rebuilt_from_fills_and_actions` carries any weight. Created on
-    demand, every row would be applied the instant it existed, so a fold that
-    ignored `applied_at` entirely would agree with the engine on every example
-    and the filter would be untested. Seeded here, an example that draws no
-    CORPORATE_ACTION at all still has rows in the table that must not be
-    folded in -- which is most examples.
+    it is the only way `_qty_rebuilt_from_fills_and_actions`'s join against
+    `corporate_action_applications` carries any weight. Created on demand,
+    every row would be applied the instant it existed, so a fold that ignored
+    the application record entirely would agree with the engine on every
+    example and the join would be untested. Seeded here, an example that draws
+    no CORPORATE_ACTION at all still has rows in `corporate_actions` with no
+    application behind them, which must not be folded in -- which is most
+    examples.
 
     `_ACTIONS_PER_INSTRUMENT` rows, one ex-date apart, sharing the drawn
     factor. Two rather than one is a measurement rather than a preference:
