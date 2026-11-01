@@ -2703,17 +2703,35 @@ async def test_a_dividend_is_not_credited_or_recorded_for_an_archived_portfolio(
     assert await _applied_at(db_session, action) is not None
 
 
-async def test_a_model_portfolios_holding_is_excluded(db_session, redis_client) -> None:
+async def test_a_model_portfolios_holding_and_order_are_both_excluded(
+    db_session, redis_client
+) -> None:
     """§4.6 `kind = model` portfolios are out of M2e's scope (blocked on
     §5's Strategy Arena). The selection excludes them explicitly -- see
     `_candidate_portfolios` -- rather than leaving `apply_to_portfolio`
     (which carries no kind check of its own) to start adjusting them
     silently the day §5 ships one.
+
+    **The pending limit order is why this test has two assertions where it
+    used to have one.** The selection grew a second arm for F1 (a portfolio
+    with a pending limit order on the instrument and no holding at all), and
+    `kind = user` has to hold on *both* arms or the exclusion is half an
+    exclusion. Measured: with the order arm's copy of that filter deleted and
+    this test holding-only, the whole file stayed green -- so the order below
+    is the only thing standing between a model portfolio and the engine
+    cancelling its orders.
     """
     clock = FakeClock(NOW)
     model_portfolio = await _make_model_portfolio(db_session)
     instrument = await make_instrument(db_session, symbol="MODEL1", isin="INEMODEL1ABC")
     holding = await make_holding(db_session, model_portfolio.id, instrument.id)
+    order = await _pending_order(
+        db_session,
+        clock,
+        portfolio_id=model_portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
     action = await _seed_action(
         db_session,
         instrument,
@@ -2726,6 +2744,10 @@ async def test_a_model_portfolios_holding_is_excluded(db_session, redis_client) 
 
     assert claimed == 0
     assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert (
+        await db_session.scalar(select(Order.status).where(Order.id == order.id))
+        == OrderStatus.PENDING
+    )
     assert await _applications(db_session, action) == []
     # Still completes: a model portfolio is never a candidate, not a failure.
     assert await _applied_at(db_session, action) is not None
@@ -3347,15 +3369,20 @@ async def test_a_position_bought_after_a_late_actions_ex_date_is_not_adjusted(
 
     claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
-    assert claimed == 1
-    assert await _stored(db_session, holder_holding) == (
-        Decimal("200.00000000"),
-        Decimal("625.0000"),
-    )
+    # The newcomer's own figures first, deliberately -- the same ordering
+    # `test_a_pending_limit_order_is_cancelled_and_its_reservation_released`
+    # uses and for the same reason. Every assertion here breaks if the fence
+    # goes, and this is the one whose numbers say what went wrong: the review
+    # reproduced `100.00000000/1250.0000` becoming `200.00000000/625.0000`.
     assert await _stored(db_session, newcomer_holding) == (
         Decimal("100.00000000"),
         Decimal("1250.0000"),
     )
+    assert await _stored(db_session, holder_holding) == (
+        Decimal("200.00000000"),
+        Decimal("625.0000"),
+    )
+    assert claimed == 1
     # Not recorded either, which is what keeps §4.7's replay true for it: a
     # gate row with no adjustment behind it would make invariant 2 false for
     # this portfolio permanently and silently.
@@ -3402,10 +3429,13 @@ async def test_a_dividend_is_not_credited_on_a_position_bought_after_a_late_ex_d
 
     claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
-    assert claimed == 1
-    assert await _dividend_credit(db_session, holder.id) == Decimal("1250.00")
+    # The money first, for the same reason as the bonus test above: without
+    # the fence this reads ₹1,250.00 credited to a portfolio that owned
+    # nothing on the ex-date.
     assert await _dividend_credit(db_session, newcomer.id) is None
     assert await ledger.balance(db_session, newcomer.id) == STARTING_CAPITAL
+    assert await _dividend_credit(db_session, holder.id) == Decimal("1250.00")
+    assert claimed == 1
     assert await _applications(db_session, action) == [holder.id]
 
 
@@ -3479,7 +3509,8 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
 
     claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
-    assert claimed == 2
+    # Figures before the count, so a fence that over-reaches reports the
+    # position it left unscaled rather than only a smaller number.
     assert await _stored(db_session, undated_holding) == (
         Decimal("200.00000000"),
         Decimal("625.0000"),
@@ -3488,6 +3519,7 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
         Decimal("200.00000000"),
         Decimal("625.0000"),
     )
+    assert claimed == 2
     assert await _applications(db_session, action) == sorted([undated.id, rescaled.id])
 
 
