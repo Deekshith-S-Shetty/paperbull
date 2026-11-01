@@ -22,8 +22,15 @@ import { defineConfig, devices } from "@playwright/test";
 // dev stack uses.
 export const E2E_PSQL_URL = "postgresql://paperbull:paperbull@localhost:5432/paperbull_e2e";
 const E2E_PG_ADMIN_URL = "postgresql://paperbull:paperbull@localhost:5432/postgres";
-const E2E_DATABASE_URL = E2E_PSQL_URL.replace("postgresql://", "postgresql+asyncpg://");
-const E2E_REDIS_URL = "redis://localhost:6379/2";
+// Also exported, for the identical reason as `E2E_PSQL_URL` above:
+// `corporate-actions.spec.ts` calls `apply_due_corporate_actions` directly
+// (Task 6's sweep -- the beat schedule is Task 7's wiring around it, not
+// this suite's job to run) against this same database and this same Redis,
+// since Celery is not running in this suite either. One spelling of each
+// name, so that script can never point at a different pair than the API
+// below is.
+export const E2E_DATABASE_URL = E2E_PSQL_URL.replace("postgresql://", "postgresql+asyncpg://");
+export const E2E_REDIS_URL = "redis://localhost:6379/2";
 // Redirected for the same reason as the cache above, even though nothing in
 // `backend/src` enqueues a task today (no `.delay()`, `apply_async` or
 // `send_task` anywhere, and no result backend). Left on the dev stack's db 1,
