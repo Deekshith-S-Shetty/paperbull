@@ -98,6 +98,23 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     what it does with an unlinked action and why. Nothing in this wrapper can
     tell the two apart, which is the point worth knowing here.
 
+    **`day` is deliberately ignored, and after the fix wave that is a
+    correctness argument rather than a tidiness one.**
+    `apply_due_corporate_actions` derives `today` from the injected clock in
+    IST and takes no date parameter at all, so `run_scheduled(..., day=<a
+    past date>)` sweeps against today regardless -- the same answer
+    `_snapshot_portfolios` gives for the same question, and for the same
+    stated reason: a job that selects on one day and *writes* as of another
+    produces a hybrid result that looks entirely plausible and is wrong.
+    Here the writes are `applied_at = clock.now()`, a cash credit and an
+    order cancellation, none of which can be backdated. Worse, the sweep's
+    ex-date fence is keyed on `ex_date < today`: honouring a `day` equal to
+    an action's own ex-date would switch that fence *off* while the real
+    today is later, which is exactly how a position bought after the ex-date
+    gets scaled (see `_opened_after_the_ex_date`). `day` keys the job-run row
+    this call is recorded against, which is all it is for on this path;
+    nothing in `src/` passes one.
+
     **The return value counts claimed (action, portfolio) pairs, never
     "actions applied"** -- `apply_due_corporate_actions`'s own docstring is
     explicit that its count is pairs, not actions (one action can span

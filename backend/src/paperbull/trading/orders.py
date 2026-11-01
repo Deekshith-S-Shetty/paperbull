@@ -365,10 +365,16 @@ async def cancel_order(
             exc_info=True,
         )
     # Strictly after the commit above, never before -- same discipline as
-    # `place_order`'s identical calls. One call site covers both of this
-    # function's callers (the cancel route and `reset_portfolio`'s bulk
-    # cancel loop), which is exactly the chokepoint `fire_trigger` already
-    # relies on for its own four callers. `order.portfolio_id`'s FK is
+    # `place_order`'s identical calls. One call site covers all three of this
+    # function's callers (the cancel route, `reset_portfolio`'s bulk cancel
+    # loop, and -- added by M2e -- `corporate_actions.py`'s
+    # `_cancel_pending_limit_orders`, which is where §3.4 row 1's "with a
+    # notification" is actually delivered from), which is exactly the
+    # chokepoint `fire_trigger` already relies on for its own four callers.
+    # It said "both" and named two until the fix wave: the third arrived in
+    # the same commit as the `reason` parameter above, whose own docstring has
+    # correctly said "this function's other two callers" all along.
+    # `order.portfolio_id`'s FK is
     # ON DELETE CASCADE, so a `None` here would mean this order no longer
     # exists either -- `locked_portfolio` is never actually `None` on a
     # `fresh` that was just loaded above, but the `None` fallback is kept

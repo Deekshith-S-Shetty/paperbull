@@ -71,6 +71,32 @@ class CorporateActionsService:
             inst = known.get(value["isin"])
             value["instrument_id"] = inst.id if inst else None
         stmt = insert(CorporateAction).values(values)
+        # `applied_at` is deliberately absent from this SET: re-ingesting an
+        # action must never un-apply it, and NSE's window re-sends every row
+        # for about a month, so an applied action is re-upserted daily.
+        #
+        # **`price_factor` is overwritten, and since M2e that column is an
+        # input to a *historical* reconciliation and not only a forward
+        # adjustment.** §4.7's invariant 2 is checked as a replay that joins
+        # `corporate_action_applications` (what was applied, and when) to this
+        # table (by how much) -- so if a stored factor ever changes after the
+        # action has been applied, say because `parser.py` is corrected, the
+        # replay joins the **new** factor to the **old** application and
+        # invariant 2 goes false retroactively, for every portfolio that was
+        # adjusted by the old one. The holdings themselves are not re-scaled by
+        # anything; only the arithmetic that checks them moves.
+        #
+        # Not guarded here, and the reason is that the honest guard is not
+        # expressible in this statement. "Has this action been applied to
+        # anyone" is a row in `corporate_action_applications`, and Postgres
+        # forbids a sub-select in an ON CONFLICT DO UPDATE clause; the column
+        # that *is* reachable, `applied_at`, means only "the sweep ran to
+        # completion", so it is NULL during exactly the partially-applied
+        # window this hazard is worst in. Freezing the factor on
+        # `applied_at IS NOT NULL` alone would therefore be a guard that
+        # looked complete and was not -- recorded in the M2e deferred note
+        # instead, where the fix (freeze the factor per application, or carry
+        # the applied factor on the application row) can be chosen whole.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_corporate_actions_isin_ex_subject",
             set_={
