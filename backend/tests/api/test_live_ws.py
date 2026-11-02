@@ -203,6 +203,7 @@ def _order(**overrides: object) -> Order:
         "reserved_amount": None,
         "trigger_reason": None,
         "rejection_reason": None,
+        "cancel_reason": None,
         "placed_at": NOW,
         "expires_at": None,
     }

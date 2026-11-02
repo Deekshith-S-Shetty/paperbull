@@ -267,7 +267,34 @@ async def place_order(
     return PlacedOrder(order=order, warnings=quote.warnings, fill=None)
 
 
-async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, redis: Redis) -> Order:
+async def cancel_order(
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    order: Order,
+    redis: Redis,
+    reason: str | None = None,
+) -> Order:
+    """Cancel a pending order, releasing any reservation, and attribute why.
+
+    `reason` is `None` by default, which is what this function's other two
+    callers want: a trader's own `POST /orders/{id}/cancel`
+    (`trading/routes.py`) and `reset_portfolio`'s bulk cancel
+    (`trading/portfolios.py`) are both the trader's own action and have
+    never needed telling apart from each other. `corporate_actions.py` is
+    the one caller that passes `CancelReason.CORPORATE_ACTION`
+    (`trading/enums.py`) -- §3.4 row 1's "with a notification" needs more
+    than a status change to `cancelled`, which a trader's own cancel
+    produces too, and `reason` is what lets the two be told apart on the
+    stored row, in the `order_update` event this function already publishes,
+    and in `GET .../orders`'s `OrderOut` (`trading/routes.py`).
+
+    Stored on `fresh` immediately before the one commit below, so it lands
+    in the same transaction as the status change and is never visible to
+    anyone -- another session, or the `order_update` event this function
+    publishes after the commit -- as a status change with no reason yet, or
+    a reason with no status change yet.
+    """
     # Portfolio-then-order, matching place_order and expire_due_orders. The
     # order is re-read FOR UPDATE here rather than trusting the caller's
     # (possibly stale, possibly already-committed-elsewhere) object --
@@ -312,6 +339,7 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, red
         )
         fresh.reserved_amount = None
     fresh.status = OrderStatus.CANCELLED
+    fresh.cancel_reason = reason
     await session.commit()
     # After the commit, never before (exit_plans.py's Redis-after-Postgres
     # discipline): a cancelled limit order may have been the only reason
@@ -337,10 +365,16 @@ async def cancel_order(session: AsyncSession, clock: Clock, *, order: Order, red
             exc_info=True,
         )
     # Strictly after the commit above, never before -- same discipline as
-    # `place_order`'s identical calls. One call site covers both of this
-    # function's callers (the cancel route and `reset_portfolio`'s bulk
-    # cancel loop), which is exactly the chokepoint `fire_trigger` already
-    # relies on for its own four callers. `order.portfolio_id`'s FK is
+    # `place_order`'s identical calls. One call site covers all three of this
+    # function's callers (the cancel route, `reset_portfolio`'s bulk cancel
+    # loop, and -- added by M2e -- `corporate_actions.py`'s
+    # `_cancel_pending_limit_orders`, which is where §3.4 row 1's "with a
+    # notification" is actually delivered from), which is exactly the
+    # chokepoint `fire_trigger` already relies on for its own four callers.
+    # It said "both" and named two until the fix wave: the third arrived in
+    # the same commit as the `reason` parameter above, whose own docstring has
+    # correctly said "this function's other two callers" all along.
+    # `order.portfolio_id`'s FK is
     # ON DELETE CASCADE, so a `None` here would mean this order no longer
     # exists either -- `locked_portfolio` is never actually `None` on a
     # `fresh` that was just loaded above, but the `None` fallback is kept

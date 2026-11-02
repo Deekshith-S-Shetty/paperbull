@@ -37,3 +37,7 @@ class CorporateAction(Base):
     dividend_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
     subject: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # §3.4: "Corporate actions (applied once, tracked by `applied_at`)" --
+    # the idempotency marker the rest of M2e relies on. Set exactly once,
+    # when this action is applied to portfolios; NULL means "not yet done".
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

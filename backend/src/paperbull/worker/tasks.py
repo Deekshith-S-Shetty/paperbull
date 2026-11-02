@@ -23,6 +23,7 @@ from paperbull.market_data.jobs import (
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST
 from paperbull.platform.jobs.runner import SkipJob
+from paperbull.trading.corporate_actions import apply_due_corporate_actions
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
@@ -42,6 +43,94 @@ async def _expire_orders(session: AsyncSession, deps: JobDeps, day: date) -> str
     assert deps.redis is not None  # run_scheduled always supplies one
     expired = await expire_due_orders(session, deps.clock, redis=deps.redis)
     return f"expired {expired} orders"
+
+
+async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """Apply every due corporate action, before the session opens (spec §3.4).
+
+    Scheduled at 08:45 IST (`corporate-actions-apply`, celery_app.py) --
+    after the 07:30 ingest that creates the rows this sweep reads
+    (`corporate-actions-daily`) and after both instrument syncs (08:00,
+    08:20) so nothing it touches is mid-rewrite, and 32 minutes clear of
+    09:17's `session_open_fills`. That gap is the one that actually
+    matters: `fill_at_session_open` evaluates every stop/target against
+    the day's opening price *before* filling queued orders (§4.3's gap
+    rule), and a split's price gap is not a real gap -- an applier that
+    ran after that pass would fire every stop on the instrument on the
+    strength of its own adjustment, not a real overnight move. See the
+    schedule entry's own comment for the full ordering argument.
+
+    **No calendar gate here, on purpose** -- unlike `_snapshot_portfolios`
+    above, which raises `SkipJob` on a non-trading day because a close
+    that will never arrive is a terminal condition. `apply_due_corporate_actions`
+    selects on `ex_date <= today` with no notion of a trading day at all
+    (its own docstring), and none of this module's other non-file-based
+    jobs (`sync_corporate_actions` itself, `sync_instruments`, ...) gate on
+    `calendar.is_trading_day` either -- only `eod_ingest` and
+    `delivery_backfill` do, because they need a bhavcopy file that
+    genuinely does not exist on a non-trading day. Nothing here depends on
+    one: running on a weekend the scheduler fires on anyway is harmless --
+    there is no live session to race a split against -- and it gets ahead
+    of Monday's open rather than waiting for it.
+
+    **`claimed=0` has more than one cause, and an earlier version of this
+    docstring conflated two of them.**
+
+    *If the 07:30 ingest has not run or failed*, there is no
+    `corporate_actions` row for `apply_due_corporate_actions`'s `due` query
+    to find, so this returns the same `claimed=0` a day with nothing due
+    produces, and the next day's 08:45 tick picks it up once the row exists.
+    There is no same-day retry here, matching the ingest's own: a job that
+    fires once a day has nothing a second same-day tick could usefully
+    retry.
+
+    *If the row exists but `instrument_id` is still NULL* -- an instrument
+    the master did not yet know at 07:30, whose link `sync_instruments`
+    (08:00) would normally backfill -- that is **not** the same case. The row
+    **is** found by `due`. This docstring previously claimed there was
+    nothing to find, which was false, and the difference is not cosmetic: an
+    unlinked action yields no candidates, and a sweep that treats "no
+    candidates" as "completed" stamps `applied_at` and so excludes the action
+    from every later sweep **even once the link lands**. That is a permanent
+    silent loss, not a day's delay, and whether this job's `claimed=0` means
+    the one or the other is decided entirely in
+    `apply_due_corporate_actions`'s selection -- see its own docstring for
+    what it does with an unlinked action and why. Nothing in this wrapper can
+    tell the two apart, which is the point worth knowing here.
+
+    **`day` is deliberately ignored, and after the fix wave that is a
+    correctness argument rather than a tidiness one.**
+    `apply_due_corporate_actions` derives `today` from the injected clock in
+    IST and takes no date parameter at all, so `run_scheduled(..., day=<a
+    past date>)` sweeps against today regardless -- the same answer
+    `_snapshot_portfolios` gives for the same question, and for the same
+    stated reason: a job that selects on one day and *writes* as of another
+    produces a hybrid result that looks entirely plausible and is wrong.
+    Here the writes are `applied_at = clock.now()`, a cash credit and an
+    order cancellation, none of which can be backdated. Worse, the sweep's
+    ex-date fence is keyed on `ex_date < today`: honouring a `day` equal to
+    an action's own ex-date would switch that fence *off* while the real
+    today is later, which is exactly how a position bought after the ex-date
+    gets scaled (see `_opened_after_the_ex_date`). `day` keys the job-run row
+    this call is recorded against, which is all it is for on this path;
+    nothing in `src/` passes one.
+
+    **The return value counts claimed (action, portfolio) pairs, never
+    "actions applied"** -- `apply_due_corporate_actions`'s own docstring is
+    explicit that its count is pairs, not actions (one action can span
+    many portfolios), and that this call cannot tell "nothing was due"
+    from "every candidate failed": both read `claimed=0`. The detail
+    string below is worded so a reader of `/system/status` cannot mistake
+    pairs for actions; disambiguating the two zero cases is not this
+    string's job -- `apply_due_corporate_actions` already logs a `WARNING`
+    with `exc_info=True` for every candidate that failed, and a wrapper
+    log line keyed only on this return value could not repeat that signal
+    without either staying silent (when some, not all, candidates failed)
+    or firing falsely on the ordinary, successful "nothing was due" day.
+    """
+    assert deps.redis is not None  # run_scheduled always supplies one
+    claimed = await apply_due_corporate_actions(session, deps.clock, redis=deps.redis)
+    return f"claimed={claimed} pairs"
 
 
 async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -218,6 +307,7 @@ async def _exit_date_triggers(session: AsyncSession, deps: JobDeps, day: date) -
 JOBS: dict[str, MarketJob] = {
     "calendar_sync": sync_calendar,
     "corporate_actions_sync": sync_corporate_actions,
+    "corporate_actions_apply": _corporate_actions_apply,
     "instruments_sync": sync_instruments,
     "instrument_details_sync": sync_instrument_details,
     "eod_ingest": eod_ingest,
@@ -246,6 +336,11 @@ def calendar_sync_task() -> str:
 @celery_app.task(name="paperbull.corporate_actions_sync")
 def corporate_actions_sync_task() -> str:
     return _run("corporate_actions_sync")
+
+
+@celery_app.task(name="paperbull.corporate_actions_apply")
+def corporate_actions_apply_task() -> str:
+    return _run("corporate_actions_apply")
 
 
 @celery_app.task(name="paperbull.instruments_sync")

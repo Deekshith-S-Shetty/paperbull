@@ -108,7 +108,7 @@ between them.
 ## File Structure
 
 **Backend — new**
-- `backend/alembic/versions/0018_corporate_action_applications.py` — `applied_at` on `corporate_actions`, plus whatever Task 3 decides it needs for the §4.7 invariant.
+- `backend/alembic/versions/0018_corporate_action_applied_at.py` — `applied_at` on `corporate_actions`, plus whatever Task 3 decides it needs for the §4.7 invariant. (Renamed during execution: it was written as `0018_corporate_action_applications.py`, a name that promised a table it never created. Task 3 turned out to need no schema at all; the table arrived in Task 5 as `0019_corporate_action_applications.py`, and two revisions sharing one slug was the confusion worth removing.)
 - `backend/src/paperbull/trading/corporate_actions.py` — the applier. Owns "what an action does to a portfolio" and nothing else.
 - `backend/tests/trading/test_corporate_actions.py`
 
@@ -126,7 +126,7 @@ between them.
 ## Task 1: `applied_at`, and a constraint that makes double-application impossible
 
 **Files:**
-- Create: `backend/alembic/versions/0018_corporate_action_applications.py`
+- Create: `backend/alembic/versions/0018_corporate_action_applied_at.py` (renamed during execution — see the file list above)
 - Modify: `backend/src/paperbull/market_data/corporate_actions/models.py`
 - Test: `backend/tests/market_data/test_corporate_actions.py`, `backend/tests/alembic/test_migrations.py`
 
@@ -255,7 +255,7 @@ one would pass under any of the three.
 
 Requirements the table compresses:
 
-- **`LedgerEntryType.DIVIDEND` exists at `trading/enums.py:39` with no writer.** This task is its first. Use `ledger.append`, which already quantises to paise with `ROUND_HALF_UP`, and set `ref_type`/`ref_id` so the credit traces back to the action that caused it.
+- **`LedgerType.DIVIDEND` exists at `trading/enums.py:32` with no writer.** This task is its first. Use `ledger.append`, which already quantises to paise with `ROUND_HALF_UP`, and set `ref_type`/`ref_id` so the credit traces back to the action that caused it. (Corrected during execution: this plan and the pre-flight scan both said `LedgerEntryType`, a type that does not exist. The member and the file were right; the type name was never re-derived from the code. Task 4 found it.)
 - **Take the portfolio lock first.** The global order is portfolio → holding → order, and M2b reproduced a real `asyncpg.DeadlockDetectedError` from an inversion. This function touches all three, so it is exactly the shape that deadlocks.
 - **A cancelled order releases its reserved cash.** `cancel_order` already does this; do not reimplement it, and do not bypass it.
 - **An exit plan survives the adjustment.** M2b's rule is that *a position reaching zero spends its plan* — an adjustment does not reach zero, so the plan must persist with adjusted figures. Do not let a quantity change look like a close.

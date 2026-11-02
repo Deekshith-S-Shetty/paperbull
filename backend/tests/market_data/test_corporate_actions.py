@@ -141,6 +141,25 @@ async def test_duplicate_series_records_collapse_to_one_row(db_session: AsyncSes
     assert total == 1
 
 
+async def test_a_new_corporate_action_has_not_been_applied_yet(db_session: AsyncSession) -> None:
+    # §3.4: "Corporate actions (applied once, tracked by `applied_at`)" --
+    # this is the idempotency column the rest of M2e relies on. A freshly
+    # stored action, built directly rather than through the NSE parse path
+    # (irrelevant to a column default), must start unapplied.
+    action = CorporateAction(
+        isin="INE000A01999",
+        symbol="TCC",
+        ex_date=date(2026, 9, 4),
+        kind="split",
+        price_factor=Decimal("0.2"),
+        subject="Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 2/- Per Share",
+        created_at=CLOCK.now(),
+    )
+    db_session.add(action)
+    await db_session.flush()
+    assert action.applied_at is None
+
+
 async def test_upsert_links_known_instruments_immediately(db_session: AsyncSession) -> None:
     db_session.add(
         Instrument(

@@ -809,6 +809,8 @@ export interface components {
         };
         /** OrderOut */
         OrderOut: {
+            /** Cancel Reason */
+            cancel_reason: string | null;
             /** Expires At */
             expires_at: string | null;
             /** Id */

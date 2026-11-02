@@ -4,11 +4,14 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import JobDeps
 from paperbull.market_data.nse.http import NseHttp
@@ -20,7 +23,7 @@ from paperbull.trading.models import PortfolioSnapshot
 from paperbull.worker.celery_app import BEAT_SCHEDULE, celery_app
 from paperbull.worker.runtime import run_scheduled
 from paperbull.worker.tasks import JOBS
-from tests.trading.test_ledger import make_portfolio
+from tests.trading.test_ledger import NOW, make_portfolio
 from tests.trading.test_schema import make_holding, make_instrument
 
 DAY = date(2026, 9, 28)  # a Monday -- a trading day, and `test_ledger.NOW`'s own date
@@ -30,6 +33,9 @@ AFTER_CLOSE = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)  # 17:30 IST, after the 1
 # 18:30 IST on a Saturday: the scheduler can still fire on a non-trading day,
 # and that is exactly the case this file's "does nothing" test exercises.
 SATURDAY_EVENING = datetime(2026, 10, 3, 13, 0, tzinfo=UTC)
+# 08:45 IST on that same Saturday -- `corporate_actions_apply`'s own slot,
+# on a day with no session for a split's price gap to race a stop against.
+SATURDAY_MORNING = datetime(2026, 10, 3, 3, 15, tzinfo=UTC)
 
 
 async def put_candle(db_session: AsyncSession, instrument_id: int, day: date, close: str) -> None:
@@ -75,6 +81,37 @@ async def delisted(db_session: AsyncSession, instrument: Instrument) -> None:
     """
     instrument.in_equity_master = False
     instrument.last_traded_on = LONG_GONE
+    await db_session.flush()
+
+
+async def seed_due_dividend(
+    db_session: AsyncSession, instrument: Instrument, *, ex_date: date, amount: str = "5.0000"
+) -> None:
+    """One ready-to-apply dividend -- the minimal row `apply_due_corporate_actions`'s
+
+    `due` query selects on (`applied_at IS NULL`, `ex_date <= today`). A
+    dividend, not a split or bonus: it only touches the cash ledger, so it
+    needs nothing beyond a holding with a positive quantity -- no
+    `ExitPlan`, no pending order -- which keeps the tests using this about
+    the *schedule's* decisions (holiday, not-yet-ingested), not the
+    applier's own arithmetic, already covered in
+    tests/trading/test_corporate_actions.py.
+    """
+    db_session.add(
+        CorporateAction(
+            instrument_id=instrument.id,
+            isin=instrument.isin,
+            symbol=instrument.symbol,
+            ex_date=ex_date,
+            record_date=None,
+            kind=ActionKind.DIVIDEND.value,
+            price_factor=None,
+            dividend_amount=Decimal(amount),
+            subject=f"Dividend - Rs {amount} Per Share",
+            created_at=NOW,
+            applied_at=None,
+        )
+    )
     await db_session.flush()
 
 
@@ -139,6 +176,61 @@ def test_exit_date_triggers_is_registered_and_scheduled_for_15_20_ist() -> None:
     schedule = BEAT_SCHEDULE["exit-date-triggers"]["schedule"]
     assert schedule.hour == {15}
     assert schedule.minute == {20}
+
+
+def test_corporate_actions_apply_is_registered_and_scheduled_for_0845_ist() -> None:
+    """08:45 IST -- between the 07:30 ingest and 09:17's `session-open-fills`
+
+    (Task 7 brief). Asserted together with the entry's own `task` string,
+    not just its hour/minute: pinning only the time would pass a mutation
+    that swaps this entry's `task` with a neighbour's, leaving both
+    schedules individually valid and both jobs wired to the wrong time
+    while every argument-reading test stays green -- exactly the defect
+    Step 3's warning names, found by review in M2d's own schedule work.
+    """
+    assert "corporate_actions_apply" in JOBS
+    assert celery_app.conf.timezone == "Asia/Kolkata"
+    entry = BEAT_SCHEDULE["corporate-actions-apply"]["schedule"]
+    assert (entry.hour, entry.minute) == ({8}, {45})
+    assert BEAT_SCHEDULE["corporate-actions-apply"]["task"] == "paperbull.corporate_actions_apply"
+
+
+def test_corporate_actions_apply_sits_between_its_ingest_and_session_open_fills() -> None:
+    """The ordering is the requirement, not merely the hour (Task 7 brief,
+
+    Step 1): after the 07:30 ingest that creates the rows this sweep reads
+    (`corporate-actions-daily`), after both instrument syncs (08:00, 08:20)
+    so nothing this sweep touches is mid-rewrite, and clear of 09:17's
+    `session-open-fills` by 32 minutes -- the boundary that actually
+    matters, because that job evaluates every stop/target against the
+    day's opening price *before* filling queued orders (section 4.3's gap
+    rule, which exists so a stop that gapped overnight sells before a
+    queued buy adds to the position) and a split's price gap is not a real
+    gap: an applier running after that pass would fire every stop on the
+    instrument on the strength of its own adjustment.
+
+    Compared as minutes-since-midnight read directly off each entry's own
+    (hour, minute) -- never as two "next occurrence" instants computed from
+    `now()`. That comparison is only well-defined while the wall clock sits
+    outside the span the two entries cover, and an earlier version of
+    exactly this idea (M2d) shipped that mistake: quietly flaky for the ten
+    minutes between its own two entries, every day, until a follow-up
+    replaced it.
+    """
+
+    def minutes_of(entry_key: str) -> int:
+        schedule = BEAT_SCHEDULE[entry_key]["schedule"]
+        hour, minute = next(iter(schedule.hour)), next(iter(schedule.minute))
+        return hour * 60 + minute
+
+    ingest = minutes_of("corporate-actions-daily")
+    instruments = minutes_of("instruments-daily")
+    instrument_details = minutes_of("instrument-details-daily")
+    apply_at = minutes_of("corporate-actions-apply")
+    fills = minutes_of("session-open-fills")
+
+    assert ingest < instruments < instrument_details < apply_at < fills
+    assert fills - apply_at == 32
 
 
 def test_the_snapshot_job_runs_after_the_bhavcopy() -> None:
@@ -265,23 +357,31 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
     next_fire("snapshot-portfolios", 18, 45)
     next_fire("market-series-1900", 19, 0)
     next_fire("market-series-retry-2130", 21, 30)
+    # Task 7: verified the same way, by construction -- not by reading
+    # `crontab(minute=45, hour=8)`'s own arguments back, which is exactly
+    # what would stay green under a timezone mix-up.
+    next_fire("corporate-actions-apply", 8, 45)
 
 
 @pytest.fixture
-async def job_deps(tmp_path: Path) -> AsyncIterator[JobDeps]:
+async def job_deps(tmp_path: Path, redis_client: Redis) -> AsyncIterator[JobDeps]:
     """`http`/`assets` are real `NseHttp` instances, never called by the job
 
     under test here -- `_snapshot_portfolios` touches neither, so this only
     needs to satisfy `JobDeps`'s required fields, the same way
     `tests/market_data/test_jobs.py`'s own `deps` fixture does. `clock`
     starts after DAY's close; tests that need a different instant call
-    `job_deps.clock.set(...)`.
+    `job_deps.clock.set(...)`. `redis` is the Testcontainers client (its own
+    container, never the dev stack's live DB 0/1) -- added so
+    `corporate_actions_apply`, which `assert`s it is non-`None` the same way
+    `_session_open_fills` and `_exit_date_triggers` do, can be called
+    directly through this fixture rather than only through `run_scheduled`.
     """
     async with (
         NseHttp(tmp_path / "nse", min_interval=0.0) as http,
         NseHttp(tmp_path / "assets", min_interval=0.0) as assets,
     ):
-        yield JobDeps(http=http, clock=FakeClock(AFTER_CLOSE), assets=assets)
+        yield JobDeps(http=http, clock=FakeClock(AFTER_CLOSE), assets=assets, redis=redis_client)
 
 
 async def test_snapshot_portfolios_snapshots_every_active_portfolio(
@@ -347,6 +447,71 @@ async def test_snapshot_portfolios_records_a_holiday_as_skipped_not_succeeded(
 
     count = await db_session.scalar(select(func.count()).select_from(PortfolioSnapshot))
     assert count == 0
+
+
+async def test_corporate_actions_apply_runs_on_a_non_trading_day_too(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    """No calendar gate here, unlike `snapshot_portfolios` just above.
+
+    `apply_due_corporate_actions` selects on `ex_date <= today` with no
+    notion of a trading day at all (its own docstring), and none of its
+    siblings that are not file-based (`sync_corporate_actions` itself,
+    `sync_instruments`, `sync_instrument_details`, ...) gate on
+    `calendar.is_trading_day` either -- only `eod_ingest` and
+    `delivery_backfill` do, because they need a bhavcopy file that
+    genuinely does not exist on a non-trading day. Nothing here depends on
+    one: running on a weekend the scheduler fires on anyway is harmless --
+    there is no live session to race a split against -- and it gets ahead
+    of Monday's open rather than waiting for it. Same Saturday instant as
+    `test_snapshot_portfolios_records_a_holiday_as_skipped_not_succeeded`
+    above, on purpose, to measure the two jobs' deliberately different
+    answers to the identical clock.
+    """
+    portfolio = await make_portfolio(db_session, "capply-weekend@example.com")
+    instrument = await make_instrument(db_session, symbol="DIVW", isin="INEDIVW0001")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    await seed_due_dividend(db_session, instrument, ex_date=PREVIOUS_SESSION)
+    await db_session.commit()
+    job_deps.clock.set(SATURDAY_MORNING)
+
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+
+    assert detail == "claimed=1 pairs"
+
+
+async def test_corporate_actions_apply_claims_nothing_before_the_ingest_has_run(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    """The ingest (`corporate-actions-daily`, 07:30 IST) and this job
+
+    (`corporate-actions-apply`, 08:45 IST) are different Celery entries;
+    nothing enforces that the first has finished before the second fires
+    on a given morning. If it has not -- the 07:30 run failed outright, or
+    `link_instruments` has not reached this instrument yet (both
+    pre-existing per the Task 7 brief, not this job's to fix) -- there is
+    simply no `corporate_actions` row for it yet. `due`'s query finds no
+    candidate, and this returns the same `claimed=0` a day with nothing
+    due produces -- not an error, and not distinguishable from "nothing
+    was due" (`apply_due_corporate_actions`'s own documented limit). Once
+    the row exists the very next call -- standing in for tomorrow's
+    08:45 tick, since the ingest itself carries no same-day retry entry
+    either -- claims it.
+    """
+    portfolio = await make_portfolio(db_session, "capply-not-ingested@example.com")
+    instrument = await make_instrument(db_session, symbol="DIVN", isin="INEDIVN0001")
+    await make_holding(db_session, portfolio.id, instrument.id)
+    await db_session.commit()
+
+    before = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+    assert before == "claimed=0 pairs"
+
+    # The ingest "arrives" -- the row now exists.
+    await seed_due_dividend(db_session, instrument, ex_date=PREVIOUS_SESSION)
+    await db_session.commit()
+
+    after = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+    assert after == "claimed=1 pairs"
 
 
 async def test_a_holiday_run_is_recorded_as_skipped_through_the_runner(

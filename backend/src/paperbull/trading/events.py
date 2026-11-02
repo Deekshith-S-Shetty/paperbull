@@ -84,6 +84,7 @@ def _order_json(order: Order) -> dict[str, Any]:
         ),
         "trigger_reason": order.trigger_reason,
         "rejection_reason": order.rejection_reason,
+        "cancel_reason": order.cancel_reason,
         "placed_at": order.placed_at.isoformat(),
         "expires_at": order.expires_at.isoformat() if order.expires_at is not None else None,
     }

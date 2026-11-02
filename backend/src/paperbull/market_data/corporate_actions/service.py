@@ -71,6 +71,49 @@ class CorporateActionsService:
             inst = known.get(value["isin"])
             value["instrument_id"] = inst.id if inst else None
         stmt = insert(CorporateAction).values(values)
+        # `applied_at` is deliberately absent from this SET: re-ingesting an
+        # action must never un-apply it, and NSE's window re-sends every row
+        # for about a month, so an applied action is re-upserted daily.
+        #
+        # **`price_factor` is overwritten, and since M2e that column is an
+        # input to a *historical* reconciliation and not only a forward
+        # adjustment.** §4.7's invariant 2 is checked as a replay that joins
+        # `corporate_action_applications` (what was applied, and when) to this
+        # table (by how much) -- so if a stored factor ever changes after the
+        # action has been applied, say because `parser.py` is corrected, the
+        # replay joins the **new** factor to the **old** application and
+        # invariant 2 goes false retroactively, for every portfolio that was
+        # adjusted by the old one. The holdings themselves are not re-scaled by
+        # anything; only the arithmetic that checks them moves.
+        #
+        # Not guarded here. **An earlier version of this comment said Postgres
+        # forbids a sub-select in an `ON CONFLICT DO UPDATE` clause. That is
+        # false** -- measured on this project's own image (PostgreSQL 16.15),
+        # where the correlated form is accepted and does exactly the right
+        # thing:
+        #
+        #     ON CONFLICT (isin) DO UPDATE SET price_factor = CASE
+        #       WHEN EXISTS (SELECT 1 FROM corporate_action_applications a
+        #                    WHERE a.corporate_action_id = corporate_actions.id)
+        #       THEN corporate_actions.price_factor      -- applied: freeze it
+        #       ELSE excluded.price_factor END           -- not yet: take NSE's
+        #
+        # (Probed with two rows, one with an application row and one without:
+        # the first kept its stored factor, the second took the incoming one.)
+        # The real obstacle is narrower and cosmetic: SQLAlchemy's
+        # `select(...).exists()` will not auto-correlate against the INSERT
+        # target here -- `correlate` and `correlate_except` both leave
+        # `corporate_actions` in the subquery's FROM -- so expressing it needs
+        # a `text()` fragment in the middle of an otherwise typed statement.
+        #
+        # What remains true, and is the actual reason this is deferred rather
+        # than patched: the column that is *cheapest* to reach, `applied_at`,
+        # means only "the sweep ran to completion", so it is NULL during
+        # exactly the partially-applied window the hazard is worst in.
+        # Freezing on `applied_at IS NOT NULL` alone would be a guard that
+        # looked complete and was not. Recorded in the M2e deferred note with
+        # three options -- the `CASE` above being the cheapest -- so the fix
+        # can be chosen whole rather than half-applied here.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_corporate_actions_isin_ex_subject",
             set_={

@@ -174,6 +174,14 @@ class OrderOut(BaseModel):
     status: str
     reserved_amount: Decimal | None
     rejection_reason: str | None
+    # Why the *engine* cancelled this order, as opposed to the trader who
+    # placed it -- `None` for a trader's own cancel or `reset_portfolio`'s
+    # bulk cancel. Carried here deliberately, unlike `trigger_reason`
+    # (M2d deferred item 21): a disconnected or later-reconnecting trader
+    # reads this endpoint, not the `order_update` socket event, so a reason
+    # absent from this schema would be undisplayable exactly the way
+    # `trigger_reason` already is.
+    cancel_reason: str | None
     placed_at: datetime
     expires_at: datetime | None
 
@@ -323,6 +331,7 @@ def _order_out_with_symbol(order: Order, symbol: str) -> OrderOut:
             _money(order.reserved_amount) if order.reserved_amount is not None else None
         ),
         rejection_reason=order.rejection_reason,
+        cancel_reason=order.cancel_reason,
         placed_at=order.placed_at,
         expires_at=order.expires_at,
     )

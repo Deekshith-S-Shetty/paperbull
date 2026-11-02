@@ -374,11 +374,25 @@ retry after a failed bhavcopy is safe. The snapshot's `cash` is the derived
 read back -- cash remains, everywhere, a sum rather than a column.
 
 **The Nifty 50 as a benchmark.** The index exists as an instrument with
-`asset_class = nse_index`, its daily levels fetched once a day from Yahoo's
-`^NSEI` at 18:35 IST -- ten minutes ahead of the snapshot job, so the
-benchmark's level for a day is on file before the snapshot that will be
-compared against it. The NSE cash bhavcopy is equity-only and never carries
-an index, which is why it comes from a different source.
+`asset_class = nse_index`, and its daily levels come from **NSE's own index
+close file**, ingested into `market_series` under `keys.NIFTY_50` by
+`sync_market_series` at **19:00 IST** (retried at 21:30). The NSE cash
+bhavcopy is equity-only and never carries an index, which is why it comes
+from a separate file rather than the same one as the equities.
+
+That series lands *after* the 18:45 snapshot job rather than before it, and
+needs no reordering: the two series are joined at **read** time by
+`GET /portfolios/{id}/snapshots`, not at write time, so a benchmark one day
+behind the portfolio curve between 18:45 and 19:00 draws a short gap at the
+right-hand edge rather than a wrong figure anywhere.
+
+*(This paragraph previously described the levels as fetched from Yahoo's
+`^NSEI` at 18:35, "ten minutes ahead of the snapshot job". All three parts
+went stale together when an M2d follow-up found `market_series` had been
+carrying the official NSE series since M1 and retired the duplicate Yahoo
+ingest — including the ordering rationale, which the change inverted. The
+live-polling keymap further down still builds Yahoo symbols for **equity**
+quotes; that is a different mechanism and still accurate.)*
 
 **An index is not tradeable, and that is enforced rather than assumed.** Four
 guard sites refuse it -- order validation, `execute_fill` (the backstop for
@@ -433,3 +447,57 @@ Three things about the mechanism are deliberate:
   order is committed and every failure is swallowed with a warning, so a
   broken event bus costs you live updates and never reports a booked order
   as failed.
+
+## Corporate actions (M2e)
+
+§3.4's two rows had been ingested since M1 and never applied to a portfolio
+-- M1's job fetches NSE's own corporate-actions file into `corporate_actions`
+and does nothing else with it. This milestone is the applier.
+
+**What a split or bonus does to a portfolio, with no trade involved.** A
+holding's `qty` and `avg_cost` are rescaled so the position is worth the same
+money in a different number of shares, and if the holding has an exit plan,
+its `stop_loss` and `target` are rescaled the same way and re-aligned to the
+instrument's own tick size -- an adjusted stop is still a real, placeable
+price, never a number that happens to fall between two ticks. Any pending
+**limit** order on the instrument that was placed before the action applied
+is cancelled -- its price was chosen against a share count that no longer
+exists -- and its reserved cash returns to the portfolio. The Orders screen
+says why: a cancelled row this engine cancelled, rather than the trader, now
+carries "This order was cancelled because of a corporate action." A limit
+order placed *after* the action is left alone, because its price was never
+wrong. A market order is never cancelled either: it names no price, so the
+session open it will fill at is already the adjusted one.
+
+**What a dividend does.** `amount per share x qty held at the ex-date` is
+credited to `cash_ledger` as a `dividend` entry, traceable back to the
+action that paid it. Nothing else moves -- no shares change, no order is
+touched.
+
+**An action applies exactly once, per portfolio, enforced by the database.**
+A `corporate_action_applications` row, one per `(action, portfolio)` pair
+with a `UNIQUE` constraint behind it, is what makes a second application
+impossible rather than merely unlikely -- not a lock held for the length of
+one request, which could never survive a retry or a worker restart between
+two portfolios. `corporate_actions.applied_at` is a second, *global* stamp
+with a narrower meaning: it only ever says "the sweep that visits every
+portfolio holding this instrument has finished," which is why a NULL stamp
+means "not applied **somewhere**," never "not applied anywhere."
+
+**It applies before the market opens, not after.** A daily sweep at
+**08:45 IST** applies every corporate action whose ex-date has arrived --
+after the 07:30 ingest that can create new rows for it to find, and a clear
+32 minutes before `session-open-fills` (09:17 IST) queues the day's trading.
+That ordering is the reason a split cannot fire a stop it shouldn't: the
+holding and its exit plan are already rescaled by the time the morning's
+fills and trigger checks run against the day's opening price, so a stop
+that was a real risk yesterday is not read as a false one today purely
+because the share count changed overnight.
+
+One gap in this picture, left open rather than built: the Holdings screen
+does not yet say *why* a position's quantity changed. A user who held 100
+shares and now holds 200 sees the new figure with nothing on the row
+explaining the split behind it -- the Orders screen's cancellation notice is
+the only one of §3.4's two user-facing signals that shipped. Recorded, with
+the shape a fix would take, in
+`docs/superpowers/notes/2026-11-01-m2e-deferred.md`.
