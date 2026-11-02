@@ -189,6 +189,22 @@ depends on them.
   rows first within an ex-date, so a dividend sharing its ex-date with a
   bonus is credited ₹1,250 on the quantity it was declared against rather
   than ₹2,500 on the doubled one.
+
+  **The `<` in `ex_date < today` is a decision, not an oversight — do not
+  "fix" it to `<=` without reading this.** The final re-review measured the
+  wider form as free (427 trading and worker tests green) and a provable
+  no-op on the scheduled path: the sweep runs at 08:45 IST, the market opens
+  at 09:15, so no fill can exist at or after 00:00 IST of the ex-date when
+  the fence is evaluated, and no genuine holder can be falsely excluded
+  because holding at the ex-date makes the signed-fills condition false. The
+  only thing `<=` would close is a hole reachable by an **off-schedule or
+  manual** sweep after the open — which nothing in `src/` does, the 08:45
+  beat entry being the function's only caller.
+  **The owner was asked at merge and chose to keep `<`**, on the grounds that
+  it is what was reviewed end to end and the hole needs a caller that does
+  not exist. Note the choice is currently **unasserted by any test**: if you
+  take the hardening later, pin the `<` / `<=` decision with one, because
+  nothing presently fails if it flips.
 - ~~**§4.7's replay carried a `price_factor IS NOT NULL` predicate that
   guarded nothing.**~~ **Fixed (review F3).** The fixture's seeded dividend
   had no `corporate_action_applications` row, so the fold's join discarded it
