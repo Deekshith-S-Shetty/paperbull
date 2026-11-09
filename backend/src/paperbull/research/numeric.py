@@ -31,13 +31,28 @@ recovery. At realistic trading magnitudes -- prices up to a few lakh rupees,
 quantities up to a few crore shares -- the value fits inside `float64`'s
 ~15-17 significant decimal digits, so the loss sits below the scale's own
 last digit. This is checked (`tests/research/test_numeric.py`), not merely
-asserted, and it does NOT hold at `QTY_SCALE`'s (18,8) own column maximum:
-a quantity with 10 integer digits (e.g. `9999999999.99999999`, 18
-significant digits) exceeds `float64`'s precision and round-trips wrong.
-No position in this system is ever within orders of magnitude of 10 billion
-shares, so this is a schema ceiling, not a live risk -- but it is a real
-edge of this boundary and a future caller feeding `to_float` a quantity
-anywhere near that size should not trust the round trip.
+asserted.
+
+**It does NOT hold at any of the three scales' own column maxima, and the
+ceiling is shared rather than peculiar to one of them.** All three columns
+are `NUMERIC(18, *)` -- 18 significant digits wherever the decimal point
+sits -- and `float64` carries ~15-17, so each one round-trips wrong at its
+own maximum. Measured, all three:
+
+    PRICE (18,4)     99999999999999.9999  ->  100000000000000.0000
+    MONEY (18,2)     9999999999999999.99  ->  10000000000000000.00
+    QTY   (18,8)     9999999999.99999999  ->  10000000000.00000000
+
+An earlier version of this paragraph described this as a property of
+`QTY_SCALE` alone, which was misleading by omission: a reader auditing this
+file would have concluded the other two scales had no such edge. The cause
+is the significant-digit count, not the scale.
+
+No price, cash balance or position in this system is ever within orders of
+magnitude of 10^16, so this is a schema ceiling rather than a live risk --
+but it is a real edge of this boundary, and a caller feeding `to_float` a
+figure anywhere near any column's maximum should not trust the round trip.
+`test_the_column_maximum_round_trip_breaks_at_every_scale` pins all three.
 """
 
 from decimal import ROUND_HALF_UP, Decimal

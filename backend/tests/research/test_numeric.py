@@ -61,12 +61,31 @@ def test_qty_scale_round_trips_at_realistic_trading_magnitudes() -> None:
     assert from_float(to_float(qty), QTY_SCALE) == qty
 
 
-def test_qty_scale_round_trip_breaks_at_its_own_column_maximum() -> None:
-    # NUMERIC(18,8) allows 10 integer digits + 8 decimal digits = 18
-    # significant digits, which exceeds float64's ~15-17 digit precision.
-    # This is the documented edge of the boundary (see the module
-    # docstring): no real position is ever within orders of magnitude of
-    # 10 billion shares, so this is a schema ceiling, not a live risk -- but
-    # it is pinned here rather than left as an unverified claim in prose.
-    qty = Decimal("9999999999.99999999")
-    assert from_float(to_float(qty), QTY_SCALE) != qty
+@pytest.mark.parametrize(
+    ("scale", "column_max"),
+    [
+        (PRICE_SCALE, Decimal("99999999999999.9999")),  # NUMERIC(18,4)
+        (MONEY_SCALE, Decimal("9999999999999999.99")),  # NUMERIC(18,2)
+        (QTY_SCALE, Decimal("9999999999.99999999")),  # NUMERIC(18,8)
+    ],
+    ids=["price", "money", "qty"],
+)
+def test_the_column_maximum_round_trip_breaks_at_every_scale(
+    scale: Decimal, column_max: Decimal
+) -> None:
+    # All three columns are NUMERIC(18, *) -- 18 significant digits wherever
+    # the decimal point sits -- and float64 carries ~15-17, so each one
+    # round-trips wrong at its own maximum. **Parametrized across all three
+    # deliberately:** an earlier version of this test covered only QTY_SCALE,
+    # and the module docstring correspondingly described the ceiling as a
+    # property of that one scale. A reviewer measured the other two and found
+    # the same failure, so the limitation is the significant-digit count, not
+    # the scale -- and a reader auditing one scale's test would otherwise
+    # have concluded the others had no such edge.
+    #
+    # Asserting `!=` pins a *limitation*, so it is worth saying what stops it
+    # being vacuous: `test_*_round_trips_at_its_own_scale` above asserts
+    # equality at realistic magnitudes for each of the same three scales, so
+    # a change that broke the round trip everywhere would fail those rather
+    # than quietly satisfying this one.
+    assert from_float(to_float(column_max), scale) != column_max
