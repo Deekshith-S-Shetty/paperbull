@@ -20,6 +20,7 @@ dependencies = [
   "yfinance>=1.7",
   "protobuf>=7.36",
   "websockets>=17",
+  "vectorbt==1.2.0",
 ]
 
 [dependency-groups]
