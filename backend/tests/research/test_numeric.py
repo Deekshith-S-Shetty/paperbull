@@ -34,7 +34,7 @@ def test_to_float_refuses_a_non_decimal() -> None:
 
 
 def test_price_scale_keeps_the_fourth_decimal_place() -> None:
-    # candles_daily is NUMERIC(18,4). The two round-trip tests above both use
+    # candles_daily is NUMERIC(14,4). The two round-trip tests above both use
     # fixture prices (1250.6500, 0.1000) that happen to be exactly
     # representable at 2dp too, so they would pass even with PRICE_SCALE
     # quantizing away the third and fourth decimal places -- a sabotage that
@@ -64,28 +64,35 @@ def test_qty_scale_round_trips_at_realistic_trading_magnitudes() -> None:
 @pytest.mark.parametrize(
     ("scale", "column_max"),
     [
-        (PRICE_SCALE, Decimal("99999999999999.9999")),  # NUMERIC(18,4)
         (MONEY_SCALE, Decimal("9999999999999999.99")),  # NUMERIC(18,2)
         (QTY_SCALE, Decimal("9999999999.99999999")),  # NUMERIC(18,8)
     ],
-    ids=["price", "money", "qty"],
+    ids=["money", "qty"],
 )
-def test_the_column_maximum_round_trip_breaks_at_every_scale(
+def test_the_column_maximum_round_trip_breaks_for_the_eighteen_digit_scales(
     scale: Decimal, column_max: Decimal
 ) -> None:
-    # All three columns are NUMERIC(18, *) -- 18 significant digits wherever
-    # the decimal point sits -- and float64 carries ~15-17, so each one
-    # round-trips wrong at its own maximum. **Parametrized across all three
-    # deliberately:** an earlier version of this test covered only QTY_SCALE,
-    # and the module docstring correspondingly described the ceiling as a
-    # property of that one scale. A reviewer measured the other two and found
-    # the same failure, so the limitation is the significant-digit count, not
-    # the scale -- and a reader auditing one scale's test would otherwise
-    # have concluded the others had no such edge.
+    # `cash_ledger.amount` is NUMERIC(18,2) and `holdings.qty` NUMERIC(18,8) --
+    # 18 significant digits either way, against float64's ~15-17 -- so each
+    # round-trips wrong at its own maximum.
     #
-    # Asserting `!=` pins a *limitation*, so it is worth saying what stops it
-    # being vacuous: `test_*_round_trips_at_its_own_scale` above asserts
-    # equality at realistic magnitudes for each of the same three scales, so
-    # a change that broke the round trip everywhere would fail those rather
-    # than quietly satisfying this one.
+    # **`PRICE_SCALE` is deliberately NOT in this list, and an earlier version
+    # of this test had it.** That version asserted the break at
+    # `99999999999999.9999`, an 18-digit value `candles_daily`'s OHLC columns
+    # cannot store: they are NUMERIC(14,4), not (18,4) as the plan and this
+    # module's own comment both claimed. So the parametrized case passed while
+    # pinning a limitation that does not exist at a price that cannot occur.
+    # The real price maximum is exact -- see the test below, which is the
+    # honest version of the same check.
     assert from_float(to_float(column_max), scale) != column_max
+
+
+def test_a_price_at_its_real_column_maximum_is_exact() -> None:
+    # The counterpart to the two breaking scales above, and the reason this
+    # file no longer claims a universal ceiling: `candles_daily` OHLC is
+    # NUMERIC(14,4) (`alembic/versions/0007_candles_daily.py:27`), so its
+    # maximum carries 14 significant digits -- inside float64's ~15-17 -- and
+    # round-trips exactly. Asserted rather than left implicit, because the
+    # module docstring now states it as a positive fact.
+    price_max = Decimal("9999999999.9999")
+    assert from_float(to_float(price_max), PRICE_SCALE) == price_max

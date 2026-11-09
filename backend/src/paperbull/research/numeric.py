@@ -33,31 +33,40 @@ quantities up to a few crore shares -- the value fits inside `float64`'s
 last digit. This is checked (`tests/research/test_numeric.py`), not merely
 asserted.
 
-**It does NOT hold at any of the three scales' own column maxima, and the
-ceiling is shared rather than peculiar to one of them.** All three columns
-are `NUMERIC(18, *)` -- 18 significant digits wherever the decimal point
-sits -- and `float64` carries ~15-17, so each one round-trips wrong at its
-own maximum. Measured, all three:
+**It does NOT hold at the two 18-digit columns' own maxima, and it DOES hold
+for prices** -- the difference is the significant-digit count, which is 18
+for `cash_ledger.amount` and `holdings.qty` and only **14** for
+`candles_daily`'s OHLC. `float64` carries ~15-17, so:
 
-    PRICE (18,4)     99999999999999.9999  ->  100000000000000.0000
-    MONEY (18,2)     9999999999999999.99  ->  10000000000000000.00
-    QTY   (18,8)     9999999999.99999999  ->  10000000000.00000000
+    OHLC  (14,4)         9999999999.9999  ->  9999999999.9999       exact
+    MONEY (18,2)     9999999999999999.99  ->  10000000000000000.00  breaks
+    QTY   (18,8)     9999999999.99999999  ->  10000000000.00000000  breaks
 
-An earlier version of this paragraph described this as a property of
-`QTY_SCALE` alone, which was misleading by omission: a reader auditing this
-file would have concluded the other two scales had no such edge. The cause
-is the significant-digit count, not the scale.
+**This paragraph has been wrong twice, in opposite directions, and the
+history is worth keeping because the error was load-bearing both times.**
+Its first version described the ceiling as a property of `QTY_SCALE` alone,
+which was misleading by omission. Its second -- written to fix that --
+claimed all three columns are `NUMERIC(18, *)` and that all three break.
+**That came from the plan and this module's own comment both recording
+`candles_daily` OHLC as `NUMERIC(18,4)`; it is `NUMERIC(14,4)`**
+(`alembic/versions/0007_candles_daily.py:27`). The second version was then
+"pinned" by a test asserting the break at `99999999999999.9999`, an 18-digit
+value **the column cannot store** -- so the test passed while pinning a
+limitation that does not exist at a price that cannot occur. Task 3 caught it
+by reading the migration instead of the comment.
 
-No price, cash balance or position in this system is ever within orders of
-magnitude of 10^16, so this is a schema ceiling rather than a live risk --
-but it is a real edge of this boundary, and a caller feeding `to_float` a
-figure anywhere near any column's maximum should not trust the round trip.
-`test_the_column_maximum_round_trip_breaks_at_every_scale` pins all three.
+No cash balance or position in this system is within orders of magnitude of
+10^16, so the surviving ceiling is a schema edge rather than a live risk --
+but it is real for those two columns, and a caller feeding `to_float` a
+figure near either maximum should not trust the round trip.
+`test_the_column_maximum_round_trip_breaks_for_the_eighteen_digit_scales`
+pins the two that break; `test_a_price_at_its_real_column_maximum_is_exact`
+pins the one that does not.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
 
-PRICE_SCALE = Decimal("0.0001")  # candles_daily OHLC, NUMERIC(18,4)
+PRICE_SCALE = Decimal("0.0001")  # candles_daily OHLC, NUMERIC(14,4)
 MONEY_SCALE = Decimal("0.01")  # cash_ledger.amount, NUMERIC(18,2)
 QTY_SCALE = Decimal("0.00000001")  # holdings.qty, NUMERIC(18,8)
 

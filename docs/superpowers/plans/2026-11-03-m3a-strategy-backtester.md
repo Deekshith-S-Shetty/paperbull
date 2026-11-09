@@ -32,7 +32,7 @@ Copied from the spec and from constraints this project has established and
 measured. Every task's requirements implicitly include this section.
 
 - **Money and quantities are `Decimal` with explicit `ROUND_HALF_UP`, never
-  `float`.** Scales: `candles_daily` OHLC `NUMERIC(18,4)`, `holdings.qty`
+  `float`.** Scales: `candles_daily` OHLC `NUMERIC(14,4)`, `holdings.qty`
   `NUMERIC(18,8)`, `holdings.avg_cost` `NUMERIC(14,4)`,
   `cash_ledger.amount` `NUMERIC(18,2)`, `corporate_actions.price_factor`
   `NUMERIC(20,10)`.
@@ -179,7 +179,7 @@ Expected: collection error — `paperbull.research` does not exist.
 ```python
 from decimal import ROUND_HALF_UP, Decimal
 
-PRICE_SCALE = Decimal("0.0001")   # candles_daily OHLC, NUMERIC(18,4)
+PRICE_SCALE = Decimal("0.0001")   # candles_daily OHLC, NUMERIC(14,4)
 MONEY_SCALE = Decimal("0.01")     # cash_ledger.amount, NUMERIC(18,2)
 QTY_SCALE = Decimal("0.00000001") # holdings.qty, NUMERIC(18,8)
 
