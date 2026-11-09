@@ -69,6 +69,26 @@ because the market opened that morning already trading ex. (That is a
 separate question from which *candles* the factor touches, which is
 `apply_price_factors`' `ex_date > candle.trade_date` and stays there.)
 
+**A consequence a caller must know about, because composing it naively
+produces a wrong figure with no error: the adjustment basis moves with
+`as_of`, so one historical close has more than one correct value.** With a
+1:1 bonus going ex on 2026-09-25, the close of 2026-09-24 is `1279.3333`
+read at `as_of = 2026-09-24` and `639.6667` read at `as_of = 2026-10-01`.
+Both are right -- on the earlier date the bonus had not happened -- and the
+two tests named in those numbers pin both halves.
+
+So **a price *path* must be read from a single `PointInTimeData`, never
+stitched together from one per date.** A backtester that builds its equity
+curve out of the prices each rebalance's accessor returned puts a
+discontinuity at every ex-date inside the window, and a returns engine reads
+a discontinuity as a return: a 1:1 bonus becomes a 50% single-day loss, a
+`Bonus 2:1` a 67% one, and the reported CAGR is wrong by the product of every
+split and bonus in the range. Nothing in the figures says so. The division of
+labour that avoids it: **the strategy's view is read per rebalance date; the
+simulation's own price path is read once, at a single `as_of`** -- the end of
+the backtest window, which the harness is entitled to know and the strategy
+is not.
+
 **Candles are deliberately not bounded by `listing_date`, even though Task 2
 bounds the universe by it.** The two layers answer different questions. Task
 2's bound is about *existence* -- a phantom name inflating an equal-weight
