@@ -44,7 +44,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
@@ -67,10 +67,33 @@ async def universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember
     not whether it existed on `as_of`. `symbol` is resolved to whatever name
     was in effect on `as_of` via the `InstrumentSymbolChange` log, so a
     since-renamed instrument reports its historical name, not today's.
+
+    **An instrument listed after `as_of` is excluded, and the filter is
+    null-safe because that detail is the whole difficulty.** A plain
+    `listing_date <= as_of` would drop every row whose `listing_date` is
+    `NULL` under SQL's three-valued logic -- and `ensure_from_bhavcopy` never
+    sets it, so **941 of this database's 3,599 instruments (26%) are NULL**.
+    That would be survivorship bias in the opposite direction: silently
+    dropping a quarter of the real universe, which is exactly what this
+    function exists to prevent. So the bound admits NULL explicitly and only
+    excludes an instrument whose listing date is *known* and later than
+    `as_of`.
+
+    An earlier version of this function applied no such bound at all, on the
+    reasoning that a pre-IPO instrument has no candles, so no price-dependent
+    computation could use it. True, and insufficient: this function's job is
+    *existence*, and §5.6's equal-weight sizing and §5.7's "top 30" / "top 50"
+    selections depend on the universe's **composition**, not only on
+    individual prices. A phantom name inflates an `1/N` denominator or a
+    percentile rank with no price lookup ever happening, and a bound living
+    downstream in `PointInTimeData` cannot see that.
     """
     instruments = (
         await session.scalars(
-            select(Instrument).where(Instrument.asset_class != AssetClass.NSE_INDEX)
+            select(Instrument).where(
+                Instrument.asset_class != AssetClass.NSE_INDEX,
+                or_(Instrument.listing_date.is_(None), Instrument.listing_date <= as_of),
+            )
         )
     ).all()
     if not instruments:

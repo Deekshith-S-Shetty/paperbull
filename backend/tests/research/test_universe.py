@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.sessions import AssetClass
-from paperbull.research.universe import universe_at
+from paperbull.research.universe import UniverseMember, universe_at
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -129,3 +129,75 @@ async def test_an_index_is_not_in_the_tradeable_universe(db_session: AsyncSessio
     ids = {m.instrument_id for m in members}
     assert equity.id in ids
     assert index.id not in ids
+
+
+async def test_an_instrument_listed_after_as_of_is_excluded_but_a_null_listing_date_is_not(
+    db_session: AsyncSession,
+) -> None:
+    """The null-safe half is the point, so all three rows are present.
+
+    A plain `listing_date <= as_of` drops NULL rows under SQL's three-valued
+    logic, and `ensure_from_bhavcopy` never sets the column -- 941 of this
+    database's 3,599 instruments (26%) are NULL -- so the naive filter would
+    silently remove a quarter of the real universe. That is the survivorship
+    bias this module exists to prevent, in the opposite direction.
+
+    **Three rows, deliberately**, because both plausible sabotages are
+    row-selection changes and each needs a row it must get wrong: dropping
+    the bound entirely admits `future`, and making it naive
+    (`listing_date <= as_of`) drops `unknown`. A fixture with only two of the
+    three would let one of them pass by luck.
+    """
+    past = await make_instrument(db_session, symbol="OLDCO", isin="INEOLD00001")
+    past.listing_date = date(2020, 1, 1)
+    unknown = await make_instrument(db_session, symbol="BHAVCO", isin="INEBHAV0001")
+    unknown.listing_date = None
+    future = await make_instrument(db_session, symbol="IPOCO", isin="INEIPO00001")
+    future.listing_date = date(2026, 12, 1)
+    await db_session.commit()
+
+    ids = {m.instrument_id for m in await universe_at(db_session, date(2026, 10, 1))}
+    assert past.id in ids, "a long-listed instrument was dropped"
+    assert unknown.id in ids, "a NULL listing_date was dropped -- the naive filter's bug"
+    assert future.id not in ids, "an instrument listed after as_of leaked into history"
+
+
+async def test_the_symbol_resolves_to_the_middle_window_across_two_renames(
+    db_session: AsyncSession,
+) -> None:
+    """Two renames, and `as_of` between them -- the case the task brief named
+    as most likely to be subtly wrong, and the one a single-rename test cannot
+    reach.
+
+    X until 10 Oct, Y from 10 Oct to 20 Oct, Z after. Asking for 15 Oct must
+    give **Y**: not the original name, and not today's. A lookup that took the
+    earliest or the latest change row would return X or Z and pass every
+    single-rename test in this file.
+    """
+    inst = await make_instrument(db_session, symbol="ZEDCO", isin="INETHREE001")
+    db_session.add_all(
+        [
+            InstrumentSymbolChange(
+                instrument_id=inst.id,
+                old_symbol="EXCO",
+                new_symbol="WHYCO",
+                changed_on=date(2026, 10, 10),
+            ),
+            InstrumentSymbolChange(
+                instrument_id=inst.id,
+                old_symbol="WHYCO",
+                new_symbol="ZEDCO",
+                changed_on=date(2026, 10, 20),
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    def symbol_on(members: list[UniverseMember]) -> str:
+        return next(m.symbol for m in members if m.instrument_id == inst.id)
+
+    assert symbol_on(await universe_at(db_session, date(2026, 10, 15))) == "WHYCO"
+    # The windows either side, so a lookup that always returned the middle row
+    # would fail too.
+    assert symbol_on(await universe_at(db_session, date(2026, 10, 5))) == "EXCO"
+    assert symbol_on(await universe_at(db_session, date(2026, 10, 25))) == "ZEDCO"
