@@ -25,7 +25,8 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
-from paperbull.research.pit import PointInTimeData
+from paperbull.platform.clock import IST
+from paperbull.research.pit import PointInTimeData, _AsOfClock
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -525,32 +526,66 @@ def test_no_accessor_can_be_handed_a_date() -> None:
     parameter to an accessor, which is the change that would turn the
     guarantee back into a review checklist.
     """
+    dated = (date, datetime, date | None, datetime | None)
     offenders: list[str] = []
     for name, member in inspect.getmembers(PointInTimeData, inspect.isfunction):
         if name.startswith("_"):
             continue
         hints = typing.get_type_hints(member)
         for param, annotation in hints.items():
-            if param == "return":
-                continue
-            if annotation in (date, datetime, date | None, datetime | None):
+            if param != "return" and annotation in dated:
                 offenders.append(f"{name}({param}: {annotation})")
+        # Defaults as well as annotations, because the global constraint names
+        # a default argument specifically: `date.today()` evaluated once at
+        # import time is the classic way a wall clock gets into a module
+        # without any parameter ever looking temporal at the call site.
+        for param_name, param in inspect.signature(member).parameters.items():
+            if isinstance(param.default, date | datetime):
+                offenders.append(f"{name}({param_name}={param.default!r})")
     assert offenders == [], f"an accessor can be handed a date: {offenders}"
 
 
-def test_as_of_cannot_be_reassigned() -> None:
+def test_the_internal_clock_is_pinned_to_as_of_in_both_ist_and_utc() -> None:
+    """The module claims there is no wall-clock read in it; this is the evidence.
+
+    `CorporateActionsService` requires a `Clock` that `price_factors` never
+    reads, and `pit.py` hands it one frozen at `as_of` rather than a
+    `SystemClock`, so that a future version of that method which *did* consult
+    its clock still could not see past `as_of`. 15:30 IST is the closing bell
+    and 10:00 UTC the same calendar day, so a consumer that forgets
+    `.astimezone(IST)` cannot slip a day either way -- which is the part worth
+    pinning, since the project judges trading-day boundaries in IST.
+    """
+    at = _AsOfClock(AS_OF).now()
+    assert at.astimezone(IST).date() == AS_OF
+    assert at.astimezone(UTC).date() == AS_OF
+    assert (at.astimezone(IST).hour, at.astimezone(IST).minute) == (15, 30)
+
+
+async def test_as_of_is_readable_and_cannot_be_reassigned(db_session: AsyncSession) -> None:
     """`as_of` is read-only, so a caller cannot walk it forward mid-run.
 
     Without this, the structural claim above is only half true: every query
     would still derive its bound from `self._as_of`, but a caller could move
     `self._as_of` between two `select` calls and get a different answer out of
-    the same object.
+    the same object. `__slots__` is what closes the second half -- an
+    arbitrary attribute cannot be attached either, so the date cannot be
+    shadowed by a look-alike.
+
+    It has to stay *readable* as well as immutable: §5.7's
+    `select(self, as_of: date, data: PointInTimeData)` hands a strategy a
+    date alongside the accessor, and the only way for a backtester to
+    guarantee those two agree is to pass `data.as_of` rather than tracking
+    the loop variable separately.
     """
-    pit = PointInTimeData.__new__(PointInTimeData)
+    pit = PointInTimeData(db_session, AS_OF)
+    assert pit.as_of == AS_OF
+
     with pytest.raises(AttributeError):
         pit.as_of = date(2030, 1, 1)  # type: ignore[misc]
     with pytest.raises(AttributeError):
         pit.something_else = 1  # type: ignore[attr-defined]
+    assert pit.as_of == AS_OF
 
 
 @pytest.mark.parametrize("lookback", [0, -1, -400])
