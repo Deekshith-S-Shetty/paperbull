@@ -7,10 +7,12 @@ upper bound -- the query would return the same thing whether the bound were
 impossible to pass by luck.
 """
 
+import ast
 import inspect
 import typing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -25,8 +27,9 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
-from paperbull.platform.clock import IST
-from paperbull.research.pit import PointInTimeData, _AsOfClock
+from paperbull.platform.clock import IST, Clock
+from paperbull.research import pit as pit_module
+from paperbull.research.pit import PointInTimeData, Since, _AsOfClock
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -141,6 +144,70 @@ def _weekdays(anchor: date, count: int, *, step: int) -> list[date]:
     return sorted(days)
 
 
+# The fixture both Hypothesis properties run against: 60 weekdays ending on
+# `AS_OF`, and 10 after it. Module constants rather than recomputed per
+# example, because the expected answers below are derived from them and the
+# two must not be able to drift apart.
+_PROP_BEFORE = _weekdays(AS_OF, 60, step=-1)
+_PROP_AFTER = _weekdays(AS_OF + timedelta(days=1), 10, step=1)
+_PROP_ISIN = "INEPROP0001"
+
+
+async def _seed_property_instrument(db_session: AsyncSession) -> Instrument:
+    """Seed the property fixture once, idempotently.
+
+    `db_session` is function-scoped, so under
+    `suppress_health_check=[HealthCheck.function_scoped_fixture]` it is created
+    once for the whole `@given` run and the rows persist between examples.
+    Re-inserting would violate the primary key, so this checks first -- and the
+    callers re-assert the row counts every example rather than trusting that
+    this ran.
+    """
+    inst = (
+        await db_session.scalars(select(Instrument).where(Instrument.isin == _PROP_ISIN))
+    ).first()
+    if inst is None:
+        inst = await make_instrument(db_session, symbol="PROPCO", isin=_PROP_ISIN)
+        for i, day in enumerate(_PROP_BEFORE + _PROP_AFTER):
+            await make_candle(db_session, inst.id, day, close=f"{300 + i}.1111")
+        await db_session.commit()
+    return inst
+
+
+async def _seed_property_series(db_session: AsyncSession) -> None:
+    seeded = (
+        await db_session.scalars(
+            select(MarketSeriesPoint).where(MarketSeriesPoint.series_key == NIFTY_50)
+        )
+    ).first()
+    if seeded is None:
+        for i, day in enumerate(_PROP_BEFORE + _PROP_AFTER):
+            await make_series_point(db_session, NIFTY_50, day, value=f"{25000 + i}.123456")
+        await db_session.commit()
+
+
+async def _count_candles(db_session: AsyncSession, instrument_id: int, *, after: bool) -> int:
+    bound = CandleDaily.trade_date > AS_OF if after else CandleDaily.trade_date <= AS_OF
+    return (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(CandleDaily)
+            .where(CandleDaily.instrument_id == instrument_id, bound)
+        )
+    ) or 0
+
+
+async def _count_series(db_session: AsyncSession, *, after: bool) -> int:
+    bound = MarketSeriesPoint.trade_date > AS_OF if after else MarketSeriesPoint.trade_date <= AS_OF
+    return (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(MarketSeriesPoint)
+            .where(MarketSeriesPoint.series_key == NIFTY_50, bound)
+        )
+    ) or 0
+
+
 # ---------------------------------------------------------------------------
 # The whole contract, asserted directly
 # ---------------------------------------------------------------------------
@@ -228,43 +295,32 @@ async def test_nothing_after_as_of_is_ever_returned_for_any_lookback(
     example would not find it.
 
     The fixture is **60 weekdays ending on `AS_OF` plus 10 weekdays after it**,
-    and the expected length is the literal `min(offset, 60)`. That literal is
-    what gives the property teeth: for every `offset` from 61 to 400 the
-    answer must be exactly 60, and an accessor whose upper bound leaked would
-    return 70. The `assert out` keeps it from being satisfied by returning
-    nothing, and the two `>=` assertions on the raw table keep the fixture
-    itself from going vacuous (`db_session` is shared across examples under
-    `suppress_health_check`, so the seeding below runs once and every example
-    re-checks it).
+    in `candles_daily` and in `market_series` alike, and the expected length is
+    the literal `min(offset, 60)`. That literal is what gives the property
+    teeth: for every `offset` from 61 to 400 the answer must be exactly 60, and
+    an accessor whose upper bound leaked would return 70. The `assert out`
+    keeps it from being satisfied by returning nothing, and the **four `==`
+    assertions on the raw tables** -- two per table, before and after `AS_OF`
+    -- keep the fixture itself from going vacuous. `db_session` is shared
+    across examples under `suppress_health_check`, so the seeding runs once
+    and every example re-checks it.
+
+    Both tables get the same guard deliberately. An earlier version asserted
+    the counts for `candles_daily` only, and a vacuous `market_series` fixture
+    combined with a dropped series bound passed -- latent shape 3, in the half
+    of the test that was added last.
     """
-    before = _weekdays(AS_OF, 60, step=-1)
-    after = _weekdays(AS_OF + timedelta(days=1), 10, step=1)
+    inst = await _seed_property_instrument(db_session)
+    await _seed_property_series(db_session)
 
-    inst = (
-        await db_session.scalars(select(Instrument).where(Instrument.isin == "INEPROP0001"))
-    ).first()
-    if inst is None:
-        inst = await make_instrument(db_session, symbol="PROPCO", isin="INEPROP0001")
-        for i, day in enumerate(before + after):
-            await make_candle(db_session, inst.id, day, close=f"{300 + i}.1111")
-        await db_session.commit()
-
-    assert (
-        await db_session.scalar(
-            select(func.count())
-            .select_from(CandleDaily)
-            .where(CandleDaily.instrument_id == inst.id, CandleDaily.trade_date > AS_OF)
-        )
-        == 10
-    ), "the fixture lost its future candles -- the property would be vacuous"
-    assert (
-        await db_session.scalar(
-            select(func.count())
-            .select_from(CandleDaily)
-            .where(CandleDaily.instrument_id == inst.id, CandleDaily.trade_date <= AS_OF)
-        )
-        == 60
+    assert await _count_candles(db_session, inst.id, after=True) == 10, (
+        "the candle fixture lost its future rows -- the property would be vacuous"
     )
+    assert await _count_candles(db_session, inst.id, after=False) == 60
+    assert await _count_series(db_session, after=True) == 10, (
+        "the series fixture lost its future rows -- the property would be vacuous"
+    )
+    assert await _count_series(db_session, after=False) == 60
 
     pit = PointInTimeData(db_session, AS_OF)
     out = await pit.candles(inst.id, offset)
@@ -278,21 +334,50 @@ async def test_nothing_after_as_of_is_ever_returned_for_any_lookback(
     # The same bound on the second table this class reads, driven by the same
     # `offset`, because `market_series` has its own `trade_date` filter and a
     # leak there would be just as invisible in a figure.
-    seeded_series = (
-        await db_session.scalars(
-            select(MarketSeriesPoint).where(MarketSeriesPoint.series_key == NIFTY_50)
-        )
-    ).first()
-    if seeded_series is None:
-        for i, day in enumerate(before + after):
-            await make_series_point(db_session, NIFTY_50, day, value=f"{25000 + i}.123456")
-        await db_session.commit()
-
     points = await pit.index_series(NIFTY_50, offset)
-    assert points
+    assert points, "an empty list satisfies 'nothing after as_of' trivially"
     assert len(points) == min(offset, 60)
     assert max(p.trade_date for p in points) <= AS_OF
     assert points[-1].trade_date == AS_OF
+
+
+@pytest.mark.timeout(120)
+@settings(
+    deadline=None, max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+@given(offset=st.integers(min_value=-120, max_value=120))
+async def test_candles_since_never_reaches_past_as_of_for_any_since(
+    db_session: AsyncSession, offset: int
+) -> None:
+    """`since` is a lower bound, and the property is that it cannot act as an
+    upper one.
+
+    `offset` sweeps `since` from 120 days **before** `AS_OF` to 120 days
+    **after** it, so the three regimes the reviewer asked for are all covered
+    by construction: well before the earliest candle (the full 60 come back),
+    straddling the window (a prefix is trimmed), and past `AS_OF` entirely
+    (nothing comes back, because the upper bound still applies).
+
+    The assertion is an exact list of dates computed from the fixture literal
+    -- `[d for d in BEFORE if d >= since]` -- not merely `max(...) <= AS_OF`,
+    which a method returning `[]` would satisfy at every offset. The subset
+    check is stated separately anyway because it is the invariant the module
+    docstring claims, and it must hold even where the exact list is empty.
+    """
+    since = AS_OF + timedelta(days=offset)
+    inst = await _seed_property_instrument(db_session)
+
+    assert await _count_candles(db_session, inst.id, after=True) == 10, (
+        "the fixture lost its future candles -- the property would be vacuous"
+    )
+
+    out = await PointInTimeData(db_session, AS_OF).candles_since(inst.id, Since(since))
+    dates = [c.trade_date for c in out]
+
+    assert dates == [day for day in _PROP_BEFORE if day >= since]
+    assert set(dates) <= set(_PROP_BEFORE), "a candle outside the at-or-before window came back"
+    assert all(day <= AS_OF for day in dates)
+    assert all(day >= since for day in dates)
 
 
 # ---------------------------------------------------------------------------
@@ -445,14 +530,32 @@ async def test_the_universe_is_the_one_at_as_of(db_session: AsyncSession) -> Non
     """`universe()` takes its date from `as_of` and nowhere else.
 
     **The row that makes passing-by-luck impossible is IPOCO, listed
-    2026-12-01** -- after `as_of`. Task 2's `universe_at` excludes it; an
-    accessor that passed the wrong date (today's, say) would include it.
+    2026-10-02 -- one day after `as_of`, and in the past relative to the wall
+    clock.** That gap is the whole design of this fixture, and it has to stay:
+    the substitutions worth catching here are `as_of` → `date.today()` and
+    `as_of` → `as_of + 1 day`, and a listing date must fall *between* `as_of`
+    and today for either to change the answer.
+
+    An earlier version used 2026-12-01, which is after `as_of` **and** after
+    today, so `universe_at(session, date.today())` excluded IPOCO just as
+    `universe_at(session, AS_OF)` did and the test passed under exactly the
+    substitution its own docstring named. Caught in review.
+
+    `universe()` is also the one accessor whose point-in-time-ness is wholly
+    delegated -- `universe_at` is Task 2's, and the AST fence below does not
+    cover it because it issues no `select` here -- so this is the only guard
+    on that hand-off.
     """
     listed = await make_instrument(db_session, symbol="OLDCO", isin="INEOLD00001")
     listed.listing_date = date(2020, 1, 1)
     future = await make_instrument(db_session, symbol="IPOCO", isin="INEIPO00001")
-    future.listing_date = date(2026, 12, 1)
+    future.listing_date = date(2026, 10, 2)
     await db_session.commit()
+
+    assert AS_OF < future.listing_date < datetime.now(UTC).astimezone(IST).date(), (
+        "IPOCO must list after as_of but before today, or a date.today() "
+        "substitution passes this test"
+    )
 
     members = await PointInTimeData(db_session, AS_OF).universe()
     ids = {m.instrument_id for m in members}
@@ -517,14 +620,30 @@ async def test_an_unknown_series_key_is_empty_not_an_error(db_session: AsyncSess
 
 
 def test_no_accessor_can_be_handed_a_date() -> None:
-    """The guarantee is structural, and this is the test that keeps it that way.
+    """A **signature tripwire**, and this docstring is careful about what it is not.
 
-    Lookahead is not filtered out of the results here -- it is *inexpressible*,
-    because no public method of `PointInTimeData` accepts a `date` (or a
-    `datetime`) at all. The only date in the object arrives at construction.
-    This test fails the moment someone adds an `end`, `until` or `as_of`
-    parameter to an accessor, which is the change that would turn the
-    guarantee back into a review checklist.
+    It catches the obvious regression -- someone adding an `end`, `until` or
+    `as_of` parameter to an accessor -- cheaply, by reading annotations. It
+    does **not** enforce the module's guarantee, and review proved that twice
+    by writing methods that pass it:
+
+    - `all_candles(self, instrument_id: int)` with no date bound at all,
+      returning post-`as_of` rows. No parameter is dated, so nothing here
+      objects.
+    - `candles_until(self, instrument_id: int, end: str)` filtering on
+      `date.fromisoformat(end)`. The bound arrives as a `str`.
+
+    `test_every_time_series_query_is_fenced_at_as_of` is what actually
+    enforces the guarantee, by reading the queries rather than the signatures.
+    Both are kept: this one names the offending parameter directly, which the
+    AST test cannot, and it is the one that fires first on the most likely
+    mistake.
+
+    `Since` is allowed by identity, because a lower bound cannot extend a
+    window whose far end is already `as_of`. Any *other* date-based `NewType`
+    -- an `Until = NewType("Until", date)`, say -- is still rejected via
+    `__supertype__`, so the exemption is for this one declared meaning and not
+    for the technique.
     """
     dated = (date, datetime, date | None, datetime | None)
     offenders: list[str] = []
@@ -533,7 +652,12 @@ def test_no_accessor_can_be_handed_a_date() -> None:
             continue
         hints = typing.get_type_hints(member)
         for param, annotation in hints.items():
-            if param != "return" and annotation in dated:
+            if param == "return" or annotation is Since:
+                continue
+            # `__supertype__` is how a NewType reports what it wraps, so a
+            # second date-based NewType cannot smuggle an upper bound past the
+            # `Since` exemption.
+            if annotation in dated or getattr(annotation, "__supertype__", None) in dated:
                 offenders.append(f"{name}({param}: {annotation})")
         # Defaults as well as annotations, because the global constraint names
         # a default argument specifically: `date.today()` evaluated once at
@@ -543,6 +667,132 @@ def test_no_accessor_can_be_handed_a_date() -> None:
             if isinstance(param.default, date | datetime):
                 offenders.append(f"{name}({param_name}={param.default!r})")
     assert offenders == [], f"an accessor can be handed a date: {offenders}"
+
+
+_TIME_SERIES_MODELS = frozenset({"CandleDaily", "MarketSeriesPoint"})
+
+
+def _selected_models(node: ast.AST) -> set[str]:
+    """Time-series models this subtree passes to `select(...)`."""
+    return {
+        call.args[0].id
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "select"
+        and call.args
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id in _TIME_SERIES_MODELS
+    }
+
+
+def _models_fenced_at_as_of(node: ast.AST) -> set[str]:
+    """Models this subtree compares as `<Model>.<col> <= self._as_of`."""
+    fenced: set[str] = set()
+    for compare in ast.walk(node):
+        if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
+            continue
+        if not isinstance(compare.ops[0], ast.LtE):
+            continue
+        left, right = compare.left, compare.comparators[0]
+        if not (isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name)):
+            continue
+        if left.value.id not in _TIME_SERIES_MODELS:
+            continue
+        if (
+            isinstance(right, ast.Attribute)
+            and right.attr == "_as_of"
+            and isinstance(right.value, ast.Name)
+            and right.value.id == "self"
+        ):
+            fenced.add(left.value.id)
+    return fenced
+
+
+def test_every_time_series_query_is_fenced_at_as_of() -> None:
+    """**This is the test that actually enforces the guarantee.**
+
+    It reads `pit.py`'s source rather than its signatures, and requires that
+    any function selecting a time-series model also compares that model's date
+    column `<=` `self._as_of` in the same function. Both sabotages that
+    defeated the signature tripwire are caught here: `all_candles` selects
+    `CandleDaily` and fences nothing, and `candles_until` fences against
+    `date.fromisoformat(end)` rather than `self._as_of`.
+
+    It is a syntactic check and therefore has two honest limits, stated here
+    so a future failure is diagnosed rather than deleted:
+
+    - **It will fire on a legitimate refactor** -- hoisting the bound into a
+      helper such as `self._fence(CandleDaily.trade_date)` is a real
+      improvement that this test would reject. That is deliberate: it fails
+      *closed*, so hiding the fence has to be argued for rather than slipped
+      in. The fix in that case is to teach this test the new shape, in the
+      same commit, not to drop it.
+    - **It cannot see a bound that is semantically wrong but syntactically
+      right** -- `<= self._as_of` on the wrong column, say. The example tests
+      and the Hypothesis properties are what cover that; this one covers the
+      bound's *existence*, which is what the two surviving sabotages attacked.
+    """
+    tree = ast.parse(Path(inspect.getfile(pit_module)).read_text())
+    unfenced: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        missing = _selected_models(node) - _models_fenced_at_as_of(node)
+        if missing:
+            unfenced.append(f"{node.name} selects {sorted(missing)} without `<= self._as_of`")
+    assert unfenced == [], f"a time-series query is not fenced at as_of: {unfenced}"
+
+    # The check is only as good as its ability to see the queries at all, so
+    # pin that it found the two it should -- otherwise a renamed model or a
+    # changed call shape would silently make this test vacuous (shape 3).
+    assert _selected_models(tree) == set(_TIME_SERIES_MODELS), (
+        "the AST walk stopped finding this module's time-series selects"
+    )
+
+
+async def test_the_corporate_actions_service_is_built_with_an_as_of_clock(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clock *wiring*, not the clock class.
+
+    `test_the_internal_clock_is_pinned_to_as_of_in_both_ist_and_utc`
+    constructs `_AsOfClock` directly and says nothing about whether
+    `PointInTimeData` uses it. Review showed that gap is real: replacing
+    `_AsOfClock(self._as_of)` with `SystemClock()` at its only call site
+    passed every other test in this file. That is the one mechanism of the
+    four whose entire justification is future-proofing, so pinning the class
+    in isolation pinned the wrong half.
+
+    This captures the clock `CorporateActionsService` is actually constructed
+    with and asserts it reports `as_of`. The subclass keeps the real
+    `price_factors` behaviour, so the rest of the call still works and the
+    capture cannot be satisfied by a service that was never used.
+    """
+    captured: list[Clock] = []
+    real_service = pit_module.CorporateActionsService
+
+    class CapturingService(real_service):  # type: ignore[misc, valid-type]
+        def __init__(self, session: AsyncSession, clock: Clock) -> None:
+            captured.append(clock)
+            super().__init__(session, clock)
+
+    monkeypatch.setattr(pit_module, "CorporateActionsService", CapturingService)
+
+    inst = await make_instrument(db_session, symbol="CLOCKCO", isin="INECLOCK01")
+    await make_candle(db_session, inst.id, date(2026, 9, 24), close="1279.3333")
+    await db_session.commit()
+
+    assert datetime.now(UTC).astimezone(IST).date() != AS_OF, (
+        "AS_OF must not be today, or a SystemClock would satisfy this test"
+    )
+
+    await PointInTimeData(db_session, AS_OF).candles(inst.id, 10)
+
+    assert len(captured) == 1, "the corporate-actions service was not constructed"
+    assert captured[0].now().astimezone(IST).date() == AS_OF, (
+        "the service was handed a clock that is not pinned to as_of"
+    )
 
 
 def test_the_internal_clock_is_pinned_to_as_of_in_both_ist_and_utc() -> None:
@@ -563,14 +813,20 @@ def test_the_internal_clock_is_pinned_to_as_of_in_both_ist_and_utc() -> None:
 
 
 async def test_as_of_is_readable_and_cannot_be_reassigned(db_session: AsyncSession) -> None:
-    """`as_of` is read-only, so a caller cannot walk it forward mid-run.
+    """`as_of` is read-only through its public name, and that is the exact claim.
 
-    Without this, the structural claim above is only half true: every query
-    would still derive its bound from `self._as_of`, but a caller could move
+    Without it the structural guarantee is only half true: every query would
+    still derive its bound from `self._as_of`, but a caller could move
     `self._as_of` between two `select` calls and get a different answer out of
-    the same object. `__slots__` is what closes the second half -- an
-    arbitrary attribute cannot be attached either, so the date cannot be
-    shadowed by a look-alike.
+    the same object. `__slots__` adds that an arbitrary attribute cannot be
+    attached either, so the date cannot be shadowed by a look-alike.
+
+    **What it is not: tamper-proof.** `__slots__` blocks *new* attributes, not
+    reassignment of a declared one, so `pit._as_of = date(2030, 1, 1)`
+    succeeds and `pit.as_of` then reports 2030 -- asserted below so the
+    docstring and the behaviour cannot drift apart. That is the same
+    convention-only privacy `_session` has, and the module docstring now says
+    so for both rather than claiming more for one than the other.
 
     It has to stay *readable* as well as immutable: §5.7's
     `select(self, as_of: date, data: PointInTimeData)` hands a strategy a
@@ -586,6 +842,15 @@ async def test_as_of_is_readable_and_cannot_be_reassigned(db_session: AsyncSessi
     with pytest.raises(AttributeError):
         pit.something_else = 1  # type: ignore[attr-defined]
     assert pit.as_of == AS_OF
+
+    # The honest other half, pinned rather than described: the slot itself is
+    # writable, so "immutable" would be an overclaim.
+    pit._as_of = date(2030, 1, 1)
+    assert pit.as_of == date(2030, 1, 1), (
+        "a declared slot stopped being writable -- the module docstring's "
+        "disclosure about `_as_of` and `_session` is now wrong in the "
+        "generous direction and should be tightened"
+    )
 
 
 @pytest.mark.parametrize("lookback", [0, -1, -400])

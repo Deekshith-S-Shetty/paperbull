@@ -6,28 +6,43 @@ that it happened** -- a strategy that peeked produces a smooth, plausible
 equity curve, not an error. So this module does not *filter* the future out;
 it makes the future **inexpressible**.
 
-**The whole guarantee, in one sentence: there is exactly one date in this
-object, it arrives at construction, and no method accepts another one.**
+**The whole guarantee, in one sentence: no method of this class takes an
+upper bound.** Every query's far end is `self._as_of`, fixed at construction.
+
+That is the precise form, and it is deliberately *not* the broader-sounding
+"no method takes a date" -- which is both weaker than it reads (a bound can
+arrive as a `str`, or be omitted entirely) and stronger than is useful (a
+**lower** bound is harmless: it can only shrink a window whose far end is
+already `as_of`, never extend it past `as_of`). `candles_since` takes a date
+for exactly that reason and does not weaken anything; see `Since` below.
 
 Concretely:
 
 - `as_of` is set in `__init__` and exposed through a getter with no setter,
-  over `__slots__`, so it cannot be reassigned or shadowed mid-run. A caller
-  that wants a different date must build a different `PointInTimeData`, which
-  is the operation a backtester's own loop performs anyway.
-- **No accessor takes a `date`.** Not an `end`, not an `until`, not an
-  optional override. Every upper bound in this file is `self._as_of`, read
-  directly off the instance at the point of the query. A reviewer does not
-  have to check each query against a caller-supplied bound, because there is
-  no caller-supplied bound to check -- and
-  `test_no_accessor_can_be_handed_a_date` fails if that ever stops being
-  true.
+  so the supported name cannot be reassigned, and `__slots__` stops a
+  look-alike attribute being attached beside it. **It is not tamper-proof and
+  is not claimed to be:** `__slots__` prevents *new* attributes, not
+  reassignment of a declared one, so `obj._as_of = ...` succeeds, exactly as
+  `obj._session` is reachable. Both are private by convention only. The
+  guarantee is that the *supported* path cannot express lookahead, so a leak
+  needs a line a reviewer reads as obviously wrong -- not that a determined
+  caller is prevented.
+- **No accessor takes an upper bound**, in any spelling: not an `end`, not an
+  `until`, not an optional override, and not an unbounded query either. Two
+  tests hold this down and they catch different things.
+  `test_no_accessor_can_be_handed_a_date` is a *signature* tripwire -- cheap,
+  and blind to a bound that arrives as a `str` or is simply absent.
+  `test_every_time_series_query_is_fenced_at_as_of` is the one that actually
+  enforces it: it parses this module and requires every `select` of a
+  time-series model to carry `<model>.trade_date <= self._as_of` in the same
+  function.
 - A `lookback` is a **count of bars**, not a date. An `int` cannot encode a
   future date, so the one parameter a strategy does control cannot move the
-  window's far end. It only decides how far *back* the window reaches, and a
-  lower bound cannot leak the future.
+  window's far end.
 - The clock is `as_of` too -- see `_AsOfClock`. There is no wall-clock read
-  anywhere in this module, including in a default argument.
+  anywhere in this module, including in a default argument, and
+  `test_the_corporate_actions_service_is_built_with_an_as_of_clock` pins the
+  wiring rather than the class in isolation.
 
 **Why not `candles/queries.py::load_candles`,** which already loads a date
 range and adjusts it? Two reasons, and the second is the whole point of this
@@ -71,23 +86,33 @@ separate question from which *candles* the factor touches, which is
 
 **A consequence a caller must know about, because composing it naively
 produces a wrong figure with no error: the adjustment basis moves with
-`as_of`, so one historical close has more than one correct value.** With a
-1:1 bonus going ex on 2026-09-25, the close of 2026-09-24 is `1279.3333`
-read at `as_of = 2026-09-24` and `639.6667` read at `as_of = 2026-10-01`.
-Both are right -- on the earlier date the bonus had not happened -- and the
-two tests named in those numbers pin both halves.
+`as_of`, so one historical candle has more than one correct value.** With a
+1:1 bonus going ex on 2026-09-25, the candle of 2026-09-24 reads
+`close=1279.3333, volume=1000` at `as_of = 2026-09-24` and
+`close=639.6667, volume=2000` at `as_of = 2026-10-01`. Both are right -- on
+the earlier date the bonus had not happened -- and the two tests named in
+those numbers pin both halves.
 
-So **a price *path* must be read from a single `PointInTimeData`, never
+**This is the whole candle, not only the price.** `apply_price_factors`
+multiplies OHLC by the factor and *divides* volume by it, so the two move in
+opposite directions across the same ex-date. Turnover-, ADV- and
+liquidity-ranked screens are therefore exposed to this exactly as returns
+are, with the sign reversed, which is easy to miss when thinking of it as a
+"price adjustment".
+
+So **a candle *path* must be read from a single `PointInTimeData`, never
 stitched together from one per date.** A backtester that builds its equity
-curve out of the prices each rebalance's accessor returned puts a
-discontinuity at every ex-date inside the window, and a returns engine reads
-a discontinuity as a return: a 1:1 bonus becomes a 50% single-day loss, a
-`Bonus 2:1` a 67% one, and the reported CAGR is wrong by the product of every
-split and bonus in the range. Nothing in the figures says so. The division of
-labour that avoids it: **the strategy's view is read per rebalance date; the
-simulation's own price path is read once, at a single `as_of`** -- the end of
-the backtest window, which the harness is entitled to know and the strategy
-is not.
+curve out of what each rebalance's accessor returned puts a discontinuity at
+every ex-date inside the window, and a returns engine reads a discontinuity
+as a return: a 1:1 bonus becomes a 50% single-day loss, a `Bonus 2:1` a 67%
+one, and the reported CAGR is wrong by the product of every split and bonus
+in the range. A volume screen on the same stitched path sees the mirror
+image -- an apparent doubling of liquidity on the ex-date. Nothing in the
+figures says so. The division of labour that avoids it: **the strategy's view
+is read per rebalance date; the simulation's own path is read once, at a
+single `as_of`** -- the end of the backtest window, which the harness is
+entitled to know and the strategy is not. `candles_since` exists so that the
+correct read is also the easiest one to write.
 
 **Candles are deliberately not bounded by `listing_date`, even though Task 2
 bounds the universe by it.** The two layers answer different questions. Task
@@ -106,8 +131,10 @@ it would prevent, and it is not a lookahead failure at all: a candle dated
 before its instrument's listing date is in the past, not the future.
 """
 
+from collections.abc import Iterable
 from datetime import date, datetime
 from decimal import Decimal
+from typing import NewType
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -119,6 +146,25 @@ from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
 from paperbull.platform.clock import IST
 from paperbull.research.universe import UniverseMember, universe_at
+
+Since = NewType("Since", date)
+"""A **lower** bound on a window whose far end is already `as_of`.
+
+The distinct type is the point. A bare `date` parameter on this class would
+be indistinguishable, at a call site and in a diff, from the `end` or `until`
+that must never exist -- and a convention of *naming* lower bounds `since`
+would be a second string-matching rule anyone could satisfy by calling an
+upper bound `since`. `NewType` puts the compiler behind the distinction
+instead: `mypy --strict` rejects a plain `date` here, so every call site must
+write `Since(start)` and say what it means. The signature tripwire allows
+`Since` by identity and still rejects a bare `date`, a bare `datetime`, and
+any *other* date-based `NewType` -- a hypothetical `Until = NewType("Until",
+date)` is caught, not waved through.
+
+Passing a `since` later than `as_of` is legal and yields `[]`. It cannot do
+anything else: the upper bound is applied regardless, so the result is always
+a subset of what the unbounded read at `as_of` would return.
+"""
 
 
 class _AsOfClock:
@@ -164,10 +210,13 @@ def _bars(lookback: int) -> int:
 class PointInTimeData:
     """Every answer comes from data at or before `as_of`. See the module docstring.
 
-    `__slots__` and the `as_of` getter-without-setter are load-bearing, not
-    style: they are what makes the date immutable for the object's lifetime,
-    so a caller cannot walk it forward between two queries and get two
-    different worlds out of one accessor.
+    The `as_of` getter-without-setter and `__slots__` are load-bearing, not
+    style: together they stop the supported name being reassigned and stop a
+    look-alike attribute being attached beside it, so a caller cannot walk the
+    date forward between two queries and get two different worlds out of one
+    accessor. Neither is a defence against `obj._as_of = ...`, which works --
+    see the module docstring; private here means private by convention, the
+    same as `_session`.
     """
 
     __slots__ = ("_as_of", "_session")
@@ -200,14 +249,58 @@ class PointInTimeData:
                 .limit(_bars(lookback))
             )
         ).all()
-        if not rows:
-            return []
+        return await self._adjusted(instrument_id, reversed(rows))
+
+    async def candles_since(self, instrument_id: int, since: Since) -> list[Candle]:
+        """Every daily candle from `since` to `as_of` inclusive, chronological,
+        corporate-action adjusted as of `as_of`.
+
+        **This is the read a backtester's own simulation should use**, and the
+        reason it exists is in the module docstring: a candle path assembled
+        from one accessor per rebalance date carries a discontinuity at every
+        ex-date in the window, which a returns engine scores as a return. One
+        accessor, one call, one adjustment basis, no discontinuity.
+
+        `since` is a **lower** bound and cannot extend the window past
+        `as_of` -- the upper bound below is applied whatever `since` says, so
+        the result is always a subset of the unbounded read at `as_of`, and a
+        `since` after `as_of` simply yields `[]`. The `Since` type is what
+        keeps that visible at the call site; see its docstring.
+
+        Unlike `candles`, there is no `lookback`: the window is stated by its
+        start, because the caller that needs this knows a date range and not a
+        bar count. That is also why it does not supersede `candles` -- a
+        strategy's 20-day SMA needs 20 *bars*, which a date range cannot name
+        without a trading calendar.
+        """
+        rows = (
+            await self._session.scalars(
+                select(CandleDaily)
+                .where(
+                    CandleDaily.instrument_id == instrument_id,
+                    CandleDaily.trade_date >= since,
+                    CandleDaily.trade_date <= self._as_of,
+                )
+                .order_by(CandleDaily.trade_date)
+            )
+        ).all()
+        return await self._adjusted(instrument_id, rows)
+
+    async def _adjusted(self, instrument_id: int, rows: Iterable[CandleDaily]) -> list[Candle]:
+        """Chronological `CandleDaily` rows as adjusted `Candle`s.
+
+        Shared by both candle reads so there is one adjustment path, not two
+        that could drift: whichever way the window was chosen, the factors and
+        the fence that selects them are identical.
+        """
         candles = [
             Candle(
                 row.trade_date, row.open, row.high, row.low, row.close, row.volume, row.delivery_pct
             )
-            for row in reversed(rows)
+            for row in rows
         ]
+        if not candles:
+            return []
         return apply_price_factors(candles, await self._price_factors(instrument_id))
 
     async def universe(self) -> list[UniverseMember]:
