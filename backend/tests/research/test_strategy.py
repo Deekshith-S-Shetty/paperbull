@@ -157,14 +157,17 @@ class _ConformingStrategy:
     horizon = Horizon.SWING
     rebalance = RebalanceSchedule.WEEKLY
 
-    def select(self, as_of: date, data: "object") -> list[TargetPosition]:
+    async def select(self, as_of: date, data: "object") -> list[TargetPosition]:
+        # `async` because the Protocol is: every `PointInTimeData` accessor a
+        # real entrant needs is `async def`, so a sync `select` cannot read
+        # its own argument. See `strategy.py`'s `select` docstring.
         return []
 
 
 _typed_as_strategy: Strategy = _ConformingStrategy()
 
 
-def test_a_conforming_class_constructs_and_reports_the_protocol_s_fields() -> None:
+async def test_a_conforming_class_constructs_and_reports_the_protocol_s_fields() -> None:
     """The runtime half of the check above: `mypy --strict` is what proves
     the *shape* matches (see the task report for that evidence); this proves
     the instance pytest just built behaves the way a `Strategy` consumer
@@ -183,4 +186,4 @@ def test_a_conforming_class_constructs_and_reports_the_protocol_s_fields() -> No
     assert strategy.code == "trivial_conforming"
     assert strategy.horizon is Horizon.SWING
     assert strategy.rebalance is RebalanceSchedule.WEEKLY
-    assert strategy.select(date(2026, 10, 1), data=object()) == []
+    assert await strategy.select(date(2026, 10, 1), data=object()) == []

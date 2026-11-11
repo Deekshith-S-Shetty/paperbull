@@ -172,7 +172,7 @@ class Strategy(Protocol):
     horizon: Horizon
     rebalance: RebalanceSchedule
 
-    def select(self, as_of: date, data: "PointInTimeData") -> list[TargetPosition]:
+    async def select(self, as_of: date, data: "PointInTimeData") -> list[TargetPosition]:
         """This entrant's desired positions as of `as_of`.
 
         `data.as_of` is authoritative over the bare `as_of` parameter if the
@@ -181,5 +181,28 @@ class Strategy(Protocol):
         index level it returns is already fenced so that nothing after
         `as_of` can reach this method, so a conforming `select` needs no
         fencing of its own to stay point-in-time correct.
+
+        **`async`, where §5.7 writes a plain `def` -- the spec contradicts
+        itself and the type it names is the half that wins.** §5.7 declares
+        `def select(self, as_of: date, data: PointInTimeData)`, but every
+        accessor on the `PointInTimeData` it names in that same signature is
+        `async def` (`candles`, `candles_since`, `universe`,
+        `index_series`), and there is no synchronous accessor at all. A
+        synchronous `select` therefore **cannot read the data it is handed**:
+        `asyncio.run()` raises from inside an already-running loop, which is
+        where a strategy is called, and this codebase uses it only at
+        top-level entry points. So the sync signature is not merely awkward,
+        it is unimplementable.
+
+        Of the three ways out, this is the cheapest and the least surprising.
+        Sync wrappers on `PointInTimeData` would double its surface and give
+        the next reader two ways to do everything. Pre-materialising a
+        snapshot and passing that instead would contradict the type §5.7
+        names *and* break the per-rebalance-date view in live use -- §5.7
+        requires an entrant to run "through the same data ... the same
+        backtester **and the same paper-trading engine**", so `select` is not
+        a backtest-only method. Making `select` `async` costs a strategy
+        author one keyword and one `await`, and `run_backtest` is already
+        `async def`, so the caller can await it without ceremony.
         """
         ...
