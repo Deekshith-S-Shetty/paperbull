@@ -81,7 +81,9 @@ zero at the type level, forcing the backtester to special-case a magic
 number instead of checking `is None`. `None` has no such ambiguity.
 
 **An index is not tradeable (a Global Constraint, enforced today at four
-call sites in `trading/`), and `TargetPosition` does not add a fifth guard
+call sites -- three in `trading/`: `validation.py:87`, `fills.py:138`,
+`watchlist.py:33`; and one in `market_data/instruments/service.py:233`,
+the search filter -- and `TargetPosition` does not add a fifth guard
 here.** A strategy may *read* an index as a return series
 (`PointInTimeData.index_series`, Task 3) -- §5.7's `nifty50_bh` benchmark
 entrant does exactly that -- but must never emit a `TargetPosition` naming
