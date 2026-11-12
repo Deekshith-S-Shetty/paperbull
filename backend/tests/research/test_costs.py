@@ -16,6 +16,7 @@ import pytest
 from paperbull.research.costs import slipped_price, trade_cost
 from paperbull.trading.charges import ChargeRates, charge_breakdown
 from paperbull.trading.enums import OrderSide
+from paperbull.trading.pricing import align_to_tick
 
 # The seeded, verified rates -- copied from tests/trading/test_charges.py's
 # own RATES rather than imported, matching that file's convention of each
@@ -172,7 +173,20 @@ def test_a_larger_order_against_the_same_adtv_slips_more() -> None:
 def test_an_unknown_adtv_still_slips_at_the_base_rate_not_zero() -> None:
     """§4.2's base rate (0.05%) applies even with no average-volume estimate
     -- an unknown ADTV must not silently become zero slippage."""
-    buy = slipped_price(
-        side=OrderSide.BUY, reference=PRICE, qty=QTY, adtv=None, tick=Decimal("0.05")
+    tick = Decimal("0.05")
+    buy = slipped_price(side=OrderSide.BUY, reference=PRICE, qty=QTY, adtv=None, tick=tick)
+
+    # **`> PRICE` alone does not test this, and that is why it is not the
+    # assertion.** `PRICE` is deliberately off-tick (2050.29384), so
+    # `align_to_tick` rounds it up to 2050.30 for a buy *regardless of
+    # slippage* -- which already satisfies `> PRICE`. Dropping slippage
+    # entirely therefore passed that weaker form. Review caught it.
+    #
+    # Asserting the exact value is what makes the base rate load-bearing:
+    # 0.05% of 2050.29384 is ~1.03, twenty tick-widths, so the slipped and
+    # merely-aligned prices are far apart (2051.35 vs 2050.30) and no
+    # rounding can reconcile them.
+    assert buy == Decimal("2051.35")
+    assert buy != align_to_tick(PRICE, tick, direction="up"), (
+        "slippage was dropped and tick alignment alone satisfied the old assertion"
     )
-    assert buy > PRICE
