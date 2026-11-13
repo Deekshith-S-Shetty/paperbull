@@ -88,6 +88,16 @@ ignore_missing_imports = true
 module = ["pandas"]
 ignore_missing_imports = true
 
+# `vectorbt` ships no `py.typed`, so a bare `import vectorbt` is
+# `import-untyped` under --strict. Task 1 pinned the dependency but added no
+# override because nothing in src/ imported it; `research/backtest.py` is the
+# first importer. Same shape as the `pandas` block above -- the library is
+# reached only through the `.vbt` pandas accessor and three return-series
+# methods, all of which already arrive as `Any` through that accessor.
+[[tool.mypy.overrides]]
+module = ["vectorbt.*", "vectorbt"]
+ignore_missing_imports = true
+
 [[tool.mypy.overrides]]
 module = ["paperbull.market_data.upstox.feed_pb2"]
 ignore_errors = true
