@@ -519,9 +519,23 @@ hold benchmark cannot be expressed without doing so, say that in the report
 rather than widening the guard — four guard sites enforce this and each has a
 test.
 
-- [ ] **Step 1: Write the failing tests.** It emits no index `TargetPosition`;
-  over a fixture series its backtest CAGR matches a hand-computed figure; it is
-  insensitive to `as_of` beyond needing one price.
+- [ ] **Step 1: Write the failing tests.** It emits no index
+  `TargetPosition`; **its CAGR is computed from the index *series*, not from
+  the simulated portfolio** (corrected during execution — see below); and it
+  is insensitive to `as_of` beyond needing one price.
+
+  **Corrected after Task 6 (Ruling 13).** This step originally said "over a
+  fixture series its backtest CAGR matches a hand-computed figure", which
+  assumed `run_backtest` scores the benchmark. It does not, and Task 6
+  measured why: because `select` returns `[]` (Ruling 4 — a benchmark is a
+  returns series, not a portfolio), the simulated portfolio never trades, so
+  `run_backtest` reports **CAGR 0**. That is *correct for a portfolio that
+  never traded* and useless as a benchmark column. So the benchmark's equity
+  curve is built from `PointInTimeData.index_series` and run through **the
+  same metric computation the backtester uses**, so benchmark and entrants
+  are measured by identical formulas rather than merely comparable ones.
+  Task 7 must **also** still assert the harness scores a position-free
+  entrant without raising (`trades == 0`).
 - [ ] **Step 2: Run them, watch them fail.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Mutate.** Make it emit an index position (must fail a named
