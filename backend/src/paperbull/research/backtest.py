@@ -51,6 +51,18 @@ stores `0.5` -- and `apply_price_factors` applies a factor to candles
 *before* its ex-date. This module never does that arithmetic itself; it
 reuses `pit.py`, which reuses M2e's own function.)
 
+**A stitched path is not "slightly wrong near ex-dates" -- it is identically
+the *unadjusted* path**, and that is worth stating because it is stronger
+than it first looks. `apply_price_factors` applies a factor only to candles
+**before** its ex-date, and `pit.py` only knows factors whose
+`ex_date <= as_of`. So reading candle `d` from an accessor dated `d` can
+never apply anything to it: every visible factor has `ex_date <= d`, and none
+of those touch a candle dated `d`. The factor is visible exactly when it is
+inapplicable. Measured: the two sabotages "read raw candles" and "stitch one
+accessor per date" produce **the same** equity curve, to the paisa. So the
+single-`as_of` read is not an optimisation of a nearly-correct alternative;
+it is the only thing that applies the adjustment at all.
+
 ----------------------------------------------------------------------------
 At most one order per instrument per day -- `costs.py` depends on it
 ----------------------------------------------------------------------------
@@ -73,6 +85,16 @@ The same rule is why a position entered at today's open is not exit-evaluated
 until tomorrow: a same-day entry and exit would be two orders for one
 instrument on one date. It is also the honest reading of a daily bar, which
 records no intraday sequence.
+
+**One thing `_execute` does deliberately: `positions.pop(instrument_id)` has
+no default.** A second sell of an already-closed position raises `KeyError`
+rather than selling shares the book does not hold, so if the netting above is
+ever removed the result is a crash and not a silent double charge. That is
+the better failure, and it is the reason to leave the bare `pop` alone --
+"hardening" it to `pop(..., None)` would convert exactly the hazard
+`costs.py` warns about from loud to silent. (Measured: with the netting
+removed and the `pop` made tolerant, one 9,755-share position sells twice on
+one date and the ₹15.34 depository charge is collected twice, ₹30.68.)
 
 ----------------------------------------------------------------------------
 Rulings this module makes, and why

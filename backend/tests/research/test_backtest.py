@@ -856,7 +856,13 @@ async def test_turnover_is_annualised_traded_value_over_mean_equity(
     db_session: AsyncSession,
 ) -> None:
     """One entry and nothing else over 253 days, so the annualisation factor
-    is 1 and turnover is a single division."""
+    is `252 / 252 = 1` and turnover is a single division.
+
+    That the factor is 1 is a fact about **252**, not about the window: this
+    assertion therefore pins the annualisation basis as well as the ratio,
+    and annualising on 365 calendar days instead reports 1.4162 where the
+    division gives 0.9778.
+    """
     instrument = await make_instrument(db_session, symbol="TURN", isin="INETURN0001")
     for day in YEAR_DAYS:
         await make_candle(db_session, instrument.id, day, close="100")
