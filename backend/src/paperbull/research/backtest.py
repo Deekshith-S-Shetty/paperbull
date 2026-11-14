@@ -396,6 +396,62 @@ async def run_simulation(
     return await simulation.run()
 
 
+def score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult:
+    """§5.4's return-series metrics for a bare equity (or index) curve.
+
+    **This exists so §5.7's benchmark is scored by the same arithmetic as the
+    entrants rather than by a second implementation of CAGR.** `nifty50_bh`
+    reads `index:nifty_50` as a return series and emits no `TargetPosition`
+    -- an index is not tradeable -- so it has no portfolio to simulate and
+    `run_backtest` would score it, correctly but uselessly, as a book that
+    never traded. Scoring its *series* through this function puts the
+    benchmark and every entrant in the same type, in the same column of
+    §5.7's leaderboard, computed by the same code. `_metrics` calls this too,
+    for exactly that reason: there is one scorer, not two that agree today.
+
+    `curve` is the shape `BacktestRun.equity_curve` already has -- one
+    `(date, value)` per trading day, chronological -- so an entrant's
+    portfolio curve and an index level series are the same argument.
+
+    **Six of the nine fields are structurally zero, not unmeasured.** A
+    buy-and-hold index reference executes no trades, so it pays no charges
+    and suffers no drag: `trades=0`, `cost_drag=0.0`, `turnover=0.0`,
+    `hit_rate=0.0`, `avg_win=0.0` and `avg_loss=0.0` are the **correct
+    readings** for it, not placeholders someone still has to fill in. They
+    can never be non-zero from this function, and a caller must not read
+    them as "we did not compute this".
+
+    That is also why this returns the full `BacktestResult` rather than a
+    narrow three-field type, which was the live question: the nine-field
+    record is **self-disambiguating**, because `trades` is one of the nine.
+    `hit_rate=0.0` with `trades=0` means "nothing closed"; `hit_rate=0.0`
+    with `trades=5` means "five closed and all lost". A caller already has to
+    read `trades` to interpret `hit_rate` for an *entrant* -- see
+    `BacktestResult`'s own docstring -- so this function adds no ambiguity
+    that was not already there, and it buys one type across the leaderboard
+    and no special case in the renderer.
+
+    Raises `ValueError` below two points, like `run_simulation`: one value
+    spans no return period.
+    """
+    if len(curve) < 2:
+        raise ValueError(f"scoring a curve needs at least two trading days; got {len(curve)}")
+    cagr, drawdown, sharpe = _statistics(
+        [day for day, _value in curve], [value for _day, value in curve]
+    )
+    return BacktestResult(
+        cagr_after_costs=cagr,
+        max_drawdown=drawdown,
+        sharpe=sharpe,
+        hit_rate=0.0,
+        avg_win=0.0,
+        avg_loss=0.0,
+        turnover=0.0,
+        cost_drag=0.0,
+        trades=0,
+    )
+
+
 async def _trading_days(session: AsyncSession, start: date, end: date) -> list[date]:
     """The window's trading days: the dates that have a daily bar.
 
@@ -959,8 +1015,13 @@ class _Simulation:
     ) -> BacktestResult:
         net = [value for _day, value in equity_curve]
         index = [day for day, _value in equity_curve]
-        cagr, drawdown, sharpe = _statistics(index, net)
-        cagr_before, _, _ = _statistics(index, gross)
+        # Both figures come from `score_curve`, the same public function
+        # Task 7 scores the benchmark with, so the entrant path and the
+        # benchmark path cannot drift apart: there is only one of them. That
+        # also makes `cost_drag` literally the difference between two
+        # identically-computed CAGRs rather than two similar-looking ones.
+        scored = score_curve(equity_curve)
+        cagr_before = score_curve(list(zip(index, gross, strict=True))).cagr_after_costs
 
         wins = [to_float(r) for r in returns if r > 0]
         losses = [to_float(r) for r in returns if r <= 0]
@@ -971,14 +1032,14 @@ class _Simulation:
         if mean_equity > 0:
             turnover = to_float(traded / mean_equity) * (TRADING_DAYS_PER_YEAR / periods)
         return BacktestResult(
-            cagr_after_costs=cagr,
-            max_drawdown=drawdown,
-            sharpe=sharpe,
+            cagr_after_costs=scored.cagr_after_costs,
+            max_drawdown=scored.max_drawdown,
+            sharpe=scored.sharpe,
             hit_rate=len(wins) / len(returns) if returns else 0.0,
             avg_win=sum(wins) / len(wins) if wins else 0.0,
             avg_loss=sum(losses) / len(losses) if losses else 0.0,
             turnover=turnover,
-            cost_drag=cagr_before - cagr,
+            cost_drag=cagr_before - scored.cagr_after_costs,
             trades=len(returns),
         )
 
@@ -989,22 +1050,47 @@ def _statistics(index: Sequence[date], equity: Sequence[Decimal]) -> tuple[float
     **This is `numeric.py`'s boundary and the only one.** The curve crosses
     into `float64` here, once, and nothing comes back as money.
 
-    The leading period is dropped rather than carried as a zero return: `n`
-    daily closes span `n - 1` return periods, and `annualized()` raises total
-    return to the power `ann_factor / len(returns)`. Keeping a spurious first
-    zero would make the exponent `252 / n`, understating every CAGR by one
-    day's worth of compounding, and would also dilute the Sharpe denominator
-    with a period that never happened.
+    **CAGR and Sharpe come from the return series; max drawdown comes from
+    the level curve. The two reads are deliberate and were measured.**
+
+    For CAGR and Sharpe the leading period is dropped rather than carried as
+    a zero return: `n` daily closes span `n - 1` return periods, and
+    `annualized()` raises total return to the power `ann_factor /
+    len(returns)`. A spurious first zero would make the exponent `252 / n`,
+    understating every CAGR by one day's worth of compounding, and would
+    dilute the Sharpe denominator with a period that never happened.
+
+    **Max drawdown cannot be taken from that same series, and taking it from
+    there is a real understatement rather than a rounding difference.** The
+    returns accessor rebases its cumulative series at the *second* point, so
+    the first point of the curve can never be the peak -- and any decline
+    beginning on day one is therefore missed in full. Measured on a 253-point
+    series falling ₹352 -> ₹100: the returns accessor reports **71.51%**
+    (`1 - 100/351`) where the true figure is **71.59%** (`1 - 100/352`). On a
+    flat-price fixture it is worse in kind than in size: the only drop is the
+    entry's own cost, it happens on the first return period, and the returns
+    accessor reports a max drawdown of exactly **0.0** for a curve that did
+    fall from its peak.
+
+    That matters beyond tidiness because §5.7's champion rule is a **gate**:
+    "champion = highest out-of-sample CAGR after costs among entrants with
+    max drawdown <= 25%". An understated drawdown can admit an entrant that
+    should have been excluded, and the error is largest for exactly the
+    entrants that start by losing. So the drawdown is read from the level
+    curve, where every point including the first is eligible to be the peak.
     """
     values = [to_float(value) for value in equity]
-    series = pd.Series(
+    stamps = pd.DatetimeIndex(index)
+    returns = pd.Series(
         [values[i] / values[i - 1] - 1.0 for i in range(1, len(values))],
-        index=pd.DatetimeIndex(index[1:]),
+        index=stamps[1:],
     )
-    accessor = series.vbt.returns(freq=_FREQ, year_freq=_YEAR_FREQ)
+    accessor = returns.vbt.returns(freq=_FREQ, year_freq=_YEAR_FREQ)
+    # The level curve, so the first point can be the peak. See above.
+    drawdown = pd.Series(values, index=stamps).vbt.drawdown().min()
     return (
         _finite(float(accessor.annualized())),
-        abs(_finite(float(accessor.max_drawdown()))),
+        abs(_finite(float(drawdown))),
         _finite(float(accessor.sharpe_ratio())),
     )
 

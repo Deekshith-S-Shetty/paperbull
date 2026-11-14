@@ -50,6 +50,7 @@ from paperbull.research.backtest import (
     _rebalance_bucket,
     run_backtest,
     run_simulation,
+    score_curve,
 )
 from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
@@ -378,7 +379,25 @@ async def test_a_rising_series_yields_the_hand_computed_cagr(db_session: AsyncSe
         float((gross_end - net_end) / INITIAL_CASH), rel=1e-9
     )
 
-    assert run.result.max_drawdown == 0.0  # monotonically rising
+    # **The *price* series is monotonically rising; the *equity* curve is
+    # not.** It starts at ₹10,00,000 of cash and drops to ₹9,98,244.09 the
+    # moment the entry fills, because the fill price (₹101.06, slipped) is
+    # above the mark (₹101.00) and the charge is paid on top. That is the one
+    # and only decline in the window, so max drawdown here is exactly the
+    # friction on one trade -- which is also what `cost_drag` measures, from
+    # the other end of the curve:
+    #
+    #     peak - trough  = 1000000.00 - 998244.09 = 1755.91
+    #     gross - net    = 3448505.00 - 3446749.09 = 1755.91
+    #
+    # The two agree because the exponent is 1 and both are divided by the
+    # same ₹10,00,000, so this fixture pins the two fields against each other
+    # and not just against literals. Before `_statistics` read drawdown from
+    # the level curve, this reported 0.0 -- the returns accessor rebases at
+    # the second point, so a fall on the first period was invisible.
+    assert run.result.max_drawdown == pytest.approx(0.00175591, rel=1e-9)
+    assert run.result.max_drawdown == pytest.approx(run.result.cost_drag, rel=1e-9)
+    assert run.equity_curve[1][1] == Decimal("998244.09")
     assert run.result.trades == 0  # the position is still open at `end`
     assert len(run.fills) == 1
     assert run.fills[0].reason == FillReason.ENTRY
@@ -1391,3 +1410,114 @@ def test_every_rebalance_schedule_buckets_its_own_period(
     """
     assert _rebalance_bucket(day, schedule) != _rebalance_bucket(next_bucket, schedule)
     assert _rebalance_bucket(day, schedule) == _rebalance_bucket(same_bucket, schedule)
+
+
+# ------------------------------- score_curve: one scorer, not two --
+
+
+async def test_score_curve_agrees_with_the_simulation_on_the_same_curve(
+    db_session: AsyncSession,
+) -> None:
+    """**The guarantee F7/Ruling 13 is actually asking for.**
+
+    Task 7 scores §5.7's `nifty50_bh` benchmark from an index series, and the
+    entrants from their portfolios. If those went through two different
+    implementations of CAGR, the leaderboard would be ranking numbers that
+    are not comparable -- and nothing would say so. So the same curve is fed
+    to both paths here and the three shared metrics must agree exactly.
+
+    They agree by construction rather than by coincidence: `_metrics` calls
+    `score_curve`. This test is what would catch a refactor that gave it its
+    own copy again.
+    """
+    instrument = await make_instrument(db_session, symbol="AGREE", isin="INEAGRE0001")
+    for offset, day in enumerate(YEAR_DAYS):
+        await make_candle(db_session, instrument.id, day, close=str(100 + offset))
+    await db_session.flush()
+
+    run = await run_simulation(
+        db_session,
+        Entrant(hold(instrument.id)),
+        start=YEAR_DAYS[0],
+        end=YEAR_DAYS[-1],
+        rates=RATES,
+    )
+    scored = score_curve(run.equity_curve)
+
+    assert scored.cagr_after_costs == run.result.cagr_after_costs
+    assert scored.max_drawdown == run.result.max_drawdown
+    assert scored.sharpe == run.result.sharpe
+    # ... and the simulation's own figure is not trivially zero, or agreeing
+    # with it would prove nothing.
+    assert run.result.cagr_after_costs == pytest.approx(2.44674909, rel=1e-12)
+
+
+def test_score_curve_reports_structural_zeros_for_a_traded_nothing() -> None:
+    """A buy-and-hold index reference executes no trades, so six of the nine
+    fields are **correct at zero**, not unmeasured.
+
+    The curve doubles over exactly 253 points, so the annualisation exponent
+    is 1 and CAGR is total return -- the same literal arithmetic the
+    portfolio tests use, which is the point of there being one scorer.
+    """
+    curve = [(day, Decimal(100 + offset)) for offset, day in enumerate(YEAR_DAYS)]
+    assert curve[0][1] == Decimal(100) and curve[-1][1] == Decimal(352)
+
+    scored = score_curve(curve)
+
+    assert scored.cagr_after_costs == pytest.approx(2.52, rel=1e-12)  # 352/100 - 1
+    assert scored.max_drawdown == 0.0  # monotonically rising
+    assert scored.sharpe > 0.0
+    # The six that can never be non-zero from this function.
+    assert (scored.hit_rate, scored.avg_win, scored.avg_loss) == (0.0, 0.0, 0.0)
+    assert (scored.turnover, scored.cost_drag, scored.trades) == (0.0, 0.0, 0)
+
+
+def test_score_curve_scores_a_falling_benchmark_as_a_loss_with_a_drawdown() -> None:
+    """The zeros above must not be a function that zeroes everything: a
+    falling series has to report a negative CAGR and a real drawdown."""
+    curve = [(day, Decimal(352 - offset)) for offset, day in enumerate(YEAR_DAYS)]
+
+    scored = score_curve(curve)
+
+    assert scored.cagr_after_costs == pytest.approx(100 / 352 - 1, rel=1e-12)
+    assert scored.cagr_after_costs < 0.0
+    assert scored.max_drawdown == pytest.approx(1 - 100 / 352, rel=1e-12)
+    assert scored.cost_drag == 0.0  # still no trades, so still no drag
+
+
+def test_max_drawdown_counts_the_first_point_as_a_peak() -> None:
+    """A decline that begins on day one must be measured in full.
+
+    **This pins a real bug, not a rounding choice.** `_statistics` takes
+    CAGR and Sharpe from the return series, which rebases its cumulative
+    curve at the *second* point -- so if the drawdown were read from there
+    too, the first point could never be the peak and any fall starting on day
+    one would be missed. Measured on this fixture before the fix: **71.51%**
+    (`1 - 100/351`) against a true **71.59%** (`1 - 100/352`).
+
+    §5.7's champion rule makes this a gate, not a display value --
+    "champion = highest ... CAGR after costs among entrants with max
+    drawdown <= 25%" -- so an understatement admits entrants that should be
+    excluded, and it is largest for exactly the entrants that start by
+    losing. The literals below are the two readings, so the test names the
+    wrong answer as well as the right one.
+    """
+    falling = [(day, Decimal(352 - offset)) for offset, day in enumerate(YEAR_DAYS)]
+
+    drawdown = score_curve(falling).max_drawdown
+
+    assert drawdown == pytest.approx(1 - 100 / 352, rel=1e-12)  # peak = point 0
+    assert drawdown != pytest.approx(1 - 100 / 351, rel=1e-12)  # peak = point 1
+    assert drawdown > 0.7159
+
+    # The same understatement in its nastier form: a curve that falls once,
+    # on the first period, and is flat after. Read from the return series
+    # that reports a max drawdown of exactly zero.
+    one_step = [(YEAR_DAYS[0], Decimal(1000))] + [(day, Decimal(900)) for day in YEAR_DAYS[1:]]
+    assert score_curve(one_step).max_drawdown == pytest.approx(0.1, rel=1e-12)
+
+
+def test_score_curve_refuses_a_curve_too_short_to_have_a_return() -> None:
+    with pytest.raises(ValueError, match="at least two trading days"):
+        score_curve([(YEAR_DAYS[0], Decimal(100))])
