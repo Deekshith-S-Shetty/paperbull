@@ -229,6 +229,7 @@ this module, including in a default argument.
 """
 
 import math
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -432,10 +433,28 @@ def score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult:
     and no special case in the renderer.
 
     Raises `ValueError` below two points, like `run_simulation`: one value
-    spans no return period.
+    spans no return period. It also raises on a **non-positive** value, and
+    that guard is here rather than left to `_statistics` because this is the
+    public entry point M3c is told to hand an arbitrary `market_series` curve
+    -- i.e. rows parsed from an `ind_close_all_*.csv`. Unguarded, a `0`
+    anywhere in the curve raises a bare `ZeroDivisionError: float division by
+    zero` out of the return series with no indication of which series or
+    which date, and a **negative** value is quieter and worse: it returns a
+    `max_drawdown` of `1.5` for a 1000 -> -500 curve, outside the 0-1 range
+    §5.7's champion gate reads as a percentage. Neither is reachable from
+    `run_simulation` -- initial cash is positive and the affordability check
+    forbids an overdraw -- which is exactly why the refusal belongs to the
+    function that *is* reachable from a CSV.
     """
     if len(curve) < 2:
         raise ValueError(f"scoring a curve needs at least two trading days; got {len(curve)}")
+    for day, value in curve:
+        if value <= 0:
+            raise ValueError(
+                f"scoring a curve needs every value positive; got {value} on {day}: "
+                f"a zero divides the return series and a negative one reports a "
+                f"drawdown outside 0-1"
+            )
     cagr, drawdown, sharpe = _statistics(
         [day for day, _value in curve], [value for _day, value in curve]
     )
@@ -477,6 +496,20 @@ def _rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]
     the next month. Buckets, rather than a day count, are why a semiannual
     entrant rebalances twice in a calendar year however many trading days
     that year happens to hold.
+
+    **An unrecognised schedule raises, and the final branch is explicit
+    rather than a fall-through, because the comparisons are `is`.**
+    `RebalanceSchedule` is a `StrEnum`, so a plain `"daily"` is `==` a member
+    and `is` none of them: it used to match no branch and fall through to the
+    semiannual return, which is the **least frequent** cadence and therefore
+    the flattering direction -- fewer trades, less cost drag, a better figure
+    for a strategy nobody wrote. M3c's Arena runner loading `rebalance` from a
+    registry row or a config file is exactly how a raw string arrives. Every
+    sibling refusal in this package raises on an unknown value (`trade_cost`
+    and `apply_slippage` on `side`, `align_to_tick` on `direction`,
+    `_check_exit_shape` on a partial triple, `_refuse_reweight` on a
+    re-weight); this is now consistent with them instead of being the one
+    silent default.
     """
     if schedule is RebalanceSchedule.DAILY:
         return (day.toordinal(), 0)
@@ -487,7 +520,12 @@ def _rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]
         return (day.year, day.month)
     if schedule is RebalanceSchedule.QUARTERLY:
         return (day.year, (day.month - 1) // 3)
-    return (day.year, (day.month - 1) // 6)  # SEMIANNUAL
+    if schedule is RebalanceSchedule.SEMIANNUAL:
+        return (day.year, (day.month - 1) // 6)
+    raise ValueError(
+        f"unknown rebalance schedule {schedule!r}: it must be a RebalanceSchedule "
+        f"member, not an equal-valued string -- these comparisons are by identity"
+    )
 
 
 def _check_exit_shape(position: TargetPosition) -> None:
@@ -792,7 +830,11 @@ class _Simulation:
             decision = evaluate_candle(
                 position.plan, open_price=bar.open, high=bar.high, low=bar.low
             )
-            if decision is None and position.exit_date is not None and day >= position.exit_date:
+            if (
+                decision is None
+                and position.exit_date is not None
+                and self._exit_date_is_due(position.exit_date, day)
+            ):
                 # §4.3's clock-driven exit, as `fire_due_exit_dates` fires it:
                 # the last trading day at or before the exit date, at that
                 # day's price, with slippage like any other market sell.
@@ -811,6 +853,50 @@ class _Simulation:
                 reason=decision.reason,
             )
         return orders
+
+    def _exit_date_is_due(self, exit_date: date, day: date) -> bool:
+        """Whether §4.3's clock-driven exit for `exit_date` is due on `day`.
+
+        **This is the engine's rule, not a reading of `day >= exit_date`, and
+        the difference is a whole trading day on the ~30% of exit dates that
+        are not trading days.** `fire_due_exit_dates`
+        (`trading/sweeps.py:860-864`) resolves the stored date to the **last
+        trading day at or before** it -- a Saturday exit date fires on the
+        Friday -- and only then asks whether that day has arrived. Reading the
+        raw date instead fires on the first trading day at or *after* it: the
+        Monday, which exits **past** the deadline rather than by it. §5.4 makes
+        the comparison against the live paper-trading record the primary
+        deciding metric, so the two engines disagreeing by a day on the same
+        instruction is that metric being wrong, not a footnote.
+
+        `self._days` is this simulation's trading calendar (Ruling 4: the dates
+        that have bars), which is why the resolution is a local lookup and not
+        a `TradingCalendar` read.
+
+        Two edges, both deliberate:
+
+        - **Beyond the window's end: never due.** An `exit_date` after the last
+          trading day has not arrived, and Ruling 3 does not force-close an
+          open position at `end` -- it is marked to market. Resolving it to the
+          window's last day would liquidate every long-horizon position on the
+          final bar and charge the portfolio for a trade the strategy never
+          made.
+        - **Before the window's start: already overdue.** No trading day in the
+          window is at or before the deadline, so the engine's `effective >
+          today` is false from the first sweep and it fires at the first
+          opportunity. `day >= self._days[0]` is always true, so this fires on
+          the first day the position is exit-evaluated at all.
+
+        One divergence survives and is recorded in the deferred note: a
+        position whose effective day has **no bar** slides to the next day it
+        traded, because `_triggers` needs a bar to price the sell, where the
+        engine fires on the due day at `_current_price`'s stale close.
+        """
+        if exit_date > self._days[-1]:
+            return False
+        at_or_before = bisect_right(self._days, exit_date)
+        effective = self._days[at_or_before - 1] if at_or_before else self._days[0]
+        return day >= effective
 
     # ------------------------------------------------------------- the fill --
 

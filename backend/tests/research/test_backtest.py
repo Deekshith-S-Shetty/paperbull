@@ -998,6 +998,126 @@ async def test_both_legitimate_exit_shapes_are_accepted(
     assert run.result.trades == (1 if triple else 0)
 
 
+# ------------- the exit date is a deadline, resolved the engine's way --
+
+# Ten weekdays straddling one weekend, so a Saturday exit date has a trading
+# day on *both* sides of it. Every other exit-date fixture in this file puts
+# the date on a weekday that has a bar -- the one case where "last trading day
+# at or before" and "first trading day at or after" give the same answer, which
+# is why the divergence from `fire_due_exit_dates` survived to a whole-branch
+# review.
+SPAN_DAYS = weekdays(date(2026, 1, 5), 10)  # 05..09 Jan, then 12..16 Jan
+
+
+def _barrier_at(instrument_id: int, exit_date: date) -> Callable[[int, date], list[TargetPosition]]:
+    """A triple-barrier pick whose only live exit is the clock: the ₹200 target
+    and ₹1 stop cannot be touched by a flat ₹100 series."""
+    return lambda _index, _day: [
+        TargetPosition(
+            instrument_id=instrument_id,
+            weight=Decimal("0.5"),
+            target=Decimal("200"),
+            stop=Decimal("1"),
+            exit_date=exit_date,
+        )
+    ]
+
+
+async def test_an_exit_date_on_a_non_trading_day_fires_on_the_trading_day_before_it(
+    db_session: AsyncSession,
+) -> None:
+    """§4.3's deadline, resolved as `fire_due_exit_dates` resolves it.
+
+    The exit date is **Saturday 2026-01-10**, which has no session of its own.
+    `trading/sweeps.py:860-864` takes the last trading day at or before it --
+    the Friday, 2026-01-09 -- and `fire_due_exit_dates`' own docstring spells
+    that out. The backtester used to read `day >= position.exit_date` in its
+    day loop, which fires on the first trading day at or *after* the date: the
+    **Monday**, 2026-01-12, three calendar days later and one trading day past
+    the deadline. §5.4 makes the comparison against the live paper-trading
+    record the primary deciding metric, so that was the metric disagreeing with
+    itself on ~30% of exit dates.
+
+    Both days are asserted, not just the right one: the Monday bar exists and
+    is identically priced, so a test that only checked "a sell happened"
+    would pass under either rule.
+    """
+    instrument = await make_instrument(db_session, symbol="DEADLN", isin="INEDDLN0001")
+    for day in SPAN_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    saturday = date(2026, 1, 10)
+    assert saturday.weekday() == 5 and saturday not in SPAN_DAYS
+    friday, monday = date(2026, 1, 9), date(2026, 1, 12)
+    assert (friday, monday) == (SPAN_DAYS[4], SPAN_DAYS[5]), "the weekend must be straddled"
+
+    run = await run_simulation(
+        db_session,
+        Entrant(_barrier_at(instrument.id, saturday)),
+        start=SPAN_DAYS[0],
+        end=SPAN_DAYS[-1],
+        rates=RATES,
+    )
+
+    sells = [fill for fill in run.fills if fill.side == OrderSide.SELL]
+    assert [fill.reason for fill in sells] == [TriggerReason.EXIT_DATE]
+    assert sells[0].trade_date == friday, "the deadline is met by exiting on or before it"
+    assert sells[0].trade_date != monday, "the old rule exited a trading day past the deadline"
+    assert sells[0].price == _slipped(Decimal("100"), sells[0].qty, buy=False)
+    assert run.result.trades == 1
+
+
+@pytest.mark.parametrize(
+    ("exit_date", "sells_on"),
+    [
+        (date(2026, 1, 20), None),
+        (date(2026, 1, 2), SPAN_DAYS[2]),
+    ],
+    ids=["after the window ends", "before the window starts"],
+)
+async def test_an_exit_date_outside_the_window_is_marked_or_overdue(
+    db_session: AsyncSession, exit_date: date, sells_on: date | None
+) -> None:
+    """The two edges of resolving a deadline against the window's own calendar.
+
+    **After `end`**: no trading day in the window is at or before the deadline
+    *from below*, and Ruling 3 does not force-close an open position at `end`
+    -- it is marked to market. Resolving the date to the window's last day
+    instead would liquidate every long-horizon position on the final bar and
+    charge the portfolio for a trade the strategy never made, which is exactly
+    the understatement Ruling 3 exists to avoid.
+
+    **Before `start`**: the deadline has already passed, so the engine's
+    `effective > today` is false from its first sweep and it fires at the first
+    opportunity. Here that is `SPAN_DAYS[2]` -- the entry lands on
+    `SPAN_DAYS[1]` and a position is not exit-evaluated on its own entry day.
+    """
+    instrument = await make_instrument(db_session, symbol="EDGEDT", isin="INEEDGD0001")
+    for day in SPAN_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    run = await run_simulation(
+        db_session,
+        Entrant(_barrier_at(instrument.id, exit_date)),
+        start=SPAN_DAYS[0],
+        end=SPAN_DAYS[-1],
+        rates=RATES,
+    )
+
+    assert [fill.trade_date for fill in run.fills if fill.side == OrderSide.BUY] == [SPAN_DAYS[1]]
+    sells = [fill for fill in run.fills if fill.side == OrderSide.SELL]
+    if sells_on is None:
+        assert sells == [], "an exit date beyond `end` must not force a close (Ruling 3)"
+        assert run.result.trades == 0
+    else:
+        assert [(fill.trade_date, fill.reason) for fill in sells] == [
+            (sells_on, TriggerReason.EXIT_DATE)
+        ]
+        assert run.result.trades == 1
+
+
 # ------------------------------------------- an index is not tradeable --
 
 
@@ -1399,7 +1519,7 @@ async def test_run_backtest_returns_exactly_the_run_s_result(db_session: AsyncSe
     ids=["daily", "weekly", "monthly", "quarterly", "semiannual"],
 )
 def test_every_rebalance_schedule_buckets_its_own_period(
-    schedule: str, day: date, next_bucket: date, same_bucket: date
+    schedule: RebalanceSchedule, day: date, next_bucket: date, same_bucket: date
 ) -> None:
     """All five members, because only two of them were exercised.
 
@@ -1419,6 +1539,27 @@ def test_every_rebalance_schedule_buckets_its_own_period(
     """
     assert _rebalance_bucket(day, schedule) != _rebalance_bucket(next_bucket, schedule)
     assert _rebalance_bucket(day, schedule) == _rebalance_bucket(same_bucket, schedule)
+
+
+@pytest.mark.parametrize("schedule", ["daily", "weekly", "annual", ""])
+def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule: str) -> None:
+    """A raw string is `==` a `StrEnum` member and `is` none of them.
+
+    `_rebalance_bucket` compares by identity, so `"daily"` matched no branch
+    and used to fall through to the semiannual return -- the **least
+    frequent** cadence, and so the flattering direction: a weekly entrant
+    silently rebalanced twice a year, reporting a CAGR, turnover and cost drag
+    for a strategy nobody wrote. `_refuse_reweight`, the module's loud refusal
+    for the *other* unimplementable instruction, would never fire either,
+    because the entrant simply would not be asked.
+
+    `"daily"` and `"weekly"` are the two that were most dangerous (they name
+    real members, so a config file or registry row reads as correct);
+    `"annual"` and `""` are values no member has. All four must raise, not
+    just the ones that look wrong.
+    """
+    with pytest.raises(ValueError, match="unknown rebalance schedule"):
+        _rebalance_bucket(date(2026, 1, 5), schedule)  # type: ignore[arg-type]
 
 
 # ------------------------------- score_curve: one scorer, not two --
@@ -1609,3 +1750,42 @@ def test_max_drawdown_measures_from_a_running_peak_not_from_the_start() -> None:
 def test_score_curve_refuses_a_curve_too_short_to_have_a_return() -> None:
     with pytest.raises(ValueError, match="at least two trading days"):
         score_curve([(YEAR_DAYS[0], Decimal(100))])
+
+
+@pytest.mark.parametrize(
+    ("values", "offender", "on"),
+    [
+        (["1000", "0", "500"], "0", YEAR_DAYS[1]),
+        (["1000", "-500"], "-500", YEAR_DAYS[1]),
+        (["0", "1000"], "0", YEAR_DAYS[0]),
+    ],
+    ids=["a zero mid-curve", "a negative value", "a zero at the start"],
+)
+def test_score_curve_refuses_a_non_positive_value(
+    values: list[str], offender: str, on: date
+) -> None:
+    """The guard §5.7's benchmark path needs, on the function M3c is told to
+    call with an arbitrary `market_series` curve.
+
+    This is not reachable from `run_simulation` -- initial cash is positive
+    and §5.6's affordability check forbids an overdraw -- but `score_curve` is
+    the public entry point the deferred note instructs M3c to hand an index
+    level series, i.e. rows parsed from an `ind_close_all_*.csv`. Unguarded,
+    the two shapes fail differently and the **quiet** one is worse:
+
+    - a `0` anywhere in the curve raised a bare `ZeroDivisionError: float
+      division by zero` out of `_statistics`' return series, naming neither
+      the series nor the date;
+    - a **negative** value raised nothing at all and returned
+      `max_drawdown=1.5` for `1000 -> -500` -- outside the 0-1 range §5.7's
+      champion gate reads as a percentage, so a malformed CSV would silently
+      exclude an entrant rather than fail.
+
+    The message names the offending value *and* its date, because the caller
+    is holding a whole parsed file and the date is what identifies the row.
+    """
+    curve = list(zip(YEAR_DAYS, [Decimal(v) for v in values], strict=False))
+    with pytest.raises(ValueError, match="needs every value positive") as raised:
+        score_curve(curve)
+    assert offender in str(raised.value)
+    assert str(on) in str(raised.value)
