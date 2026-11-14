@@ -880,17 +880,20 @@ class _Simulation:
     def _exit_date_is_due(self, exit_date: date, day: date) -> bool:
         """Whether §4.3's clock-driven exit for `exit_date` is due on `day`.
 
-        **This is the engine's rule, not a reading of `day >= exit_date`, and
-        the difference is a whole trading day on the ~30% of exit dates that
-        are not trading days.** `fire_due_exit_dates`
-        (`trading/sweeps.py:860-864`) resolves the stored date to the **last
-        trading day at or before** it -- a Saturday exit date fires on the
-        Friday -- and only then asks whether that day has arrived. Reading the
-        raw date instead fires on the first trading day at or *after* it: the
-        Monday, which exits **past** the deadline rather than by it. §5.4 makes
-        the comparison against the live paper-trading record the primary
-        deciding metric, so the two engines disagreeing by a day on the same
-        instruction is that metric being wrong, not a footnote.
+        **This is the spec's own rule, not merely the engine's convention.**
+        §4.3's table (spec line 212) reads: *"Exit date | 15:20 IST on **last
+        trading day <= exit date** | Market sell"*. So the stored date is
+        resolved **down** to a session and only then asked whether it has
+        arrived; `fire_due_exit_dates` (`trading/sweeps.py:860-864`) implements
+        that row, and so does this. Reading `day >= exit_date` in the day loop
+        instead fires on the first trading day at or *after* the date -- a
+        Saturday exit date fires on the Monday, which exits **past** the
+        deadline rather than by it, on the ~30% of exit dates that are not
+        trading days. Citing §4.3 rather than the engine is deliberate: §5.4
+        makes the comparison against the live paper-trading record the primary
+        deciding metric, so the divergence was the metric being wrong -- but
+        "the engine does it this way" is an argument a later reader can reopen,
+        and a spec table row is not.
 
         `self._days` is this simulation's trading calendar (Ruling 4: the dates
         that have bars), which is why the resolution is a local lookup and not
@@ -910,10 +913,16 @@ class _Simulation:
           opportunity. `day >= self._days[0]` is always true, so this fires on
           the first day the position is exit-evaluated at all.
 
-        One divergence survives and is recorded in the deferred note: a
+        One divergence survives, and it is narrower than it first looks. A
         position whose effective day has **no bar** slides to the next day it
-        traded, because `_triggers` needs a bar to price the sell, where the
-        engine fires on the due day at `_current_price`'s stale close.
+        traded, because `_triggers` needs a bar to price the sell. That differs
+        from the engine only on a **single-session** gap, where
+        `_current_price` falls back to the previous session's close and fires on
+        the due day: on a gap of two or more sessions the engine's own
+        previous-session bound refuses the stale price, leaves the plan armed,
+        and fires on the first session that prints a bar -- which is the same
+        day this module picks. Recorded in the deferred note as M3c obligation
+        5.
         """
         if exit_date > self._days[-1]:
             return False

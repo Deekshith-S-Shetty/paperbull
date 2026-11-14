@@ -998,14 +998,13 @@ async def test_both_legitimate_exit_shapes_are_accepted(
     assert run.result.trades == (1 if triple else 0)
 
 
-# ------------- the exit date is a deadline, resolved the engine's way --
+# --------------- §4.3's exit date: a deadline, resolved to a session --
 
 # Ten weekdays straddling one weekend, so a Saturday exit date has a trading
-# day on *both* sides of it. Every other exit-date fixture in this file puts
-# the date on a weekday that has a bar -- the one case where "last trading day
-# at or before" and "first trading day at or after" give the same answer, which
-# is why the divergence from `fire_due_exit_dates` survived to a whole-branch
-# review.
+# day on *both* sides of it. Every pre-existing exit-date fixture in this file
+# puts the date on a weekday that has a bar -- the one case where "last trading
+# day at or before" and "first trading day at or after" give the same answer,
+# which is why the divergence from §4.3 survived to a whole-branch review.
 SPAN_DAYS = weekdays(date(2026, 1, 5), 10)  # 05..09 Jan, then 12..16 Jan
 
 
@@ -1023,38 +1022,89 @@ def _barrier_at(instrument_id: int, exit_date: date) -> Callable[[int, date], li
     ]
 
 
-async def test_an_exit_date_on_a_non_trading_day_fires_on_the_trading_day_before_it(
+@pytest.mark.parametrize(
+    ("exit_date", "fires_on", "never_on", "wrong_rule"),
+    [
+        (
+            date(2026, 1, 10),
+            date(2026, 1, 9),
+            date(2026, 1, 12),
+            "`day >= exit_date` fires on the first trading day at or AFTER the date",
+        ),
+        (
+            date(2026, 1, 9),
+            date(2026, 1, 9),
+            date(2026, 1, 8),
+            "`bisect_left` resolves a date that IS in the calendar to the one before it",
+        ),
+    ],
+    ids=["a Saturday exit date", "a Friday exit date -- a trading day"],
+)
+async def test_an_exit_date_resolves_to_the_last_trading_day_at_or_before_it(
     db_session: AsyncSession,
+    exit_date: date,
+    fires_on: date,
+    never_on: date,
+    wrong_rule: str,
 ) -> None:
-    """§4.3's deadline, resolved as `fire_due_exit_dates` resolves it.
+    """§4.3's table, spec line 212: *"Exit date | 15:20 IST on last trading day
+    ≤ exit date | Market sell"*.
 
-    The exit date is **Saturday 2026-01-10**, which has no session of its own.
-    `trading/sweeps.py:860-864` takes the last trading day at or before it --
-    the Friday, 2026-01-09 -- and `fire_due_exit_dates`' own docstring spells
-    that out. The backtester used to read `day >= position.exit_date` in its
-    day loop, which fires on the first trading day at or *after* the date: the
-    **Monday**, 2026-01-12, three calendar days later and one trading day past
-    the deadline. §5.4 makes the comparison against the live paper-trading
-    record the primary deciding metric, so that was the metric disagreeing with
-    itself on ~30% of exit dates.
+    **The spec states the rule outright, so this is not a question of matching
+    the engine's convention -- the old behaviour contradicted the spec.** That
+    matters for how re-litigable it is: `fire_due_exit_dates`
+    (`trading/sweeps.py:860-864`) implements this row, and
+    `_exit_date_is_due` now implements the same row, but "the engine does it
+    this way" is an argument someone can reopen and a spec table row is not.
 
-    Both days are asserted, not just the right one: the Monday bar exists and
-    is identically priced, so a test that only checked "a sell happened"
-    would pass under either rule.
+    **Two rows, because the rule has two halves and one fixture cannot witness
+    both.** Each names the wrong answer it excludes, and the excluded day has
+    an identically-priced bar in every case, so "a sell happened" passes under
+    either wrong rule:
+
+    - **Saturday 2026-01-10** has no session, so resolving the deadline *down*
+      to the Friday is visible. `day >= position.exit_date` -- what this module
+      used to do -- fires on the **Monday** instead: three calendar days later
+      and a trading day *past* a deadline. §5.4 makes the comparison against
+      the live paper-trading record the primary deciding metric, so that was
+      the metric disagreeing with itself on the ~30% of exit dates that are not
+      trading days.
+    - **Friday 2026-01-09 is itself a trading day**, which is the *common* case
+      and the one the resolution has to leave alone. Nothing else in this file
+      can see it: for a date absent from the calendar `bisect_left` and
+      `bisect_right` agree, so all three of the fix wave's own first fixtures
+      were indifferent to the flip, and the four pre-existing `exit_date`
+      fixtures assert counts, reasons and uniqueness but never the **sell
+      date**. Measured: `bisect_right` → `bisect_left`, match count 1, left
+      127 tests passing while every clock exit booked a trading day early.
+
+    That second row is catalogued **shape 4 -- a fixture making the property
+    vacuous -- recurring for the third time on this branch**, and this time
+    inside the fix for one of the first two. The fixture that proves the *old*
+    bug (a non-trading exit date) is exactly the fixture that cannot see the
+    *new* one, because the two bisects only differ on a date that is present in
+    the list. **A fixture chosen to exercise the interesting case is not
+    thereby a witness for the ordinary one.**
     """
     instrument = await make_instrument(db_session, symbol="DEADLN", isin="INEDDLN0001")
     for day in SPAN_DAYS:
         await make_candle(db_session, instrument.id, day, close="100")
     await db_session.flush()
 
-    saturday = date(2026, 1, 10)
-    assert saturday.weekday() == 5 and saturday not in SPAN_DAYS
-    friday, monday = date(2026, 1, 9), date(2026, 1, 12)
-    assert (friday, monday) == (SPAN_DAYS[4], SPAN_DAYS[5]), "the weekend must be straddled"
+    # The fixture only means anything if the window really straddles a weekend
+    # and the excluded day is a real, priced session.
+    assert date(2026, 1, 10).weekday() == 5 and date(2026, 1, 10) not in SPAN_DAYS
+    assert (date(2026, 1, 8), date(2026, 1, 9), date(2026, 1, 12)) == (
+        SPAN_DAYS[3],
+        SPAN_DAYS[4],
+        SPAN_DAYS[5],
+    )
+    assert fires_on in SPAN_DAYS and never_on in SPAN_DAYS
+    assert SPAN_DAYS.index(never_on) != SPAN_DAYS.index(fires_on)
 
     run = await run_simulation(
         db_session,
-        Entrant(_barrier_at(instrument.id, saturday)),
+        Entrant(_barrier_at(instrument.id, exit_date)),
         start=SPAN_DAYS[0],
         end=SPAN_DAYS[-1],
         rates=RATES,
@@ -1062,8 +1112,8 @@ async def test_an_exit_date_on_a_non_trading_day_fires_on_the_trading_day_before
 
     sells = [fill for fill in run.fills if fill.side == OrderSide.SELL]
     assert [fill.reason for fill in sells] == [TriggerReason.EXIT_DATE]
-    assert sells[0].trade_date == friday, "the deadline is met by exiting on or before it"
-    assert sells[0].trade_date != monday, "the old rule exited a trading day past the deadline"
+    assert sells[0].trade_date == fires_on, "§4.3: the last trading day at or before the date"
+    assert sells[0].trade_date != never_on, wrong_rule
     assert sells[0].price == _slipped(Decimal("100"), sells[0].qty, buy=False)
     assert run.result.trades == 1
 

@@ -33,21 +33,24 @@ than merely unlikely, via two decisions:
   (written by `InstrumentsService._rename`, one row per actual rename with
   the exact `changed_on` date), and is what `_historical_symbols` below
   actually consults.
-- **An index is excluded.** `asset_class = nse_index` is never tradeable --
-  **four** other call sites guard the same fact, and they are named rather
-  than paraphrased because a paraphrase is what drifted last time:
+- **An index is excluded.** `asset_class = nse_index` is never tradeable, a
+  Global Constraint enforced today at **five** call sites, named rather than
+  paraphrased because a paraphrase is what drifted last time and the count is
+  what drifted the time after:
   `trading/validation.py:87` (order validation),
   `trading/fills.py:138` (`execute_fill`),
   `trading/watchlist.py:33` (the watchlist),
-  `market_data/instruments/service.py:233` (instrument search). A
-  **fifth** now exists, `research/backtest.py`'s `_refuse_if_index`, added
-  with Task 6 after this docstring was written; it guards a `TargetPosition`
-  at the selection site and is the one a new entrant author will meet first.
-  This exclusion is a *filter* and not a refusal because this is the universe
-  a `Strategy` trades, not merely one it may read (§5.7's benchmark entrant
-  reads an index as a return series, never as a position) -- an index was
-  never a candidate here, where in `_refuse_if_index` it is an instruction
-  that cannot be carried out.
+  `market_data/instruments/service.py:233` (instrument search), and
+  `research/backtest.py`'s `_refuse_if_index`, which catches a
+  `TargetPosition` naming an index and is the one a new entrant author will
+  meet first. **The `WHERE` clause below is not a sixth of those**, and the
+  distinction is why this docstring says "guard" for them and not for itself:
+  those five **refuse** an index that a caller named, loudly, because naming
+  one is a bug; this one **filters**, because an index was never a candidate
+  for a universe a `Strategy` trades in the first place (§5.7's benchmark
+  entrant reads an index as a return series, never as a position). Dropping a
+  row nobody asked for is not the same act as refusing an instruction that
+  cannot be carried out.
 """
 
 from collections.abc import Sequence

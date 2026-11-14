@@ -175,11 +175,11 @@ units, not merely in type.
 Found by the whole-branch review (F8) and **recorded rather than fixed**, because
 the fix is a field on a return type that M3c and M3d are the first consumers of.
 
-`backtest.py:974` is `return None  # §5.6: "otherwise logged `not_taken`"`. §5.6's
+`_execute`'s cash refusal (`backtest.py:983`) is `return None  # §5.6: "otherwise logged `not_taken`"`. §5.6's
 full clause is "otherwise logged `not_taken` **with reason**", and the comment
 quotes it with the half that asks for an artifact truncated. `BacktestRun`
 carries `result`, `equity_curve` and `fills` and **no decline list**, so the
-three distinct refusals — no bar on the fill day (`backtest.py:943`), an open
+three distinct refusals — no bar on the fill day (`_execute`, `backtest.py:952`), an open
 above §5.5's don't-chase limit, and cash that cannot cover the order — collapse
 into one silent `None`.
 
@@ -195,7 +195,7 @@ strategy selected half as many names.** Three facts compound it:
   unaffordable.
 - **Which orders survive an over-commitment is decided by instrument id.**
   `_net_day_orders` sorts on `(order.side != OrderSide.SELL,
-  order.instrument_id)` (`backtest.py:663`), which is a sell-before-buy rule plus
+  order.instrument_id)` (`_net_day_orders`, `backtest.py:663`), which is a sell-before-buy rule plus
   a database artifact as the tiebreak. So `nifty200_mom30` selecting 30 names at
   1/30 after a 4% gap down fills the first ~28 buys and declines the last two —
   and the two it drops are **the two highest instrument ids**, not the two lowest
@@ -212,27 +212,40 @@ instrument-id tiebreak becomes an explicit, documented priority order — rankin
 the entrant's own list is the obvious candidate — because silently keeping it is
 the part that makes the backtest and the live engine disagree.
 
-### 5. One exit-date divergence from the live engine survives: a halt on the due day
+### 5. One exit-date divergence survives: a single-session gap on the due day
 
-The M3a fix wave made `_triggers` resolve an `exit_date` the way
-`fire_due_exit_dates` does — the **last trading day at or before** it
-(`trading/sweeps.py:860-864`), so a Saturday exit date fires on the Friday. It
-previously fired on the first trading day at or *after* the stored date, which
-exits a trading day **past** the deadline, on the ~30% of exit dates that are
-not trading days. §5.4 makes the comparison against the live paper-trading
-record the primary deciding metric, so that disagreement was the metric being
-wrong.
+The M3a fix wave made `_triggers` resolve an `exit_date` the way **§4.3's table
+specifies** — spec line 212, *"Exit date | 15:20 IST on last trading day ≤ exit
+date | Market sell"* — which is also what `fire_due_exit_dates`
+(`trading/sweeps.py:860-864`) implements, so a Saturday exit date fires on the
+Friday. It previously fired on the first trading day at or *after* the stored
+date, which exits a trading day **past** the deadline, on the ~30% of exit dates
+that are not trading days. So the old behaviour contradicted the spec, not only
+the engine — and §5.4 makes the comparison against the live paper-trading record
+the primary deciding metric, so that disagreement was the metric being wrong.
 
-**One case still diverges, and it needs no weekend.** `_triggers` skips a day
-entirely when the instrument has no bar (`backtest.py:789`), because there is no
-price to sell at. So a position whose effective exit day was a trading halt, a
-suspension, or simply a day the stock did not trade slides its exit to the next
-day it *did* trade, where the engine fires on the due day at `_current_price`'s
-stale close. Closing it means giving the backtester a stale-close fallback for
-this one path, which is a decision about what a backtest is allowed to price a
-fill at — not a calendar lookup — and it was left out of the fix wave on that
-basis. It matters first for **M4's** `ml_swing`, whose triple barrier sets an
-`exit_date` on every position.
+**One case still diverges, and it needs no weekend — but it is narrower than it
+looks.** `_triggers` skips a day entirely when the instrument has no bar
+(`_triggers`, `backtest.py:789`), because there is no price to sell at, so a position whose
+effective exit day was a trading halt or a day the stock simply did not trade
+slides its exit to the next day it *did* trade.
+
+The engine does **not** simply fire on the due day regardless. `_current_price`
+(`trading/sweeps.py:672`) is bounded to the **previous trading session** and
+refuses anything older, which leaves the plan armed for the next sweep. So:
+
+- **a single-session gap** — the engine falls back to the previous session's
+  close and fires on the due day; the backtester waits for the next bar. **This
+  is the whole of the divergence.**
+- **two or more sessions** — the engine's bound refuses the stale close too and
+  it slides forward to the first session that prints a bar, which is the same
+  day the backtester picks. No divergence in the date.
+
+Closing the single-session case means giving the backtester a stale-close
+fallback on this one path, which is a decision about what a backtest is allowed
+to price a fill at — not a calendar lookup — and it was left out of the fix wave
+on that basis. It matters first for **M4's** `ml_swing`, whose triple barrier
+sets an `exit_date` on every position.
 
 ---
 
