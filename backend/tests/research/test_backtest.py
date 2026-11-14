@@ -1575,6 +1575,36 @@ def test_max_drawdown_measures_from_a_running_peak_not_from_the_start() -> None:
     assert score_curve(full).max_drawdown == pytest.approx(0.4, rel=1e-9)
     assert score_curve(full).max_drawdown != pytest.approx(0.2, rel=1e-9)
 
+    # --- a third wrong implementation, and the one curve that sees it ------
+    #
+    # `(max - min) / max` over the whole curve, order ignored, is the classic
+    # naive max-drawdown. It is wrong whenever the trough comes *before* the
+    # peak, because then the two are not a drawdown at all -- and it agrees
+    # with the running-peak answer on all four curves the drawdown tests
+    # otherwise use, so none of them sees it.
+    #
+    # Measured, and stated precisely because the first draft of this comment
+    # overclaimed: the suite does catch that sabotage, but **incidentally**,
+    # via two monotonically-rising fixtures whose drawdown must be 0 and which
+    # it scores 0.716. This assertion is what catches it *here*, in the tests
+    # that are about drawdown, on a curve where it is subtly wrong (0.6 for a
+    # true 0.5) rather than grossly so.
+    #
+    # It cannot stand in for the mid-series peak above: pinning the peak at
+    # point zero scores this curve 0.5 -- the right answer for the wrong
+    # reason -- which is why the two halves of this test need different
+    # curves.
+    recovered = list(
+        zip(
+            YEAR_DAYS[:5],
+            [Decimal(200), Decimal(100), Decimal(150), Decimal(200), Decimal(250)],
+            strict=True,
+        )
+    )
+    drawdown = score_curve(recovered).max_drawdown
+    assert drawdown == pytest.approx(0.5, rel=1e-12)  # ₹200 peak to ₹100 trough
+    assert drawdown != pytest.approx(0.6, rel=1e-12)  # 1 - 100/250, order ignored
+
 
 def test_score_curve_refuses_a_curve_too_short_to_have_a_return() -> None:
     with pytest.raises(ValueError, match="at least two trading days"):
