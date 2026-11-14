@@ -639,47 +639,51 @@ test.
   coverage gate does not measure is not gated at all, and `research` is where
   §5.4's deciding metric is computed.
 
-  **Then make the gate bind per package — Ruling 16, and this is measured, not
-  anticipated.** `--cov-fail-under=90` is a single *combined* figure over the
-  union of every `--cov` package. I measured what that does once `research`
-  joins the list:
+  **Then make the gate bind per package — Ruling 16.** Measured on the clean
+  tree at the end of Task 6:
 
   | package | statements | missed | coverage |
   |---|---|---|---|
-  | `trading` | 1859 | 34 | **98.17 %** |
-  | `market_data` | 3106 | 235 | **92.43 %** |
-  | `research` | 447 | 62 | **86.13 %** |
-  | combined TOTAL | 5410 | 329 | **94 %** |
+  | `trading` | 1859 | 34 | 98.17 % |
+  | `market_data` | 3106 | 235 | 92.43 % |
+  | `research` | 455 | 6 | **98.68 %** |
+  | combined TOTAL | 5420 | 275 | 95 % |
 
-  `research` is **below the floor while the gate passes at 94 %.** A combined
-  threshold cannot express "every package carries its weight", and its failure
-  mode is silence rather than a red build — so adding the package to `--cov`
-  without changing the assertion produces a green gate whose newest package is
-  the worst-covered of the three. That is worse than no gate, because it
-  publishes a number nobody has reason to doubt. The dominant term is
-  `research/backtest.py`.
+  **Every package clears 90 comfortably, so nothing is wrong today — and the
+  gate still needs changing, for a reason the numbers above make concrete
+  rather than hypothetical.** `--cov-fail-under=90` is one figure over the
+  *union*. The combined total fails only when missed statements exceed 542
+  (10 % of 5420); 275 are missed now, leaving **267 statements of headroom**.
+  `research` has 455 statements. So `research` could regress from 98.68 % to
+  **40 %** — losing 267 more statements — and `coverage-domain` would still
+  report a passing 90 %.
 
-  So assert a floor **per package**. `coverage report --fail-under=90
+  A small package simply cannot move a combined figure enough to trip it. That
+  is not a flaw in the threshold's value; it is what a union measures. So
+  assert a floor **per package**: `coverage report --fail-under=90
   --include=...` reads the `.coverage` data file the pytest run has already
-  written, so this is three report assertions over **one** test run — no extra
-  wall-clock, and it is `coverage`'s own feature rather than anything
-  hand-rolled. Shape it to read like the rest of this Makefile; keep the
-  combined figure as well if you find it useful, but the per-package
-  assertions are the gate.
+  written, making this three report assertions over **one** test run — no extra
+  wall-clock, and `coverage`'s own feature rather than anything hand-rolled.
+  Shape it to read like the rest of this Makefile; keep the combined figure too
+  if useful, but the per-package assertions are the gate.
 
-  `research` is held to the same **90** as its neighbours. The Task 6 fix round
-  adds tests that move it. Close whatever remains, or name the specific lines
-  that cannot be tested **and why** in your report. **Lowering the floor for
-  the new package is refused in advance** — a gate that relaxes to admit each
-  new package measures nothing, and doing it here would retroactively devalue
-  every earlier milestone's coverage claim.
+  Hold `research` to the same **90** as its neighbours. It is at 98.68 %, so
+  this costs nothing now and catches the regression that a union cannot see.
+  **Lowering the floor for the new package is refused in advance** — a gate
+  that relaxes to admit each new package measures nothing.
 
-  One caution on how you diagnose the gap: re-measure on a **quiet tree**.
-  Part of `backtest.py`'s uncovered surface looks like it ought to be reached
-  by any full-backtest integration test, but I took my snapshot while that
-  file was being edited and its statement count moved under me mid-measurement,
-  so those line numbers are not trustworthy. Reasoning from a stale artifact is
-  how this plan's `NUMERIC(18,4)` error survived four layers of review.
+  **A correction, because an earlier version of this step is in the git
+  history and was wrong.** It carried a table showing `research` at **86.13 %**
+  and argued the gate would go green over a package below the floor. That
+  measurement was real but taken on an **incomplete tree**: `backtest.py` was
+  fully written while its Task 6 fix-round tests did not yet exist. The
+  delivered code is at 98.68 %, and `research/backtest.py` specifically at
+  **99 %** with four statements missed. I also guessed from that stale run that
+  the equity-curve and `_statistics` paths were unexercised and might indicate
+  a missing integration test; that was wrong too — every test runs a full
+  backtest, so those paths cannot be uncovered. **Do not go looking for that
+  gap.** The lesson is the one this plan keeps relearning: measure the tree you
+  are about to gate, not one you measured earlier.
 - [ ] **Step 4: Commit.**
 
 ---
