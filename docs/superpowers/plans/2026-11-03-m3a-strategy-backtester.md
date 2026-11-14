@@ -621,10 +621,18 @@ test.
   departures look like mistakes to the next reader.
 
   **That ledger carries two ruling series. Keep them apart.**
-  - **Rulings 1–15 are M3a's design rulings** — decisions about this
-    milestone's code. These are the ruling log's content. Several are not
-    numbered as headings and appear only in prose, so read the whole file
-    rather than grepping for `RULING`.
+  - **M3a's design rulings are the low-numbered series** — decisions about this
+    milestone's code — and they are the ruling log's content. **Do not trust a
+    range quoted in this plan; the ledger kept growing after it was written.**
+    Enumerate them from the ledger itself and say in your report how many you
+    found. Expect roughly twenty.
+    **Several are not headings and appear only in prose, so `grep RULING` finds
+    well under half of them** — at the last count it found twelve of twenty.
+    Read the whole file. Two are also *corrections* to earlier rulings rather
+    than new ones (one ruling's figures were retracted and replaced on
+    different grounds); fold each correction into the ruling it corrects rather
+    than listing it twice, and say what was wrong, because the retraction is
+    the useful part.
   - **Rulings 22 and 23 are cross-milestone *process* rulings** (a mutation is
     exclusive over the whole working tree; a sabotage is restored by inverting
     the edit, never by reverting the file). They govern how this skill is run,
