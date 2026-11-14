@@ -12,12 +12,35 @@ The one guarantee a plain pytest run cannot see for itself is whether
 separately with a throwaway probe file run through `uv run mypy --strict`
 and deleted immediately after -- see the task report for both the
 conforming and the deliberately non-conforming probe and mypy's exact
-output for each. `_ConformingStrategy` below and its `Strategy`-annotated
-assignment are the permanent half of that same check: harmless at runtime
-(a `Protocol` that is not `@runtime_checkable` enforces nothing when merely
-assigned), but a live tripwire for the next person who runs `mypy --strict`
-over this package's tests -- if `Strategy`'s shape ever drifts, this
-assignment is the line that stops type-checking.
+output for each.
+
+**The enforced copy of that check is in `src`:
+`entrants/nifty50_bh.py`'s `NIFTY50_BH: Strategy = Nifty50BuyAndHold()`**
+(line 101 today; cited by symbol because this count has drifted before).
+That assignment is annotated the same way and is read by the project's
+actual gate, bare `uv run mypy`. Measured by review: drifting the committed
+Protocol's
+`async def select(self, as_of: date, ...)` to `as_of: int` produces two
+errors in `src` -- at that assignment and at `backtest.py`'s `select` call
+-- so Protocol drift already fails the gate today, without `tests/` being
+type-checked at all.
+
+`_ConformingStrategy` below and its `Strategy`-annotated assignment are a
+**redundant second witness**, and the gate does not run over them: they are
+harmless at runtime (a `Protocol` that is not `@runtime_checkable` enforces
+nothing when merely assigned) and they fire only for someone who points
+`mypy --strict` at `tests/` by hand. They are kept because they state the
+contract where a reader of this file will see it, not because they enforce
+it. An earlier version of this paragraph called the assignment "a live
+tripwire", which in this project reads as gate-enforced; the enforcement is
+real, but it lives in `src`.
+
+(`mypy --strict tests/research` is clean as of the M3a fix wave. That is
+cleanup, not a gate: adding one package's tests to the gate would set a
+per-package precedent for a project-wide decision, and -- the guarantee
+being already held in `src` -- would buy nothing the gate does not already
+buy. If `tests/` is ever type-checked it should be one decision, with its
+own plan, absorbing ~950 pre-existing tests at once.)
 """
 
 from dataclasses import FrozenInstanceError

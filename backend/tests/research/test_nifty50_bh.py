@@ -158,10 +158,11 @@ def test_identity_matches_the_spec_s_benchmark_row() -> None:
 async def test_select_always_returns_no_positions_regardless_of_as_of(
     db_session: AsyncSession, as_of_index: int, history: int
 ) -> None:
-    """An index is not tradeable (the Global Constraint, enforced at four
-    call sites this entrant adds no fifth guard beside): `select` must never
-    emit a `TargetPosition`, on any `as_of`, however much or little Nifty 50
-    history precedes it.
+    """An index is not tradeable (the Global Constraint, enforced at five
+    call sites this entrant adds no sixth guard beside -- the fifth being
+    `research/backtest.py`'s `_refuse_if_index`): `select` must never emit a
+    `TargetPosition`, on any `as_of`, however much or little Nifty 50 history
+    precedes it.
 
     This is the test a sabotage that makes `select` emit *any* position --
     index-named or not, since this entrant should never emit one at all --

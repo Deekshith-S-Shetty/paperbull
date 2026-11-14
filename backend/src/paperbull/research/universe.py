@@ -34,10 +34,20 @@ than merely unlikely, via two decisions:
   the exact `changed_on` date), and is what `_historical_symbols` below
   actually consults.
 - **An index is excluded.** `asset_class = nse_index` is never tradeable --
-  four other call sites guard the same fact (order validation,
-  `execute_fill`, instrument search, the watchlist) -- and this is the
-  universe a `Strategy` trades, not merely one it may read (§5.7's benchmark
-  entrant reads an index as a return series, never as a position).
+  **four** other call sites guard the same fact, and they are named rather
+  than paraphrased because a paraphrase is what drifted last time:
+  `trading/validation.py:87` (order validation),
+  `trading/fills.py:138` (`execute_fill`),
+  `trading/watchlist.py:33` (the watchlist),
+  `market_data/instruments/service.py:233` (instrument search). A
+  **fifth** now exists, `research/backtest.py`'s `_refuse_if_index`, added
+  with Task 6 after this docstring was written; it guards a `TargetPosition`
+  at the selection site and is the one a new entrant author will meet first.
+  This exclusion is a *filter* and not a refusal because this is the universe
+  a `Strategy` trades, not merely one it may read (§5.7's benchmark entrant
+  reads an index as a return series, never as a position) -- an index was
+  never a candidate here, where in `_refuse_if_index` it is an instruction
+  that cannot be carried out.
 """
 
 from collections.abc import Sequence

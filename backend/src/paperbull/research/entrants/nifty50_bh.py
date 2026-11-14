@@ -9,11 +9,15 @@ by looking at two index levels.
 
 **`select` always returns `[]`, and that is not a placeholder -- it is the
 entrant's entire mechanic.** An index is not tradeable. That constraint is
-enforced today at four call sites -- `trading/validation.py:87`,
-`trading/fills.py:138`, `trading/watchlist.py:33` and
-`market_data/instruments/service.py:233` -- and this entrant adds no fifth
-guard of its own, because it never emits anything a guard would need to
-catch. A "buy & hold Nifty 50" benchmark cannot be expressed as a
+enforced today at five call sites -- `trading/validation.py:87`,
+`trading/fills.py:138`, `trading/watchlist.py:33`,
+`market_data/instruments/service.py:233` and `research/backtest.py`'s
+`_refuse_if_index` -- and this entrant adds no sixth guard of its own,
+because it never emits anything a guard would need to catch. (The fifth is
+the one an entrant author needs: it is what refuses a `TargetPosition`
+naming an index, and it already existed when this file was written. This
+docstring said "four" anyway, which is the kind of drift that makes a count
+worth stating as a list.) A "buy & hold Nifty 50" benchmark cannot be expressed as a
 `TargetPosition` naming the index: there is no tradeable instrument to name,
 and sizing a basket of the index's 50 constituents to replicate it is a
 different (and far more complicated) entrant that §5.7 does not ask for here.

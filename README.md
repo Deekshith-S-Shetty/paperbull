@@ -526,7 +526,7 @@ benchmark entrant. The deliverable is a figure obtainable from a test.
 | `pit.py` | `PointInTimeData` -- the accessor that cannot look ahead |
 | `strategy.py` | §5.7's `Strategy` protocol, `TargetPosition`, `Horizon`, `RebalanceSchedule` |
 | `costs.py` | `trade_cost` / `slipped_price` -- the live engine's own charges and §4.2 slippage |
-| `backtest.py` | `run_backtest`, `run_simulation`, `score_curve` -- the costed simulation and §5.4's nine metrics |
+| `backtest.py` | `run_backtest`, `run_simulation`, `score_curve` -- the costed simulation, §5.4's eight metrics and a trade count |
 | `entrants/nifty50_bh.py` | §5.7's benchmark entrant |
 
 **Money stays `Decimal`; only ratios become `float`, and only in one file.**

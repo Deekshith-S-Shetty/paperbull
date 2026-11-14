@@ -116,8 +116,10 @@ async def test_symbol_as_of_alone_does_not_blank_an_unrenamed_symbol(
 
 async def test_an_index_is_not_in_the_tradeable_universe(db_session: AsyncSession) -> None:
     """An index is not tradeable -- a global constraint, not specific to this
-    query: four other call sites guard the same fact (order validation,
-    `execute_fill`, instrument search, the watchlist).
+    query: four other call sites guard the same fact
+    (`trading/validation.py:87`, `trading/fills.py:138`,
+    `trading/watchlist.py:33`, `market_data/instruments/service.py:233`), and
+    a fifth, `research/backtest.py`'s `_refuse_if_index`, arrived with Task 6.
     """
     equity = await make_instrument(db_session, symbol="EQUITYCO", isin="INEEQUITY1")
     index = await make_instrument(

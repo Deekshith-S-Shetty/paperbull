@@ -20,6 +20,14 @@ main job.** `trading/fills.py:143-149` (`execute_fill`) does, in order:
     price    = price.quantize(_PRICE, rounding=ROUND_HALF_UP)              # 4dp FIRST
     turnover = (order.qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)  # then 2dp
 
+(That excerpt keeps `fills.py`'s own names for the two scales. This module
+spells them `PRICE_SCALE` and `MONEY_SCALE`, imported from
+`research/numeric.py`, which already declares both with the schema they come
+from -- `candles_daily` OHLC `NUMERIC(14,4)` and `cash_ledger.amount`
+`NUMERIC(18,2)`. It does **not** import `fills.py`'s copies: `research`
+depends on `trading` and never the reverse, and the two-line duplication
+there is the price of that one-way edge.)
+
 A caller that instead multiplies the raw, unquantized price by `qty` and
 quantizes once at the end can get a different turnover -- and therefore a
 different STT, GST and total -- on inputs where the dropped sub-paisa digits
@@ -89,21 +97,22 @@ no-op rebalance (an instrument whose target weight did not change), so
 -- the one place this module adds a rule the engine does not carry, because
 the engine never faces the input that needs it.
 
-**Decimal end to end, on purpose.** This module does not import
-`research/numeric.py` and never produces a `float`: costs are money, and
-money stays `Decimal` with explicit `ROUND_HALF_UP` all the way through this
-research path. Only Task 6, at the single documented boundary, converts a
-`vectorbt` statistic back from `float64`.
+**Decimal end to end, on purpose.** This module never produces a `float`:
+costs are money, and money stays `Decimal` with explicit `ROUND_HALF_UP` all
+the way through this research path. It imports `research/numeric.py` for the
+two **scale constants** above and for nothing else -- `to_float` and
+`from_float` have no call site here, and `grep to_float src/paperbull/research`
+still finds every conversion in the package inside `backtest.py`'s
+`_metrics`/`_statistics`. Only Task 6, at that single documented boundary,
+converts a `vectorbt` statistic back from `float64`.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
 
+from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE
 from paperbull.trading.charges import ChargeRates, charge_breakdown
 from paperbull.trading.enums import OrderSide
 from paperbull.trading.pricing import apply_slippage, slippage_fraction
-
-_PRICE = Decimal("0.0001")
-_PAISE = Decimal("0.01")
 
 
 def trade_cost(*, side: str, price: Decimal, qty: Decimal, rates: ChargeRates) -> Decimal:
@@ -119,8 +128,8 @@ def trade_cost(*, side: str, price: Decimal, qty: Decimal, rates: ChargeRates) -
         # with a zero-qty order, so it has no corresponding guard -- this one
         # is this module's own, for a no-op rebalance a backtest can ask for.
         return Decimal("0.00")
-    quantized_price = price.quantize(_PRICE, rounding=ROUND_HALF_UP)
-    turnover = (qty * quantized_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    quantized_price = price.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
+    turnover = (qty * quantized_price).quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
     # `dp_charge_applies` (fills.py) is a database query a backtest cannot
     # make -- see the module docstring's ruling. On daily bars this is exact,
     # not approximate; it stops being exact under intraday bars.

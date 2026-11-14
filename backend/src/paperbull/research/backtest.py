@@ -201,8 +201,12 @@ paper-trading engine is the binding one, and it is satisfiable only by
 calling the engine's own `Decimal` functions through `research/costs.py`. So
 the ledger is `Decimal` and exact; `vectorbt` reads the curve it produces.
 
-**`numeric.py` is the only `Decimal`/`float` boundary and this module is its
-only production caller.** There are exactly **four** `to_float` call sites,
+**`numeric.py` is the only `Decimal`/`float` boundary and this module is the
+only caller of the *conversion* half of it.** (`costs.py` imports the same
+module for `PRICE_SCALE` and `MONEY_SCALE`, which are schema scales rather
+than a boundary crossing -- the two modules used to declare those literals
+privately, three and four copies deep, and `numeric.py` already names the
+column each comes from.) There are exactly **four** `to_float` call sites,
 all in `_metrics`/`_statistics`, and they are the complete set of
 `Decimal`-to-`float` conversions in this module: the equity curve (net and
 gross, both through `_statistics`), the turnover ratio, and the per-trade
@@ -245,7 +249,7 @@ from paperbull.market_data.candles.queries import Candle, average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.costs import slipped_price, trade_cost
-from paperbull.research.numeric import to_float
+from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, to_float
 from paperbull.research.pit import PointInTimeData, Since
 from paperbull.research.strategy import RebalanceSchedule, Strategy, TargetPosition
 from paperbull.trading.charges import ChargeRates
@@ -272,13 +276,20 @@ paper-trading results, which are measured the same way.
 
 _YEAR_FREQ = f"{TRADING_DAYS_PER_YEAR} days"
 _FREQ = "1D"
-_PAISE = Decimal("0.01")
-_PRICE = Decimal("0.0001")
 
 
 @dataclass(frozen=True)
 class BacktestResult:
-    """Every metric §5.4 names, as ratios.
+    """§5.4's eight metrics, as ratios, plus the trade count that makes them
+    readable.
+
+    **The count is eight, not nine, and the ninth field is this type's own
+    addition.** §5.4 names CAGR after costs (primary), max drawdown, Sharpe,
+    hit rate, avg win, avg loss, turnover and cost drag. `trades` is not on
+    that list and is not a ratio -- it is an `int` -- and it is here because
+    `hit_rate=0.0` means two different things depending on it (see
+    `score_curve`, which leans on exactly that). Attributing it to §5.4 would
+    over-claim the spec in the one docstring a reader checks the spec against.
 
     **`avg_win` and `avg_loss` are return *fractions*, not rupee amounts**
     (Ruling 3 of this plan). §5.4 says only "avg win/loss"; as rupees they
@@ -809,11 +820,23 @@ class _Simulation:
         stop on its own entry bar. It is here against a future reordering of
         `run`, which would otherwise silently produce a same-day entry and
         exit: two orders for one instrument on one date, breaking exactly
-        what `_net_day_orders` exists to guarantee. Same shape as
-        `trading/fills.py`'s index and suspended-instrument checks -- a
-        backstop for whichever caller forgets -- and
+        what `_net_day_orders` exists to guarantee.
         `test_the_entry_day_backstop_suppresses_a_trigger_directly` is what
         keeps it from decaying into dead code nobody can justify.
+
+        **The precedent is `trading/fills.py:138`, and the analogy is to its
+        placement as much as to its unreachability.** That guard sits on the
+        **fill** path specifically because `fire_trigger` builds its own
+        `Order` and never calls `validate()` -- a backstop for one named
+        caller that bypasses the gate. This module's own index guard is at
+        the **selection** site (`_rebalance`'s `_refuse_if_index`) and
+        `_execute` has no equivalent, because nothing here constructs an
+        order outside `_rebalance` and `_triggers`: a sell is always of a
+        position that was already refused if it named an index. So the two
+        guards are the same *shape* -- an unreachable backstop kept against a
+        future caller -- but they are not placed by the same reasoning, and
+        citing `fills.py` as though this module followed its placement would
+        be a precedent this module does not actually follow.
 
         Computed for every eligible position, including ones that already
         have a queued order -- `_net_day_orders` is what resolves that, and
@@ -939,10 +962,10 @@ class _Simulation:
             # The engine honours `applies_slippage=False` exactly: a target
             # fills at its own level, with no slippage and no tick alignment
             # (`triggers.fire_trigger`). Not this module's asymmetry to fix.
-            price = reference.quantize(_PRICE, rounding=ROUND_HALF_UP)
+            price = reference.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
         charge = trade_cost(side=order.side, price=price, qty=order.qty, rates=self._rates)
-        turnover = (order.qty * price.quantize(_PRICE, rounding=ROUND_HALF_UP)).quantize(
-            _PAISE, rounding=ROUND_HALF_UP
+        turnover = (order.qty * price.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)).quantize(
+            MONEY_SCALE, rounding=ROUND_HALF_UP
         )
 
         closed: Decimal | None = None
@@ -1054,7 +1077,7 @@ class _Simulation:
             close = self._last_close(instrument_id, day)
             if close is not None:
                 total += position.qty * close
-        return total.quantize(_PAISE, rounding=ROUND_HALF_UP)
+        return total.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
 
     def _last_close(self, instrument_id: int, day: date) -> Decimal | None:
         bars = self._bars.get(instrument_id, {})
@@ -1078,8 +1101,8 @@ class _Simulation:
         curve: list[Decimal] = []
         for day in self._days:
             for fill, reference in by_day.get(day, []):
-                price = reference.quantize(_PRICE, rounding=ROUND_HALF_UP)
-                value = (fill.qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+                price = reference.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
+                value = (fill.qty * price).quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
                 if fill.side == OrderSide.BUY:
                     cash -= value
                     held[fill.instrument_id] = fill.qty
@@ -1091,7 +1114,7 @@ class _Simulation:
                 close = self._last_close(instrument_id, day)
                 if close is not None:
                     total += qty * close
-            curve.append(total.quantize(_PAISE, rounding=ROUND_HALF_UP))
+            curve.append(total.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP))
         return curve
 
     def _metrics(
@@ -1222,7 +1245,9 @@ def _dont_chase_limit(reference: Decimal) -> Decimal:
     compared against the open as a threshold rather than sent as an order
     price, which is why it is paise and not tick aligned.
     """
-    return (reference * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(_PAISE, rounding=ROUND_FLOOR)
+    return (reference * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(
+        MONEY_SCALE, rounding=ROUND_FLOOR
+    )
 
 
 def _entry_qty(equity: Decimal, weight: Decimal, reference: Decimal) -> Decimal:

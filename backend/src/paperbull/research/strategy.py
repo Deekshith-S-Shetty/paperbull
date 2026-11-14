@@ -80,17 +80,19 @@ instance, would be indistinguishable from a real (if nonsensical) target of
 zero at the type level, forcing the backtester to special-case a magic
 number instead of checking `is None`. `None` has no such ambiguity.
 
-**An index is not tradeable (a Global Constraint, enforced today at four
+**An index is not tradeable (a Global Constraint, enforced today at five
 call sites -- three in `trading/`: `validation.py:87`, `fills.py:138`,
-`watchlist.py:33`; and one in `market_data/instruments/service.py:233`,
-the search filter -- and `TargetPosition` does not add a fifth guard
-here.** A strategy may *read* an index as a return series
+`watchlist.py:33`; one in `market_data/instruments/service.py:233`, the
+search filter; and `research/backtest.py`'s `_refuse_if_index`, which is
+the one that catches a `TargetPosition` naming an index -- and this module
+adds no sixth guard here.** A strategy may *read* an index as a return series
 (`PointInTimeData.index_series`, Task 3) -- §5.7's `nifty50_bh` benchmark
 entrant does exactly that -- but must never emit a `TargetPosition` naming
 one. Checking that needs the instrument's `asset_class`, which is a database
-read this types-only module does not perform; the guard belongs to Task 7
-(constructing entrants) and the backtester (Task 6), the way `pit.py`'s own
-docstring reasons about the same boundary for `candles()`. This module's
+read this types-only module does not perform; the guard belongs to the
+backtester (Task 6), where it is the `_refuse_if_index` named above, the way
+`pit.py`'s own docstring reasons about the same boundary for `candles()`.
+This module's
 contribution is restraint: `TargetPosition.instrument_id` is a plain `int`,
 not a richer type that would make an index-bearing position look like a
 validated, legitimate value.
