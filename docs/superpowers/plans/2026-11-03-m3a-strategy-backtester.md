@@ -565,11 +565,49 @@ test.
 
 ---
 
-## Task 8: Docs, the deferred note, and the gate
+## Task 8: Docs, the ruling log, the deferred note, and the gate
 
 **Files:**
+- Create: `docs/superpowers/notes/<date>-m3a-rulings.md`
 - Create: `docs/superpowers/notes/<date>-m3a-deferred.md`
-- Modify: `README.md`
+- Modify: `README.md`, `Makefile:59-61`
+
+- [ ] **Step 0: The ruling log — do this first, because its source is
+  deleted.** Every milestone in this project has one
+  (`2026-10-30-m2e-rulings.md` is the most recent model; follow its shape).
+  Write it from `.superpowers/sdd/2026-11-03-m3a-strategy-backtester/progress.md`,
+  which is **git-ignored and will not survive this branch** — it is the only
+  record of why this code departs from its own plan, and once it is gone the
+  departures look like mistakes to the next reader.
+
+  **That ledger carries two ruling series. Keep them apart.**
+  - **Rulings 1–15 are M3a's design rulings** — decisions about this
+    milestone's code. These are the ruling log's content. Several are not
+    numbered as headings and appear only in prose, so read the whole file
+    rather than grepping for `RULING`.
+  - **Rulings 22 and 23 are cross-milestone *process* rulings** (a mutation is
+    exclusive over the whole working tree; a sabotage is restored by inverting
+    the edit, never by reverting the file). They govern how this skill is run,
+    not what PaperBull does. Mention them only if the log has a process
+    section; do not renumber them into M3a's series.
+
+  Three carry past this milestone and must be unmistakable in the log, because
+  each one changes a figure someone will read:
+  - **Ruling 14 (R1):** a rebalance does not resize a position it re-selects.
+    This **understates turnover and therefore cost drag** for every rebalance
+    strategy, and §5.4 names both among the deciding metrics — so the error
+    flatters exactly the entrants it applies to. Nothing in M3a exercises it
+    (the benchmark is buy-and-hold; the momentum replicas are M3c).
+    **M3c must settle it with a measurement before any momentum replica
+    ships.** Task 6's `_refuse_reweight` makes the reversal loud rather than
+    silent.
+  - **Ruling 13 + 15:** the benchmark is scored from its own series through
+    `score_curve`, not from a simulated portfolio — because `select` returning
+    `[]` makes `run_backtest` report CAGR 0, correct for a portfolio that never
+    traded and useless as a benchmark column.
+  - **Ruling 9:** `Strategy.select` is `async` where §5.7 writes a plain `def`.
+    A future reader with the spec in hand will think this is drift. It is not;
+    the sync signature is unimplementable.
 
 - [ ] **Step 1: README.** A "Research and backtesting (M3a)" section: the
   package layout, the `Decimal`/`float` boundary and *why* it exists, and the
@@ -586,7 +624,32 @@ test.
     needs it.
 - [ ] **Step 3: The full gate**, run as individual legs — **never `make check`
   or `make e2e`, both of which depend on `up` and would start the owner's live
-  containers.** `cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src && uv run pytest`; `make coverage-domain` (**`--cov-fail-under=90`**, and note `research` may need adding to its `--cov` list — say so if you add it); `make api-types-check`; `make frontend-check`; `cd frontend && npx playwright test`.
+  containers.** `cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src && uv run pytest`; `make api-types-check`; `make frontend-check`; `cd frontend && npx playwright test`. (All four legs are safe: `coverage-domain`, `api-types-check` and `frontend-check` declare no dependency on `up`, and the Playwright command run directly is isolated on ports 8001/5174 against `paperbull_e2e` and Redis db 2/3. It is only the `check` and `e2e` *targets* that pull in `up`.)
+
+- [ ] **Step 3a: Add `research` to the coverage gate — Ruling 2, and it is
+  mandatory, not optional.** `Makefile:59-61` currently reads:
+
+  ```make
+  coverage-domain:
+  	cd backend && uv run pytest --cov=paperbull.market_data --cov=paperbull.trading \
+  	  --cov-report=term-missing --cov-fail-under=90
+  ```
+
+  Add `--cov=paperbull.research`. A new domain package that the domain
+  coverage gate does not measure is not gated at all, and `research` is where
+  §5.4's deciding metric is computed.
+
+  **Then handle the consequence, which the plan previously left unsaid:
+  `--cov-fail-under=90` is a single *combined* figure across every `--cov`
+  package, so adding a third package moves the denominator and the gate can
+  fail on a number that describes none of the three packages.** Report the
+  per-package figures from `--cov-report=term-missing`, not just the combined
+  one, so a future reader can tell which package actually regressed. If the
+  combined figure lands under 90, do **not** lower `--cov-fail-under` to make
+  it pass — find the uncovered lines in `research` and either test them or say
+  in the report why they are untestable. Lowering a gate to accommodate new
+  code is the one change here that would make every later milestone's coverage
+  claim meaningless.
 - [ ] **Step 4: Commit.**
 
 ---
