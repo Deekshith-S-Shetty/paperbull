@@ -1004,6 +1004,102 @@ async def test_a_target_position_naming_an_index_is_refused(db_session: AsyncSes
         )
 
 
+# ------------------------------- cash, and prices that stop arriving --
+
+
+async def test_an_entry_the_cash_cannot_cover_is_not_taken(db_session: AsyncSession) -> None:
+    """§5.6: "bought at next open if within the don't-chase limit **and cash
+    is available**; otherwise logged `not_taken`".
+
+    **This rule earns a test of its own because it is strong enough to hide
+    other tests' failures.** It is what made the first attempt at
+    `test_a_rebalance_does_not_resize_a_position_it_reselects` vacuous in the
+    rising direction, and what made the original rising-series test look as
+    though it pinned Ruling 1 when it did not: a fully invested book declines
+    the next buy for cash, so "no second fill" proves nothing about *why*.
+    A mechanism that can mask an assertion should itself be pinned, so that
+    it is a known quantity rather than an ambient one.
+
+    Two names at weight 0.6 ask for 120% of the book. The first fills; the
+    second needs ₹5,86,346.59 against ₹4,13,653.41 left, and is dropped with
+    no fill and no charge rather than part-filled.
+    """
+    first = await make_instrument(db_session, symbol="AFFORD1", isin="INEAFRD001")
+    second = await make_instrument(db_session, symbol="AFFORD2", isin="INEAFRD002")
+    for day in FLAT_DAYS:
+        await make_candle(db_session, first.id, day, close="100")
+        await make_candle(db_session, second.id, day, close="100")
+    await db_session.flush()
+
+    entrant = Entrant(
+        lambda _index, _day: [
+            TargetPosition(instrument_id=first.id, weight=Decimal("0.6")),
+            TargetPosition(instrument_id=second.id, weight=Decimal("0.6")),
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=FLAT_DAYS[0], end=FLAT_DAYS[-1], rates=RATES
+    )
+
+    # Derivation: both orders are sized identically, and only one fits.
+    qty = _entry_qty(INITIAL_CASH, Decimal("100"), Decimal("0.6"))
+    assert qty == Decimal(5853)
+    price = _slipped(Decimal("100"), qty, buy=True)
+    turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    charge = _charges(turnover, buy=True)
+    assert (turnover, charge) == (Decimal("585651.18"), Decimal("695.41"))
+    cash_left = INITIAL_CASH - turnover - charge
+    assert cash_left == Decimal("413653.41")
+    assert turnover + charge > cash_left, "the fixture must make the second buy unaffordable"
+
+    # Exactly one fill, and it is the one that fit. No partial fill.
+    assert len(run.fills) == 1
+    assert run.fills[0].instrument_id == first.id
+    assert run.fills[0].qty == qty
+    assert {value for _day, value in run.equity_curve[1:]} == {cash_left + qty * Decimal("100")}
+
+
+async def test_a_holding_whose_bars_stop_arriving_is_carried_at_its_last_close(
+    db_session: AsyncSession,
+) -> None:
+    """A suspended or untraded name keeps its last observed value rather than
+    vanishing from the equity curve.
+
+    HALTED trades for six days and then stops; FILLER keeps the window's
+    calendar at eleven days. Without the forward-fill the holding would
+    contribute nothing from the seventh day on and the curve would collapse
+    to cash -- a 97% single-day loss on an instrument that merely stopped
+    printing bars, which is the same class of error as a stitched price path:
+    a data artifact scored as a return.
+    """
+    halted = await make_instrument(db_session, symbol="HALTED", isin="INEHALT0001")
+    filler = await make_instrument(db_session, symbol="FILLER", isin="INEFILL0001")
+    for day in FLAT_DAYS[:6]:
+        await make_candle(db_session, halted.id, day, close="100")
+    for day in FLAT_DAYS:  # never selected; it only supplies trading days
+        await make_candle(db_session, filler.id, day, close="50")
+    await db_session.flush()
+
+    run = await run_simulation(
+        db_session,
+        Entrant(hold(halted.id)),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+
+    assert [day for day, _value in run.equity_curve] == FLAT_DAYS  # all eleven
+    entry = run.fills[0]
+    turnover = (entry.qty * entry.price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    cash = INITIAL_CASH - turnover - entry.charge
+    carried = cash + entry.qty * Decimal("100")
+    # Flat from the entry to the end, straddling the day the bars stop.
+    assert {value for _day, value in run.equity_curve[1:]} == {carried}
+    assert run.equity_curve[-1][1] == carried
+    assert carried > cash * 10, "the holding must dominate cash, or this proves nothing"
+    assert run.result.max_drawdown < 0.005  # no phantom collapse
+
+
 # ------------------------------------------------ the don't-chase limit --
 
 
