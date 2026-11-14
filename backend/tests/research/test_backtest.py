@@ -43,7 +43,6 @@ from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research import backtest as backtest_module
-
 from paperbull.research.backtest import (
     BacktestResult,
     Fill,
@@ -56,6 +55,7 @@ from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
 from paperbull.trading.charges import ChargeRates
 from paperbull.trading.enums import OrderSide, TriggerReason
+from paperbull.trading.models import ExitPlan
 
 # **Restated as literals, deliberately, and this is not duplication for its
 # own sake.** This file's header promises every expected figure is derived by
@@ -266,6 +266,23 @@ def _entry_qty(equity: Decimal, reference: Decimal, weight: Decimal = Decimal(1)
     )
 
 
+def test_the_restated_constants_still_match_the_module() -> None:
+    """The three constants above are restated, not imported -- so something
+    has to notice when `backtest.py` moves one.
+
+    This is the only place in the file that reads them off the module, and it
+    is an equality check rather than a derivation. That separation is the
+    point: the derivations stay blind to the module's values (so a change to
+    one *fails* a test instead of silently relabelling what the test expects),
+    and this one assertion says out loud which values the whole file assumes.
+    A 252 -> 365 change in `backtest.py` now fires here **and** in every CAGR
+    literal, where before it fired in neither.
+    """
+    assert backtest_module.INITIAL_CASH == INITIAL_CASH  # §5.7: ₹10L per entrant
+    assert backtest_module.DONT_CHASE_HEADROOM == DONT_CHASE_HEADROOM  # §5.5: +2%
+    assert backtest_module.TRADING_DAYS_PER_YEAR == TRADING_DAYS_PER_YEAR  # trading days
+
+
 # ------------------------------------------------------- the plan's tests --
 
 
@@ -437,6 +454,158 @@ async def test_a_semiannual_schedule_is_honoured_against_a_daily_changing_select
         (date(2026, 7, 2), ids[0], OrderSide.SELL),
         (date(2026, 7, 2), ids[1], OrderSide.BUY),
     ]
+
+
+# ------------------------------------------------- Ruling 1: no resizing --
+
+
+@pytest.mark.parametrize("direction", ["rising", "falling"])
+async def test_a_rebalance_does_not_resize_a_position_it_reselects(
+    db_session: AsyncSession, direction: str
+) -> None:
+    """Ruling 1, pinned **where the resize would have been affordable**.
+
+    `test_a_rising_series_yields_the_hand_computed_cagr` looks like it pins
+    this -- it re-selects a held name at the July rebalance and asserts one
+    fill -- but at weight 1 the book is fully invested (cash ₹12,989) and the
+    resize buy would be **declined for cash** regardless. That assertion is
+    satisfied by the affordability refusal, not by the no-resize guard, so it
+    is vacuous for this purpose. Review measured exactly that: deleting the
+    guard leaves all 87 research tests passing.
+
+    This fixture removes the confound by holding **weight 0.25**, so three
+    quarters of the book is cash throughout, and runs both directions because
+    they resize opposite ways:
+
+    - **rising** (₹100 -> ₹352): the price outruns the portfolio, so a 25%
+      weight needs *fewer* shares by July -- 1,403 against 2,438 held.
+    - **falling** (₹352 -> ₹100): a 25% weight needs *more* -- 988 against
+      692 held.
+
+    **Weight 0.25 rather than 0.5, and that was measured, not chosen.** At
+    0.5 the rising direction is *still* vacuous: deleting the guard makes the
+    code attempt a full re-entry at the new target size, and 3,467 shares at
+    ₹227 is ₹787,009 against ₹506,545 of cash, so the sabotage is declined for
+    cash and the test passes anyway -- the same masking this test exists to
+    escape, one layer down. At 0.25 both directions are affordable under
+    *both* plausible resize shapes (a delta order and a naive full re-entry),
+    and the assertions below check that rather than assume it.
+
+    Everything non-vacuous here is executable rather than narrated: the test
+    derives what the resize *would* have ordered from the equity curve and
+    asserts both that it differs from what is held and that the book could
+    have paid for it. When M3c reverses Ruling 1 (`clenow_momentum`,
+    `mom_regime`), this test changes -- which is the point of it.
+    """
+    instrument = await make_instrument(db_session, symbol="DRIFT", isin="INEDRFT0001")
+    closes = [
+        str(100 + offset) if direction == "rising" else str(352 - offset)
+        for offset in range(len(YEAR_DAYS))
+    ]
+    for day, close in zip(YEAR_DAYS, closes, strict=True):
+        await make_candle(db_session, instrument.id, day, close=close)
+    await db_session.flush()
+
+    weight = Decimal("0.25")
+    entrant = Entrant(hold(instrument.id, "0.25"))
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    # Both rebalances happened, and the second re-selected what was held.
+    assert entrant.calls == [date(2026, 1, 5), date(2026, 7, 1)]
+
+    # One fill, ever: the entry. No resize at the July rebalance.
+    first_close = Decimal(closes[0])
+    held_qty = _entry_qty(INITIAL_CASH, first_close, weight)
+    assert run.fills == (
+        Fill(
+            trade_date=YEAR_DAYS[1],
+            instrument_id=instrument.id,
+            side=OrderSide.BUY,
+            qty=held_qty,
+            price=run.fills[0].price,
+            charge=run.fills[0].charge,
+            reason=FillReason.ENTRY,
+        ),
+    )
+    assert run.result.trades == 0
+
+    # The quantity never changed: final equity is cash-after-entry plus the
+    # *entry* quantity marked at the last close.
+    entry = run.fills[0]
+    turnover = (entry.qty * entry.price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    assert entry.charge == _charges(turnover, buy=True)
+    cash = INITIAL_CASH - turnover - entry.charge
+    assert run.equity_curve[-1][1] == cash + held_qty * Decimal(closes[-1])
+
+    # --- the half that makes this non-vacuous, computed from the run itself --
+    july = date(2026, 7, 1)
+    equity_at_july = dict(run.equity_curve)[july]
+    close_at_july = Decimal(closes[YEAR_DAYS.index(july)])
+    would_resize_to = _entry_qty(equity_at_july, close_at_july, weight)
+    assert would_resize_to != held_qty, (
+        "the fixture must make the resize observable, or this test proves nothing"
+    )
+    cash_at_july = equity_at_july - held_qty * close_at_july
+    if direction == "falling":
+        assert would_resize_to > held_qty  # a top-up
+        assert (would_resize_to - held_qty) * close_at_july < cash_at_july / 4
+    else:
+        assert would_resize_to < held_qty  # a reduction
+    # And the naive shape -- re-entering the whole new target size rather
+    # than ordering the delta -- is affordable too, so neither reading of
+    # "resize" is silently blocked by the cash check. This is the assertion
+    # that was missing at weight 0.5.
+    assert would_resize_to * close_at_july < cash_at_july
+
+
+async def test_reselecting_a_held_position_at_a_different_weight_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    """Ruling 1 cannot honour a reweight, so it refuses one rather than
+    discarding it -- the same philosophy `_check_exit_shape` applies.
+
+    This is the path `clenow_momentum` (ATR risk-parity sizing) and
+    `mom_regime` ("scaled to cash in Risk-off mood") will take in M3c: both
+    recompute a weight per rebalance for names they keep holding, and for
+    `mom_regime` that *is* the strategy. Failing loudly beats reporting a
+    CAGR for a strategy nobody wrote.
+    """
+    instrument = await make_instrument(db_session, symbol="REWT", isin="INEREWT0001")
+    for day in YEAR_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    # 0.5 at the January rebalance, 0.25 at the July one.
+    weights = ["0.5", "0.25"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(instrument_id=instrument.id, weight=Decimal(weights[index]))
+        ]
+    )
+    with pytest.raises(ValueError, match=r"already held at weight 0\.5 and this rebalance asks"):
+        await run_simulation(
+            db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+        )
+
+
+async def test_reselecting_a_held_position_at_the_same_weight_is_not_refused(
+    db_session: AsyncSession,
+) -> None:
+    """The five fixed-count index replicas re-select at a constant weight, so
+    the refusal above must not catch them."""
+    instrument = await make_instrument(db_session, symbol="SAMEW", isin="INESAMW0001")
+    for day in YEAR_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    entrant = Entrant(hold(instrument.id, "0.5"))
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+    assert len(entrant.calls) == 2
+    assert len(run.fills) == 1
 
 
 # --------------------------------------- constraint 1: one `as_of`, always --
@@ -619,6 +788,128 @@ async def test_no_instrument_is_ever_ordered_twice_on_one_date(db_session: Async
     assert len(keys) == len(set(keys)), sorted(keys)
 
 
+async def test_a_position_is_not_exit_evaluated_on_its_own_entry_day(
+    db_session: AsyncSession,
+) -> None:
+    """Constraint 2's *other* collision shape: a same-day entry and exit would
+    be two orders for one instrument on one date.
+
+    The entry day's bar breaches its own stop -- it opens at ₹100 and trades
+    down to a low of ₹90, through the ₹95 stop -- and the position still is
+    not sold that day. It sells on the **next** bar, which breaches
+    identically, so this pins a one-day deferral and not a permanent
+    immunity: an exit that never fired at all would also produce one fill,
+    and that is not what is asserted.
+
+    **What enforces this is the ordering in `run`, not the guard that reads
+    as though it does.** `_triggers(positions, day)` is awaited to completion
+    *before* the day's orders execute, so a position entered today is not yet
+    in `positions` when triggers are computed, and
+    `if position.entry_date >= day: continue` can never be true. Measured:
+    with this fixture in place, deleting that line still leaves every test
+    passing -- it is a backstop against a future reordering of `run`, in the
+    same spirit as `trading/fills.py`'s index and suspended-instrument
+    checks, and it is documented as one. This test pins the **behaviour**,
+    which is what callers depend on, and would catch a reordering that made
+    the guard load-bearing and then removed it.
+    """
+    instrument = await make_instrument(db_session, symbol="SELFHIT", isin="INESLFH0001")
+    days = weekdays(date(2026, 1, 5), 5)
+    for day in days:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+    # The entry day (days[1]) and the day after both trade through the stop.
+    for day in (days[1], days[2]):
+        bar = await db_session.get(CandleDaily, {"instrument_id": instrument.id, "trade_date": day})
+        assert bar is not None
+        bar.open, bar.high, bar.low, bar.close = (
+            Decimal("100"),
+            Decimal("100"),
+            Decimal("90"),
+            Decimal("100"),
+        )
+    await db_session.flush()
+
+    stop = Decimal("95")
+    entrant = Entrant(
+        lambda _index, _day: [
+            TargetPosition(
+                instrument_id=instrument.id,
+                weight=Decimal("1"),
+                target=Decimal("120"),
+                stop=stop,
+                exit_date=days[4],
+            )
+        ]
+    )
+    run = await run_simulation(db_session, entrant, start=days[0], end=days[-1], rates=RATES)
+
+    # The fixture is only meaningful if the entry day really does breach.
+    entry_bar = await db_session.get(
+        CandleDaily, {"instrument_id": instrument.id, "trade_date": days[1]}
+    )
+    assert entry_bar is not None
+    assert entry_bar.low <= stop < entry_bar.open, "the entry bar must breach its own stop"
+
+    assert [(f.trade_date, f.side, f.reason) for f in run.fills] == [
+        (days[1], OrderSide.BUY, FillReason.ENTRY),
+        (days[2], OrderSide.SELL, TriggerReason.STOP_LOSS),
+    ]
+    # One order per instrument per day, which is the rule this serves.
+    assert run.fills[0].trade_date != run.fills[1].trade_date
+    assert run.fills[1].price == _slipped(stop, run.fills[1].qty, buy=False)
+    assert run.result.trades == 1
+
+
+async def test_the_entry_day_backstop_suppresses_a_trigger_directly(
+    db_session: AsyncSession,
+) -> None:
+    """`_triggers`' `entry_date >= day` check, exercised on its own.
+
+    The test above pins the *behaviour* but cannot reach this check: `run`
+    computes triggers before the day's fills land, so a position dated today
+    is never in `positions` when `_triggers` runs, and deleting the check
+    leaves the whole suite green. Rather than leave an unreachable branch
+    with nothing behind it -- the "shadowed predicate" shape this project
+    keeps catching -- the check is called directly here, with the *same*
+    position dated two different ways against a bar that breaches its stop.
+    That is what would make a future reordering of `run` fail loudly instead
+    of silently round-tripping a position inside one day.
+    """
+    instrument = await make_instrument(db_session, symbol="BACKST", isin="INEBKST0001")
+    days = weekdays(date(2026, 1, 5), 3)
+    for day in days:
+        await make_candle(db_session, instrument.id, day, close="100", low="90")
+    await db_session.flush()
+
+    simulation = backtest_module._Simulation(
+        db_session,
+        Entrant(lambda _i, _d: []),
+        days=days,
+        rates=RATES,
+        initial_cash=INITIAL_CASH,
+    )
+    # Populate the price path through the supported accessor.
+    assert await simulation._bar(instrument.id, days[1]) is not None
+
+    def position_entered_on(day: date) -> backtest_module._Position:
+        return backtest_module._Position(
+            qty=Decimal(10),
+            entry_date=day,
+            paid=Decimal("1000.00"),
+            exit_date=None,
+            plan=ExitPlan(stop_loss=Decimal("95"), target=Decimal("120")),
+            weight=Decimal("1"),
+        )
+
+    # Entered today: suppressed, even though the bar's low of ₹90 is through
+    # the ₹95 stop.
+    assert await simulation._triggers({instrument.id: position_entered_on(days[1])}, days[1]) == {}
+    # Entered yesterday: the identical bar fires the stop.
+    fired = await simulation._triggers({instrument.id: position_entered_on(days[0])}, days[1])
+    assert [order.reason for order in fired.values()] == [TriggerReason.STOP_LOSS]
+
+
 # ------------------- constraint 3: "all three exits, or none" is checked --
 
 
@@ -762,13 +1053,24 @@ async def test_an_open_exactly_at_the_dont_chase_limit_is_taken(db_session: Asyn
 async def test_the_instruments_tick_size_governs_the_fill_price(db_session: AsyncSession) -> None:
     """Slippage is aligned to the instrument's own tick, not to paise.
 
-    The reference open is ₹50.02, which is a whole paise but not a whole
-    5-paise tick. A backtester that forgot to pass `tick` would quantize the
-    slipped ₹50.045 to ₹50.05 -- the same answer by luck -- so the fixture
-    uses an open that lands differently under the two rules: ₹50.02 slips to
-    ₹50.045, which is ₹50.05 on the tick and ₹50.05 on paise... so the
-    *reference* is chosen off-tick and the assertion is on the tick grid
-    itself, which paise rounding cannot satisfy for ₹50.01.
+    **The reference open is ₹50.01** -- a whole paise, but not a whole
+    5-paise tick, and that is the whole design of the fixture. ₹50.01 slips
+    up to ₹50.0355, which is **₹50.05** rounded up to the tick and **₹50.04**
+    rounded up to the paise. So a backtester that failed to pass `tick`
+    through to `slipped_price` gets a different, cheaper fill and this test
+    fails.
+
+    A reference *on* the tick would not catch it: ₹50.00 slips to ₹50.025,
+    which is ₹50.05 under both rules -- the same answer by luck, which is
+    exactly the shape this plan keeps catching. Hence ₹50.01.
+
+    (Related, and the reason this is not also a masking test: with
+    `align_to_tick`'s `ROUND_CEILING` and a reference already on a tick,
+    slippage is never *masked* -- it is amplified to at least a full tick, so
+    0.05% of ₹50 becomes a 0.1% move. Masking needs an **off**-tick
+    reference, which a real NSE close on a 5-paise-tick instrument is not;
+    the bound therefore applies to *derived* reference prices, not to closes.
+    Nothing here reports a cost-sensitivity figure that would depend on it.)
     """
     instrument = await make_instrument(
         db_session, symbol="TICK", isin="INETICK0001", tick_size_paise=5

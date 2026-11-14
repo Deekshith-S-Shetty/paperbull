@@ -706,6 +706,21 @@ class _Simulation:
     async def _triggers(self, positions: Mapping[int, _Position], day: date) -> dict[int, _Order]:
         """Target / stop / time exits that fire on `day`'s bar.
 
+        **`entry_date >= day` is an unreachable backstop, deliberately kept,
+        and it is tested directly because of that.** `run` awaits this method
+        to completion *before* the day's orders execute, so a position
+        entered today is not yet in `positions` when this runs and the check
+        can never be true through the supported path -- measured: deleting it
+        leaves every test passing, including the fixture built to breach a
+        stop on its own entry bar. It is here against a future reordering of
+        `run`, which would otherwise silently produce a same-day entry and
+        exit: two orders for one instrument on one date, breaking exactly
+        what `_net_day_orders` exists to guarantee. Same shape as
+        `trading/fills.py`'s index and suspended-instrument checks -- a
+        backstop for whichever caller forgets -- and
+        `test_the_entry_day_backstop_suppresses_a_trigger_directly` is what
+        keeps it from decaying into dead code nobody can justify.
+
         Computed for every eligible position, including ones that already
         have a queued order -- `_net_day_orders` is what resolves that, and
         it can only do so if it is shown both. A position entered *today* is
@@ -839,6 +854,21 @@ class _Simulation:
         return self._bars[instrument_id].get(day)
 
     async def _instrument(self, instrument_id: int) -> Instrument | None:
+        """The instrument row, for `asset_class` and `tick_size_rupees`.
+
+        **This read carries no temporal bound, and the module's "every price
+        comes from that one path" framing does not cover it.** `instruments`
+        keeps no history for either column, so these are *current* values
+        applied to a historical window: a tick size revised since, or an
+        instrument reclassified since, is read as though it always held.
+        There is nothing to fence against -- the history does not exist --
+        and the live engine reads both the same way
+        (`trading/pricing.py`, `trading/fills.py`), so a backtest using
+        anything else would disagree with the engine it is compared to. It is
+        a real limitation rather than a lookahead channel: neither column can
+        encode a future *price*, which is what the fence exists to stop. Said
+        here so it is a known gap and not an unexamined one.
+        """
         if instrument_id not in self._instruments:
             self._instruments[instrument_id] = await self._session.get(Instrument, instrument_id)
         return self._instruments[instrument_id]
