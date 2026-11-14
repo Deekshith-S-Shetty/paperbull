@@ -504,8 +504,29 @@ be computed by hand and written into the test as a literal.
 - Test: `backend/tests/research/test_nifty50_bh.py`
 
 **Interfaces:**
-- Consumes: `Strategy` (Task 4), `PointInTimeData` (Task 3).
+- Consumes: `Strategy` (Task 4), `PointInTimeData` (Task 3) — specifically
+  `index_series(series_key: str, lookback: int) -> list[SeriesPoint]`, where
+  `SeriesPoint` carries `trade_date` and `value`; `series/keys.py`'s
+  `NIFTY_50`; and from Task 6 `run_backtest`, `BacktestResult`, and
+  **`score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult`**.
 - Produces: a `Strategy` implementation with `code = "nifty50_bh"`.
+
+**`score_curve` is Task 6's, added in its fix round — see Ruling 24.** This
+task does **not** touch `backtest.py`. An earlier version of Ruling 13 told
+this task to score the benchmark "through the same metric computation the
+backtester uses" on the premise that such a path was already public. It was
+not: `_statistics` is module-private and returns three of the nine metrics,
+and `_metrics` is a method on `_Simulation` needing `gross`, `returns`,
+`fills` and the simulation's own days and initial cash. So this task's only
+routes were a cross-module private import or a reimplementation of CAGR — the
+second being exactly what Ruling 13 existed to prevent. Task 6 now exposes
+`score_curve`, so build the benchmark's equity curve as
+`[(point.trade_date, point.value) for point in series]` and hand it straight
+to that function. `trades`, `cost_drag`, `hit_rate`, `avg_win`, `avg_loss` and
+`turnover` come back structurally zero and that is correct — an index
+reference executes no trades, pays no charges and suffers no drag. If
+`score_curve` is absent from `backtest.py` when you start, stop and report it
+rather than reaching for `_statistics`.
 
 §5.7's benchmark row: *"Nifty 50 buy & hold — benchmark — Index series."* The
 simplest entrant that exists, chosen deliberately as M3a's final task because
