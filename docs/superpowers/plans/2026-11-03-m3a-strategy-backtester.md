@@ -662,6 +662,23 @@ test.
   - §10's unresolved M3 verification: whether Upstox exposes fundamentals at
     all. Not an M3a dependency; `quality50` (§5.7) is the first entrant that
     needs it.
+  - **The benchmark's scoring path is owned by M3c, and M3c must not reinvent
+    it.** `entrants/nifty50_bh.py` produces only the `Strategy`; the
+    series→curve→`score_curve` adapter lives in Task 7's tests, which is the
+    correct shape for M3a (this plan's own self-review states M3a's deliverable
+    is "a backtest figure obtainable from a test") and because only the Arena
+    runner knows the window length `index_series`'s `lookback` needs. But that
+    leaves **the adapter unowned while the scorer is shared**, and Rulings 13
+    and 15 exist precisely to stop the benchmark being computed differently
+    from the entrants. Record the exact recipe so M3c follows it rather than
+    guessing: build `[(point.trade_date, point.value) for point in series]`
+    from `PointInTimeData.index_series(nifty50_bh.SERIES_KEY, lookback)` —
+    `point.value`, **not** `point.open`, and chronological as `index_series`
+    already returns it — and hand that to `research.backtest.score_curve`. Name
+    `tests/research/test_nifty50_bh.py::test_the_benchmark_is_scored_from_its_series_not_the_simulated_portfolio`
+    as the worked example. A benchmark column built from the wrong field or the
+    wrong order would still look plausible, which is what makes this worth
+    writing down rather than trusting.
 - [ ] **Step 3: The full gate**, run as individual legs — **never `make check`
   or `make e2e`, both of which depend on `up` and would start the owner's live
   containers.** `cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src && uv run pytest`; `make api-types-check`; `make frontend-check`; `cd frontend && npx playwright test`. (All four legs are safe: `coverage-domain`, `api-types-check` and `frontend-check` declare no dependency on `up`, and the Playwright command run directly is isolated on ports 8001/5174 against `paperbull_e2e` and Redis db 2/3. It is only the `check` and `e2e` *targets* that pull in `up`.)
