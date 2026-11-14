@@ -914,9 +914,11 @@ class _Simulation:
 
         **This read carries no temporal bound, and the module's "every price
         comes from that one path" framing does not cover it.** `instruments`
-        keeps no history for either column, so these are *current* values
-        applied to a historical window: a tick size revised since, or an
-        instrument reclassified since, is read as though it always held.
+        keeps no history for `asset_class` or for `tick_size_paise` (the
+        column behind the derived `tick_size_rupees` property), so these are
+        *current* values applied to a historical window: a tick size revised
+        since, or an instrument reclassified since, is read as though it
+        always held.
         There is nothing to fence against -- the history does not exist --
         and the live engine reads both the same way
         (`trading/pricing.py`, `trading/fills.py`), so a backtest using
@@ -1021,6 +1023,12 @@ class _Simulation:
         # also makes `cost_drag` literally the difference between two
         # identically-computed CAGRs rather than two similar-looking ones.
         scored = score_curve(equity_curve)
+        # Only `.cagr_after_costs` is wanted from the gross curve; its
+        # drawdown and Sharpe are computed and dropped. That is deliberate,
+        # not an oversight to optimise away: splitting `score_curve` so the
+        # gross path could skip two float operations would give the benchmark
+        # and the entrants two scorers again, which is the whole thing this
+        # indirection buys.
         cagr_before = score_curve(list(zip(index, gross, strict=True))).cagr_after_costs
 
         wins = [to_float(r) for r in returns if r > 0]
@@ -1071,6 +1079,21 @@ def _statistics(index: Sequence[date], equity: Sequence[Decimal]) -> tuple[float
     entry's own cost, it happens on the first return period, and the returns
     accessor reports a max drawdown of exactly **0.0** for a curve that did
     fall from its peak.
+
+    **That 0.08pp understates how bad the old read could be, and the worst
+    case is a whole drawdown rather than a fraction of one.** On a curve that
+    falls and then recovers past its old high -- ₹200 -> ₹100 -> ₹150 ->
+    ₹200 -> ₹250 -- the returns accessor reports **0.0** against a true
+    **0.5**, because rebasing at the second point puts the trough at the
+    start of its own cumulative series. The size of the error is not bounded
+    by one day's move; it is bounded by nothing.
+
+    The peak is a **running maximum**, so a mid-series high counts: a curve
+    that runs up and gives it back draws down from the high, not from where
+    it opened. `vbt.drawdown()` does that, and
+    `test_max_drawdown_measures_from_a_running_peak_not_from_the_start` pins
+    it -- pinning the peak at point zero instead left all 106 research tests
+    passing, so it was the one property here with no witness.
 
     That matters beyond tidiness because §5.7's champion rule is a **gate**:
     "champion = highest out-of-sample CAGR after costs among entrants with

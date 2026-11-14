@@ -1175,9 +1175,18 @@ async def test_the_instruments_tick_size_governs_the_fill_price(db_session: Asyn
     through to `slipped_price` gets a different, cheaper fill and this test
     fails.
 
-    A reference *on* the tick would not catch it: ₹50.00 slips to ₹50.025,
-    which is ₹50.05 under both rules -- the same answer by luck, which is
-    exactly the shape this plan keeps catching. Hence ₹50.01.
+    **The reference that would not catch it is ₹50.02**, which slips to
+    ₹50.0455 and is ₹50.05 under *both* rules -- the same answer by luck,
+    which is exactly the shape this plan keeps catching. Measured across the
+    paise around ₹50: only ₹50.02 is non-discriminating, and ₹50.00
+    (₹50.0255 -> ₹50.05 on the tick, ₹50.03 on the paise) discriminates
+    perfectly well.
+
+    That matters because an earlier version of this docstring named ₹50.02 as
+    the fixture's reference while the fixture used ₹50.01, and the correction
+    moved the number but carried the "same answer by luck" label onto ₹50.00
+    -- a true statement about the fixture paired with a false justification,
+    which is worse than either alone. The fixture was right throughout.
 
     (Related, and the reason this is not also a masking test: with
     `align_to_tick`'s `ROUND_CEILING` and a reference already on a tick,
@@ -1516,6 +1525,55 @@ def test_max_drawdown_counts_the_first_point_as_a_peak() -> None:
     # that reports a max drawdown of exactly zero.
     one_step = [(YEAR_DAYS[0], Decimal(1000))] + [(day, Decimal(900)) for day in YEAR_DAYS[1:]]
     assert score_curve(one_step).max_drawdown == pytest.approx(0.1, rel=1e-12)
+
+
+def test_max_drawdown_measures_from_a_running_peak_not_from_the_start() -> None:
+    """The peak is a **running maximum**, so a mid-series high counts.
+
+    `test_max_drawdown_counts_the_first_point_as_a_peak` pins that point zero
+    is *eligible* to be the peak. It does not pin that any later point is --
+    and nothing else did either: pinning the peak at point zero
+    (`min(values) / values[0] - 1`) left **all 106 research tests passing**.
+    Neither the code before the drawdown fix nor the code after it gets this
+    wrong, so there was never a failure to regress against; the running
+    maximum was simply never the thing under test.
+
+    The shape that carries the information is a **peak in the middle**.
+    ₹150 -> ₹200 -> ₹120 is a true 0.4 measured from the ₹200 high, and 0.2
+    measured from the ₹150 start -- so the two readings differ and the
+    assertion can tell them apart. §5.7 makes that a gate: an entrant that
+    ran up and then gave it back would look like it had drawn down from its
+    *opening* value rather than from its high, and clear the 25% constraint
+    on a decline that breached it.
+
+    A fall-then-recover curve cannot do this job, which is worth recording
+    because it looks like it should: ₹200 -> ₹100 -> ₹150 -> ₹200 -> ₹250 is
+    0.5 under both readings, because its trough follows its peak either way.
+    It discriminates the *other* drawdown bug (the returns-rebased one scores
+    it 0.0) and not this one.
+    """
+    days = YEAR_DAYS[:3]
+    three_points = list(zip(days, [Decimal(150), Decimal(200), Decimal(120)], strict=True))
+
+    assert score_curve(three_points).max_drawdown == pytest.approx(0.4, rel=1e-12)
+    # 0.2 is what pinning the peak at the first point reports. Named so the
+    # assertion says which wrong answer it is excluding.
+    assert score_curve(three_points).max_drawdown != pytest.approx(0.2, rel=1e-12)
+
+    # The same shape at full length -- the "doubled, then gave it back"
+    # entrant §5.7's constraint exists to catch -- so the property is pinned
+    # on a curve the Arena could actually produce and not only on a stub.
+    rise = [Decimal(150) + Decimal(50) * Decimal(offset) / Decimal(126) for offset in range(127)]
+    fall = [
+        Decimal(200) - Decimal(80) * Decimal(offset + 1) / Decimal(126) for offset in range(126)
+    ]
+    full = list(zip(YEAR_DAYS, rise + fall, strict=True))
+    assert full[0][1] == Decimal(150)
+    assert max(value for _day, value in full) == Decimal(200)
+    assert min(value for _day, value in full) == Decimal(120)
+
+    assert score_curve(full).max_drawdown == pytest.approx(0.4, rel=1e-9)
+    assert score_curve(full).max_drawdown != pytest.approx(0.2, rel=1e-9)
 
 
 def test_score_curve_refuses_a_curve_too_short_to_have_a_return() -> None:
