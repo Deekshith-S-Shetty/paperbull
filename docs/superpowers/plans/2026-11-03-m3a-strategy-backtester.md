@@ -639,17 +639,47 @@ test.
   coverage gate does not measure is not gated at all, and `research` is where
   §5.4's deciding metric is computed.
 
-  **Then handle the consequence, which the plan previously left unsaid:
-  `--cov-fail-under=90` is a single *combined* figure across every `--cov`
-  package, so adding a third package moves the denominator and the gate can
-  fail on a number that describes none of the three packages.** Report the
-  per-package figures from `--cov-report=term-missing`, not just the combined
-  one, so a future reader can tell which package actually regressed. If the
-  combined figure lands under 90, do **not** lower `--cov-fail-under` to make
-  it pass — find the uncovered lines in `research` and either test them or say
-  in the report why they are untestable. Lowering a gate to accommodate new
-  code is the one change here that would make every later milestone's coverage
-  claim meaningless.
+  **Then make the gate bind per package — Ruling 16, and this is measured, not
+  anticipated.** `--cov-fail-under=90` is a single *combined* figure over the
+  union of every `--cov` package. I measured what that does once `research`
+  joins the list:
+
+  | package | statements | missed | coverage |
+  |---|---|---|---|
+  | `trading` | 1859 | 34 | **98.17 %** |
+  | `market_data` | 3106 | 235 | **92.43 %** |
+  | `research` | 447 | 62 | **86.13 %** |
+  | combined TOTAL | 5410 | 329 | **94 %** |
+
+  `research` is **below the floor while the gate passes at 94 %.** A combined
+  threshold cannot express "every package carries its weight", and its failure
+  mode is silence rather than a red build — so adding the package to `--cov`
+  without changing the assertion produces a green gate whose newest package is
+  the worst-covered of the three. That is worse than no gate, because it
+  publishes a number nobody has reason to doubt. The dominant term is
+  `research/backtest.py`.
+
+  So assert a floor **per package**. `coverage report --fail-under=90
+  --include=...` reads the `.coverage` data file the pytest run has already
+  written, so this is three report assertions over **one** test run — no extra
+  wall-clock, and it is `coverage`'s own feature rather than anything
+  hand-rolled. Shape it to read like the rest of this Makefile; keep the
+  combined figure as well if you find it useful, but the per-package
+  assertions are the gate.
+
+  `research` is held to the same **90** as its neighbours. The Task 6 fix round
+  adds tests that move it. Close whatever remains, or name the specific lines
+  that cannot be tested **and why** in your report. **Lowering the floor for
+  the new package is refused in advance** — a gate that relaxes to admit each
+  new package measures nothing, and doing it here would retroactively devalue
+  every earlier milestone's coverage claim.
+
+  One caution on how you diagnose the gap: re-measure on a **quiet tree**.
+  Part of `backtest.py`'s uncovered surface looks like it ought to be reached
+  by any full-backtest integration test, but I took my snapshot while that
+  file was being edited and its statement count moved under me mid-measurement,
+  so those line numbers are not trustworthy. Reasoning from a stale artifact is
+  how this plan's `NUMERIC(18,4)` error survived four layers of review.
 - [ ] **Step 4: Commit.**
 
 ---
