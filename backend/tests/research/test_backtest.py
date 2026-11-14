@@ -42,13 +42,13 @@ from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass
+from paperbull.research import backtest as backtest_module
+
 from paperbull.research.backtest import (
-    DONT_CHASE_HEADROOM,
-    INITIAL_CASH,
-    TRADING_DAYS_PER_YEAR,
     BacktestResult,
     Fill,
     FillReason,
+    _rebalance_bucket,
     run_backtest,
     run_simulation,
 )
@@ -56,6 +56,20 @@ from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
 from paperbull.trading.charges import ChargeRates
 from paperbull.trading.enums import OrderSide, TriggerReason
+
+# **Restated as literals, deliberately, and this is not duplication for its
+# own sake.** This file's header promises every expected figure is derived by
+# arithmetic written out here rather than read back from `backtest.py` -- and
+# importing these three broke that promise in a way that cost a firing:
+# review measured that the 252 -> 365 annualisation mutation did NOT fire
+# `test_a_flat_series_...`, because the test's own `expected` moved with the
+# imported constant. A test whose expectation tracks the value under test
+# cannot see that value change. If `backtest.py` changes one of these, the
+# right outcome is that these tests FAIL and a human decides whether the new
+# figure is correct.
+INITIAL_CASH = Decimal("1000000")  # backtest.py's own, restated
+DONT_CHASE_HEADROOM = Decimal("0.02")  # §5.5's +2% don't-chase limit
+TRADING_DAYS_PER_YEAR = 252  # NSE's approximate annual session count
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -945,3 +959,37 @@ async def test_run_backtest_returns_exactly_the_run_s_result(db_session: AsyncSe
         rates=RATES,
     )
     assert result == run.result
+
+
+@pytest.mark.parametrize(
+    ("schedule", "day", "next_bucket", "same_bucket"),
+    [
+        (RebalanceSchedule.DAILY, date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 5)),
+        (RebalanceSchedule.WEEKLY, date(2026, 1, 5), date(2026, 1, 12), date(2026, 1, 7)),
+        (RebalanceSchedule.MONTHLY, date(2026, 1, 5), date(2026, 2, 5), date(2026, 1, 28)),
+        (RebalanceSchedule.QUARTERLY, date(2026, 1, 5), date(2026, 4, 5), date(2026, 3, 30)),
+        (RebalanceSchedule.SEMIANNUAL, date(2026, 1, 5), date(2026, 7, 5), date(2026, 6, 30)),
+    ],
+    ids=["daily", "weekly", "monthly", "quarterly", "semiannual"],
+)
+def test_every_rebalance_schedule_buckets_its_own_period(
+    schedule: str, day: date, next_bucket: date, same_bucket: date
+) -> None:
+    """All five members, because only two of them were exercised.
+
+    Review measured that collapsing WEEKLY, MONTHLY and QUARTERLY to "once a
+    year" fired **zero** tests -- only DAILY and SEMIANNUAL were reached by
+    any fixture. §5.7 has entrants on each of the three unpinned cadences
+    (`clenow_momentum` weekly, `dual_momentum` monthly, `lowvol50`
+    quarterly), and `quarterly` exists at all only because Task 4's Ruling 7
+    added it for `lowvol50` -- so an untested member is an untested entrant.
+
+    `_rebalance_bucket` is pure, so this needs no database and no simulation.
+    Each row asserts **both** directions: a date in the next period gets a
+    different bucket (otherwise the schedule never rebalances), and a date
+    inside the same period gets the same one (otherwise it rebalances every
+    day and the schedule is decorative). One direction alone is satisfiable
+    by a function that returns a constant, or by one that returns the day.
+    """
+    assert _rebalance_bucket(day, schedule) != _rebalance_bucket(next_bucket, schedule)
+    assert _rebalance_bucket(day, schedule) == _rebalance_bucket(same_bucket, schedule)

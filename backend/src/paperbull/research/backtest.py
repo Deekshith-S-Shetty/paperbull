@@ -55,13 +55,22 @@ reuses `pit.py`, which reuses M2e's own function.)
 the *unadjusted* path**, and that is worth stating because it is stronger
 than it first looks. `apply_price_factors` applies a factor only to candles
 **before** its ex-date, and `pit.py` only knows factors whose
-`ex_date <= as_of`. So reading candle `d` from an accessor dated `d` can
-never apply anything to it: every visible factor has `ex_date <= d`, and none
-of those touch a candle dated `d`. The factor is visible exactly when it is
-inapplicable. Measured: the two sabotages "read raw candles" and "stitch one
-accessor per date" produce **the same** equity curve, to the paisa. So the
+`ex_date <= as_of`. So **a bar read from an accessor dated on that bar's own
+date** can never be adjusted: every visible factor has `ex_date <= d`, and
+none of those touch a candle dated `d`. The factor is visible exactly when it
+is inapplicable. Measured: the two sabotages "read raw candles" and "read
+each bar at its own date" produce **byte-identical** equity curves. So the
 single-`as_of` read is not an optimisation of a nearly-correct alternative;
 it is the only thing that applies the adjustment at all.
+
+**The precision in "on that bar's own date" is load-bearing**, because the
+weaker stitch behaves differently. A path stitched **per rebalance date** --
+one accessor per rebalance, used for every bar until the next one -- *is*
+partially adjusted: at an `as_of` of 2026-01-13 the bar of 2026-01-12 does
+read ₹1000, so only the bars at the seams are unadjusted and the symptom is
+the discontinuity-at-each-ex-date this section opens with. Both regimes are
+wrong and the same rule fixes both, but only the per-bar-date regime is
+*identically* the unadjusted path.
 
 ----------------------------------------------------------------------------
 At most one order per instrument per day -- `costs.py` depends on it
@@ -106,9 +115,28 @@ rebalance" -- and §5.6 sizes a position when it is *bought*. Nothing in the
 spec asks for drift correction, and inventing it would add turnover, and
 therefore cost drag, to every entrant that the spec never asked for. So an
 entry happens only into a flat position; a re-selection of something already
-held is not an order. (An equal-weight book therefore drifts between
-rebalances. If the spec owner wants drift corrected, that is a change to this
-ruling, and it changes every entrant's turnover.)
+held at the same weight is not an order. An equal-weight book therefore
+drifts between rebalances.
+
+**This ruling is a blocker for two of §5.7's own v1 entrants, not a
+refinement, and it does not fail silently.** `clenow_momentum` sizes by
+**ATR risk parity** and `mom_regime` is `nifty200_mom30`'s selection
+**"scaled to cash in Risk-off mood"** -- both recompute a *weight* per
+rebalance for names the entrant keeps holding, and for `mom_regime` that is
+the entrant's core mechanic rather than a cost-accuracy detail. Under this
+ruling those weights could only be discarded, so `_refuse_reweight` raises
+instead: a re-selection naming a weight different from the one a position was
+entered at is refused, exactly as `_check_exit_shape` refuses a shape this
+module cannot honour. Reversing the ruling is M3c's work, and it brings lot
+accounting back with it (see `_Position`). The five fixed-count index
+replicas (`nifty200_mom30`, `midcap150_mom50`, `quality50`, `lowvol50`,
+`dual_momentum`) re-select at a constant weight and are unaffected, as is
+Task 7's `nifty50_bh`.
+
+`test_a_rebalance_does_not_resize_a_position_it_reselects` pins the no-resize
+behaviour **where the resize would have been affordable**, in both
+directions, so a reversal in M3c shows up as a changed test rather than a
+changed number.
 
 **2. A queued order wins over a trigger on the same day, and takes the
 open's price.** The queued order executes at the open, which is the first
@@ -174,10 +202,18 @@ calling the engine's own `Decimal` functions through `research/costs.py`. So
 the ledger is `Decimal` and exact; `vectorbt` reads the curve it produces.
 
 **`numeric.py` is the only `Decimal`/`float` boundary and this module is its
-only production caller.** `to_float` is applied to the equity curve, once,
-on the way into `vectorbt`. `from_float` has no call site here and must not
-acquire one for symmetry: nothing downstream of `vectorbt` becomes money
-again.
+only production caller.** There are exactly **four** `to_float` call sites,
+all in `_metrics`/`_statistics`, and they are the complete set of
+`Decimal`-to-`float` conversions in this module: the equity curve (net and
+gross, both through `_statistics`), the turnover ratio, and the per-trade
+returns behind `hit_rate`/`avg_win`/`avg_loss`. A bare `float()` on a
+`Decimal` anywhere else in this file is a bug, even though it would compute
+the same number -- `to_float`'s `isinstance` check is the boundary's whole
+value, and `grep to_float` has to find every conversion or the boundary is a
+claim rather than a property. (The `float()` calls inside `_statistics` are
+not conversions: they narrow `numpy.float64` statistics that are already
+`float`s.) `from_float` has no call site here and must not acquire one for
+symmetry: nothing downstream of `vectorbt` becomes money again.
 
 **Cash here is a simulation variable, not a balance.** The project's rule
 that cash is derived by summing `cash_ledger` and never stored is a rule
@@ -426,6 +462,45 @@ def _check_exit_shape(position: TargetPosition) -> None:
         )
 
 
+def _refuse_reweight(instrument_id: int, *, held: Decimal, wanted: Decimal) -> None:
+    """Refuse a rebalance that asks to change a held position's weight.
+
+    Ruling 1 does not resize a position it re-selects, so a `TargetPosition`
+    naming a different weight for something already held is an instruction
+    this module **cannot carry out**. Accepting it and dropping it would be
+    the one thing worse than refusing it: the entrant's intended book and the
+    simulated book would diverge silently, inside the figure that selects
+    what the product recommends. This applies the same philosophy as
+    `_check_exit_shape` -- refuse what cannot be honoured -- to the one other
+    instruction `TargetPosition` can carry that this module does not
+    implement.
+
+    **Two of §5.7's own v1 entrants will hit this, by design, and that is the
+    point.** `clenow_momentum` sizes by **ATR risk parity**, which recomputes
+    a weight per rebalance for names it keeps holding; `mom_regime` is
+    `nifty200_mom30`'s selection **"scaled to cash in Risk-off mood"**, so a
+    mood change is *expressed* as a weight change on held names -- for that
+    entrant it is the core mechanic, not a cost-accuracy detail. Neither can
+    be run correctly until Ruling 1 is reversed and intra-rebalance resizing
+    is implemented (with the lot accounting that brings back; see
+    `_Position`). Until then they fail loudly here instead of quietly
+    reporting a CAGR for a strategy nobody wrote.
+
+    Nothing in M3a reaches this: Task 7's only entrant is `nifty50_bh`, and
+    the five fixed-count index replicas (`nifty200_mom30`, `midcap150_mom50`,
+    `quality50`, `lowvol50`, `dual_momentum`) re-select at a constant weight,
+    so they pass through unchanged.
+    """
+    if held != wanted:
+        raise ValueError(
+            f"instrument {instrument_id} is already held at weight {held}"
+            f" and this rebalance asks for {wanted}: a rebalance does not resize a"
+            f" position it re-selects (Ruling 1), so this weight could only be"
+            f" discarded. Reversing that ruling is what `clenow_momentum`'s ATR"
+            f" risk-parity sizing and `mom_regime`'s risk-off scaling need."
+        )
+
+
 @dataclass(frozen=True)
 class _Order:
     """One netted order, carrying its pre-slippage reference rather than a
@@ -453,6 +528,11 @@ class _Order:
     target: Decimal | None = None
     stop: Decimal | None = None
     exit_date: date | None = None
+    # The weight the strategy asked for, carried so `_refuse_reweight` can
+    # compare it against the weight a held position was entered at. Defaults
+    # to zero because a sell closes a position rather than sizing one, and a
+    # sell's weight is never compared against anything.
+    weight: Decimal = Decimal(0)
 
 
 def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order]) -> list[_Order]:
@@ -495,6 +575,7 @@ class _Position:
     paid: Decimal  # cash out at entry, charges included
     exit_date: date | None
     plan: ExitPlan  # transient, never added to a session
+    weight: Decimal  # as entered; `_refuse_reweight` compares against this
 
 
 class _Simulation:
@@ -593,7 +674,12 @@ class _Simulation:
             )
         for instrument_id, target in wanted.items():
             if instrument_id in positions:
-                continue  # already held (Ruling 1)
+                _refuse_reweight(
+                    instrument_id,
+                    held=positions[instrument_id].weight,
+                    wanted=target.weight,
+                )
+                continue  # already held at the same weight (Ruling 1)
             bar = await self._bar(instrument_id, day)
             if bar is None:
                 continue  # no price on the signal day: nothing to size against
@@ -610,6 +696,7 @@ class _Simulation:
                 limit=_dont_chase_limit(bar.close),
                 slips=True,
                 reason=FillReason.ENTRY,
+                weight=target.weight,
                 target=target.target,
                 stop=target.stop,
                 exit_date=target.exit_date,
@@ -711,6 +798,7 @@ class _Simulation:
                 entry_date=day,
                 paid=turnover + charge,
                 exit_date=order.exit_date,
+                weight=order.weight,
                 # A **transient** `ExitPlan`, never added to a session and
                 # never persisted: it exists only so `evaluate_candle` can be
                 # reused rather than §4.3's gap rule and stop-before-target
@@ -844,8 +932,8 @@ class _Simulation:
         cagr, drawdown, sharpe = _statistics(index, net)
         cagr_before, _, _ = _statistics(index, gross)
 
-        wins = [float(r) for r in returns if r > 0]
-        losses = [float(r) for r in returns if r <= 0]
+        wins = [to_float(r) for r in returns if r > 0]
+        losses = [to_float(r) for r in returns if r <= 0]
         traded = sum((fill.qty * fill.price for fill in fills), Decimal(0))
         mean_equity = sum(net, Decimal(0)) / len(net)
         periods = len(net) - 1
