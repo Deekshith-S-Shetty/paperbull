@@ -511,7 +511,7 @@ be computed by hand and written into the test as a literal.
   **`score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult`**.
 - Produces: a `Strategy` implementation with `code = "nifty50_bh"`.
 
-**`score_curve` is Task 6's, added in its fix round — see Ruling 24.** This
+**`score_curve` is Task 6's, added in its fix round — see Ruling 15.** This
 task does **not** touch `backtest.py`. An earlier version of Ruling 13 told
 this task to score the benchmark "through the same metric computation the
 backtester uses" on the premise that such a path was already public. It was
