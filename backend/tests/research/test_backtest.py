@@ -1239,20 +1239,106 @@ async def test_a_holding_whose_bars_stop_arriving_is_carried_at_its_last_close(
     assert run.result.max_drawdown < 0.005  # no phantom collapse
 
 
+async def test_the_equity_curve_marks_holdings_at_the_close_not_the_open(
+    db_session: AsyncSession,
+) -> None:
+    """**The first fixture in this file whose marked bars have `open != close`.**
+
+    `make_candle` defaults `open_`, `high` and `low` to `close`, and until this
+    test the whole file used exactly one non-default OHL value (`low="90"`, for
+    a stop fixture). So every bar on which a position was marked had
+    `open == close`, and `_equity`'s choice of price field was unobservable:
+    review measured that changing `_last_close` to return `bar.open` fired
+    **zero** of 115 research tests. The branch's own catalogued shape 4 -- a
+    fixture making the property vacuous -- recurring uncaught, on the module's
+    most consequential single value.
+
+    It is the most consequential because the equity curve is the *sole* input
+    to `score_curve`, hence to CAGR, max drawdown and Sharpe -- and §5.7's
+    champion rule **gates** on max drawdown <= 25%. A mark taken from the wrong
+    field shifts the entire curve, so CAGR and Sharpe move and drawdown is
+    measured against the wrong peaks, with nothing in the figures saying so.
+
+    Every bar after the signal day opens at ₹90 and closes at ₹110, so the two
+    readings are ₹1,95,100 apart on a 9,755-share holding: ₹11,93,569.18
+    against ₹9,98,469.18. That is not a rounding difference -- it is the
+    difference between a book that is up 19% and one that is down 0.2%, and
+    over 10 return periods the annualised figures are a gain of ~8,550% and a
+    loss of ~3.8%.
+    """
+    instrument = await make_instrument(db_session, symbol="MARK", isin="INEMARK0001")
+    await make_candle(db_session, instrument.id, FLAT_DAYS[0], close="100")
+    for day in FLAT_DAYS[1:]:
+        await make_candle(
+            db_session, instrument.id, day, close="110", open_="90", high="115", low="88"
+        )
+    await db_session.flush()
+
+    run = await run_simulation(
+        db_session,
+        Entrant(hold(instrument.id)),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+
+    # The entry is sized on the ₹100 signal close and fills at the ₹90 open,
+    # which is inside §5.5's ₹102.00 cap. Derived, not read back.
+    qty = _entry_qty(INITIAL_CASH, Decimal("100"))
+    price = _slipped(Decimal("90"), qty, buy=True)
+    assert (qty, price) == (Decimal(9755), Decimal("90.05"))
+    turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    cash = INITIAL_CASH - turnover - _charges(turnover, buy=True)
+    assert [(f.price, f.reason) for f in run.fills] == [(price, FillReason.ENTRY)]
+
+    at_close = (cash + qty * Decimal("110")).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    at_open = (cash + qty * Decimal("90")).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    assert at_close - at_open == qty * Decimal("20")  # ₹1,95,100 -- not a rounding gap
+    assert (at_close, at_open) == (Decimal("1193569.18"), Decimal("998469.18"))
+
+    marked = {value for _day, value in run.equity_curve[1:]}
+    assert marked == {at_close}
+    assert at_open not in marked
+    assert run.equity_curve[0][1] == INITIAL_CASH  # cash-only on the signal day
+    # ... and the statistic the gate reads moves with it.
+    assert run.result.cagr_after_costs == pytest.approx(
+        float((at_close / INITIAL_CASH) ** (Decimal(TRADING_DAYS_PER_YEAR) / Decimal(10)) - 1),
+        rel=1e-9,
+    )
+    assert run.result.cagr_after_costs > 1.0  # the open-marked curve is negative
+
+
 # ------------------------------------------------ the don't-chase limit --
 
 
 async def test_an_open_above_the_dont_chase_limit_is_not_taken(db_session: AsyncSession) -> None:
     """§5.5's +2% cap. The signal close is ₹100 so the limit is ₹102.00; the
     next open gaps to ₹103 and the entry is simply not taken -- no fill, no
-    charge, and the equity curve never leaves cash."""
+    charge, and the equity curve never leaves cash.
+
+    **The weight is 0.5, and that is the whole test.** At `hold`'s default
+    weight of 1.0 this test passed for the wrong reason: sizing against the
+    ₹100 signal close buys 9,755 shares, which at the ₹103 gapped open slip
+    to ₹103.06 for a turnover of ₹10,05,350.30 plus ₹1,193.77 of charges --
+    **₹10,06,544.07 against ₹10,00,000 of cash**, so §5.6's affordability
+    rule declined the order whether or not the don't-chase rule existed.
+    Review measured that: replacing the limit check with `if False` left all
+    115 research tests passing, and with the affordability check *also*
+    disabled this test fired with exactly that 9,755-share fill. That is the
+    branch's own catalogued masking shape (7) recurring on the rule §5.4
+    names as mandatory.
+
+    A 0.5 weight buys 4,877 shares, ≈₹5,02,623 at the gapped open --
+    comfortably inside ₹10L -- so affordability cannot mask the refusal in
+    either direction, and `run.fills == ()` now means the limit held.
+    """
     instrument = await make_instrument(db_session, symbol="GAP", isin="INEGAP00001")
     for day in FLAT_DAYS:
         gapped = "100" if day == FLAT_DAYS[0] else "103"
         await make_candle(db_session, instrument.id, day, close=gapped)
     await db_session.flush()
 
-    entrant = Entrant(hold(instrument.id), rebalance=RebalanceSchedule.SEMIANNUAL)
+    entrant = Entrant(hold(instrument.id, weight="0.5"), rebalance=RebalanceSchedule.SEMIANNUAL)
     run = await run_simulation(
         db_session, entrant, start=FLAT_DAYS[0], end=FLAT_DAYS[-1], rates=RATES
     )
@@ -1261,6 +1347,18 @@ async def test_an_open_above_the_dont_chase_limit_is_not_taken(db_session: Async
     assert {value for _day, value in run.equity_curve} == {INITIAL_CASH}
     assert run.result.cagr_after_costs == 0.0
     assert run.result.cost_drag == 0.0
+
+    # The order the limit refused was affordable, so the refusal is the only
+    # thing that can have stopped it. Derived here, not read back from the
+    # module: half the portfolio sized on the ₹100 close, filled at the ₹103
+    # open it would have chased.
+    qty = _entry_qty(INITIAL_CASH, Decimal("100"), weight=Decimal("0.5"))
+    assert qty == Decimal(4877)
+    chased = _slipped(Decimal("103"), qty, buy=True)
+    turnover = (qty * chased).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    assert turnover + _charges(turnover, buy=True) < INITIAL_CASH, (
+        "the entry must be affordable, or the affordability rule masks this test"
+    )
 
 
 async def test_an_open_exactly_at_the_dont_chase_limit_is_taken(db_session: AsyncSession) -> None:
@@ -1415,13 +1513,29 @@ async def test_hit_rate_and_average_win_and_loss_are_per_trade_return_fractions(
 async def test_turnover_is_annualised_traded_value_over_mean_equity(
     db_session: AsyncSession,
 ) -> None:
-    """One entry and nothing else over 253 days, so the annualisation factor
-    is `252 / 252 = 1` and turnover is a single division.
+    """One entry and nothing else, measured on **two** window lengths.
 
-    That the factor is 1 is a fact about **252**, not about the window: this
-    assertion therefore pins the annualisation basis as well as the ratio,
-    and annualising on 365 calendar days instead reports 1.4162 where the
-    division gives 0.9778.
+    The 253-day window makes the annualisation factor `252 / 252 = 1`, so
+    turnover there is a single division. That the factor is 1 is a fact about
+    **252**, not about the window, so it pins the annualisation *basis* -- and
+    annualising on 365 calendar days instead reports 1.4162 where the division
+    gives 0.9778.
+
+    **It does not pin the factor's presence, and that is the second half of
+    this test.** Review measured that dropping `* (TRADING_DAYS_PER_YEAR /
+    periods)` from `_metrics` fired **zero** of 115 research tests, because
+    `252/252 = 1.0` is exactly what the un-annualised code computes: the one
+    window length on which the factor is invisible was the only one tested.
+    §5.4's walk-forward uses **6-month** test windows (~126 periods, factor
+    2.0), so every window the spec actually specifies is one where dropping
+    the factor halves the reported turnover -- and §5.7 records "~4-5% p.a.
+    cost drag from turnover" as the expectation this figure is checked
+    against, so a 2x understatement reads as a strategy cheaper to run than it
+    is. The branch's own catalogued shape 4 (a fixture making the property
+    vacuous), recurring uncaught.
+
+    The 11-day window below has `periods == 10` and a factor of **25.2**, so
+    the ratio and the reported figure are two plainly different numbers.
     """
     instrument = await make_instrument(db_session, symbol="TURN", isin="INETURN0001")
     for day in YEAR_DAYS:
@@ -1437,8 +1551,34 @@ async def test_turnover_is_annualised_traded_value_over_mean_equity(
     )
     traded = sum((f.qty * f.price for f in run.fills), Decimal(0))
     mean_equity = sum((v for _d, v in run.equity_curve), Decimal(0)) / len(run.equity_curve)
+    assert len(run.equity_curve) - 1 == TRADING_DAYS_PER_YEAR  # the factor is 1 here
     assert run.result.turnover == pytest.approx(float(traded / mean_equity), rel=1e-12)
     assert run.result.turnover > 0.9  # one near-full-portfolio entry
+
+    # The same single entry over eleven days: 10 return periods, factor 25.2.
+    short = await make_instrument(db_session, symbol="TURNSH", isin="INETRNS001")
+    for day in FLAT_DAYS:
+        await make_candle(db_session, short.id, day, close="100")
+    await db_session.flush()
+
+    brief = await run_simulation(
+        db_session,
+        Entrant(hold(short.id)),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+    periods = len(brief.equity_curve) - 1
+    assert periods == 10
+    brief_traded = sum((f.qty * f.price for f in brief.fills), Decimal(0))
+    brief_mean = sum((v for _d, v in brief.equity_curve), Decimal(0)) / len(brief.equity_curve)
+    ratio = float(brief_traded / brief_mean)
+    assert brief.result.turnover == pytest.approx(ratio * (TRADING_DAYS_PER_YEAR / periods), 1e-12)
+    # Stated as two separate magnitudes, so the assertion above cannot be
+    # satisfied by a factor of 1: the bare ratio is ~0.98 and the annualised
+    # figure is ~24.64.
+    assert ratio == pytest.approx(0.9776355811790566, rel=1e-9)
+    assert brief.result.turnover == pytest.approx(24.636416645712224, rel=1e-9)
 
 
 # ------------------------------------------------------------ the window --

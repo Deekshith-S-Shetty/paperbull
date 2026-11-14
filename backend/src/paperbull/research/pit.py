@@ -33,9 +33,15 @@ Concretely:
   `test_no_accessor_can_be_handed_a_date` is a *signature* tripwire -- cheap,
   and blind to a bound that arrives as a `str` or is simply absent.
   `test_every_time_series_query_is_fenced_at_as_of` is the one that actually
-  enforces it: it parses this module and requires every `select` of a
-  time-series model to carry `<model>.trade_date <= self._as_of` in the same
-  function.
+  enforces it: it parses this module and requires every `select` of a model
+  to carry `<model>.<date column> <= self._as_of` in the same function --
+  **in either spelling** (`select(Model)` and `select(Model.column)` are the
+  same read), and for **any** model, not only the two this module selects
+  today. Both of those widenings are review finding F3: the matcher used to
+  see only `select(Model)` on a hard-coded pair of models, so an unfenced
+  single-column accessor -- the house idiom -- and an unfenced
+  `select(CandleMinute)` were each invisible to the test documented right
+  here as the enforcement.
 - A `lookback` is a **count of bars**, not a date. An `int` cannot encode a
   future date, so the one parameter a strategy does control cannot move the
   window's far end.

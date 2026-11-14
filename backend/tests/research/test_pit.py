@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
+from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
@@ -633,6 +634,13 @@ def test_no_accessor_can_be_handed_a_date() -> None:
     - `candles_until(self, instrument_id: int, end: str)` filtering on
       `date.fromisoformat(end)`. The bound arrives as a `str`.
 
+    A later whole-branch review added a third and fourth of the same family,
+    both of which pass this test for the same reason -- no parameter is dated:
+    an unfenced `select(CandleDaily.close)` and an unfenced
+    `select(CandleMinute)`. Those two also defeated the AST test, which is
+    review finding F3; see
+    `test_the_fence_matcher_sees_both_select_spellings_and_an_unknown_model`.
+
     `test_every_time_series_query_is_fenced_at_as_of` is what actually
     enforces the guarantee, by reading the queries rather than the signatures.
     Both are kept: this one names the offending parameter directly, which the
@@ -663,31 +671,77 @@ def test_no_accessor_can_be_handed_a_date() -> None:
         # a default argument specifically: `date.today()` evaluated once at
         # import time is the classic way a wall clock gets into a module
         # without any parameter ever looking temporal at the call site.
-        for param_name, param in inspect.signature(member).parameters.items():
-            if isinstance(param.default, date | datetime):
-                offenders.append(f"{name}({param_name}={param.default!r})")
+        for param_name, parameter in inspect.signature(member).parameters.items():
+            if isinstance(parameter.default, date | datetime):
+                offenders.append(f"{name}({param_name}={parameter.default!r})")
     assert offenders == [], f"an accessor can be handed a date: {offenders}"
 
 
 _TIME_SERIES_MODELS = frozenset({"CandleDaily", "MarketSeriesPoint"})
+"""The models `pit.py` is **known** to select, and the completeness guard in
+`test_every_time_series_query_is_fenced_at_as_of` requires the walk to find
+*exactly* this set.
+
+It is deliberately not used to filter the matchers below, and that distinction
+is the whole of review finding F3. Filtering *to* this set made the guard
+unable to notice a model it did not already know: an unfenced
+`select(CandleMinute)` was removed from the walk's answer before the
+comparison, so it passed -- while `candles_1m` is live (written by
+`market_data/candles/queries.py:118`, read by `trading/opening.py`,
+`trading/sweeps.py` and `trading/reconcile.py`). An unexpected model now fails
+closed, and adding one to `pit.py` means adding it here in the same commit,
+with the fence that justifies it.
+"""
+
+
+def _model_base(node: ast.expr) -> str | None:
+    """The model a `select(...)` argument reads from, or `None`.
+
+    **Both spellings count, and reading only the first is how an unfenced
+    accessor stayed invisible to the test documented as the enforcement.**
+    `select(CandleDaily)` is an `ast.Name`; `select(CandleDaily.close)` -- the
+    **house idiom** for a single-column read, used at `trading/pricing.py`,
+    `trading/opening.py:50`, `trading/sweeps.py:751` and
+    `research/backtest.py:_trading_days` -- is an `ast.Attribute` whose
+    `.value` is that name. They are the same query as far as lookahead goes.
+
+    The leading-capital test is what separates a model from a local: `select`
+    in this module is only ever handed an ORM class, and `select(rows)` is not
+    a shape worth guessing at. It is a convention rather than a proof, and it
+    is stated here rather than silently relied on.
+    """
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        node = node.value
+    if isinstance(node, ast.Name) and node.id[:1].isupper():
+        return node.id
+    return None
 
 
 def _selected_models(node: ast.AST) -> set[str]:
-    """Time-series models this subtree passes to `select(...)`."""
+    """Every model this subtree passes to `select(...)`, filtered by nothing.
+
+    Every argument, not only the first: `select(Instrument.id, CandleMinute.close)`
+    is two reads, and the second is the one that matters.
+    """
     return {
-        call.args[0].id
+        base
         for call in ast.walk(node)
         if isinstance(call, ast.Call)
         and isinstance(call.func, ast.Name)
         and call.func.id == "select"
-        and call.args
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id in _TIME_SERIES_MODELS
+        for argument in call.args
+        if (base := _model_base(argument)) is not None
     }
 
 
 def _models_fenced_at_as_of(node: ast.AST) -> set[str]:
-    """Models this subtree compares as `<Model>.<col> <= self._as_of`."""
+    """Models this subtree compares as `<Model>.<col> <= self._as_of`.
+
+    Unfiltered for the same reason as `_selected_models`: a correctly fenced
+    new model must be *recognised* as fenced, or the fence check would report
+    it missing and the real completeness decision would be hidden behind a
+    false positive.
+    """
     fenced: set[str] = set()
     for compare in ast.walk(node):
         if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
@@ -695,9 +749,10 @@ def _models_fenced_at_as_of(node: ast.AST) -> set[str]:
         if not isinstance(compare.ops[0], ast.LtE):
             continue
         left, right = compare.left, compare.comparators[0]
-        if not (isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name)):
+        if not isinstance(left, ast.Attribute):
             continue
-        if left.value.id not in _TIME_SERIES_MODELS:
+        model = _model_base(left)
+        if model is None:
             continue
         if (
             isinstance(right, ast.Attribute)
@@ -705,7 +760,7 @@ def _models_fenced_at_as_of(node: ast.AST) -> set[str]:
             and isinstance(right.value, ast.Name)
             and right.value.id == "self"
         ):
-            fenced.add(left.value.id)
+            fenced.add(model)
     return fenced
 
 
@@ -713,11 +768,30 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
     """**This is the test that actually enforces the guarantee.**
 
     It reads `pit.py`'s source rather than its signatures, and requires that
-    any function selecting a time-series model also compares that model's date
-    column `<=` `self._as_of` in the same function. Both sabotages that
-    defeated the signature tripwire are caught here: `all_candles` selects
-    `CandleDaily` and fences nothing, and `candles_until` fences against
+    any function selecting a model also compares that model's date column
+    `<=` `self._as_of` in the same function. Both sabotages that defeated the
+    signature tripwire are caught here: `all_candles` selects `CandleDaily`
+    and fences nothing, and `candles_until` fences against
     `date.fromisoformat(end)` rather than `self._as_of`.
+
+    **Two more sabotages used to defeat *this* test, and they are review
+    finding F3 -- "a structural test whose matcher is narrower than the
+    construct it polices", the eighth shape in this project's non-firing
+    catalogue.** Both were measured at 0 of 20 pit tests firing:
+
+    - an unfenced `select(CandleDaily.close)` accessor, invisible because the
+      matcher required an `ast.Name` first argument while a column reference
+      is an `ast.Attribute` -- and that is the *house* idiom for a
+      single-column read, not an exotic spelling;
+    - an unfenced `select(CandleMinute)` accessor, invisible because the
+      completeness guard below compared against `_TIME_SERIES_MODELS` after
+      the matcher had already filtered *to* it, so a third model was removed
+      before it could be noticed.
+
+    `_model_base` closes the first and the unfiltered matchers close the
+    second; `test_the_fence_matcher_sees_both_select_spellings_and_an_unknown_model`
+    is what keeps them closed, because `pit.py` itself contains neither
+    spelling and so cannot witness its own matcher.
 
     It is a syntactic check and therefore has two honest limits, stated here
     so a future failure is diagnosed rather than deleted:
@@ -744,11 +818,98 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
     assert unfenced == [], f"a time-series query is not fenced at as_of: {unfenced}"
 
     # The check is only as good as its ability to see the queries at all, so
-    # pin that it found the two it should -- otherwise a renamed model or a
-    # changed call shape would silently make this test vacuous (shape 3).
+    # pin that it found exactly the models it should -- no fewer (a renamed
+    # model or a changed call shape would silently make this test vacuous,
+    # shape 3) and **no more** (an unrecognised model must fail closed here
+    # rather than be filtered out of the comparison, which is F3's second
+    # half). Adding a model to `pit.py` means adding it to
+    # `_TIME_SERIES_MODELS` in the same commit, with its fence.
     assert _selected_models(tree) == set(_TIME_SERIES_MODELS), (
-        "the AST walk stopped finding this module's time-series selects"
+        "the AST walk found a different set of selected models than expected: "
+        "either it stopped seeing this module's queries, or `pit.py` acquired "
+        "a model this test has never been told how to fence"
     )
+
+
+def test_the_fence_matcher_sees_both_select_spellings_and_an_unknown_model() -> None:
+    """The fence test's matcher, pinned against the two sabotages that beat it.
+
+    **`pit.py` cannot witness this.** Every select in it is
+    `select(<Model>)` on one of two known models, so the matcher could be
+    narrowed back to an `ast.Name` first argument, or re-filtered to
+    `_TIME_SERIES_MODELS`, and all 20 pit tests would still pass -- which is
+    precisely how review finding F3 came to exist. The witness has to be
+    source the matcher is pointed at, so it is written here.
+
+    The two sabotaged accessors are reproduced verbatim from the review, plus
+    a correctly fenced third so the matcher is pinned as discriminating and
+    not merely permissive: a `_models_fenced_at_as_of` that returned every
+    model it saw would satisfy the first two assertions and fail the last.
+    """
+    source = (
+        "class Leaky:\n"
+        "    async def latest_close(self, instrument_id: int) -> Decimal | None:\n"
+        "        return await self._session.scalar(\n"
+        "            select(CandleDaily.close)\n"
+        "            .where(CandleDaily.instrument_id == instrument_id)\n"
+        "            .order_by(CandleDaily.trade_date.desc())\n"
+        "            .limit(1)\n"
+        "        )\n"
+        "\n"
+        "    async def minute_bars(self, instrument_id: int) -> list[CandleMinute]:\n"
+        "        return list(\n"
+        "            (\n"
+        "                await self._session.scalars(\n"
+        "                    select(CandleMinute).where(\n"
+        "                        CandleMinute.instrument_id == instrument_id\n"
+        "                    )\n"
+        "                )\n"
+        "            ).all()\n"
+        "        )\n"
+        "\n"
+        "    async def fenced_close(self, instrument_id: int) -> Decimal | None:\n"
+        "        return await self._session.scalar(\n"
+        "            select(CandleDaily.close).where(\n"
+        "                CandleDaily.instrument_id == instrument_id,\n"
+        "                CandleDaily.trade_date <= self._as_of,\n"
+        "            )\n"
+        "        )\n"
+    )
+    tree = ast.parse(source)
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    assert set(functions) == {"latest_close", "minute_bars", "fenced_close"}
+
+    # 1. The `select(Model.column)` spelling is seen at all -- the matcher
+    #    used to require an `ast.Name` and this returned an empty set.
+    assert _selected_models(functions["latest_close"]) == {"CandleDaily"}
+    assert _models_fenced_at_as_of(functions["latest_close"]) == set()
+
+    # 2. A model outside `_TIME_SERIES_MODELS` is seen rather than filtered
+    #    away -- `CandleMinute` is a real, live table.
+    assert _selected_models(functions["minute_bars"]) == {"CandleMinute"}
+    assert "CandleMinute" not in _TIME_SERIES_MODELS
+    assert _models_fenced_at_as_of(functions["minute_bars"]) == set()
+
+    # 3. ... and a genuine fence is still recognised, so the matcher
+    #    discriminates instead of reporting everything unfenced.
+    assert _selected_models(functions["fenced_close"]) == {"CandleDaily"}
+    assert _models_fenced_at_as_of(functions["fenced_close"]) == {"CandleDaily"}
+
+    # The fence test's own expression, so this pins what that test computes
+    # and not merely what the two helpers return in isolation.
+    unfenced = {
+        name: sorted(_selected_models(node) - _models_fenced_at_as_of(node))
+        for name, node in functions.items()
+    }
+    assert unfenced == {
+        "latest_close": ["CandleDaily"],
+        "minute_bars": ["CandleMinute"],
+        "fenced_close": [],
+    }
 
 
 async def test_the_corporate_actions_service_is_built_with_an_as_of_clock(
@@ -770,13 +931,17 @@ async def test_the_corporate_actions_service_is_built_with_an_as_of_clock(
     capture cannot be satisfied by a service that was never used.
     """
     captured: list[Clock] = []
-    real_service = pit_module.CorporateActionsService
 
-    class CapturingService(real_service):  # type: ignore[misc, valid-type]
+    class CapturingService(CorporateActionsService):
         def __init__(self, session: AsyncSession, clock: Clock) -> None:
             captured.append(clock)
             super().__init__(session, clock)
 
+    # `monkeypatch.setattr` with a string name raises `AttributeError` if the
+    # attribute does not exist, so this still pins that `pit.py` holds its own
+    # reference to the service -- the subclass is of the canonical class
+    # rather than of `pit_module.CorporateActionsService`, which mypy cannot
+    # read as a base through a re-export, and the two are the same object.
     monkeypatch.setattr(pit_module, "CorporateActionsService", CapturingService)
 
     inst = await make_instrument(db_session, symbol="CLOCKCO", isin="INECLOCK01")
