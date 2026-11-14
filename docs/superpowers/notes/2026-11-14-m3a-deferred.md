@@ -106,7 +106,11 @@ curve = [(point.trade_date, point.value) for point in series]
 result = score_curve(curve)          # research.backtest.score_curve
 ```
 
-- **`point.value`, not `point.open`.**
+- **`point.value`, not `point.open`.** `SeriesPoint`
+  (`market_data/series/repository.py:15`) carries `value: Decimal` plus
+  `open`/`high`/`low` as `Decimal | None` — so the wrong field is not merely a
+  different number, it can be `None` for some or all points, and a curve mixing
+  the two would be wrong where it was populated and broken where it was not.
 - **Chronological, exactly as `index_series` already returns it** — do not
   re-sort, and do not reverse.
 - `score_curve` raises below two points: one value spans no return period.
