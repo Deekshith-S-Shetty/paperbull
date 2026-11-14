@@ -57,9 +57,15 @@ What a fix needs, and what it does not:
   dates, and how far back. That is an empirical check against the archive, in
   the same family as §10's other implementation-time verifications, and it has
   not been made.
-- Until it is, the benchmark column can only span as many trading days as
-  `market_series` happens to hold, **and so can M3b's Market Mood Score**, which
-  is blocked on the same series history.
+- Until it is, **there is no out-of-sample benchmark column at any window
+  length** — not merely a narrow one. `market_series` began accumulating on this
+  branch's own timescale, so §5.7's leaderboard cannot be built at all, and the
+  honest answer to "is a real backtest figure obtainable from this milestone" is
+  no, for two independent reasons: the 10-year `make backfill` has never been
+  run, *and* the index series has no driver. **M3b's Market Mood Score** is
+  blocked on the same series history, and so is **M3c's leaderboard** — see
+  obligation 0 below, which exists because this block was previously filed under
+  M3b alone.
 
 ---
 
@@ -67,6 +73,17 @@ What a fix needs, and what it does not:
 
 These are not suggestions. Each one is a figure a user will see, and M3a shipped
 with a known, documented position on it.
+
+### 0. The benchmark column has no data — see "The item the owner most needs to see"
+
+A cross-reference, not a new item: the `market_series` backfill gap above blocks
+M3c at least as hard as it blocks M3b. The benchmark is §5.7's leaderboard
+comparator and the baseline §5.4's own comparison runs against, and until
+`sync_market_series` has a driver there is **no out-of-sample benchmark column
+at any window length**. It was filed under M3b's Market Mood Score alone, so a
+planner opening this section to scope M3c would not have seen it. Nothing to do
+here that is not already written up there — including that the job is loopable
+and what is missing is a driver.
 
 ### 1. Settle R1 with a measurement before any momentum replica ships
 
@@ -107,13 +124,19 @@ result = score_curve(curve)          # research.backtest.score_curve
 ```
 
 - **`point.value`, not `point.open`.** `SeriesPoint`
-  (`market_data/series/repository.py:15`) carries `value: Decimal` plus
+  (`market_data/series/repository.py:13`) carries `value: Decimal` plus
   `open`/`high`/`low` as `Decimal | None` — so the wrong field is not merely a
   different number, it can be `None` for some or all points, and a curve mixing
   the two would be wrong where it was populated and broken where it was not.
 - **Chronological, exactly as `index_series` already returns it** — do not
   re-sort, and do not reverse.
-- `score_curve` raises below two points: one value spans no return period.
+- `score_curve` raises below two points (one value spans no return period) and
+  on any **non-positive** value, naming the value and its date. That second
+  guard was added by the M3a fix wave for exactly this caller: a malformed
+  `ind_close_all_*.csv` row used to produce a bare `ZeroDivisionError` on a zero
+  and, worse, a silent `max_drawdown` of `1.5` on a negative — outside the 0–1
+  range §5.7's champion gate reads. A parser feeding this function should expect
+  a `ValueError` on bad rows and surface it, not swallow it.
 - Six of the nine `BacktestResult` fields come back **structurally zero**
   (`trades`, `cost_drag`, `turnover`, `hit_rate`, `avg_win`, `avg_loss`) because
   an index reference executes no trades. Those are correct readings, not
@@ -146,6 +169,70 @@ point that returns the equity curve and fill list the `jsonb` and
 `equity_curve_ref` columns need. `avg_win`/`avg_loss` are **return fractions,
 not rupees** (Ruling 3) — persisting them into a money column would be wrong in
 units, not merely in type.
+
+### 4. §5.6's `not_taken` log does not exist, and a declined book is invisible from its own output
+
+Found by the whole-branch review (F8) and **recorded rather than fixed**, because
+the fix is a field on a return type that M3c and M3d are the first consumers of.
+
+`backtest.py:974` is `return None  # §5.6: "otherwise logged `not_taken`"`. §5.6's
+full clause is "otherwise logged `not_taken` **with reason**", and the comment
+quotes it with the half that asks for an artifact truncated. `BacktestRun`
+carries `result`, `equity_curve` and `fills` and **no decline list**, so the
+three distinct refusals — no bar on the fill day (`backtest.py:943`), an open
+above §5.5's don't-chase limit, and cash that cannot cover the order — collapse
+into one silent `None`.
+
+The consequence is not cosmetic: **a run in which half the intended book never
+filled is indistinguishable, from its own output, from a run in which the
+strategy selected half as many names.** Three facts compound it:
+
+- **Nothing validates that the selected weights sum to ≤ 1.** `_rebalance` sizes
+  every entry against the same `equity`, so an entrant can over-commit without
+  being told.
+- **Sizing uses the signal day's equity while the fill happens at the next
+  open.** An overnight gap down is enough to make an affordable book
+  unaffordable.
+- **Which orders survive an over-commitment is decided by instrument id.**
+  `_net_day_orders` sorts on `(order.side != OrderSide.SELL,
+  order.instrument_id)` (`backtest.py:663`), which is a sell-before-buy rule plus
+  a database artifact as the tiebreak. So `nifty200_mom30` selecting 30 names at
+  1/30 after a 4% gap down fills the first ~28 buys and declines the last two —
+  and the two it drops are **the two highest instrument ids**, not the two lowest
+  momentum ranks. The backtest therefore drops a *different* pair than the live
+  engine would, reports a 28-name book as if the strategy had chosen 28 names,
+  and nothing in `BacktestResult` or `BacktestRun` says a decline happened.
+
+What the fix looks like: a `declines: tuple[Decline, ...]` on `BacktestRun`
+carrying `(trade_date, instrument_id, reason)`. The information is already at
+every `return None` site, so it costs nothing to collect; it makes §5.6's clause
+satisfiable; and it is what **M3d's "outcome of every recommendation regardless
+of cash"** will need anyway. Whoever adds it should also decide whether the
+instrument-id tiebreak becomes an explicit, documented priority order — ranking
+the entrant's own list is the obvious candidate — because silently keeping it is
+the part that makes the backtest and the live engine disagree.
+
+### 5. One exit-date divergence from the live engine survives: a halt on the due day
+
+The M3a fix wave made `_triggers` resolve an `exit_date` the way
+`fire_due_exit_dates` does — the **last trading day at or before** it
+(`trading/sweeps.py:860-864`), so a Saturday exit date fires on the Friday. It
+previously fired on the first trading day at or *after* the stored date, which
+exits a trading day **past** the deadline, on the ~30% of exit dates that are
+not trading days. §5.4 makes the comparison against the live paper-trading
+record the primary deciding metric, so that disagreement was the metric being
+wrong.
+
+**One case still diverges, and it needs no weekend.** `_triggers` skips a day
+entirely when the instrument has no bar (`backtest.py:789`), because there is no
+price to sell at. So a position whose effective exit day was a trading halt, a
+suspension, or simply a day the stock did not trade slides its exit to the next
+day it *did* trade, where the engine fires on the due day at `_current_price`'s
+stale close. Closing it means giving the backtester a stale-close fallback for
+this one path, which is a decision about what a backtest is allowed to price a
+fill at — not a calendar lookup — and it was left out of the fix wave on that
+basis. It matters first for **M4's** `ml_swing`, whose triple barrier sets an
+`exit_date` on every position.
 
 ---
 
@@ -198,34 +285,52 @@ depth."* **None of the three was needed by M3a and none was done.**
 
 ---
 
-## `tests/` is never type-checked, so every static tripwire in a test file is unwired
+## `tests/` is never type-checked — and M3a's own static guarantee is enforced anyway
 
 `backend-check` runs a bare `uv run mypy`, and `pyproject.toml`'s
 `packages = ["paperbull"]` resolves that to `src/paperbull` only. **There is no
 CI workflow at all** (no `.github/`), so the only `mypy` that ever runs is the
 one a developer runs locally, over `src` alone.
 
-This matters to M3a specifically because two of its guarantees are static:
+**The `Strategy`-drift guarantee is nonetheless live, and that was measured.**
+The whole-branch review drifted the committed `Protocol`'s
+`async def select(self, as_of: date, ...)` to `as_of: int` and ran the **actual**
+gate — bare `uv run mypy`:
 
-- `tests/research/test_strategy.py:167`'s `_typed_as_strategy: Strategy =
-  _ConformingStrategy()` is a deliberate tripwire for `Strategy` drift, and its
-  own docstring is careful to say it fires "for the next person who runs `mypy
-  --strict` over this package's tests" — which no gate does. A reviewer
-  confirmed the tripwire genuinely trips (by temporarily changing the committed
-  `Protocol`'s `as_of: date` to `as_of: int`), so it works; it is simply not
-  wired to anything.
-- The pattern that *is* enforced is the one `market_data/live/replay.py`
-  established and `entrants/nifty50_bh.py` follows: put the conformance
-  assertion **in `src`**. `NIFTY50_BH: Strategy = Nifty50BuyAndHold()` is
-  checked by the existing gate on every run.
+```
+src/paperbull/research/entrants/nifty50_bh.py:101: error: Incompatible types in
+  assignment (expression has type "Nifty50BuyAndHold", variable has type "Strategy")
+src/paperbull/research/backtest.py:760: error: Argument 1 to "select" of
+  "Strategy" has incompatible type "date"; expected "int"
+Found 2 errors in 2 files (checked 125 source files)
+```
 
-Pre-existing, not introduced here — `tests/market_data/test_replay_source.py`
-carries the identical caveat for an earlier milestone's tripwire, including the
-measurement that proved it (a deliberate type error injected into that file; the
-gate reported no issues). The fix is a one-line decision rather than a design
-question: either add `tests` to mypy's checked paths (and absorb whatever that
-turns up across every package at once), or add a second, separately-scoped mypy
-invocation to `backend-check`. Neither belongs in a docs task.
+So the pattern that *is* enforced is the one `market_data/live/replay.py`
+established and `entrants/nifty50_bh.py` follows: put the conformance assertion
+**in `src`**. `NIFTY50_BH: Strategy = Nifty50BuyAndHold()` is checked by the
+existing gate on every run. What is unwired is a *second, redundant copy* of the
+same check sitting in a test file —
+`tests/research/test_strategy.py:190`'s `_typed_as_strategy: Strategy =
+_ConformingStrategy()`. Its docstring used to call that "a live tripwire", which
+in this project reads as gate-enforced; the fix wave corrected the wording and
+pointed it at the enforced copy.
+
+**The decision taken (Ruling 22a): do not add `tests/` to the gate, and do not
+add `tests/research` alone.** The guarantee is already held in `src`, so a
+package-scoped mypy invocation buys nothing the gate is not already buying, and
+it would set a per-package precedent for a project-wide call. The six
+`mypy --strict tests/research` errors were fixed on their own merits — one of
+them, a `schedule: str` annotation, is what would have made review finding F4 a
+type error instead of a review finding — and that package is clean today, as
+cleanup rather than as a gate.
+
+Still open, and still the owner's: whether `tests/` is type-checked at all. If
+it is ever done, the right shape is one project-wide decision with its own plan,
+absorbing whatever it turns up across ~950 pre-existing tests at once, rather
+than a package-by-package drift. This is pre-existing and not introduced here —
+`tests/market_data/test_replay_source.py` carries the identical caveat for an
+earlier milestone's tripwire, including the measurement that proved it (a
+deliberate type error injected into that file; the gate reported no issues).
 
 ---
 
