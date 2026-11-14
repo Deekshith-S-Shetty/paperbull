@@ -59,6 +59,30 @@ measured. Every task's requirements implicitly include this section.
   than one of {portfolio, holding, plan, order} takes the **`Portfolio`** lock
   first. M3a is read-only against those tables and should stay that way.
 
+### How to sabotage a test, and how not to (Ruling 17 — earned twice, painfully)
+
+Every task on this plan verifies its tests actually fire by breaking the code
+and watching them fail. Twenty-one mutations on this project have failed to
+fire, in seven distinct shapes, so the discipline is not optional. Two rules
+about the *mechanics*:
+
+1. **Restore with `cp`, never with `git checkout -- <path>`.** Copy the file to
+   a backup, sabotage, measure, copy back. `git checkout --` reverts the whole
+   file to HEAD, which silently destroys any **uncommitted edit in flight** —
+   including edits elsewhere in the same file that have nothing to do with the
+   sabotage. This destroyed real work twice on this plan: once the controller
+   destroyed an implementer's 129 uncommitted lines, and once the implementer
+   did the same to its own. Recovery was possible only because Python happened
+   to leave a `.pyc` behind, which is an accident and not a safety net.
+   **"Commit before you mutate" is not sufficient** — it protects the committed
+   state, not the edit in flight.
+2. **Assert the match count of your sabotage, not just that something failed.**
+   A sabotage pattern that matches zero lines leaves the code untouched, so the
+   suite stays green and proves nothing. That has happened twice here — once
+   because the pattern omitted a trailing comment, once on a non-matching field
+   list. `grep -c` your pattern before you believe a result, and treat "N
+   passed" after a zero-match sabotage as **no evidence at all**.
+
 ### Two pre-flight findings that bind this plan
 
 1. **The data in this database is ~0.1 years deep** (`candles_daily`:
@@ -527,6 +551,22 @@ to that function. `trades`, `cost_drag`, `hit_rate`, `avg_win`, `avg_loss` and
 reference executes no trades, pays no charges and suffers no drag. If
 `score_curve` is absent from `backtest.py` when you start, stop and report it
 rather than reaching for `_statistics`.
+
+**It shipped in `1950eeb` with exactly that signature.** Three things about it
+you need:
+- It raises `ValueError` below two points, like `run_simulation` — one value
+  spans no return period. Your fixture series needs at least two.
+- `_metrics` routes through it, so the benchmark and every entrant are scored
+  by one function rather than two that agree today. Do not add a parallel path.
+- **Its max drawdown is computed from the level curve, not the return series**,
+  and that was a bug fix in the same commit. `vectorbt`'s returns accessor
+  rebases at the second point, so the first point could never be the peak and
+  any decline beginning on day one was missed in full — on a flat-price fixture
+  it reported exactly `0.0` for a curve that had fallen. This matters to you
+  directly: §5.7's champion rule gates on `max drawdown <= 25%` **measured
+  against the benchmark you are building**, so if your fixture series starts
+  at its peak, the drawdown you assert is one the old code would have reported
+  as smaller or as zero. Assert the figure you compute by hand from the levels.
 
 §5.7's benchmark row: *"Nifty 50 buy & hold — benchmark — Index series."* The
 simplest entrant that exists, chosen deliberately as M3a's final task because
