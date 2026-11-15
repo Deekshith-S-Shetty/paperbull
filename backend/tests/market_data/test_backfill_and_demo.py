@@ -10,7 +10,7 @@ import respx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from paperbull.market_data.backfill import BackfillSummary, run_backfill
+from paperbull.market_data.backfill import BackfillSummary, JobCounts, run_backfill
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.demo_seed import seed_demo
 from paperbull.market_data.instruments.models import Instrument
@@ -20,7 +20,10 @@ from paperbull.market_data.nse.urls import (
     bhavcopy_url,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_url,
+    index_close_url,
 )
+from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import JobStatus
@@ -29,6 +32,7 @@ from tests.conftest import PgUrls
 BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "nse"
+SERIES_FIX = Path(__file__).resolve().parent / "fixtures"
 CLOCK = FakeClock(datetime(2026, 9, 15, 13, 0, tzinfo=UTC))
 NEUTRAL_HEADERS = {"User-Agent": "PaperBull/1.0", "Accept": "*/*"}
 
@@ -59,6 +63,10 @@ async def test_backfill_counts_and_is_resumable(
     for day in (2, 3, 4):
         respx.get(bhavcopy_url(date(2019, 1, day))).mock(return_value=httpx.Response(404))
     respx.get(delivery_url(date(2019, 1, 1))).mock(return_value=httpx.Response(404))
+    # This test is about bhavcopy counts and resumability, not the index
+    # series, so every day's index close file is simply unpublished -- one
+    # catch-all route, matched regardless of the date in the filename.
+    respx.get(url__regex=r".*ind_close_all.*").mock(return_value=httpx.Response(404))
 
     async with (
         NseHttp(tmp_path, min_interval=0.0) as http,
@@ -83,10 +91,119 @@ async def test_backfill_counts_and_is_resumable(
             assets=assets,
         )
 
-    assert first == BackfillSummary(succeeded=1, skipped=5, failed=0, already_done=0)
-    assert again == BackfillSummary(succeeded=0, skipped=0, failed=0, already_done=6)
+    assert first == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=1, skipped=5, failed=0, already_done=0),
+        market_series=JobCounts(succeeded=0, skipped=6, failed=0, already_done=0),
+    )
+    assert again == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=0, skipped=0, failed=0, already_done=6),
+        market_series=JobCounts(succeeded=0, skipped=0, failed=0, already_done=6),
+    )
     async with sm() as s:
         assert await s.scalar(select(func.count()).select_from(CandleDaily)) == 3
+
+
+@respx.mock
+async def test_backfill_runs_market_series_alongside_bhavcopy_for_a_trading_day(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    day = date(2026, 9, 11)  # Friday; matches the committed ind_close_all fixture
+    respx.get(bhavcopy_url(day)).mock(return_value=httpx.Response(404))
+    respx.get(index_close_url(day)).mock(
+        return_value=httpx.Response(
+            200, content=(SERIES_FIX / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(day)).mock(return_value=httpx.Response(404))
+
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
+        summary = await run_backfill(
+            sm, CLOCK, http, day, day, include_reference_data=False, assets=assets
+        )
+
+    # bhavcopy and market_series are counted separately: the day's bhavcopy
+    # is unpublished (skipped) while its index close file succeeds. A merged
+    # count would report "1 skipped, 1 succeeded" with no way to tell which
+    # ingest did which.
+    assert summary == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
+        market_series=JobCounts(succeeded=1, skipped=0, failed=0, already_done=0),
+    )
+    async with sm() as s:
+        written = await s.scalar(
+            select(func.count())
+            .select_from(MarketSeriesPoint)
+            .where(MarketSeriesPoint.trade_date == day)
+        )
+    assert written and written > 0
+
+
+@respx.mock
+async def test_backfill_already_done_day_is_claimed_without_http_for_either_job(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    day = date(2026, 9, 11)
+    bhav_route = respx.get(bhavcopy_url(day)).mock(return_value=httpx.Response(404))
+    series_route = respx.get(index_close_url(day)).mock(
+        return_value=httpx.Response(
+            200, content=(SERIES_FIX / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    fo_route = respx.get(fo_bhavcopy_url(day)).mock(return_value=httpx.Response(404))
+
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
+        await run_backfill(sm, CLOCK, http, day, day, include_reference_data=False, assets=assets)
+        again = await run_backfill(
+            sm, CLOCK, http, day, day, include_reference_data=False, assets=assets
+        )
+
+    assert again == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=0, skipped=0, failed=0, already_done=1),
+        market_series=JobCounts(succeeded=0, skipped=0, failed=0, already_done=1),
+    )
+    # The second run's `run_job` claims the already-terminal (job_name,
+    # trading_date) row and returns before calling either job function --
+    # one DB query, no HTTP, for each job key.
+    assert bhav_route.call_count == 1
+    assert series_route.call_count == 1
+    assert fo_route.call_count == 1
+
+
+@respx.mock
+async def test_backfill_non_trading_day_skips_market_series_like_a_missing_bhavcopy(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    saturday = date(2026, 9, 12)
+    bhav_route = respx.get(bhavcopy_url(saturday)).mock(return_value=httpx.Response(404))
+    series_route = respx.get(index_close_url(saturday)).mock(return_value=httpx.Response(404))
+
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
+        summary = await run_backfill(
+            sm, CLOCK, http, saturday, saturday, include_reference_data=False, assets=assets
+        )
+
+    # `backfill_day` recognises a weekend before touching the network, so its
+    # bhavcopy route is never called. `sync_market_series` has no such
+    # pre-check and instead learns the day is unpublished from NSE's own 404
+    # -- the same `NotPublished` -> `SkipJob` conversion `backfill_day`
+    # already relies on for a missing bhavcopy -- so its route is called once
+    # and still resolves to SKIPPED, not FAILED. Either path keeps a holiday
+    # from reading as a failure.
+    assert bhav_route.call_count == 0
+    assert series_route.call_count == 1
+    assert summary == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
+        market_series=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
+    )
 
 
 @respx.mock
