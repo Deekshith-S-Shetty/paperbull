@@ -1,0 +1,1280 @@
+"""§5.4's deciding metric: a backtest of the actual rules, after costs.
+
+This is not a diagnostic. §5.7's champion rule ranks every Arena entrant by
+**CAGR after costs** and the winner's picks are what users are shown, so the
+number this module returns selects what the product recommends. Everything
+below is written for that: the cost model is the engine's own, the price path
+cannot carry a corporate-action discontinuity, and every figure is proved on
+fixtures whose answer can be computed by hand (`tests/research/test_backtest.py`).
+
+**What is simulated** (§5.4, §5.5, §5.6): a rebalance or model signal on day
+`t` is an order for the **open of the next trading day**, refused if that
+open is above the **don't-chase limit** of `+2%` over the reference close of
+`t`; positions carry either §5.7's rebalance exit ("exit on removal at next
+rebalance") or §5.1's full triple barrier (target, stop, exit date), filled
+through the engine's own trigger evaluation; every fill pays §4.2 slippage
+and the §3.x charge table; sizing is `TargetPosition.weight` of portfolio
+value in whole shares.
+
+----------------------------------------------------------------------------
+The price path is read ONCE, at a single `as_of`
+----------------------------------------------------------------------------
+
+The adjustment basis moves with `as_of`, so one historical candle has more
+than one correct value. With a 1:1 bonus going ex on 2026-09-30, the candle
+of 2026-09-24 reads `close=1279.3333, volume=1000` at an `as_of` before the
+ex-date and `close=639.6667, volume=2000` at an `as_of` after it. **Both are
+right for their `as_of`** -- which is what makes a stitched path so
+dangerous: there is no wrong value to find, only a wrong way to assemble
+values. A path built from one accessor per rebalance date hands the returns
+engine a **-50% one-day return** for an action that cost the holder nothing,
+and an apparent doubling of liquidity on the same day, since the factor
+divides volume. The reported CAGR is then wrong by the product of every
+split and bonus in the window, and nothing in the figures says so.
+
+So the division of labour is strict, and it is the single most important
+line in this file:
+
+    the strategy's view is read per rebalance date, from a fresh
+    `PointInTimeData(session, day)`; the simulation's own price path is read
+    **once**, from `PointInTimeData(session, end)`, via `candles_since`.
+
+`end` is the right single `as_of`: it is inside the window the caller asked
+about, so it is not lookahead with respect to the answer. Every price this
+module computes with -- the reference close, the fill open, the trigger
+levels, the mark-to-market -- comes from that one path, never from the
+accessor a strategy was handed. `test_a_bonus_inside_the_window_moves_the_
+equity_curve_by_no_more_than_costs` is the enforcement, not this paragraph.
+
+(`price_factor` is the **reciprocal** of §3.4's ratio -- a `Bonus 1:1`
+stores `0.5` -- and `apply_price_factors` applies a factor to candles
+*before* its ex-date. This module never does that arithmetic itself; it
+reuses `pit.py`, which reuses M2e's own function.)
+
+**A stitched path is not "slightly wrong near ex-dates" -- it is identically
+the *unadjusted* path**, and that is worth stating because it is stronger
+than it first looks. `apply_price_factors` applies a factor only to candles
+**before** its ex-date, and `pit.py` only knows factors whose
+`ex_date <= as_of`. So **a bar read from an accessor dated on that bar's own
+date** can never be adjusted: every visible factor has `ex_date <= d`, and
+none of those touch a candle dated `d`. The factor is visible exactly when it
+is inapplicable. Measured: the two sabotages "read raw candles" and "read
+each bar at its own date" produce **byte-identical** equity curves. So the
+single-`as_of` read is not an optimisation of a nearly-correct alternative;
+it is the only thing that applies the adjustment at all.
+
+**The precision in "on that bar's own date" is load-bearing**, because the
+weaker stitch behaves differently. A path stitched **per rebalance date** --
+one accessor per rebalance, used for every bar until the next one -- *is*
+partially adjusted: at an `as_of` of 2026-01-13 the bar of 2026-01-12 does
+read ₹1000, so only the bars at the seams are unadjusted and the symptom is
+the discontinuity-at-each-ex-date this section opens with. Both regimes are
+wrong and the same rule fixes both, but only the per-bar-date regime is
+*identically* the unadjusted path.
+
+----------------------------------------------------------------------------
+At most one order per instrument per day -- `costs.py` depends on it
+----------------------------------------------------------------------------
+
+`research/costs.py` rules that `dp_applies = (side == SELL)` is **exactly
+equivalent** to the engine's stateful `dp_charge_applies`, because
+`candles_daily` has `(instrument_id, trade_date)` as a composite primary key
+and so hands this module one bar per instrument per day.
+
+**That constrains bars, not orders.** A queued rebalance removal and a
+stop firing on the same bar are two same-day sells of one instrument, and
+the ₹15.34 depository charge would then be collected twice where the engine
+collects it once. The primary key cannot prevent that; `_net_day_orders`
+does, and it is a separate, pure function precisely so that the rule is
+visible rather than emergent. Its tests are
+`test_a_trigger_and_a_queued_removal_on_one_day_net_into_a_single_sell` and
+`test_no_instrument_is_ever_ordered_twice_on_one_date`.
+
+The same rule is why a position entered at today's open is not exit-evaluated
+until tomorrow: a same-day entry and exit would be two orders for one
+instrument on one date. It is also the honest reading of a daily bar, which
+records no intraday sequence.
+
+**One thing `_execute` does deliberately: `positions.pop(instrument_id)` has
+no default.** A second sell of an already-closed position raises `KeyError`
+rather than selling shares the book does not hold, so if the netting above is
+ever removed the result is a crash and not a silent double charge. That is
+the better failure, and it is the reason to leave the bare `pop` alone --
+"hardening" it to `pop(..., None)` would convert exactly the hazard
+`costs.py` warns about from loud to silent. (Measured: with the netting
+removed and the `pop` made tolerant, one 9,755-share position sells twice on
+one date and the ₹15.34 depository charge is collected twice, ₹30.68.)
+
+----------------------------------------------------------------------------
+Rulings this module makes, and why
+----------------------------------------------------------------------------
+
+**1. A rebalance does not resize a position it re-selects.** §5.7 states one
+rebalance mechanic -- "rebalance strategies exit on removal at next
+rebalance" -- and §5.6 sizes a position when it is *bought*. Nothing in the
+spec asks for drift correction, and inventing it would add turnover, and
+therefore cost drag, to every entrant that the spec never asked for. So an
+entry happens only into a flat position; a re-selection of something already
+held at the same weight is not an order. An equal-weight book therefore
+drifts between rebalances.
+
+**This ruling is a blocker for two of §5.7's own v1 entrants, not a
+refinement, and it does not fail silently.** `clenow_momentum` sizes by
+**ATR risk parity** and `mom_regime` is `nifty200_mom30`'s selection
+**"scaled to cash in Risk-off mood"** -- both recompute a *weight* per
+rebalance for names the entrant keeps holding, and for `mom_regime` that is
+the entrant's core mechanic rather than a cost-accuracy detail. Under this
+ruling those weights could only be discarded, so `_refuse_reweight` raises
+instead: a re-selection naming a weight different from the one a position was
+entered at is refused, exactly as `_check_exit_shape` refuses a shape this
+module cannot honour. Reversing the ruling is M3c's work, and it brings lot
+accounting back with it (see `_Position`). The five fixed-count index
+replicas (`nifty200_mom30`, `midcap150_mom50`, `quality50`, `lowvol50`,
+`dual_momentum`) re-select at a constant weight and are unaffected, as is
+Task 7's `nifty50_bh`.
+
+`test_a_rebalance_does_not_resize_a_position_it_reselects` pins the no-resize
+behaviour **where the resize would have been affordable**, in both
+directions, so a reversal in M3c shows up as a changed test rather than a
+changed number.
+
+**2. A queued order wins over a trigger on the same day, and takes the
+open's price.** The queued order executes at the open, which is the first
+price of the session -- nothing inside the bar can have happened before it --
+and the engine agrees: `fill_at_session_open` fills queued orders at the
+open, while `fire_trigger` fires on later ticks, and a sell that takes a
+holding to zero deletes its exit plan (`fills.py`), so the trigger has
+nothing left to fire. A gap-at-open stop or target fills at the open anyway
+(`triggers.evaluate_open`), so this ordering changes the recorded *reason*
+much more often than it changes the price.
+
+**3. Open positions are not liquidated at `end`.** A forced exit at the last
+bar would invent a trade the strategy never made and charge the portfolio
+for it, understating CAGR for exactly the long-horizon entrants §5.7 cares
+about. Open positions are marked to market in the equity curve and do not
+count toward `trades`, `hit_rate`, `avg_win` or `avg_loss`.
+
+**4. The trading calendar is the dates that have bars.** `TradingCalendar`
+(`market_data/calendar/`) is loaded from a YAML ingest, not seeded by
+migrations, so it is empty in a fresh database and would fall back to
+"every weekday" -- which would put equity points on days with no prices. A
+backtest can only transact on a day it has a bar for, so the calendar here
+is the distinct `candles_daily.trade_date` values inside the window. The
+window is refused below two of them: a single bar spans no return period.
+
+**5. Cost drag holds the order sequence fixed.** `cost_drag` is (CAGR before
+costs) - (CAGR after), and the "before" figure is a replay of the *same*
+fills -- same dates, same instruments, same quantities -- priced at each
+order's pre-slippage reference with zero charges. Letting the gross run
+re-decide its own orders would mix the cost of frictions with the path
+dependence of a different trade history, and cost drag exists to isolate the
+first. **A backtest reporting zero cost drag with a non-zero trade count is
+reporting that it forgot to apply costs.**
+
+**6. An index is not tradeable, and that is a refusal, not a filter.** A
+strategy may *read* an index series (`PointInTimeData.index_series`) -- §5.7's
+`nifty50_bh` benchmark does exactly that -- but a `TargetPosition` naming one
+is a bug in the entrant, and dropping it silently would leave the entrant's
+remaining weights quietly wrong rather than wrong and visible. This is the
+fifth guard site, alongside `trading/validation.py:87`, `trading/fills.py:138`,
+`trading/watchlist.py:33` and `market_data/instruments/service.py:233`.
+
+----------------------------------------------------------------------------
+Where `vectorbt` is, and where it cannot be
+----------------------------------------------------------------------------
+
+§5.4 names `vectorbt`, and it computes the three return-series statistics
+here: `annualized()` (CAGR), `max_drawdown()` and `sharpe_ratio()`, over the
+equity curve converted to `float64` at `numeric.py`'s boundary.
+
+**It cannot own the fill simulation, and that is a composition fact rather
+than a preference.** Three of this module's requirements close the door
+together: §5.6 sizes a position as a fraction of *running* portfolio value,
+so quantity is not known until the simulation has been run; the §3.x charge
+on a fill depends on that quantity, so the cost is not known before it
+either (`Portfolio.from_orders` would have to be handed `fixed_fees` it
+cannot yet compute, or asked to size with `targetpercent` and then charged a
+fee nobody computed); and money in this project is `Decimal` with explicit
+`ROUND_HALF_UP`, which `float64` order accounting is not. §5.7's requirement
+that an entrant run through "the same cost/slippage model" as the
+paper-trading engine is the binding one, and it is satisfiable only by
+calling the engine's own `Decimal` functions through `research/costs.py`. So
+the ledger is `Decimal` and exact; `vectorbt` reads the curve it produces.
+
+**`numeric.py` is the only `Decimal`/`float` boundary and this module is the
+only caller of the *conversion* half of it.** (`costs.py` imports the same
+module for `PRICE_SCALE` and `MONEY_SCALE`, which are schema scales rather
+than a boundary crossing -- the two modules used to declare those literals
+privately, three and four copies deep, and `numeric.py` already names the
+column each comes from.) There are exactly **four** `to_float` call sites,
+all in `_metrics`/`_statistics`, and they are the complete set of
+`Decimal`-to-`float` conversions in this module: the equity curve (net and
+gross, both through `_statistics`), the turnover ratio, and the per-trade
+returns behind `hit_rate`/`avg_win`/`avg_loss`. A bare `float()` on a
+`Decimal` anywhere else in this file is a bug, even though it would compute
+the same number -- `to_float`'s `isinstance` check is the boundary's whole
+value, and `grep to_float` has to find every conversion or the boundary is a
+claim rather than a property. (The `float()` calls inside `_statistics` are
+not conversions: they narrow `numpy.float64` statistics that are already
+`float`s.) `from_float` has no call site here and must not acquire one for
+symmetry: nothing downstream of `vectorbt` becomes money again.
+
+**Cash here is a simulation variable, not a balance.** The project's rule
+that cash is derived by summing `cash_ledger` and never stored is a rule
+about portfolios; this module writes nothing -- no `cash_ledger` row, no
+`Fill`, no lock, no migration -- and its `cash` is local arithmetic over a
+hypothetical ₹10L (§5.7's per-entrant model portfolio). The only ORM objects
+it constructs are transient `ExitPlan` instances, never added to a session,
+built solely so that `triggers.evaluate_candle` can be reused instead of
+reimplementing §4.3's gap rule and its stop-before-target ordering.
+
+The clock is `end`/`start` as given; there is no wall-clock read anywhere in
+this module, including in a default argument.
+"""
+
+import math
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
+
+import pandas as pd
+import vectorbt  # noqa: F401  -- the import is what registers the `.vbt` accessor
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.candles.queries import Candle, average_daily_traded
+from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.sessions import AssetClass
+from paperbull.research.costs import slipped_price, trade_cost
+from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, to_float
+from paperbull.research.pit import PointInTimeData, Since
+from paperbull.research.strategy import RebalanceSchedule, Strategy, TargetPosition
+from paperbull.trading.charges import ChargeRates
+from paperbull.trading.enums import OrderSide, TriggerReason
+from paperbull.trading.models import ExitPlan
+from paperbull.trading.triggers import TriggerDecision, evaluate_candle
+from paperbull.trading.validation import CASH_BUFFER
+
+INITIAL_CASH = Decimal("1000000")
+"""§5.7: "Every entrant runs its own live model portfolio (₹10L)."."""
+
+DONT_CHASE_HEADROOM = Decimal("0.02")
+"""§5.5: the don't-chase limit is "+2 % over reference"."""
+
+TRADING_DAYS_PER_YEAR = 252
+"""Annualisation is in **trading** days, not calendar days.
+
+The equity curve has one point per trading day, so a year is ~252 points.
+Annualising the same curve over 365 would inflate every CAGR by the ratio of
+the exponents -- a 253-day backtest would report `total^(365/252)` instead of
+`total` -- and `strategy_backtests.cagr` is compared directly against live
+paper-trading results, which are measured the same way.
+"""
+
+_YEAR_FREQ = f"{TRADING_DAYS_PER_YEAR} days"
+_FREQ = "1D"
+
+
+@dataclass(frozen=True)
+class BacktestResult:
+    """§5.4's eight metrics, as ratios, plus the trade count that makes them
+    readable.
+
+    **The count is eight, not nine, and the ninth field is this type's own
+    addition.** §5.4 names CAGR after costs (primary), max drawdown, Sharpe,
+    hit rate, avg win, avg loss, turnover and cost drag. `trades` is not on
+    that list and is not a ratio -- it is an `int` -- and it is here because
+    `hit_rate=0.0` means two different things depending on it (see
+    `score_curve`, which leans on exactly that). Attributing it to §5.4 would
+    over-claim the spec in the one docstring a reader checks the spec against.
+
+    **`avg_win` and `avg_loss` are return *fractions*, not rupee amounts**
+    (Ruling 3 of this plan). §5.4 says only "avg win/loss"; as rupees they
+    would be money, which this project forbids as `float`, and reporting them
+    as money would drag this whole type into `Decimal` and defeat
+    `numeric.py`'s single boundary. As mean per-trade returns they are ratios
+    like every other field here, and more useful: comparable across position
+    sizes and across entrants with different capital. `avg_loss` keeps its
+    sign and is therefore negative; both are `0.0` when no trade of that kind
+    closed.
+
+    `max_drawdown` is a positive magnitude (`0.25` is §5.7's -25% champion
+    constraint). `sharpe` is `0.0` rather than `inf` or `nan` for a curve
+    with no variance, so the record stays serialisable into
+    `strategy_backtests`. `cost_drag` is (CAGR before costs) - (CAGR after)
+    and is the field that makes the cost model auditable from outside: zero
+    drag alongside a non-zero `trades` means costs were not applied.
+    `trades` counts **closed** round trips; open positions at `end` are
+    marked to market but never forced shut (see the module docstring).
+    """
+
+    cagr_after_costs: float
+    max_drawdown: float
+    sharpe: float
+    hit_rate: float
+    avg_win: float
+    avg_loss: float
+    turnover: float
+    cost_drag: float
+    trades: int
+
+
+class FillReason:
+    """Why the backtester placed an order.
+
+    Exit reasons reuse `TriggerReason`'s own values so a backtest fill and an
+    engine fill describe the same event with the same word.
+    """
+
+    ENTRY = "entry"
+    REMOVAL = "removal"
+
+
+@dataclass(frozen=True)
+class Fill:
+    """One simulated fill. Money is `Decimal`, as everywhere else."""
+
+    trade_date: date
+    instrument_id: int
+    side: str
+    qty: Decimal
+    price: Decimal
+    charge: Decimal
+    reason: str
+
+
+@dataclass(frozen=True)
+class BacktestRun:
+    """`BacktestResult` plus the two series §5.4's metrics are computed from.
+
+    `run_backtest` returns only the result, because that is the interface
+    §5.4 specifies. This richer sibling exists for two reasons, both of them
+    concrete: the equity curve is what §5.7's Arena leaderboard overlays
+    against Nifty 50 and what `strategy_backtests.equity_curve_ref` stores,
+    and the fill list is what makes the cost model and the one-order-per-day
+    rule assertable from a test. Recovering either by re-running the
+    simulation would be a second code path that could disagree with this one.
+    """
+
+    result: BacktestResult
+    equity_curve: tuple[tuple[date, Decimal], ...]
+    fills: tuple[Fill, ...]
+
+
+async def run_backtest(
+    session: AsyncSession,
+    strategy: Strategy,
+    *,
+    start: date,
+    end: date,
+    rates: ChargeRates,
+    initial_cash: Decimal = INITIAL_CASH,
+) -> BacktestResult:
+    """§5.4's metrics for `strategy` over `[start, end]`, after costs.
+
+    Read-only: no row is written, no lock taken. `end` is the single `as_of`
+    the simulation's price path is read at; the strategy itself sees a fresh
+    `PointInTimeData` per rebalance date. See the module docstring for why
+    those are different reads and what goes wrong when they are not.
+    """
+    return (
+        await run_simulation(
+            session, strategy, start=start, end=end, rates=rates, initial_cash=initial_cash
+        )
+    ).result
+
+
+async def run_simulation(
+    session: AsyncSession,
+    strategy: Strategy,
+    *,
+    start: date,
+    end: date,
+    rates: ChargeRates,
+    initial_cash: Decimal = INITIAL_CASH,
+) -> BacktestRun:
+    """`run_backtest`, plus the equity curve and the fill list it was computed
+    from. One simulation, two views -- see `BacktestRun`."""
+    days = await _trading_days(session, start, end)
+    if len(days) < 2:
+        raise ValueError(
+            f"a backtest needs at least two trading days of candles in "
+            f"[{start}, {end}]; found {len(days)}"
+        )
+    simulation = _Simulation(session, strategy, days=days, rates=rates, initial_cash=initial_cash)
+    return await simulation.run()
+
+
+def score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult:
+    """§5.4's return-series metrics for a bare equity (or index) curve.
+
+    **This exists so §5.7's benchmark is scored by the same arithmetic as the
+    entrants rather than by a second implementation of CAGR.** `nifty50_bh`
+    reads `index:nifty_50` as a return series and emits no `TargetPosition`
+    -- an index is not tradeable -- so it has no portfolio to simulate and
+    `run_backtest` would score it, correctly but uselessly, as a book that
+    never traded. Scoring its *series* through this function puts the
+    benchmark and every entrant in the same type, in the same column of
+    §5.7's leaderboard, computed by the same code. `_metrics` calls this too,
+    for exactly that reason: there is one scorer, not two that agree today.
+
+    `curve` is the shape `BacktestRun.equity_curve` already has -- one
+    `(date, value)` per trading day, chronological -- so an entrant's
+    portfolio curve and an index level series are the same argument.
+
+    **Six of the nine fields are structurally zero, not unmeasured.** A
+    buy-and-hold index reference executes no trades, so it pays no charges
+    and suffers no drag: `trades=0`, `cost_drag=0.0`, `turnover=0.0`,
+    `hit_rate=0.0`, `avg_win=0.0` and `avg_loss=0.0` are the **correct
+    readings** for it, not placeholders someone still has to fill in. They
+    can never be non-zero from this function, and a caller must not read
+    them as "we did not compute this".
+
+    That is also why this returns the full `BacktestResult` rather than a
+    narrow three-field type, which was the live question: the nine-field
+    record is **self-disambiguating**, because `trades` is one of the nine.
+    `hit_rate=0.0` with `trades=0` means "nothing closed"; `hit_rate=0.0`
+    with `trades=5` means "five closed and all lost". A caller already has to
+    read `trades` to interpret `hit_rate` for an *entrant* -- see
+    `BacktestResult`'s own docstring -- so this function adds no ambiguity
+    that was not already there, and it buys one type across the leaderboard
+    and no special case in the renderer.
+
+    Raises `ValueError` below two points, like `run_simulation`: one value
+    spans no return period. It also raises on a **non-positive** value, and
+    that guard is here rather than left to `_statistics` because this is the
+    public entry point M3c is told to hand an arbitrary `market_series` curve
+    -- i.e. rows parsed from an `ind_close_all_*.csv`. Unguarded, a `0`
+    anywhere in the curve raises a bare `ZeroDivisionError: float division by
+    zero` out of the return series with no indication of which series or
+    which date, and a **negative** value is quieter and worse: it returns a
+    `max_drawdown` of `1.5` for a 1000 -> -500 curve, outside the 0-1 range
+    §5.7's champion gate reads as a percentage. Neither is reachable from
+    `run_simulation` -- initial cash is positive and the affordability check
+    forbids an overdraw -- which is exactly why the refusal belongs to the
+    function that *is* reachable from a CSV.
+    """
+    if len(curve) < 2:
+        raise ValueError(f"scoring a curve needs at least two trading days; got {len(curve)}")
+    for day, value in curve:
+        if value <= 0:
+            raise ValueError(
+                f"scoring a curve needs every value positive; got {value} on {day}: "
+                f"a zero divides the return series and a negative one reports a "
+                f"drawdown outside 0-1"
+            )
+    cagr, drawdown, sharpe = _statistics(
+        [day for day, _value in curve], [value for _day, value in curve]
+    )
+    return BacktestResult(
+        cagr_after_costs=cagr,
+        max_drawdown=drawdown,
+        sharpe=sharpe,
+        hit_rate=0.0,
+        avg_win=0.0,
+        avg_loss=0.0,
+        turnover=0.0,
+        cost_drag=0.0,
+        trades=0,
+    )
+
+
+async def _trading_days(session: AsyncSession, start: date, end: date) -> list[date]:
+    """The window's trading days: the dates that have a daily bar.
+
+    See Ruling 4 in the module docstring for why this is not
+    `TradingCalendar`. `end` bounds it, so a bar after the window cannot
+    reach the equity curve even before `candles_since` fences it again.
+    """
+    rows = await session.scalars(
+        select(CandleDaily.trade_date)
+        .where(CandleDaily.trade_date >= start, CandleDaily.trade_date <= end)
+        .distinct()
+        .order_by(CandleDaily.trade_date)
+    )
+    return list(rows)
+
+
+def _rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]:
+    """The period `day` belongs to under `schedule`.
+
+    A day is a rebalance day when it is the first trading day of its bucket
+    *inside the window*, which makes the window's own first day a rebalance
+    day too -- a monthly entrant starting mid-month must not sit out until
+    the next month. Buckets, rather than a day count, are why a semiannual
+    entrant rebalances twice in a calendar year however many trading days
+    that year happens to hold.
+
+    **An unrecognised schedule raises, and the final branch is explicit
+    rather than a fall-through, because the comparisons are `is`.**
+    `RebalanceSchedule` is a `StrEnum`, so a plain `"daily"` is `==` a member
+    and `is` none of them: it used to match no branch and fall through to the
+    semiannual return, which is the **least frequent** cadence and therefore
+    the flattering direction -- fewer trades, less cost drag, a better figure
+    for a strategy nobody wrote. M3c's Arena runner loading `rebalance` from a
+    registry row or a config file is exactly how a raw string arrives. Every
+    sibling refusal in this package raises on an unknown value (`trade_cost`
+    and `apply_slippage` on `side`, `align_to_tick` on `direction`,
+    `_check_exit_shape` on a partial triple, `_refuse_reweight` on a
+    re-weight); this is now consistent with them instead of being the one
+    silent default.
+    """
+    if schedule is RebalanceSchedule.DAILY:
+        return (day.toordinal(), 0)
+    if schedule is RebalanceSchedule.WEEKLY:
+        iso = day.isocalendar()
+        return (iso.year, iso.week)
+    if schedule is RebalanceSchedule.MONTHLY:
+        return (day.year, day.month)
+    if schedule is RebalanceSchedule.QUARTERLY:
+        return (day.year, (day.month - 1) // 3)
+    if schedule is RebalanceSchedule.SEMIANNUAL:
+        return (day.year, (day.month - 1) // 6)
+    raise ValueError(
+        f"unknown rebalance schedule {schedule!r}: it must be a RebalanceSchedule "
+        f"member, not an equal-valued string -- these comparisons are by identity"
+    )
+
+
+def _check_exit_shape(position: TargetPosition) -> None:
+    """§5.7 defines two `TargetPosition` shapes: all three exits, or none.
+
+    `TargetPosition` accepts a mixed shape and nothing in the type rejects it
+    -- `TargetPosition(instrument_id=1, weight=Decimal("0.1"),
+    target=Decimal("100"))` with `stop` and `exit_date` left `None` is
+    neither a rebalance position (which "exits on removal at next rebalance")
+    nor a triple-barrier one. It is refused here rather than coerced into
+    either, because a partial set has no defined meaning: a target with no
+    stop is an unbounded downside that §5.1's labelling never produces, and
+    guessing which half the author meant would make a typo in an entrant
+    invisible in a figure that selects what the product recommends.
+    """
+    present = {
+        "target": position.target is not None,
+        "stop": position.stop is not None,
+        "exit_date": position.exit_date is not None,
+    }
+    if any(present.values()) and not all(present.values()):
+        missing = sorted(name for name, is_set in present.items() if not is_set)
+        given = sorted(name for name, is_set in present.items() if is_set)
+        raise ValueError(
+            f"TargetPosition for instrument {position.instrument_id} sets "
+            f"{given} but not {missing}: §5.7 allows all three exits or none "
+            f"(a rebalance position exits on removal at the next rebalance)"
+        )
+
+
+def _refuse_reweight(instrument_id: int, *, held: Decimal, wanted: Decimal) -> None:
+    """Refuse a rebalance that asks to change a held position's weight.
+
+    Ruling 1 does not resize a position it re-selects, so a `TargetPosition`
+    naming a different weight for something already held is an instruction
+    this module **cannot carry out**. Accepting it and dropping it would be
+    the one thing worse than refusing it: the entrant's intended book and the
+    simulated book would diverge silently, inside the figure that selects
+    what the product recommends. This applies the same philosophy as
+    `_check_exit_shape` -- refuse what cannot be honoured -- to the one other
+    instruction `TargetPosition` can carry that this module does not
+    implement.
+
+    **Two of §5.7's own v1 entrants will hit this, by design, and that is the
+    point.** `clenow_momentum` sizes by **ATR risk parity**, which recomputes
+    a weight per rebalance for names it keeps holding; `mom_regime` is
+    `nifty200_mom30`'s selection **"scaled to cash in Risk-off mood"**, so a
+    mood change is *expressed* as a weight change on held names -- for that
+    entrant it is the core mechanic, not a cost-accuracy detail. Neither can
+    be run correctly until Ruling 1 is reversed and intra-rebalance resizing
+    is implemented (with the lot accounting that brings back; see
+    `_Position`). Until then they fail loudly here instead of quietly
+    reporting a CAGR for a strategy nobody wrote.
+
+    Nothing in M3a reaches this: Task 7's only entrant is `nifty50_bh`, and
+    the five fixed-count index replicas (`nifty200_mom30`, `midcap150_mom50`,
+    `quality50`, `lowvol50`, `dual_momentum`) re-select at a constant weight,
+    so they pass through unchanged.
+    """
+    if held != wanted:
+        raise ValueError(
+            f"instrument {instrument_id} is already held at weight {held}"
+            f" and this rebalance asks for {wanted}: a rebalance does not resize a"
+            f" position it re-selects (Ruling 1), so this weight could only be"
+            f" discarded. Reversing that ruling is what `clenow_momentum`'s ATR"
+            f" risk-parity sizing and `mom_regime`'s risk-off scaling need."
+        )
+
+
+@dataclass(frozen=True)
+class _Order:
+    """One netted order, carrying its pre-slippage reference rather than a
+    final price -- which is what lets the same order be priced twice, once
+    with slippage and charges and once with neither, for `cost_drag`
+    (Ruling 5).
+
+    `reference is None` means **fill at the day's open**: the order was
+    decided on the previous trading day and is §5.4's "entry at next open"
+    (or the matching exit on removal). A trigger instead carries the price
+    §4.3 says it fills at. `limit` is §5.5's don't-chase cap, checked against
+    that open; it is `None` for a sell, which has no cap to exceed.
+
+    The exit triple rides on the order because the position it opens does not
+    exist yet, and `_execute` is where it comes into being.
+    """
+
+    instrument_id: int
+    side: str
+    qty: Decimal
+    reference: Decimal | None
+    limit: Decimal | None
+    slips: bool
+    reason: str
+    target: Decimal | None = None
+    stop: Decimal | None = None
+    exit_date: date | None = None
+    # The weight the strategy asked for, carried so `_refuse_reweight` can
+    # compare it against the weight a held position was entered at. Defaults
+    # to zero because a sell closes a position rather than sizing one, and a
+    # sell's weight is never compared against anything.
+    weight: Decimal = Decimal(0)
+
+
+def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order]) -> list[_Order]:
+    """At most **one** order per instrument per day.
+
+    **`research/costs.py`'s `dp_applies = (side == SELL)` depends on this
+    function.** That ruling is exact only while no instrument sells twice in
+    a day; `candles_daily`'s composite primary key guarantees one *bar* per
+    instrument per day and says nothing about orders. A queued rebalance
+    removal and a stop firing on the same bar are two same-day sells, and the
+    depository charge would be collected twice where the engine collects it
+    once.
+
+    A queued order wins, and keeps the open's price: it executes at the
+    session open, before anything inside the bar (Ruling 2). Sells are
+    returned before buys so that the day's proceeds can fund the day's
+    purchases, which is both what a real rebalance does and what the engine's
+    own open sweep does.
+    """
+    merged = dict(triggered)
+    merged.update(queued)
+    return sorted(
+        merged.values(), key=lambda order: (order.side != OrderSide.SELL, order.instrument_id)
+    )
+
+
+@dataclass
+class _Position:
+    """A held position. Entered whole and exited whole, so there are no lots.
+
+    That is a consequence of Ruling 1 (a rebalance never resizes what it
+    re-selects) plus the affordability rule (an unaffordable entry is not
+    taken rather than part-filled): every position is one clean round trip,
+    which is why `trades`, `hit_rate` and the two averages need no pro-rata
+    apportionment of an entry charge across partial exits.
+    """
+
+    qty: Decimal
+    entry_date: date
+    paid: Decimal  # cash out at entry, charges included
+    exit_date: date | None
+    plan: ExitPlan  # transient, never added to a session
+    weight: Decimal  # as entered; `_refuse_reweight` compares against this
+
+
+class _Simulation:
+    """One walk of the window, day by day. Not reusable; `run` is called once."""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        strategy: Strategy,
+        *,
+        days: Sequence[date],
+        rates: ChargeRates,
+        initial_cash: Decimal,
+    ) -> None:
+        self._session = session
+        self._strategy = strategy
+        self._days = list(days)
+        self._rates = rates
+        self._initial_cash = initial_cash
+        # The one `as_of` the simulation's own prices are read at.
+        self._prices = PointInTimeData(session, self._days[-1])
+        self._since = Since(self._days[0])
+        self._bars: dict[int, dict[date, Candle]] = {}
+        self._instruments: dict[int, Instrument | None] = {}
+        self._adtv: dict[tuple[int, date], Decimal | None] = {}
+
+    async def run(self) -> BacktestRun:
+        cash = self._initial_cash
+        positions: dict[int, _Position] = {}
+        queued: dict[int, _Order] = {}
+        fills: list[Fill] = []
+        references: list[Decimal] = []  # parallel to `fills`; the gross replay's prices
+        equity_curve: list[tuple[date, Decimal]] = []
+        returns: list[Decimal] = []
+        seen: set[tuple[int, int]] = set()
+
+        for day in self._days:
+            triggered = await self._triggers(positions, day)
+            orders = _net_day_orders(queued, triggered)
+            queued = {}
+            for order in orders:
+                filled = await self._execute(order, day, cash, positions)
+                if filled is None:
+                    continue
+                fill, reference, cash, closed = filled
+                fills.append(fill)
+                references.append(reference)
+                if closed is not None:
+                    returns.append(closed)
+            equity = self._equity(cash, positions, day)
+            equity_curve.append((day, equity))
+            bucket = _rebalance_bucket(day, self._strategy.rebalance)
+            if bucket not in seen:
+                seen.add(bucket)
+                queued = await self._rebalance(day, positions, equity)
+
+        gross = self._gross_curve(fills, references)
+        return BacktestRun(
+            result=self._metrics(equity_curve, gross, returns, fills),
+            equity_curve=tuple(equity_curve),
+            fills=tuple(fills),
+        )
+
+    # ----------------------------------------------------------- the clock --
+
+    async def _rebalance(
+        self, day: date, positions: Mapping[int, _Position], equity: Decimal
+    ) -> dict[int, _Order]:
+        """Call `select` for `day` and turn its answer into tomorrow's orders.
+
+        The strategy gets its **own** `PointInTimeData`, dated `day` -- never
+        the simulation's `end`-dated one. `select(data.as_of, data)` so the
+        two sources of "now" in §5.7's signature cannot drift (see
+        `strategy.py`).
+        """
+        data = PointInTimeData(self._session, day)
+        targets = await self._strategy.select(data.as_of, data)
+        wanted: dict[int, TargetPosition] = {}
+        for target in targets:
+            _check_exit_shape(target)
+            await self._refuse_if_index(target.instrument_id)
+            wanted[target.instrument_id] = target
+
+        orders: dict[int, _Order] = {}
+        for instrument_id in positions:
+            if instrument_id in wanted:
+                continue  # still selected: left alone, never resized (Ruling 1)
+            orders[instrument_id] = _Order(
+                instrument_id=instrument_id,
+                side=OrderSide.SELL,
+                qty=positions[instrument_id].qty,
+                reference=None,  # fills at tomorrow's open
+                limit=None,  # the don't-chase cap is a buyer's rule
+                slips=True,
+                reason=FillReason.REMOVAL,
+            )
+        for instrument_id, target in wanted.items():
+            if instrument_id in positions:
+                _refuse_reweight(
+                    instrument_id,
+                    held=positions[instrument_id].weight,
+                    wanted=target.weight,
+                )
+                continue  # already held at the same weight (Ruling 1)
+            bar = await self._bar(instrument_id, day)
+            if bar is None:
+                continue  # no price on the signal day: nothing to size against
+            qty = _entry_qty(equity, target.weight, bar.close)
+            if qty <= 0:
+                continue
+            orders[instrument_id] = _Order(
+                instrument_id=instrument_id,
+                side=OrderSide.BUY,
+                qty=qty,
+                reference=None,  # fills at tomorrow's open
+                # §5.5: the limit is +2% over the *reference close of t*, and
+                # `bar.close` is that close read from the single-`as_of` path.
+                limit=_dont_chase_limit(bar.close),
+                slips=True,
+                reason=FillReason.ENTRY,
+                weight=target.weight,
+                target=target.target,
+                stop=target.stop,
+                exit_date=target.exit_date,
+            )
+        return orders
+
+    async def _triggers(self, positions: Mapping[int, _Position], day: date) -> dict[int, _Order]:
+        """Target / stop / time exits that fire on `day`'s bar.
+
+        **`entry_date >= day` is an unreachable backstop, deliberately kept,
+        and it is tested directly because of that.** `run` awaits this method
+        to completion *before* the day's orders execute, so a position
+        entered today is not yet in `positions` when this runs and the check
+        can never be true through the supported path -- measured: deleting it
+        leaves every test passing, including the fixture built to breach a
+        stop on its own entry bar. It is here against a future reordering of
+        `run`, which would otherwise silently produce a same-day entry and
+        exit: two orders for one instrument on one date, breaking exactly
+        what `_net_day_orders` exists to guarantee.
+        `test_the_entry_day_backstop_suppresses_a_trigger_directly` is what
+        keeps it from decaying into dead code nobody can justify.
+
+        **The precedent is `trading/fills.py:138`, and the analogy is to its
+        placement as much as to its unreachability.** That guard sits on the
+        **fill** path specifically because `fire_trigger` builds its own
+        `Order` and never calls `validate()` -- a backstop for one named
+        caller that bypasses the gate. This module's own index guard is at
+        the **selection** site (`_rebalance`'s `_refuse_if_index`) and
+        `_execute` has no equivalent, because nothing here constructs an
+        order outside `_rebalance` and `_triggers`: a sell is always of a
+        position that was already refused if it named an index. So the two
+        guards are the same *shape* -- an unreachable backstop kept against a
+        future caller -- but they are not placed by the same reasoning, and
+        citing `fills.py` as though this module followed its placement would
+        be a precedent this module does not actually follow.
+
+        Computed for every eligible position, including ones that already
+        have a queued order -- `_net_day_orders` is what resolves that, and
+        it can only do so if it is shown both. A position entered *today* is
+        not evaluated today; see the module docstring.
+        """
+        orders: dict[int, _Order] = {}
+        for instrument_id, position in positions.items():
+            if position.entry_date >= day:
+                continue
+            bar = await self._bar(instrument_id, day)
+            if bar is None:
+                continue
+            decision = evaluate_candle(
+                position.plan, open_price=bar.open, high=bar.high, low=bar.low
+            )
+            if (
+                decision is None
+                and position.exit_date is not None
+                and self._exit_date_is_due(position.exit_date, day)
+            ):
+                # §4.3's clock-driven exit, as `fire_due_exit_dates` fires it:
+                # the last trading day at or before the exit date, at that
+                # day's price, with slippage like any other market sell.
+                decision = TriggerDecision(
+                    reason=TriggerReason.EXIT_DATE, price=bar.close, applies_slippage=True
+                )
+            if decision is None:
+                continue
+            orders[instrument_id] = _Order(
+                instrument_id=instrument_id,
+                side=OrderSide.SELL,
+                qty=position.qty,
+                reference=decision.price,
+                limit=None,
+                slips=decision.applies_slippage,
+                reason=decision.reason,
+            )
+        return orders
+
+    def _exit_date_is_due(self, exit_date: date, day: date) -> bool:
+        """Whether §4.3's clock-driven exit for `exit_date` is due on `day`.
+
+        **This is the spec's own rule, not merely the engine's convention.**
+        §4.3's table (spec line 212) reads: *"Exit date | 15:20 IST on **last
+        trading day <= exit date** | Market sell"*. So the stored date is
+        resolved **down** to a session and only then asked whether it has
+        arrived; `fire_due_exit_dates` (`trading/sweeps.py:860-864`) implements
+        that row, and so does this. Reading `day >= exit_date` in the day loop
+        instead fires on the first trading day at or *after* the date -- a
+        Saturday exit date fires on the Monday, which exits **past** the
+        deadline rather than by it, on the ~30% of exit dates that are not
+        trading days. Citing §4.3 rather than the engine is deliberate: §5.4
+        makes the comparison against the live paper-trading record the primary
+        deciding metric, so the divergence was the metric being wrong -- but
+        "the engine does it this way" is an argument a later reader can reopen,
+        and a spec table row is not.
+
+        `self._days` is this simulation's trading calendar (Ruling 4: the dates
+        that have bars), which is why the resolution is a local lookup and not
+        a `TradingCalendar` read.
+
+        Two edges, both deliberate:
+
+        - **Beyond the window's end: never due.** An `exit_date` after the last
+          trading day has not arrived, and Ruling 3 does not force-close an
+          open position at `end` -- it is marked to market. Resolving it to the
+          window's last day would liquidate every long-horizon position on the
+          final bar and charge the portfolio for a trade the strategy never
+          made.
+        - **Before the window's start: already overdue.** No trading day in the
+          window is at or before the deadline, so the engine's `effective >
+          today` is false from the first sweep and it fires at the first
+          opportunity. `day >= self._days[0]` is always true, so this fires on
+          the first day the position is exit-evaluated at all.
+
+        One divergence survives, and it is narrower than it first looks. A
+        position whose effective day has **no bar** slides to the next day it
+        traded, because `_triggers` needs a bar to price the sell. That differs
+        from the engine only on a **single-session** gap, where
+        `_current_price` falls back to the previous session's close and fires on
+        the due day: on a gap of two or more sessions the engine's own
+        previous-session bound refuses the stale price, leaves the plan armed,
+        and fires on the first session that prints a bar -- which is the same
+        day this module picks. Recorded in the deferred note as M3c obligation
+        5.
+        """
+        if exit_date > self._days[-1]:
+            return False
+        at_or_before = bisect_right(self._days, exit_date)
+        effective = self._days[at_or_before - 1] if at_or_before else self._days[0]
+        return day >= effective
+
+    # ------------------------------------------------------------- the fill --
+
+    async def _execute(
+        self,
+        order: _Order,
+        day: date,
+        cash: Decimal,
+        positions: dict[int, _Position],
+    ) -> tuple[Fill, Decimal, Decimal, Decimal | None] | None:
+        """Fill `order` on `day`, or decline it. Returns `(fill, reference,
+        cash, closed_return)`; `None` means not taken.
+
+        `order.reference is None` is §5.4's "entry at next open": the order
+        was decided on the previous trading day, so it fills at this day's
+        open -- and a buy whose open is above §5.5's don't-chase limit is
+        **not taken at all**, with no fill and no charge. A trigger arrives
+        with the price §4.3 says it fills at.
+        """
+        bar = await self._bar(order.instrument_id, day)
+        if bar is None:
+            return None
+        reference = order.reference
+        if reference is None:
+            if order.limit is not None and bar.open > order.limit:
+                # §5.5/§5.6: not within the don't-chase limit, so not taken.
+                return None
+            reference = bar.open
+        instrument = await self._instrument(order.instrument_id)
+        tick = instrument.tick_size_rupees if instrument is not None else None
+        if order.slips:
+            price = slipped_price(
+                side=order.side,
+                reference=reference,
+                qty=order.qty,
+                adtv=await self._adtv_for(order.instrument_id, day),
+                tick=tick,
+            )
+        else:
+            # The engine honours `applies_slippage=False` exactly: a target
+            # fills at its own level, with no slippage and no tick alignment
+            # (`triggers.fire_trigger`). Not this module's asymmetry to fix.
+            price = reference.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
+        charge = trade_cost(side=order.side, price=price, qty=order.qty, rates=self._rates)
+        turnover = (order.qty * price.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)).quantize(
+            MONEY_SCALE, rounding=ROUND_HALF_UP
+        )
+
+        closed: Decimal | None = None
+        if order.side == OrderSide.BUY:
+            if turnover + charge > cash:
+                return None  # §5.6: "otherwise logged `not_taken`"
+            cash -= turnover + charge
+            positions[order.instrument_id] = _Position(
+                qty=order.qty,
+                entry_date=day,
+                paid=turnover + charge,
+                exit_date=order.exit_date,
+                weight=order.weight,
+                # A **transient** `ExitPlan`, never added to a session and
+                # never persisted: it exists only so `evaluate_candle` can be
+                # reused rather than §4.3's gap rule and stop-before-target
+                # ordering reimplemented here. M3a writes nothing.
+                plan=ExitPlan(stop_loss=order.stop, target=order.target),
+            )
+        else:
+            position = positions.pop(order.instrument_id)
+            cash += turnover - charge
+            closed = (turnover - charge - position.paid) / position.paid
+        fill = Fill(
+            trade_date=day,
+            instrument_id=order.instrument_id,
+            side=order.side,
+            qty=order.qty,
+            price=price,
+            charge=charge,
+            reason=order.reason,
+        )
+        return fill, reference, cash, closed
+
+    # ----------------------------------------------------------- the reads --
+
+    async def _bar(self, instrument_id: int, day: date) -> Candle | None:
+        """`day`'s bar for one instrument, from the window's single read.
+
+        **This is the only place the simulation reads prices, and it reads
+        the whole window in one call, from one `PointInTimeData` dated
+        `end`.** Loading per instrument rather than up front is a cache, not
+        a second `as_of`: `self._prices` is constructed once, in `__init__`,
+        so every bar of every instrument shares one adjustment basis however
+        late in the walk it is first asked for. The module docstring says what
+        a per-date read would cost instead.
+        """
+        if instrument_id not in self._bars:
+            candles = await self._prices.candles_since(instrument_id, self._since)
+            self._bars[instrument_id] = {candle.trade_date: candle for candle in candles}
+        return self._bars[instrument_id].get(day)
+
+    async def _instrument(self, instrument_id: int) -> Instrument | None:
+        """The instrument row, for `asset_class` and `tick_size_rupees`.
+
+        **This read carries no temporal bound, and the module's "every price
+        comes from that one path" framing does not cover it.** `instruments`
+        keeps no history for `asset_class` or for `tick_size_paise` (the
+        column behind the derived `tick_size_rupees` property), so these are
+        *current* values applied to a historical window: a tick size revised
+        since, or an instrument reclassified since, is read as though it
+        always held.
+        There is nothing to fence against -- the history does not exist --
+        and the live engine reads both the same way
+        (`trading/pricing.py`, `trading/fills.py`), so a backtest using
+        anything else would disagree with the engine it is compared to. It is
+        a real limitation rather than a lookahead channel: neither column can
+        encode a future *price*, which is what the fence exists to stop. Said
+        here so it is a known gap and not an unexamined one.
+        """
+        if instrument_id not in self._instruments:
+            self._instruments[instrument_id] = await self._session.get(Instrument, instrument_id)
+        return self._instruments[instrument_id]
+
+    async def _refuse_if_index(self, instrument_id: int) -> None:
+        instrument = await self._instrument(instrument_id)
+        if instrument is not None and instrument.asset_class == AssetClass.NSE_INDEX:
+            raise ValueError(
+                f"{instrument.symbol} cannot be held: it is an index. A strategy may read "
+                f"an index series (PointInTimeData.index_series) but must not emit a "
+                f"TargetPosition naming one."
+            )
+
+    async def _adtv_for(self, instrument_id: int, day: date) -> Decimal | None:
+        """§4.2's 20-day average traded *value*, as the live engine reads it.
+
+        Fenced at `day`, so it is point-in-time correct, and read from
+        `candles_daily.turnover`, which `apply_price_factors` never touches --
+        rupee turnover is invariant across a split, unlike the volume the
+        factor divides.
+        """
+        key = (instrument_id, day)
+        if key not in self._adtv:
+            traded = await average_daily_traded(self._session, instrument_id, day)
+            self._adtv[key] = traded.turnover if traded is not None else None
+        return self._adtv[key]
+
+    # ---------------------------------------------------------- the curves --
+
+    def _equity(self, cash: Decimal, positions: Mapping[int, _Position], day: date) -> Decimal:
+        """Cash plus holdings marked at `day`'s close.
+
+        An instrument with no bar on `day` is carried at its most recent
+        close at or before `day` -- a suspended or untraded name keeps its
+        last observed value rather than vanishing from the curve.
+        """
+        total = cash
+        for instrument_id, position in positions.items():
+            close = self._last_close(instrument_id, day)
+            if close is not None:
+                total += position.qty * close
+        return total.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
+
+    def _last_close(self, instrument_id: int, day: date) -> Decimal | None:
+        bars = self._bars.get(instrument_id, {})
+        bar = bars.get(day)
+        if bar is not None:
+            return bar.close
+        earlier = [d for d in bars if d <= day]
+        return bars[max(earlier)].close if earlier else None
+
+    def _gross_curve(self, fills: Sequence[Fill], references: Sequence[Decimal]) -> list[Decimal]:
+        """The same fills with no slippage and no charges (Ruling 5).
+
+        Quantities and dates are identical to the real run, so holdings are
+        identical day by day and only the cash path differs.
+        """
+        cash = self._initial_cash
+        held: dict[int, Decimal] = {}
+        by_day: dict[date, list[tuple[Fill, Decimal]]] = {}
+        for fill, reference in zip(fills, references, strict=True):
+            by_day.setdefault(fill.trade_date, []).append((fill, reference))
+        curve: list[Decimal] = []
+        for day in self._days:
+            for fill, reference in by_day.get(day, []):
+                price = reference.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
+                value = (fill.qty * price).quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
+                if fill.side == OrderSide.BUY:
+                    cash -= value
+                    held[fill.instrument_id] = fill.qty
+                else:
+                    cash += value
+                    held.pop(fill.instrument_id, None)
+            total = cash
+            for instrument_id, qty in held.items():
+                close = self._last_close(instrument_id, day)
+                if close is not None:
+                    total += qty * close
+            curve.append(total.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP))
+        return curve
+
+    def _metrics(
+        self,
+        equity_curve: Sequence[tuple[date, Decimal]],
+        gross: Sequence[Decimal],
+        returns: Sequence[Decimal],
+        fills: Sequence[Fill],
+    ) -> BacktestResult:
+        net = [value for _day, value in equity_curve]
+        index = [day for day, _value in equity_curve]
+        # Both figures come from `score_curve`, the same public function
+        # Task 7 scores the benchmark with, so the entrant path and the
+        # benchmark path cannot drift apart: there is only one of them. That
+        # also makes `cost_drag` literally the difference between two
+        # identically-computed CAGRs rather than two similar-looking ones.
+        scored = score_curve(equity_curve)
+        # Only `.cagr_after_costs` is wanted from the gross curve; its
+        # drawdown and Sharpe are computed and dropped. That is deliberate,
+        # not an oversight to optimise away: splitting `score_curve` so the
+        # gross path could skip two float operations would give the benchmark
+        # and the entrants two scorers again, which is the whole thing this
+        # indirection buys.
+        cagr_before = score_curve(list(zip(index, gross, strict=True))).cagr_after_costs
+
+        wins = [to_float(r) for r in returns if r > 0]
+        losses = [to_float(r) for r in returns if r <= 0]
+        traded = sum((fill.qty * fill.price for fill in fills), Decimal(0))
+        mean_equity = sum(net, Decimal(0)) / len(net)
+        periods = len(net) - 1
+        turnover = 0.0
+        if mean_equity > 0:
+            turnover = to_float(traded / mean_equity) * (TRADING_DAYS_PER_YEAR / periods)
+        return BacktestResult(
+            cagr_after_costs=scored.cagr_after_costs,
+            max_drawdown=scored.max_drawdown,
+            sharpe=scored.sharpe,
+            hit_rate=len(wins) / len(returns) if returns else 0.0,
+            avg_win=sum(wins) / len(wins) if wins else 0.0,
+            avg_loss=sum(losses) / len(losses) if losses else 0.0,
+            turnover=turnover,
+            cost_drag=cagr_before - scored.cagr_after_costs,
+            trades=len(returns),
+        )
+
+
+def _statistics(index: Sequence[date], equity: Sequence[Decimal]) -> tuple[float, float, float]:
+    """CAGR, max drawdown and Sharpe from an equity curve, via `vectorbt`.
+
+    **This is `numeric.py`'s boundary and the only one.** The curve crosses
+    into `float64` here, once, and nothing comes back as money.
+
+    **CAGR and Sharpe come from the return series; max drawdown comes from
+    the level curve. The two reads are deliberate and were measured.**
+
+    For CAGR and Sharpe the leading period is dropped rather than carried as
+    a zero return: `n` daily closes span `n - 1` return periods, and
+    `annualized()` raises total return to the power `ann_factor /
+    len(returns)`. A spurious first zero would make the exponent `252 / n`,
+    understating every CAGR by one day's worth of compounding, and would
+    dilute the Sharpe denominator with a period that never happened.
+
+    **Max drawdown cannot be taken from that same series, and taking it from
+    there is a real understatement rather than a rounding difference.** The
+    returns accessor rebases its cumulative series at the *second* point, so
+    the first point of the curve can never be the peak -- and any decline
+    beginning on day one is therefore missed in full. Measured on a 253-point
+    series falling ₹352 -> ₹100: the returns accessor reports **71.51%**
+    (`1 - 100/351`) where the true figure is **71.59%** (`1 - 100/352`). On a
+    flat-price fixture it is worse in kind than in size: the only drop is the
+    entry's own cost, it happens on the first return period, and the returns
+    accessor reports a max drawdown of exactly **0.0** for a curve that did
+    fall from its peak.
+
+    **That 0.08pp understates how bad the old read could be, and the worst
+    case is a whole drawdown rather than a fraction of one.** On a curve that
+    falls and then recovers past its old high -- ₹200 -> ₹100 -> ₹150 ->
+    ₹200 -> ₹250 -- the returns accessor reports **0.0** against a true
+    **0.5**, because rebasing at the second point puts the trough at the
+    start of its own cumulative series. The size of the error is not bounded
+    by one day's move; it is bounded by nothing.
+
+    The peak is a **running maximum**, so a mid-series high counts: a curve
+    that runs up and gives it back draws down from the high, not from where
+    it opened. `vbt.drawdown()` does that, and
+    `test_max_drawdown_measures_from_a_running_peak_not_from_the_start` pins
+    it -- pinning the peak at point zero instead left all 106 research tests
+    passing, so it was the one property here with no witness.
+
+    That matters beyond tidiness because §5.7's champion rule is a **gate**:
+    "champion = highest out-of-sample CAGR after costs among entrants with
+    max drawdown <= 25%". An understated drawdown can admit an entrant that
+    should have been excluded, and the error is largest for exactly the
+    entrants that start by losing. So the drawdown is read from the level
+    curve, where every point including the first is eligible to be the peak.
+    """
+    values = [to_float(value) for value in equity]
+    stamps = pd.DatetimeIndex(index)
+    returns = pd.Series(
+        [values[i] / values[i - 1] - 1.0 for i in range(1, len(values))],
+        index=stamps[1:],
+    )
+    accessor = returns.vbt.returns(freq=_FREQ, year_freq=_YEAR_FREQ)
+    # The level curve, so the first point can be the peak. See above.
+    drawdown = pd.Series(values, index=stamps).vbt.drawdown().min()
+    return (
+        _finite(float(accessor.annualized())),
+        abs(_finite(float(drawdown))),
+        _finite(float(accessor.sharpe_ratio())),
+    )
+
+
+def _finite(value: float) -> float:
+    """`0.0` for a non-finite statistic.
+
+    A curve with no variance gives `sharpe_ratio()` a zero denominator, and
+    `inf`/`nan` would not survive the JSON column these metrics are stored
+    in (`strategy_backtests`). Zero is the honest reading: a portfolio that
+    never moved earned no risk-adjusted return.
+    """
+    return value if math.isfinite(value) else 0.0
+
+
+def _dont_chase_limit(reference: Decimal) -> Decimal:
+    """§5.5's "+2 % over reference", as a paise figure.
+
+    Quantized **down**, so the cap is never loosened by rounding. It is
+    compared against the open as a threshold rather than sent as an order
+    price, which is why it is paise and not tick aligned.
+    """
+    return (reference * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(
+        MONEY_SCALE, rounding=ROUND_FLOOR
+    )
+
+
+def _entry_qty(equity: Decimal, weight: Decimal, reference: Decimal) -> Decimal:
+    """Whole shares an entry buys: §5.6's weighted allocation of portfolio
+    value, divided by the worst price the order can fill at.
+
+    The denominator is the don't-chase limit grown by the engine's own
+    `CASH_BUFFER` (§4.1's 0.5% slippage allowance, `trading/validation.py`),
+    which is the same reservation the live engine makes for a market buy.
+    Sizing against the bare reference close would systematically overshoot:
+    the order fills at the *next* open, which the limit allows to be 2%
+    higher, and then pays slippage and charges on top. 0.5% covers the ~0.12%
+    buy-side charge at the seeded rates with room to spare, and the exact
+    affordability check still happens at the fill.
+    """
+    limit = _dont_chase_limit(reference)
+    if limit <= 0:
+        return Decimal(0)
+    return (equity * weight / (limit * (Decimal(1) + CASH_BUFFER))).to_integral_value(
+        rounding=ROUND_FLOOR
+    )

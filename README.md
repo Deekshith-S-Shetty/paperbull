@@ -59,6 +59,12 @@ nothing to stop first.
 make check     # ruff, mypy --strict, pytest (+coverage), typecheck, vitest, playwright
 ```
 
+`make coverage-domain` holds the three domain packages -- `market_data`,
+`trading` and `research` -- to a 90% floor **each**, asserted separately rather
+than as one figure over their union. A small package cannot move a combined
+percentage far enough to trip it, so a union gate would let a new package
+regress by more than half while still reporting green.
+
 ## Market data (M1a)
 
 End-of-day data comes from official NSE files: Bhavcopy (prices), full bhavdata (delivery %),
@@ -397,7 +403,10 @@ quotes; that is a different mechanism and still accurate.)*
 **An index is not tradeable, and that is enforced rather than assumed.** Four
 guard sites refuse it -- order validation, `execute_fill` (the backstop for
 trigger fires, which build their own orders and never call validation),
-instrument search, and the watchlist -- and each has a test. It is also
+instrument search, and the watchlist -- and each has a test. (M3a added a
+**fifth**, inside the backtester, for the same reason the fourth exists: a
+strategy that names an index is refused rather than quietly filtered. See
+*Research and backtesting* below.) It is also
 excluded from the live-polling keymap *structurally* rather than by
 convention: that path builds a Yahoo symbol from the instrument's own symbol,
 and `NIFTY 50` contains a space, which the symbol pattern rejects outright.
@@ -501,3 +510,93 @@ explaining the split behind it -- the Orders screen's cancellation notice is
 the only one of §3.4's two user-facing signals that shipped. Recorded, with
 the shape a fix would take, in
 `docs/superpowers/notes/2026-11-01-m2e-deferred.md`.
+
+## Research and backtesting (M3a)
+
+**There is no screen and no endpoint here yet, and that is the design.** §5's
+Strategy Arena needs a backtest figure before it can rank anything, so this
+milestone is the foundation it stands on: one `Strategy` contract, one
+point-in-time data accessor, one cost model, one backtester, and §5.7's Nifty 50
+benchmark entrant. The deliverable is a figure obtainable from a test.
+
+| `backend/src/paperbull/research/` | What it is |
+|---|---|
+| `numeric.py` | The **only** `Decimal` <-> `float` boundary in the codebase |
+| `universe.py` | `universe_at(session, as_of)` -- the survivorship-free tradeable universe on a date |
+| `pit.py` | `PointInTimeData` -- the accessor that cannot look ahead |
+| `strategy.py` | §5.7's `Strategy` protocol, `TargetPosition`, `Horizon`, `RebalanceSchedule` |
+| `costs.py` | `trade_cost` / `slipped_price` -- the live engine's own charges and §4.2 slippage |
+| `backtest.py` | `run_backtest`, `run_simulation`, `score_curve` -- the costed simulation, §5.4's eight metrics and a trade count |
+| `entrants/nifty50_bh.py` | §5.7's benchmark entrant |
+
+**Money stays `Decimal`; only ratios become `float`, and only in one file.**
+§5.4 names `vectorbt` as the backtester and `vectorbt` computes in `float64`,
+while this project forbids `float` for money everywhere, with explicit
+`ROUND_HALF_UP` end to end. Both constraints are binding and they only *appear*
+to collide: prices, charges and the simulated ledger are `Decimal` all the way
+through, and what crosses into `float` is the finished equity curve and the
+statistics taken over it -- CAGR, drawdown, Sharpe, turnover. **Nobody is owed a
+CAGR.** So the conversion happens at `numeric.py`, once, at the array boundary,
+and nothing downstream of `vectorbt` is ever turned back into a stored money
+figure. There are exactly four conversion sites and they are all in
+`backtest.py`'s metrics code; a bare `float()` on a `Decimal` anywhere else in
+that package is a bug even when it computes the same number, because the
+boundary's whole value is that `grep to_float` finds every crossing.
+
+**The point-in-time guarantee is structural, not a filter.** A lookahead bug
+produces a smooth, plausible equity curve rather than an error, so it cannot be
+caught by inspecting figures -- and once three subsystems sit on top of it, every
+number above it is invalid. `PointInTimeData` therefore makes the future
+*inexpressible*:
+
+> **No method of the accessor takes an upper bound.** Every query's far end is
+> the `as_of` fixed at construction. A lookback is a count of bars, not a date,
+> so the one parameter a strategy controls cannot move the window's far end; a
+> *lower* bound is harmless and allowed (`candles_since`), because it can only
+> shrink a window whose far end is already `as_of`.
+
+Two tests hold that down -- a signature tripwire, and one that parses the module
+and requires every time-series query to carry its `trade_date <= as_of` fence --
+and the clock is `as_of` too, so there is no wall-clock read anywhere in the
+package, including in a default argument. Prices are always corporate-action
+adjusted, with the factors themselves fenced at `ex_date <= as_of`: on
+2026-10-01, a split going ex on 2026-10-15 has not happened, and adjusting for
+it would restate the whole visible price history by a factor the market had not
+yet applied.
+
+One consequence a caller must know, because composing it naively produces a
+wrong figure with no error: **the adjustment basis moves with `as_of`, so one
+historical candle has more than one correct value**, and the volume moves the
+opposite way to the price. So the strategy's view is read per rebalance date,
+while the simulation's own price path is read **once**, at a single `as_of`. A
+path stitched together from one read per date is not slightly wrong near
+ex-dates -- it is identically the *unadjusted* path.
+
+**The costs are the engine's own, not a research copy of them.** §5.7 requires
+every entrant to run through the same cost and slippage model as the paper
+trading engine, and §5.4 compares the resulting CAGR directly against the live
+record -- so a research cost model that disagreed by a paisa would not fail
+loudly, it would quietly stop meaning anything. `costs.py` calls
+`trading.charges.charge_breakdown` and `trading.pricing`'s slippage functions,
+reproduces `execute_fill`'s quantization order exactly (price to 4dp first, then
+turnover to paise), and is `Decimal` end to end.
+
+**The benchmark is a returns series, not a portfolio.** An index is not
+tradeable, so `nifty50_bh` emits no position at all -- it is scored from the
+Nifty 50 series itself through `score_curve`, the same function every entrant's
+portfolio curve goes through, so the benchmark column and the entrants are
+computed by identical arithmetic rather than by two implementations that agree
+today. Running it through the ordinary simulation instead reports a CAGR of 0,
+which is correct for a book that never traded and useless as a benchmark.
+
+**Two things to know before trusting a number out of this package.** Every
+figure it can produce today comes from fixtures: the 10-year `make backfill` has
+never been run, and the index series the benchmark needs has no backfill path at
+all. And a rebalance deliberately does not resize a position it re-selects,
+which **understates turnover and cost drag** for any rebalance strategy -- a
+known, documented position that M3c must settle with a measurement before the
+momentum replicas ship, rather than an accident.
+
+The decisions this milestone took against its own plan and against the spec are
+in `docs/superpowers/notes/2026-11-14-m3a-rulings.md`; what it left undone is in
+`docs/superpowers/notes/2026-11-14-m3a-deferred.md`.

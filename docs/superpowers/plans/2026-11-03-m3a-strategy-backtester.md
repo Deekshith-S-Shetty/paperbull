@@ -32,7 +32,7 @@ Copied from the spec and from constraints this project has established and
 measured. Every task's requirements implicitly include this section.
 
 - **Money and quantities are `Decimal` with explicit `ROUND_HALF_UP`, never
-  `float`.** Scales: `candles_daily` OHLC `NUMERIC(18,4)`, `holdings.qty`
+  `float`.** Scales: `candles_daily` OHLC `NUMERIC(14,4)`, `holdings.qty`
   `NUMERIC(18,8)`, `holdings.avg_cost` `NUMERIC(14,4)`,
   `cash_ledger.amount` `NUMERIC(18,2)`, `corporate_actions.price_factor`
   `NUMERIC(20,10)`.
@@ -58,6 +58,30 @@ measured. Every task's requirements implicitly include this section.
 - Lock order, where this plan touches engine tables: every path locking more
   than one of {portfolio, holding, plan, order} takes the **`Portfolio`** lock
   first. M3a is read-only against those tables and should stay that way.
+
+### How to sabotage a test, and how not to (Ruling 17 — earned twice, painfully)
+
+Every task on this plan verifies its tests actually fire by breaking the code
+and watching them fail. Twenty-one mutations on this project have failed to
+fire, in seven distinct shapes, so the discipline is not optional. Two rules
+about the *mechanics*:
+
+1. **Restore with `cp`, never with `git checkout -- <path>`.** Copy the file to
+   a backup, sabotage, measure, copy back. `git checkout --` reverts the whole
+   file to HEAD, which silently destroys any **uncommitted edit in flight** —
+   including edits elsewhere in the same file that have nothing to do with the
+   sabotage. This destroyed real work twice on this plan: once the controller
+   destroyed an implementer's 129 uncommitted lines, and once the implementer
+   did the same to its own. Recovery was possible only because Python happened
+   to leave a `.pyc` behind, which is an accident and not a safety net.
+   **"Commit before you mutate" is not sufficient** — it protects the committed
+   state, not the edit in flight.
+2. **Assert the match count of your sabotage, not just that something failed.**
+   A sabotage pattern that matches zero lines leaves the code untouched, so the
+   suite stays green and proves nothing. That has happened twice here — once
+   because the pattern omitted a trailing comment, once on a non-matching field
+   list. `grep -c` your pattern before you believe a result, and treat "N
+   passed" after a zero-match sabotage as **no evidence at all**.
 
 ### Two pre-flight findings that bind this plan
 
@@ -179,7 +203,7 @@ Expected: collection error — `paperbull.research` does not exist.
 ```python
 from decimal import ROUND_HALF_UP, Decimal
 
-PRICE_SCALE = Decimal("0.0001")   # candles_daily OHLC, NUMERIC(18,4)
+PRICE_SCALE = Decimal("0.0001")   # candles_daily OHLC, NUMERIC(14,4)
 MONEY_SCALE = Decimal("0.01")     # cash_ledger.amount, NUMERIC(18,2)
 QTY_SCALE = Decimal("0.00000001") # holdings.qty, NUMERIC(18,8)
 
@@ -504,8 +528,45 @@ be computed by hand and written into the test as a literal.
 - Test: `backend/tests/research/test_nifty50_bh.py`
 
 **Interfaces:**
-- Consumes: `Strategy` (Task 4), `PointInTimeData` (Task 3).
+- Consumes: `Strategy` (Task 4), `PointInTimeData` (Task 3) — specifically
+  `index_series(series_key: str, lookback: int) -> list[SeriesPoint]`, where
+  `SeriesPoint` carries `trade_date` and `value`; `series/keys.py`'s
+  `NIFTY_50`; and from Task 6 `run_backtest`, `BacktestResult`, and
+  **`score_curve(curve: Sequence[tuple[date, Decimal]]) -> BacktestResult`**.
 - Produces: a `Strategy` implementation with `code = "nifty50_bh"`.
+
+**`score_curve` is Task 6's, added in its fix round — see Ruling 15.** This
+task does **not** touch `backtest.py`. An earlier version of Ruling 13 told
+this task to score the benchmark "through the same metric computation the
+backtester uses" on the premise that such a path was already public. It was
+not: `_statistics` is module-private and returns three of the nine metrics,
+and `_metrics` is a method on `_Simulation` needing `gross`, `returns`,
+`fills` and the simulation's own days and initial cash. So this task's only
+routes were a cross-module private import or a reimplementation of CAGR — the
+second being exactly what Ruling 13 existed to prevent. Task 6 now exposes
+`score_curve`, so build the benchmark's equity curve as
+`[(point.trade_date, point.value) for point in series]` and hand it straight
+to that function. `trades`, `cost_drag`, `hit_rate`, `avg_win`, `avg_loss` and
+`turnover` come back structurally zero and that is correct — an index
+reference executes no trades, pays no charges and suffers no drag. If
+`score_curve` is absent from `backtest.py` when you start, stop and report it
+rather than reaching for `_statistics`.
+
+**It shipped in `1950eeb` with exactly that signature.** Three things about it
+you need:
+- It raises `ValueError` below two points, like `run_simulation` — one value
+  spans no return period. Your fixture series needs at least two.
+- `_metrics` routes through it, so the benchmark and every entrant are scored
+  by one function rather than two that agree today. Do not add a parallel path.
+- **Its max drawdown is computed from the level curve, not the return series**,
+  and that was a bug fix in the same commit. `vectorbt`'s returns accessor
+  rebases at the second point, so the first point could never be the peak and
+  any decline beginning on day one was missed in full — on a flat-price fixture
+  it reported exactly `0.0` for a curve that had fallen. This matters to you
+  directly: §5.7's champion rule gates on `max drawdown <= 25%` **measured
+  against the benchmark you are building**, so if your fixture series starts
+  at its peak, the drawdown you assert is one the old code would have reported
+  as smaller or as zero. Assert the figure you compute by hand from the levels.
 
 §5.7's benchmark row: *"Nifty 50 buy & hold — benchmark — Index series."* The
 simplest entrant that exists, chosen deliberately as M3a's final task because
@@ -519,9 +580,23 @@ hold benchmark cannot be expressed without doing so, say that in the report
 rather than widening the guard — four guard sites enforce this and each has a
 test.
 
-- [ ] **Step 1: Write the failing tests.** It emits no index `TargetPosition`;
-  over a fixture series its backtest CAGR matches a hand-computed figure; it is
-  insensitive to `as_of` beyond needing one price.
+- [ ] **Step 1: Write the failing tests.** It emits no index
+  `TargetPosition`; **its CAGR is computed from the index *series*, not from
+  the simulated portfolio** (corrected during execution — see below); and it
+  is insensitive to `as_of` beyond needing one price.
+
+  **Corrected after Task 6 (Ruling 13).** This step originally said "over a
+  fixture series its backtest CAGR matches a hand-computed figure", which
+  assumed `run_backtest` scores the benchmark. It does not, and Task 6
+  measured why: because `select` returns `[]` (Ruling 4 — a benchmark is a
+  returns series, not a portfolio), the simulated portfolio never trades, so
+  `run_backtest` reports **CAGR 0**. That is *correct for a portfolio that
+  never traded* and useless as a benchmark column. So the benchmark's equity
+  curve is built from `PointInTimeData.index_series` and run through **the
+  same metric computation the backtester uses**, so benchmark and entrants
+  are measured by identical formulas rather than merely comparable ones.
+  Task 7 must **also** still assert the harness scores a position-free
+  entrant without raising (`trades == 0`).
 - [ ] **Step 2: Run them, watch them fail.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Mutate.** Make it emit an index position (must fail a named
@@ -530,11 +605,57 @@ test.
 
 ---
 
-## Task 8: Docs, the deferred note, and the gate
+## Task 8: Docs, the ruling log, the deferred note, and the gate
 
 **Files:**
+- Create: `docs/superpowers/notes/<date>-m3a-rulings.md`
 - Create: `docs/superpowers/notes/<date>-m3a-deferred.md`
-- Modify: `README.md`
+- Modify: `README.md`, `Makefile:59-61`
+
+- [ ] **Step 0: The ruling log — do this first, because its source is
+  deleted.** Every milestone in this project has one
+  (`2026-10-30-m2e-rulings.md` is the most recent model; follow its shape).
+  Write it from `.superpowers/sdd/2026-11-03-m3a-strategy-backtester/progress.md`,
+  which is **git-ignored and will not survive this branch** — it is the only
+  record of why this code departs from its own plan, and once it is gone the
+  departures look like mistakes to the next reader.
+
+  **That ledger carries two ruling series. Keep them apart.**
+  - **M3a's design rulings are the low-numbered series** — decisions about this
+    milestone's code — and they are the ruling log's content. **Do not trust a
+    range quoted in this plan; the ledger kept growing after it was written.**
+    Enumerate them from the ledger itself and say in your report how many you
+    found. Expect roughly twenty.
+    **Several are not headings and appear only in prose, so `grep RULING` finds
+    well under half of them** — at the last count it found twelve of twenty.
+    Read the whole file. Two are also *corrections* to earlier rulings rather
+    than new ones (one ruling's figures were retracted and replaced on
+    different grounds); fold each correction into the ruling it corrects rather
+    than listing it twice, and say what was wrong, because the retraction is
+    the useful part.
+  - **Rulings 22 and 23 are cross-milestone *process* rulings** (a mutation is
+    exclusive over the whole working tree; a sabotage is restored by inverting
+    the edit, never by reverting the file). They govern how this skill is run,
+    not what PaperBull does. Mention them only if the log has a process
+    section; do not renumber them into M3a's series.
+
+  Three carry past this milestone and must be unmistakable in the log, because
+  each one changes a figure someone will read:
+  - **Ruling 14 (R1):** a rebalance does not resize a position it re-selects.
+    This **understates turnover and therefore cost drag** for every rebalance
+    strategy, and §5.4 names both among the deciding metrics — so the error
+    flatters exactly the entrants it applies to. Nothing in M3a exercises it
+    (the benchmark is buy-and-hold; the momentum replicas are M3c).
+    **M3c must settle it with a measurement before any momentum replica
+    ships.** Task 6's `_refuse_reweight` makes the reversal loud rather than
+    silent.
+  - **Ruling 13 + 15:** the benchmark is scored from its own series through
+    `score_curve`, not from a simulated portfolio — because `select` returning
+    `[]` makes `run_backtest` report CAGR 0, correct for a portfolio that never
+    traded and useless as a benchmark column.
+  - **Ruling 9:** `Strategy.select` is `async` where §5.7 writes a plain `def`.
+    A future reader with the spec in hand will think this is drift. It is not;
+    the sync signature is unimplementable.
 
 - [ ] **Step 1: README.** A "Research and backtesting (M3a)" section: the
   package layout, the `Decimal`/`float` boundary and *why* it exists, and the
@@ -549,9 +670,85 @@ test.
   - §10's unresolved M3 verification: whether Upstox exposes fundamentals at
     all. Not an M3a dependency; `quality50` (§5.7) is the first entrant that
     needs it.
+  - **The benchmark's scoring path is owned by M3c, and M3c must not reinvent
+    it.** `entrants/nifty50_bh.py` produces only the `Strategy`; the
+    series→curve→`score_curve` adapter lives in Task 7's tests, which is the
+    correct shape for M3a (this plan's own self-review states M3a's deliverable
+    is "a backtest figure obtainable from a test") and because only the Arena
+    runner knows the window length `index_series`'s `lookback` needs. But that
+    leaves **the adapter unowned while the scorer is shared**, and Rulings 13
+    and 15 exist precisely to stop the benchmark being computed differently
+    from the entrants. Record the exact recipe so M3c follows it rather than
+    guessing: build `[(point.trade_date, point.value) for point in series]`
+    from `PointInTimeData.index_series(nifty50_bh.SERIES_KEY, lookback)` —
+    `point.value`, **not** `point.open`, and chronological as `index_series`
+    already returns it — and hand that to `research.backtest.score_curve`. Name
+    `tests/research/test_nifty50_bh.py::test_the_benchmark_is_scored_from_its_series_not_the_simulated_portfolio`
+    as the worked example. A benchmark column built from the wrong field or the
+    wrong order would still look plausible, which is what makes this worth
+    writing down rather than trusting.
 - [ ] **Step 3: The full gate**, run as individual legs — **never `make check`
   or `make e2e`, both of which depend on `up` and would start the owner's live
-  containers.** `cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src && uv run pytest`; `make coverage-domain` (**`--cov-fail-under=90`**, and note `research` may need adding to its `--cov` list — say so if you add it); `make api-types-check`; `make frontend-check`; `cd frontend && npx playwright test`.
+  containers.** `cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src && uv run pytest`; `make api-types-check`; `make frontend-check`; `cd frontend && npx playwright test`. (All four legs are safe: `coverage-domain`, `api-types-check` and `frontend-check` declare no dependency on `up`, and the Playwright command run directly is isolated on ports 8001/5174 against `paperbull_e2e` and Redis db 2/3. It is only the `check` and `e2e` *targets* that pull in `up`.)
+
+- [ ] **Step 3a: Add `research` to the coverage gate — Ruling 2, and it is
+  mandatory, not optional.** `Makefile:59-61` currently reads:
+
+  ```make
+  coverage-domain:
+  	cd backend && uv run pytest --cov=paperbull.market_data --cov=paperbull.trading \
+  	  --cov-report=term-missing --cov-fail-under=90
+  ```
+
+  Add `--cov=paperbull.research`. A new domain package that the domain
+  coverage gate does not measure is not gated at all, and `research` is where
+  §5.4's deciding metric is computed.
+
+  **Then make the gate bind per package — Ruling 16.** Measured on the clean
+  tree at the end of Task 6:
+
+  | package | statements | missed | coverage |
+  |---|---|---|---|
+  | `trading` | 1859 | 34 | 98.17 % |
+  | `market_data` | 3106 | 235 | 92.43 % |
+  | `research` | 455 | 6 | **98.68 %** |
+  | combined TOTAL | 5420 | 275 | 95 % |
+
+  **Every package clears 90 comfortably, so nothing is wrong today — and the
+  gate still needs changing, for a reason the numbers above make concrete
+  rather than hypothetical.** `--cov-fail-under=90` is one figure over the
+  *union*. The combined total fails only when missed statements exceed 542
+  (10 % of 5420); 275 are missed now, leaving **267 statements of headroom**.
+  `research` has 455 statements. So `research` could regress from 98.68 % to
+  **40 %** — losing 267 more statements — and `coverage-domain` would still
+  report a passing 90 %.
+
+  A small package simply cannot move a combined figure enough to trip it. That
+  is not a flaw in the threshold's value; it is what a union measures. So
+  assert a floor **per package**: `coverage report --fail-under=90
+  --include=...` reads the `.coverage` data file the pytest run has already
+  written, making this three report assertions over **one** test run — no extra
+  wall-clock, and `coverage`'s own feature rather than anything hand-rolled.
+  Shape it to read like the rest of this Makefile; keep the combined figure too
+  if useful, but the per-package assertions are the gate.
+
+  Hold `research` to the same **90** as its neighbours. It is at 98.68 %, so
+  this costs nothing now and catches the regression that a union cannot see.
+  **Lowering the floor for the new package is refused in advance** — a gate
+  that relaxes to admit each new package measures nothing.
+
+  **A correction, because an earlier version of this step is in the git
+  history and was wrong.** It carried a table showing `research` at **86.13 %**
+  and argued the gate would go green over a package below the floor. That
+  measurement was real but taken on an **incomplete tree**: `backtest.py` was
+  fully written while its Task 6 fix-round tests did not yet exist. The
+  delivered code is at 98.68 %, and `research/backtest.py` specifically at
+  **99 %** with four statements missed. I also guessed from that stale run that
+  the equity-curve and `_statistics` paths were unexercised and might indicate
+  a missing integration test; that was wrong too — every test runs a full
+  backtest, so those paths cannot be uncovered. **Do not go looking for that
+  gap.** The lesson is the one this plan keeps relearning: measure the tree you
+  are about to gate, not one you measured earlier.
 - [ ] **Step 4: Commit.**
 
 ---
