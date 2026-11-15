@@ -53,10 +53,26 @@ What a fix needs, and what it does not:
   `index_close_url(day)` (`market_data/nse/urls.py:40`) is already per-day, so
   **the job itself is loopable** — what is missing is a driver, not a new
   ingest.
-- The open question is whether NSE still serves that index-close file for old
-  dates, and how far back. That is an empirical check against the archive, in
-  the same family as §10's other implementation-time verifications, and it has
-  not been made.
+- ~~The open question is whether NSE still serves that index-close file for old
+  dates, and how far back.~~ **Checked on 2026-11-15, and the answer is yes:
+  the archive serves at least ten years and the existing parser handles the old
+  files unchanged.** Six `HEAD` requests to
+  `nsearchives.nseindia.com/content/indices/ind_close_all_<ddmmyyyy>.csv` for
+  trading days spanning 2016-09-16 .. 2026-11-06 all returned **HTTP 200**.
+  Because a 200 does not prove the body is a CSV rather than an error page, the
+  oldest was fetched in full: **6,572 bytes, 69 index rows**, header
+
+  ```
+  Index Name,Index Date,Open Index Value,High Index Value,Low Index Value,Closing Index Value,…
+  ```
+
+  and the Nifty 50 row `Nifty 50,16-09-2016,8780.85,8847.65,8750.5,8779.85,…`.
+  Every column `parse_index_close` reads (`parsers.py:287-305` — `Index Name`,
+  `Index Date`, `Closing Index Value`, `Open Index Value`) is present verbatim,
+  so the schema has not drifted across the window and **no new ingest or parser
+  is needed — only the driver.** 2016-09-16 was probed because it is the start
+  date this note's own `make backfill` example uses; the true floor may be
+  earlier and was not searched for.
 - Until it is, **there is no out-of-sample benchmark column at any window
   length** — not merely a narrow one. `market_series` began accumulating on this
   branch's own timescale, so §5.7's leaderboard cannot be built at all, and the
