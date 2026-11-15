@@ -246,6 +246,16 @@ async def test_corporate_actions_backfill_keyed_by_window_start(
     # already_done and never fetched corporate actions for the extra days --
     # silently wrong adjusted history. The job must be keyed by the real
     # window start so a different window is a different job.
+    #
+    # This test is about corporate-action job keys, not the index series, so
+    # every day's index close file is simply unpublished -- one catch-all
+    # route, matched regardless of the date in the filename. Without it the
+    # per-day `market_series_backfill` job raises `AllMockedAssertionError`
+    # for each of this window's days, `run_job` swallows it as FAILED, and the
+    # test still passes because it only asserts corporate-action route counts
+    # -- so a real `sync_market_series` regression would be invisible here
+    # under several hundred lines of noise.
+    respx.get(url__regex=r".*ind_close_all.*").mock(return_value=httpx.Response(404))
     respx.get(EQUITY_LIST_URL).mock(
         return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
     )
@@ -260,6 +270,13 @@ async def test_corporate_actions_backfill_keyed_by_window_start(
     wide_route = respx.get(corporate_actions_url(date(2016, 1, 1), date(2016, 1, 5))).mock(
         return_value=httpx.Response(200, json=[])
     )
+    # Registered last so it catches only what the specific routes above did
+    # not: respx matches in registration order. Same reason as the index-close
+    # catch-all, and this half predates the index series entirely -- the
+    # bhavcopy job has run per-day here since M1 while only three days of each
+    # window are mocked, so the rest were raising `AllMockedAssertionError`
+    # into `run_job`'s `except Exception` and landing as FAILED.
+    respx.get(url__regex=r".*bhav\.csv\.zip.*").mock(return_value=httpx.Response(404))
 
     async with (
         NseHttp(tmp_path, min_interval=0.0) as http,
@@ -318,6 +335,12 @@ async def test_corporate_action_window_is_part_of_the_job_key(
     respx.get(bhavcopy_url(date(2019, 3, 1))).mock(return_value=httpx.Response(404))
     respx.get(bhavcopy_url(date(2019, 6, 28))).mock(return_value=httpx.Response(404))
     respx.get(url__regex=r".*sec_bhavdata_full.*").mock(return_value=httpx.Response(404))
+    # As above: this test asserts on corporate-action job keys, so the index
+    # series is unpublished for every day of both windows via one catch-all,
+    # and so is the bhavcopy -- only two of this window's days are mocked
+    # specifically, and the rest were landing as swallowed FAILEDs.
+    respx.get(url__regex=r".*ind_close_all.*").mock(return_value=httpx.Response(404))
+    respx.get(url__regex=r".*bhav\.csv\.zip.*").mock(return_value=httpx.Response(404))
     equity_list_header = (
         b"SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, "
         b"MARKET LOT, ISIN NUMBER, FACE VALUE\n"
