@@ -176,7 +176,7 @@ async def test_backfill_already_done_day_is_claimed_without_http_for_either_job(
 
 
 @respx.mock
-async def test_backfill_non_trading_day_skips_market_series_like_a_missing_bhavcopy(
+async def test_backfill_weekend_skips_both_jobs_without_any_http_call(
     sm: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     saturday = date(2026, 9, 12)
@@ -191,14 +191,43 @@ async def test_backfill_non_trading_day_skips_market_series_like_a_missing_bhavc
             sm, CLOCK, http, saturday, saturday, include_reference_data=False, assets=assets
         )
 
-    # `backfill_day` recognises a weekend before touching the network, so its
-    # bhavcopy route is never called. `sync_market_series` has no such
-    # pre-check and instead learns the day is unpublished from NSE's own 404
-    # -- the same `NotPublished` -> `SkipJob` conversion `backfill_day`
-    # already relies on for a missing bhavcopy -- so its route is called once
-    # and still resolves to SKIPPED, not FAILED. Either path keeps a holiday
-    # from reading as a failure.
+    # Both jobs now recognise a weekend before touching the network:
+    # `backfill_day` always has, and `market_series_backfill_day` carries the
+    # same `day.weekday() >= 5` guard `backfill_day` uses rather than
+    # `calendar.is_trading_day` -- a ten-year backfill cannot assume the
+    # calendar is seeded that far back. Neither route is called, and a
+    # weekend costs a DB write each, not an HTTP round trip.
     assert bhav_route.call_count == 0
+    assert series_route.call_count == 0
+    assert summary == BackfillSummary(
+        bhavcopy=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
+        market_series=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
+    )
+
+
+@respx.mock
+async def test_backfill_weekday_holiday_still_pays_one_404_for_market_series(
+    sm: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    # A weekday holiday is not caught by the cheap guard (it is not a
+    # calendar, deliberately -- see `market_series_backfill_day`'s
+    # docstring), so unlike the weekend case above, this one *does* cost one
+    # HTTP request, same as `backfill_day` already pays for a weekday
+    # bhavcopy that never gets published. Both still resolve to SKIPPED, not
+    # FAILED, via the existing `NotPublished` -> `SkipJob` conversion.
+    friday = date(2026, 9, 11)
+    bhav_route = respx.get(bhavcopy_url(friday)).mock(return_value=httpx.Response(404))
+    series_route = respx.get(index_close_url(friday)).mock(return_value=httpx.Response(404))
+
+    async with (
+        NseHttp(tmp_path, min_interval=0.0) as http,
+        NseHttp(tmp_path / "assets", min_interval=0.0, headers=NEUTRAL_HEADERS) as assets,
+    ):
+        summary = await run_backfill(
+            sm, CLOCK, http, friday, friday, include_reference_data=False, assets=assets
+        )
+
+    assert bhav_route.call_count == 1
     assert series_route.call_count == 1
     assert summary == BackfillSummary(
         bhavcopy=JobCounts(succeeded=0, skipped=1, failed=0, already_done=0),
