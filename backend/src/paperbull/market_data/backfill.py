@@ -9,7 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.config import get_settings
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
-from paperbull.market_data.jobs import JobDeps, backfill_day, sync_instruments, sync_market_series
+from paperbull.market_data.jobs import (
+    JobDeps,
+    backfill_day,
+    market_series_backfill_day,
+    sync_instruments,
+)
 from paperbull.market_data.nse.http import NseHttp
 from paperbull.market_data.nse.urls import corporate_actions_url
 from paperbull.platform.clock import IST, Clock, SystemClock
@@ -112,12 +117,15 @@ async def run_backfill(
         # keys, so a day already claimed for one is claimed without an HTTP
         # call while the other still runs -- the property that lets an
         # operator re-run this command and fetch only what is missing.
+        # `market_series_backfill_day` (not `sync_market_series` directly)
+        # carries the same weekday-only guard as `backfill_day`, so a weekend
+        # costs a DB write rather than an HTTP round trip on this path too.
         series_outcome = await run_job(
             sm,
             clock,
             "market_series_backfill",
             day,
-            partial(sync_market_series, deps=deps, day=day),
+            partial(market_series_backfill_day, deps=deps, day=day),
         )
         series_already_done += _tally(series_outcome, series_counts)
         print(f"{day} market_series {series_outcome.status} {series_outcome.detail}", flush=True)

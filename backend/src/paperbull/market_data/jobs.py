@@ -311,6 +311,27 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
     )
 
 
+async def market_series_backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """`sync_market_series`, with the same weekday-only guard `backfill_day` uses.
+
+    Mirrors `backfill_day` deliberately rather than `eod_ingest`'s or
+    `delivery_backfill`'s `calendar.is_trading_day(day)`: a ten-year backfill
+    window cannot assume the holiday calendar is seeded that far back, so the
+    cheap `day.weekday() >= 5` check -- not the calendar -- is what skips a
+    weekend without an HTTP call. A weekday holiday still costs one request,
+    caught by `sync_market_series`'s own `NotPublished` -> `SkipJob`
+    handling, exactly the allowance `backfill_day` makes for a weekday
+    bhavcopy that never gets published.
+
+    `sync_market_series` itself is untouched -- Celery Beat's evening job
+    keeps calling it directly, on trading evenings where this guard would be
+    a no-op anyway.
+    """
+    if day.weekday() >= 5:
+        raise SkipJob(f"{day} is a weekend")
+    return await sync_market_series(session, deps, day)
+
+
 async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> str:
     payload = await deps.http.get_json(FII_DII_URL)
     rows = parse_fii_dii(payload)
