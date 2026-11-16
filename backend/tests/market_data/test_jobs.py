@@ -21,6 +21,7 @@ from paperbull.market_data.jobs import (
     JobDeps,
     backfill_day,
     eod_ingest,
+    market_series_backfill_day,
     sync_calendar,
     sync_corporate_actions,
     sync_global_cues,
@@ -360,6 +361,50 @@ async def test_market_series_job_skips_when_nse_has_not_published(
     respx.get(index_close_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
     with pytest.raises(SkipJob):
         await sync_market_series(db_session, deps, date(2026, 9, 11))
+
+
+@respx.mock
+async def test_market_series_backfill_day_skips_weekend_without_an_http_call(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # No route registered at all -- `assert_all_mocked` (on by default) means
+    # any attempted request raises immediately, which `pytest.raises(SkipJob)`
+    # would not catch. The guard must fire before any HTTP call is made, not
+    # merely end up SKIPPED after a 404 -- those are different properties.
+    with pytest.raises(SkipJob, match="weekend"):
+        await market_series_backfill_day(db_session, deps, date(2026, 9, 12))  # Saturday
+
+
+@respx.mock
+async def test_market_series_backfill_day_still_pays_one_404_for_a_weekday_holiday(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # A weekday the calendar would call a holiday is indistinguishable from a
+    # not-yet-published trading day without the calendar, which a ten-year
+    # backfill cannot assume is seeded that far back. So, like `backfill_day`,
+    # the wrapper does not special-case it: one HTTP request, turned into
+    # SKIPPED by `sync_market_series`'s own `NotPublished` handling.
+    route = respx.get(index_close_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob):
+        await market_series_backfill_day(db_session, deps, date(2026, 9, 11))  # Friday
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_market_series_backfill_day_delegates_to_sync_market_series_on_a_weekday(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
+
+    detail = await market_series_backfill_day(db_session, deps, date(2026, 9, 11))
+    assert "indices=" in detail
+    latest = await latest_points(db_session, [keys.NIFTY_50])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
 
 
 @respx.mock
