@@ -107,6 +107,35 @@ failure look like a quiet holiday. They are now distinguishable in `job_runs`.
   cash-market FII/DII history), accept a component whose percentile window
   grows from today rather than spanning three years, or change what §6.2
   weights. That is a change to the milestone's **shape**, not its schedule.
+
+  **Probed the third source, and the spec had already named it.** §6.2's own
+  source column reads *"NSE daily reports; **NSDL for history**"* — so "is
+  there a third source" was answered in the document this plan argues from,
+  and I went looking before reading it. Third time this session; see M3a's
+  exit-date ruling for the same error.
+
+  What NSDL actually offers, probed:
+
+  - `fpi.nsdl.co.in/web/Reports/Latest.aspx` returns **200**, 59,065 bytes,
+    and does carry FPI **Net Investment** in Equity and Debt for the latest
+    date (17-Nov-2026).
+  - But it is a **.NET WebForms page**: two `__VIEWSTATE` fields, one HTML
+    table, and **no `.xls` or `.csv` link anywhere on it.** History sits
+    behind `ReportDetail.aspx?RepID=…` and needs a viewstate POST. So this is
+    an **HTML scrape against a stateful form**, not a dated-archive fetch like
+    every other ingest in this codebase — materially more work than the
+    index-close driver, which was a loop around a job that already existed,
+    and materially more fragile.
+  - **And it is FPI only.** NSDL publishes foreign-investor flows. It does not
+    publish **DII**, and §6.2 asks for *"FII **and DII** net cash-market
+    flows"*. NSE's live endpoint is the only identified source for the DII
+    half, and it serves one day.
+
+  **So even with the spec's named source, the component can only be half
+  reconstructed:** FII/FPI with real scraping effort, DII not at all. What M3b
+  must decide is what a rolling 3-year percentile means for a component whose
+  two halves have different available depths. That is the decision; the
+  scraping is downstream of it.
 - **`global:*` cues** were not investigated.
 
 ## The general lesson, which is the reusable part
