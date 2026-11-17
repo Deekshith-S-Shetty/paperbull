@@ -4,7 +4,7 @@ import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from paperbull.market_data.nse.urls import uses_udiff
 
@@ -312,12 +312,31 @@ def parse_index_close(text: str) -> list[IndexRow]:
 
 
 def parse_fo_pcr(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
+    """Put-call ratio for `symbol`'s index options, from a UDiFF F&O bhavcopy.
+
+    This function reads UDiFF column names (`TckrSymb`, `FinInstrmTp`,
+    `OptnTp`, `OpnIntrst`) -- the format NSE's F&O bhavcopy has published
+    since the 2024 cutover `uses_udiff` tracks for the equity bhavcopy -- so
+    the instrument-type code it filters on must be UDiFF's own: `IDO` for
+    index options. (UDiFF's other FO codes are `IDF` for index futures and
+    `STO`/`STF` for stock options/futures -- none of which are a Nifty PCR
+    input.) The legacy format's code for the same concept is the superficially
+    similar `OPTIDX`, under *different* column names (`SYMBOL`, `INSTRUMENT`,
+    `OPTION_TYP`) that this function does not read at all. Accepting `OPTIDX`
+    here "for safety" would not make this function parse legacy files -- it
+    would just resurrect the exact ambiguity that cost this parser two months
+    silently returning `None` against every real UDiFF file: `OPTIDX` can
+    never match a file whose columns this function reads, so a filter that
+    accepts it carries a dead branch that *looks* like legacy support while
+    providing none. Legacy support needs a second column mapping as well as a
+    second code -- a different function's job.
+    """
     text = read_zip_csv(data)
     call_oi = put_oi = Decimal(0)
     for record in csv.DictReader(io.StringIO(text)):
         if (record.get("TckrSymb") or "").strip() != symbol:
             continue
-        if not (record.get("FinInstrmTp") or "").strip().startswith("OPTIDX"):
+        if (record.get("FinInstrmTp") or "").strip() != "IDO":
             continue
         oi = _lenient_decimal("OpnIntrst", (record.get("OpnIntrst") or "").strip()) or Decimal(0)
         option_type = (record.get("OptnTp") or "").strip().upper()
@@ -327,7 +346,7 @@ def parse_fo_pcr(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
             put_oi += oi
     if call_oi == 0:
         return None
-    return (put_oi / call_oi).quantize(Decimal("0.0001"))
+    return (put_oi / call_oi).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
 def parse_fii_dii(payload: object) -> list[FlowRow]:

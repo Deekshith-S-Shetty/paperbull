@@ -293,22 +293,37 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
             continue
         points.append(SeriesPoint(key, row.day, row.close, row.open, row.high, row.low))
 
+    # "No F&O file published today" and "the file parsed, but no PCR came out
+    # of it" used to both collapse into `pcr=unavailable` here -- so when
+    # `parse_fo_pcr` stopped matching either bhavcopy format (the UDiFF
+    # cutover left its filter reading a dead legacy instrument code), every
+    # run still reported `succeeded` with that same unavailable, indistinguishable
+    # from an ordinary derivatives-lag day, and the gap went unnoticed for two
+    # months. The two are kept apart below: a genuinely unpublished file is a
+    # quiet non-event (`pcr=not_published`), but a file NSE did publish
+    # yielding no Nifty PCR is a parser defect (`pcr=no_pcr_in_file`) and
+    # worth a warning, even though -- per this job's own rule above -- neither
+    # one fails the run.
     pcr: Decimal | None = None
     try:
-        pcr = parse_fo_pcr(await deps.http.get_bytes(fo_bhavcopy_url(day), cache=True))
+        fo_bytes = await deps.http.get_bytes(fo_bhavcopy_url(day), cache=True)
     except NotPublished:
-        pcr = None  # derivatives file lags occasionally; indices are still worth writing
-    if pcr is not None:
-        points.append(SeriesPoint(keys.PCR_NIFTY, day, pcr))
+        # Derivatives file lags occasionally; indices are still worth writing.
+        pcr_detail = "not_published"
+    else:
+        pcr = parse_fo_pcr(fo_bytes)
+        if pcr is None:
+            pcr_detail = "no_pcr_in_file"
+            log.warning("F&O bhavcopy for %s fetched but yielded no Nifty PCR", day)
+        else:
+            pcr_detail = str(pcr)
+            points.append(SeriesPoint(keys.PCR_NIFTY, day, pcr))
 
     written = await upsert_points(session, points, source="nse", clock=deps.clock)
     indices = sum(
         1 for p in points if p.series_key.startswith("index:") or p.series_key == keys.INDIA_VIX
     )
-    return (
-        f"indices={indices} rejected={rejected} "
-        f"pcr={pcr if pcr is not None else 'unavailable'} written={written}"
-    )
+    return f"indices={indices} rejected={rejected} pcr={pcr_detail} written={written}"
 
 
 async def market_series_backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:
