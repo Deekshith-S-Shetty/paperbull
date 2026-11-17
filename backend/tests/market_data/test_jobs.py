@@ -567,7 +567,9 @@ async def test_market_series_job_writes_indices_when_pcr_is_not_yet_published(
     db_session: AsyncSession, deps: JobDeps
 ) -> None:
     # Decision: a missing F&O bhavcopy is a gap, not a job failure -- the
-    # index/VIX rows (already published) must still be written.
+    # index/VIX rows (already published) must still be written. The detail
+    # says "not_published" rather than the old "unavailable", distinguishing
+    # a quiet holiday from the defect the next test covers.
     respx.get(index_close_url(date(2026, 9, 11))).mock(
         return_value=httpx.Response(
             200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
@@ -576,9 +578,44 @@ async def test_market_series_job_writes_indices_when_pcr_is_not_yet_published(
     respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
 
     detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
-    assert "pcr=unavailable" in detail
+    assert "pcr=not_published" in detail
 
     latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
     assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
     assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert keys.PCR_NIFTY not in latest
+
+
+@respx.mock
+async def test_market_series_job_distinguishes_a_published_file_with_no_pcr_from_a_holiday(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    # This is the regression `parse_fo_pcr` has already had once: NSE
+    # published an F&O bhavcopy (200, a real body) but the parser's filter
+    # matched none of it, so `pcr` came out `None` for a reason that has
+    # nothing to do with a holiday. That must read differently on the job
+    # line from the 404 case above -- "no_pcr_in_file", not "not_published"
+    # -- so the next time this happens it is visible in job_runs instead of
+    # silently indistinguishable from an unpublished file for two months.
+    respx.get(index_close_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    no_nifty_rows = (
+        "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n2026-09-11,BANKNIFTY,IDO,CE,1000\n"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", no_nifty_rows)
+    respx.get(fo_bhavcopy_url(date(2026, 9, 11))).mock(
+        return_value=httpx.Response(200, content=buffer.getvalue())
+    )
+
+    detail = await sync_market_series(db_session, deps, date(2026, 9, 11))
+    assert "pcr=no_pcr_in_file" in detail
+    assert "pcr=not_published" not in detail
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
     assert keys.PCR_NIFTY not in latest
