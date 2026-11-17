@@ -36,12 +36,16 @@ def test_parse_index_close_reads_indices_and_vix() -> None:
 
 
 def test_parse_fo_pcr_divides_put_oi_by_call_oi() -> None:
+    # Synthetic rows, UDiFF's own instrument-type codes: IDO for index
+    # options, STO for stock options, IDF for index futures. The RELIANCE/STO
+    # and NIFTY/IDF rows must not move the result -- they exercise the symbol
+    # filter and the instrument-type filter respectively.
     header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
     body = (
-        "2026-09-11,NIFTY,OPTIDX,CE,328505295\n"
-        "2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
-        "2026-09-11,RELIANCE,OPTSTK,PE,999999\n"
-        "2026-09-11,NIFTY,FUTIDX,,120000\n"
+        "2026-09-11,NIFTY,IDO,CE,328505295\n"
+        "2026-09-11,NIFTY,IDO,PE,330545225\n"
+        "2026-09-11,RELIANCE,STO,PE,999999\n"
+        "2026-09-11,NIFTY,IDF,,120000\n"
     )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -54,6 +58,41 @@ def test_parse_fo_pcr_returns_none_without_call_oi() -> None:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("x.csv", "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n")
     assert parse_fo_pcr(buffer.getvalue()) is None
+
+
+def test_parse_fo_pcr_returns_none_against_the_legacy_instrument_code() -> None:
+    # `OPTIDX` is the legacy bhavcopy's instrument code for index options,
+    # under entirely different column names (SYMBOL/INSTRUMENT/OPTION_TYP)
+    # this function never reads. It must keep failing closed against UDiFF
+    # columns rather than being accepted as a second spelling of IDO -- that
+    # ambiguity (a legacy token alongside UDiFF columns) is exactly what left
+    # this parser matching neither real format for two months.
+    header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
+    body = "2026-09-11,NIFTY,OPTIDX,CE,328505295\n2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
+    assert parse_fo_pcr(buffer.getvalue()) is None
+
+
+def test_parse_fo_pcr_reads_a_real_udiff_bhavcopy() -> None:
+    """Trimmed from a real 2026-11-16 F&O bhavcopy (UDiFF), not hand-written.
+
+    Four NIFTY/IDO rows carry the PCR: call_oi=26585+3315=29900,
+    put_oi=9425+3250=12675, so PCR=12675/29900=0.4239 (ROUND_HALF_UP). The
+    other three rows are real NSE data too, each excluded for a different
+    reason -- a NIFTY/IDF future, a BANKNIFTY/IDO option (right
+    instrument-type, wrong symbol), and an ABCAPITAL/STO stock option (wrong
+    symbol and wrong instrument-type) -- so this fixture would fail this
+    exact assertion if any one of the two filters were widened to admit it.
+    """
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "BhavCopy_NSE_FO_0_0_0_20261116_F_0000.csv",
+            (FIXTURES / "fo_bhavcopy_20261116.csv").read_text(),
+        )
+    assert parse_fo_pcr(buffer.getvalue()) == Decimal("0.4239")
 
 
 def test_parse_fii_dii_reads_net_values() -> None:

@@ -54,8 +54,11 @@ DAY = date(2026, 9, 11)
 
 
 def fo_zip_bytes() -> bytes:
+    # IDO is UDiFF's own instrument-type code for index options -- the format
+    # `fo_bhavcopy_url` actually serves. `OPTIDX` is the legacy format's code,
+    # under different column names parse_fo_pcr never reads.
     header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
-    body = "2026-09-11,NIFTY,OPTIDX,CE,328505295\n2026-09-11,NIFTY,OPTIDX,PE,330545225\n"
+    body = "2026-09-11,NIFTY,IDO,CE,328505295\n2026-09-11,NIFTY,IDO,PE,330545225\n"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("BhavCopy_NSE_FO_0_0_0_20260911_F_0000.csv", header + body)
