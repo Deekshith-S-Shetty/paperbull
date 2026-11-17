@@ -1,0 +1,99 @@
+# `market_series`: measured depth, and a PCR parser that had never worked
+
+Written 2026-11-17, from an M3b pre-flight. §6.2's Market Mood Score needs its
+components over **rolling 3-year percentiles**, so the question was how much
+history exists. Measuring it first found a live bug, which is why this note
+exists rather than a plan.
+
+## What the table actually holds
+
+Read-only query against the development database, 2026-11-17:
+
+| series_key | rows | first | last | years |
+|---|---|---|---|---|
+| `index:nifty_50`, `nifty_500`, `nifty_bank`, `nifty_midcap_150`, `nifty_next_50`, `nifty_smallcap_250` | 37 each | 2026-09-15 | 2026-11-16 | 0.17 |
+| `india_vix` | 37 | 2026-09-15 | 2026-11-16 | 0.17 |
+| `flow:fii_net`, `flow:dii_net` | 27 each | 2026-10-01 | 2026-11-16 | 0.13 |
+| `global:brent`, `nasdaq`, `sp500`, `usdinr`, `ust10y` | 28–34 | 2026-10-02 | 2026-11-16 | ~0.12 |
+| **`pcr:nifty`** | **0 — the key is absent entirely** | — | — | — |
+
+Against §6.2's three years, every component is short by two orders of
+magnitude. **That is expected** — this is daily-ingest growth and the
+historical backfill has never been run. `pcr:nifty` is the exception: it is not
+short, it is **missing**, and no amount of backfill would have fixed it.
+
+## `parse_fo_pcr` matched neither file format
+
+`job_runs` showed `market_series_sync` reporting **`pcr=unavailable` on every
+successful run** while writing its index rows and returning `succeeded`.
+
+It was never the fetch. `fo_bhavcopy_url` returns HTTP 200; the 2026-11-16 file
+is 1,412,691 bytes, a valid ZIP, 43,718 rows. `parse_fo_pcr` on those exact
+bytes returned `None`.
+
+The function read **UDiFF column names** and filtered on a **legacy instrument
+code**:
+
+| | UDiFF (`BhavCopy_NSE_FO_…`) | legacy (`fo<DDMMMYYYY>bhav.csv.zip`) |
+|---|---|---|
+| columns | `TckrSymb`, `FinInstrmTp`, `OptnTp`, `OpnIntrst` | `SYMBOL`, `INSTRUMENT`, `OPTION_TYP`, … |
+| index-option code | **`IDO`** | **`OPTIDX`** |
+| parser read columns | matched | no such columns |
+| parser filtered code | `OPTIDX` never appears | would have matched |
+
+So no file could ever satisfy both halves. Measured on the real file, changing
+only the filter:
+
+```
+OPTIDX  ->  call_oi=0            put_oi=0            PCR=None
+IDO     ->  call_oi=351,441,925  put_oi=362,204,310  PCR=1.0306
+```
+
+Fixed to `IDO`. **Deliberately not made to accept `OPTIDX` as well:** that
+both-ways accept is what made the hybrid look intentional for two months, and
+`OPTIDX` cannot match a file whose columns this function reads. Supporting the
+legacy format needs a second *column mapping*, not a second code.
+
+Two further things came out of the fix. `parse_fo_pcr`'s `quantize` was
+relying on Python's default `ROUND_HALF_EVEN` against this project's global
+`ROUND_HALF_UP` rule, now explicit. And `sync_market_series` conflated "no F&O
+file published" with "file parsed, no PCR in it" — both became `pcr=None` and
+`pcr=unavailable` on a `succeeded` job, which is precisely what let a permanent
+failure look like a quiet holiday. They are now distinguishable in `job_runs`.
+
+## Archive depth, probed — what M3b can and cannot have
+
+| format | probed | result |
+|---|---|---|
+| UDiFF F&O | 2026-11-16, 2025-01-15, 2024-07-15, 2024-04-15, 2024-02-15, 2024-01-15 | **200** |
+| UDiFF F&O | 2023-11-15, 2023-08-16, 2021-11-10 | **404** |
+| legacy F&O | 2023-08-16, 2021-11-10 | **200** |
+| index close | 2016-09-16 .. 2026-11-06 (6 points) | **200** |
+
+- **Index series: ten years available**, and the backfill driver for it merged
+  in `bdde6bf`. Nothing further is needed.
+- **PCR: backfillable, with a format seam between 2023-11-15 and 2024-01-15.**
+  UDiFF alone yields **≈2.9 years** today — just short of §6.2's window — and
+  the legacy archive still serves the years before it. No new driver is
+  required for the UDiFF part: `sync_market_series` writes PCR and the per-day
+  backfill driver already calls that job, so PCR populates the moment a
+  backfill runs.
+- **FII/DII is the open risk.** `FII_DII_URL` is `…/api/fiidiiTradeReact`, a
+  live API endpoint rather than a dated archive path, so there may be **no
+  per-day historical form at all**. Not probed. **Probe this before planning
+  M3b**, because §6.2 weights a flow component that may be unobtainable for
+  three years back, and that would change the milestone's shape rather than
+  merely its schedule.
+- **`global:*` cues** were not investigated.
+
+## The general lesson, which is the reusable part
+
+A nightly job reported `succeeded` for two months while silently dropping one
+of its two outputs. Nothing was broken loudly enough to notice: the index rows
+landed, the row count rose, the dashboard tile rendered. It surfaced only
+because someone asked a *data* question — "how many rows, over what span?" —
+rather than a code question.
+
+**Before planning any milestone with a data dependency, query the table.** The
+scope note for this one said "PCR is empty", which read as "needs backfill" and
+was wrong in the way that mattered.
