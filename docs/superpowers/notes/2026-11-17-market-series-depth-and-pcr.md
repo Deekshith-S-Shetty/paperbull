@@ -78,12 +78,35 @@ failure look like a quiet holiday. They are now distinguishable in `job_runs`.
   required for the UDiFF part: `sync_market_series` writes PCR and the per-day
   backfill driver already calls that job, so PCR populates the moment a
   backfill runs.
-- **FII/DII is the open risk.** `FII_DII_URL` is `…/api/fiidiiTradeReact`, a
-  live API endpoint rather than a dated archive path, so there may be **no
-  per-day historical form at all**. Not probed. **Probe this before planning
-  M3b**, because §6.2 weights a flow component that may be unobtainable for
-  three years back, and that would change the milestone's shape rather than
-  merely its schedule.
+- **FII/DII has no backfillable source at either known NSE path. Probed, and
+  this is the finding that reshapes M3b.**
+
+  The live endpoint returns **one day only**. A single authenticated GET to
+  `…/api/fiidiiTradeReact` returns **217 bytes, exactly two rows** — DII and
+  FII for the latest trading day — with no date parameter and no history:
+
+  ```json
+  [{"category":"DII","date":"16-Nov-2026","buyValue":"11752.03","sellValue":"15271.08","netValue":"-3519.05"},
+   {"category":"FII/FPI","date":"16-Nov-2026","buyValue":"15636.88","sellValue":"10772.2","netValue":"4864.68"}]
+  ```
+
+  The obvious alternative is a dead end. `nsearchives…/content/fo/fii_stats_<DD-MMM-YYYY>.xls`
+  **is** dated and **does** go back (HTTP 200 for both 2026-11-16 and
+  2024-01-15), which makes it look like the answer — but opening it shows a
+  9,216-byte workbook of FII **derivatives** statistics: INDEX OPTIONS,
+  NIFTY/BANKNIFTY/FINNIFTY OPTIONS, STOCK FUTURES, STOCK OPTIONS, in contracts
+  and open interest. **It is a different measurement from the cash-market
+  buy/sell/net that `flow:fii_net` stores, and it carries no DII data at
+  all.** A 200 is not evidence that a file holds what you need; that lesson
+  recurs in this note twice.
+
+  So §6.2's flow component cannot be fitted over three years from anything
+  this codebase currently knows how to reach. **M3b must settle this before it
+  is planned**, and the options are a research question rather than an
+  engineering one: find a third source (SEBI and the depositories publish
+  cash-market FII/DII history), accept a component whose percentile window
+  grows from today rather than spanning three years, or change what §6.2
+  weights. That is a change to the milestone's **shape**, not its schedule.
 - **`global:*` cues** were not investigated.
 
 ## The general lesson, which is the reusable part
