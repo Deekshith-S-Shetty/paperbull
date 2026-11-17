@@ -83,8 +83,22 @@ def test_parse_fo_pcr_reads_a_real_udiff_bhavcopy() -> None:
     other three rows are real NSE data too, each excluded for a different
     reason -- a NIFTY/IDF future, a BANKNIFTY/IDO option (right
     instrument-type, wrong symbol), and an ABCAPITAL/STO stock option (wrong
-    symbol and wrong instrument-type) -- so this fixture would fail this
-    exact assertion if any one of the two filters were widened to admit it.
+    symbol and wrong instrument-type).
+
+    **Only the BANKNIFTY row is provably load-bearing, and the other two are
+    kept as schema witnesses rather than as guards.** Measured against the
+    real 43,718-row file: widening the symbol filter to admit `BANKNIFTY`
+    fails this assertion (`4.0319 != 0.4239`), but widening the
+    instrument-type filter to admit `IDF` does **not** fail it, because every
+    one of the file's 667 future rows carries a blank `OptnTp` and so never
+    reaches the CE/PE accumulators whatever the type filter says. The
+    ABCAPITAL row is doubly excluded -- the symbol filter already rejects it,
+    so widening the type filter alone cannot reach it either.
+
+    An earlier version of this docstring claimed all three rows would each
+    break the assertion. They do not, and the distinction matters: a row kept
+    because it *documents the schema* is a different thing from a row kept
+    because it *fails if a filter slips*, and only the second kind is a test.
     """
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
