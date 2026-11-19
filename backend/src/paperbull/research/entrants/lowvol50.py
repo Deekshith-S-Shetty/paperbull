@@ -32,9 +32,13 @@ only from members `realised_volatility` actually returned a `Decimal` for; a
 **Equal weight, `1 / 50`, fixed -- never `1 / len(selected)`.** See
 `entrants/momentum.py`'s module docstring for the full case: pegging the
 denominator to the nominal basket size, rather than to however many names
-actually scored, is what makes M3a's no-resize invariant
-(`_refuse_reweight`) automatic rather than something this module enforces by
-hand. `_WEIGHT_SCALE` is restated here rather than imported from
+actually scored, keeps a name's weight from depending on how many others
+happened to score that day. It does **not** keep the quantity fixed -- M3c
+reversed M3a's Ruling 1, so a rebalance re-weights every name it keeps to
+`_target_qty(equity, weight, close)` whatever its declared weight did
+(`docs/superpowers/notes/2026-11-19-r1-measurement.md`).
+
+`_WEIGHT_SCALE` is restated here rather than imported from
 `entrants/momentum.py` -- each module owns its own quantization constant,
 there being no shared scale for a portfolio weight in `research/numeric.py`.
 

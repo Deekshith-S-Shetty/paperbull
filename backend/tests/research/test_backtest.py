@@ -92,6 +92,7 @@ RATES = ChargeRates(
 )
 
 _PAISE = Decimal("0.01")
+_QTY_SCALE = Decimal("0.00000001")  # holdings.qty, NUMERIC(18,8)
 TURNOVER_PER_DAY = Decimal("10000000000.00")  # ₹1,000 cr -- see the module docstring
 ADTV = TURNOVER_PER_DAY  # constant turnover, so any 20-day mean is this exactly
 SLIPPAGE_BASE = Decimal("0.0005")  # §4.2
@@ -252,14 +253,21 @@ def _slipped(
     return (steps * tick).quantize(_PAISE, rounding=rounding)
 
 
-def _entry_qty(equity: Decimal, reference: Decimal, weight: Decimal = Decimal(1)) -> Decimal:
-    """Whole shares an entry buys, recomputed here from the two spec numbers.
+def _target_qty(equity: Decimal, reference: Decimal, weight: Decimal = Decimal(1)) -> Decimal:
+    """Whole shares a selected name should hold, recomputed here from the two
+    spec numbers.
 
     The denominator is §5.5's don't-chase limit -- the worst price the order
     can fill at -- grown by §4.1's `CASH_BUFFER`, because the fill then pays
     slippage and charges on top of that worst price. Both constants are
     restated as literals rather than imported, so this stays an independent
     derivation.
+
+    **One function for an entry and for a re-weight, which is the production
+    rule rather than this helper's convenience** (`backtest.py`'s
+    `_target_qty` docstring says why a different denominator for the sell
+    side was rejected). It means `held == target` exactly when nothing has
+    drifted, so a rebalance that changes nothing trades nothing.
     """
     limit = (reference * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(_PAISE, rounding=ROUND_FLOOR)
     return (equity * weight / (limit * (Decimal(1) + CASH_BUFFER))).to_integral_value(
@@ -313,7 +321,7 @@ async def test_a_flat_series_has_zero_cagr_before_costs_and_negative_after(
     )
 
     # Derivation, every step independent of the code under test.
-    qty = _entry_qty(INITIAL_CASH, Decimal("100"))
+    qty = _target_qty(INITIAL_CASH, Decimal("100"))
     assert qty == Decimal(9755)  # floor(1000000 / (102.00 x 1.005))
     price = _slipped(Decimal("100"), qty, buy=True)
     assert price == Decimal("100.06")
@@ -341,11 +349,18 @@ async def test_a_rising_series_yields_the_hand_computed_cagr(db_session: AsyncSe
     expected figure below is a plain division.
 
     Closes run ₹100, ₹101, ... ₹352. The entry fills at the second day's open
-    of ₹101 and is never sold, so:
+    of ₹101, and **the July rebalance trims it** -- the price outran the
+    portfolio, because the ₹12,989.09 of idle cash did not rise with it, so
+    weight 1 of ₹22,27,374.09 at a close of ₹227 is 9,571 shares against the
+    9,755 held. That trim is Ruling 1 after M3c reversed it; this test
+    carried the no-resize figure (`2.44674909`) until then, and the diff
+    between the two is the record of the reversal.
 
-        net  : cash ₹12,989.09 + 9755 x 352 = ₹34,46,749.09  ->  2.44674909
-        gross: cash ₹14,745.00 + 9755 x 352 = ₹34,48,505.00  ->  2.448505
-        drag : 2.448505 - 2.44674909                         =  0.00175591
+        entry : 9755 @ ₹101.06 slipped, ₹1,170.61 charge, cash ₹12,989.09
+        trim  : 184 @ ₹227.88 slipped (open ₹228), ₹58.84 charge
+        net   : cash ₹54,860.17 + 9571 x 352 = ₹34,23,852.17  ->  2.42385217
+        gross : ₹34,25,689.00                                 ->  2.425689
+        drag  : 2.425689 - 2.42385217                         =  0.00183683
     """
     instrument = await make_instrument(db_session, symbol="RISE", isin="INERISE0001")
     for offset, day in enumerate(YEAR_DAYS):
@@ -357,20 +372,44 @@ async def test_a_rising_series_yields_the_hand_computed_cagr(db_session: AsyncSe
         db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
     )
 
-    qty = _entry_qty(INITIAL_CASH, Decimal("100"))
+    qty = _target_qty(INITIAL_CASH, Decimal("100"))
     price = _slipped(Decimal("101"), qty, buy=True)  # fills at day two's open
     assert (qty, price) == (Decimal(9755), Decimal("101.06"))
     turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
     cost = _charges(turnover, buy=True)
     assert (turnover, cost) == (Decimal("985840.30"), Decimal("1170.61"))
+    cash = INITIAL_CASH - turnover - cost
+    assert cash == Decimal("12989.09")
 
-    net_end = INITIAL_CASH - turnover - cost + qty * Decimal("352")
-    gross_end = INITIAL_CASH - qty * Decimal("101") + qty * Decimal("352")
-    assert (net_end, gross_end) == (Decimal("3446749.09"), Decimal("3448505"))
+    # The July rebalance, derived the same way: equity is the curve's own
+    # value on the signal day, and the target is sized against that day's
+    # close exactly as the entry was sized against January's.
+    july = date(2026, 7, 1)
+    equity_at_july = dict(run.equity_curve)[july]
+    assert equity_at_july == (cash + qty * Decimal("227")).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    kept = _target_qty(equity_at_july, Decimal("227"))
+    trimmed = qty - kept
+    assert (kept, trimmed) == (Decimal(9571), Decimal(184))
+    trim_price = _slipped(Decimal("228"), trimmed, buy=False)  # next day's open
+    trim_turnover = (trimmed * trim_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    trim_cost = _charges(trim_turnover, buy=False)
+    assert (trim_price, trim_turnover, trim_cost) == (
+        Decimal("227.88"),
+        Decimal("41929.92"),
+        Decimal("58.84"),
+    )
+    cash_after_trim = cash + trim_turnover - trim_cost
+    assert cash_after_trim == Decimal("54860.17")
+
+    net_end = cash_after_trim + kept * Decimal("352")
+    gross_end = (
+        INITIAL_CASH - qty * Decimal("101") + trimmed * Decimal("228") + kept * Decimal("352")
+    )
+    assert (net_end, gross_end) == (Decimal("3423852.17"), Decimal("3425689"))
 
     # Hard literals, because the exponent is 1: CAGR *is* total return here.
-    assert run.result.cagr_after_costs == pytest.approx(2.44674909, rel=1e-12)
-    assert run.result.cost_drag == pytest.approx(0.00175591, rel=1e-9)
+    assert run.result.cagr_after_costs == pytest.approx(2.42385217, rel=1e-12)
+    assert run.result.cost_drag == pytest.approx(0.00183683, rel=1e-9)
     # ... and the two literals above are consistent with the two equity ends.
     assert run.result.cagr_after_costs == pytest.approx(
         float(net_end / INITIAL_CASH - 1), rel=1e-12
@@ -383,27 +422,45 @@ async def test_a_rising_series_yields_the_hand_computed_cagr(db_session: AsyncSe
     # not.** It starts at ₹10,00,000 of cash and drops to ₹9,98,244.09 the
     # moment the entry fills, because the fill price (₹101.06, slipped) is
     # above the mark (₹101.00) and the charge is paid on top. That is the one
-    # and only decline in the window, so max drawdown here is exactly the
-    # friction on one trade -- which is also what `cost_drag` measures, from
-    # the other end of the curve:
+    # and only decline in the window -- the trim happens on a day the rising
+    # price lifts the curve past its previous peak anyway -- so max drawdown
+    # here is exactly the friction on the *entry*:
     #
-    #     peak - trough  = 1000000.00 - 998244.09 = 1755.91
-    #     gross - net    = 3448505.00 - 3446749.09 = 1755.91
+    #     peak - trough   = 1000000.00 - 998244.09        = 1755.91
+    #     entry friction  = 9755 x (101.06 - 101) + 1170.61 = 1755.91
     #
-    # The two agree because the exponent is 1 and both are divided by the
-    # same ₹10,00,000, so this fixture pins the two fields against each other
-    # and not just against literals. Before `_statistics` read drawdown from
-    # the level curve, this reported 0.0 -- the returns accessor rebases at
-    # the second point, so a fall on the first period was invisible.
+    # **`cost_drag` and `max_drawdown` used to be the identical figure here,
+    # and the gap between them is now the trim's friction** -- which is the
+    # cleanest statement in this file of what Ruling 1's reversal costs:
+    #
+    #     gross - net     = 3425689.00 - 3423852.17       = 1836.83
+    #     trim friction   = 184 x (228 - 227.88) + 58.84  =   80.92
+    #     1755.91 + 80.92                                 = 1836.83
+    #
+    # So the two fields are still pinned against each other and against the
+    # fills, rather than only against literals. Before `_statistics` read
+    # drawdown from the level curve, the drawdown here reported 0.0 -- the
+    # returns accessor rebases at the second point, so a fall on the first
+    # period was invisible.
+    entry_friction = qty * (price - Decimal("101")) + cost
+    trim_friction = trimmed * (Decimal("228") - trim_price) + trim_cost
+    assert (entry_friction, trim_friction) == (Decimal("1755.91"), Decimal("80.92"))
     assert run.result.max_drawdown == pytest.approx(0.00175591, rel=1e-9)
-    assert run.result.max_drawdown == pytest.approx(run.result.cost_drag, rel=1e-9)
+    assert run.result.max_drawdown == pytest.approx(float(entry_friction / INITIAL_CASH), rel=1e-9)
+    assert run.result.cost_drag == pytest.approx(
+        float((entry_friction + trim_friction) / INITIAL_CASH), rel=1e-9
+    )
+    assert run.result.cost_drag > run.result.max_drawdown  # the trim is in the drag
     assert run.equity_curve[1][1] == Decimal("998244.09")
     assert run.result.trades == 0  # the position is still open at `end`
-    assert len(run.fills) == 1
-    assert run.fills[0].reason == FillReason.ENTRY
+    # Two fills, not one: the entry, and the trim a trade count never sees.
+    assert [(f.reason, f.side, f.qty) for f in run.fills] == [
+        (FillReason.ENTRY, OrderSide.BUY, qty),
+        (FillReason.RESIZE, OrderSide.SELL, trimmed),
+    ]
     # Two halves of 2026 are in the window, so a semiannual entrant selects
     # twice -- and the second selection re-picks what is already held, which
-    # is not a trade (see `backtest.py`'s no-resize ruling).
+    # is a re-weight and not a round trip.
     assert entrant.calls == [date(2026, 1, 5), date(2026, 7, 1)]
 
 
@@ -475,54 +532,49 @@ async def test_a_semiannual_schedule_is_honoured_against_a_daily_changing_select
     ]
 
 
-# ------------------------------------------------- Ruling 1: no resizing --
+# ------------------------------- Ruling 1, reversed: a rebalance re-weights --
 
 
 @pytest.mark.parametrize("direction", ["rising", "falling"])
-async def test_a_rebalance_does_not_resize_a_position_it_reselects(
+async def test_a_rebalance_resizes_a_position_it_reselects(
     db_session: AsyncSession, direction: str
 ) -> None:
-    """Ruling 1, pinned **where the resize would have been affordable**.
+    """**M3a's `test_a_rebalance_does_not_resize_a_position_it_reselects`,
+    inverted in place.** Ruling 14 said a reversal of R1 should show up as a
+    changed test rather than a changed number, so this is the same fixture
+    asserting the opposite outcome; the measurement that justified the
+    reversal is `docs/superpowers/notes/2026-11-19-r1-measurement.md`.
 
-    `test_a_rising_series_yields_the_hand_computed_cagr` looks like it pins
-    this -- it re-selects a held name at the July rebalance and asserts one
-    fill -- but at weight 1 the book is fully invested (cash ₹12,989) and the
-    resize buy would be **declined for cash** regardless. That assertion is
-    satisfied by the affordability refusal, not by the no-resize guard, so it
-    is vacuous for this purpose. Review measured exactly that: deleting the
-    guard leaves all 87 research tests passing.
+    The fixture is M3a's, unchanged, and its reasons still hold. **Weight
+    0.25, so three quarters of the book is cash throughout** -- at weight 1
+    the resize buy would be declined for cash and at 0.5 the rising
+    direction's naive re-entry would be too, which is how M3a's predecessor
+    assertion passed for the wrong reason. Both directions run, because they
+    resize opposite ways:
 
-    This fixture removes the confound by holding **weight 0.25**, so three
-    quarters of the book is cash throughout, and runs both directions because
-    they resize opposite ways:
+    - **rising** (₹100 -> ₹352): the price outruns the portfolio, because the
+      ₹7,53,323.15 of idle cash does not rise with it, so 25% of
+      ₹13,06,749.15 at a close of ₹227 is 1,403 shares against 2,438 held --
+      a **trim of 1,035**.
+    - **falling** (₹352 -> ₹100): 25% of ₹9,12,394.88 at ₹225 is 988 shares
+      against 692 held -- a **top-up of 296**, and the brief's warning about
+      M3a's vacuous F1 is answered by asserting the affordability outright
+      (₹66,418.30 needed against ₹7,53,323.15 of cash) rather than assuming
+      it.
 
-    - **rising** (₹100 -> ₹352): the price outruns the portfolio, so a 25%
-      weight needs *fewer* shares by July -- 1,403 against 2,438 held.
-    - **falling** (₹352 -> ₹100): a 25% weight needs *more* -- 988 against
-      692 held.
-
-    **Weight 0.25 rather than 0.5, and that was measured, not chosen.** At
-    0.5 the rising direction is *still* vacuous: deleting the guard makes the
-    code attempt a full re-entry at the new target size, and 3,467 shares at
-    ₹227 is ₹787,009 against ₹506,545 of cash, so the sabotage is declined for
-    cash and the test passes anyway -- the same masking this test exists to
-    escape, one layer down. At 0.25 both directions are affordable under
-    *both* plausible resize shapes (a delta order and a naive full re-entry),
-    and the assertions below check that rather than assume it.
-
-    Everything non-vacuous here is executable rather than narrated: the test
-    derives what the resize *would* have ordered from the equity curve and
-    asserts both that it differs from what is held and that the book could
-    have paid for it. When M3c reverses Ruling 1 (`clenow_momentum`,
-    `mom_regime`), this test changes -- which is the point of it.
+    Both directions also assert that **turnover and `cost_drag` carry the
+    resize**, which is the pair of figures §5.4 decides on and the pair R1
+    understated. `cost_drag` is checked against the resize fill's *own*
+    slippage and charge, so a resize routed around the cost model -- the one
+    sabotage a turnover-only assertion cannot see -- fails here.
     """
     instrument = await make_instrument(db_session, symbol="DRIFT", isin="INEDRFT0001")
     closes = [
-        str(100 + offset) if direction == "rising" else str(352 - offset)
+        Decimal(100 + offset) if direction == "rising" else Decimal(352 - offset)
         for offset in range(len(YEAR_DAYS))
     ]
     for day, close in zip(YEAR_DAYS, closes, strict=True):
-        await make_candle(db_session, instrument.id, day, close=close)
+        await make_candle(db_session, instrument.id, day, close=str(close))
     await db_session.flush()
 
     weight = Decimal("0.25")
@@ -534,62 +586,154 @@ async def test_a_rebalance_does_not_resize_a_position_it_reselects(
     # Both rebalances happened, and the second re-selected what was held.
     assert entrant.calls == [date(2026, 1, 5), date(2026, 7, 1)]
 
-    # One fill, ever: the entry. No resize at the July rebalance.
-    first_close = Decimal(closes[0])
-    held_qty = _entry_qty(INITIAL_CASH, first_close, weight)
+    # --- the entry, derived exactly as every other fixture in this file ----
+    entry_qty = _target_qty(INITIAL_CASH, closes[0], weight)
+    entry_price = _slipped(closes[1], entry_qty, buy=True)
+    entry_turnover = (entry_qty * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    entry_charge = _charges(entry_turnover, buy=True)
+    cash_after_entry = INITIAL_CASH - entry_turnover - entry_charge
+    expected_entry = {
+        "rising": (Decimal(2438), Decimal("101.06"), Decimal("753323.15")),
+        "falling": (Decimal(692), Decimal("351.18"), Decimal("756694.88")),
+    }[direction]
+    assert (entry_qty, entry_price, cash_after_entry) == expected_entry
+
+    # --- the July re-weight ------------------------------------------------
+    july = date(2026, 7, 1)
+    july_index = YEAR_DAYS.index(july)
+    assert july_index == 127
+    close_at_july = closes[july_index]
+    equity_at_july = dict(run.equity_curve)[july]
+    assert equity_at_july == (cash_after_entry + entry_qty * close_at_july).quantize(
+        _PAISE, rounding=ROUND_HALF_UP
+    )
+    target = _target_qty(equity_at_july, close_at_july, weight)
+    assert target != entry_qty, "the fixture must make the resize observable"
+    resize_qty = abs(target - entry_qty)
+    buying = target > entry_qty
+    assert buying == (direction == "falling")
+    resize_open = closes[july_index + 1]
+    resize_price = _slipped(resize_open, resize_qty, buy=buying)
+    resize_turnover = (resize_qty * resize_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    resize_charge = _charges(resize_turnover, buy=buying)
+    expected_resize = {
+        "rising": (Decimal(1403), Decimal(1035), Decimal("227.88"), Decimal("260.03")),
+        "falling": (Decimal(988), Decimal(296), Decimal("224.12"), Decimal("78.78")),
+    }[direction]
+    assert (target, resize_qty, resize_price, resize_charge) == expected_resize
+
+    # The two fills, and only two: the entry, and the re-weight.
     assert run.fills == (
         Fill(
             trade_date=YEAR_DAYS[1],
             instrument_id=instrument.id,
             side=OrderSide.BUY,
-            qty=held_qty,
-            price=run.fills[0].price,
-            charge=run.fills[0].charge,
+            qty=entry_qty,
+            price=entry_price,
+            charge=entry_charge,
             reason=FillReason.ENTRY,
         ),
+        Fill(
+            trade_date=YEAR_DAYS[july_index + 1],
+            instrument_id=instrument.id,
+            side=OrderSide.BUY if buying else OrderSide.SELL,
+            qty=resize_qty,
+            price=resize_price,
+            charge=resize_charge,
+            reason=FillReason.RESIZE,
+        ),
     )
+    # A re-weight is not a round trip: the position is still open at `end`.
     assert run.result.trades == 0
 
-    # The quantity never changed: final equity is cash-after-entry plus the
-    # *entry* quantity marked at the last close.
-    entry = run.fills[0]
-    turnover = (entry.qty * entry.price).quantize(_PAISE, rounding=ROUND_HALF_UP)
-    assert entry.charge == _charges(turnover, buy=True)
-    cash = INITIAL_CASH - turnover - entry.charge
-    assert run.equity_curve[-1][1] == cash + held_qty * Decimal(closes[-1])
-
-    # --- the half that makes this non-vacuous, computed from the run itself --
-    july = date(2026, 7, 1)
-    equity_at_july = dict(run.equity_curve)[july]
-    close_at_july = Decimal(closes[YEAR_DAYS.index(july)])
-    would_resize_to = _entry_qty(equity_at_july, close_at_july, weight)
-    assert would_resize_to != held_qty, (
-        "the fixture must make the resize observable, or this test proves nothing"
+    # **Affordability, asserted rather than assumed.** M3a's F1 was vacuous
+    # at weight 0.5 because §5.6 declined the top-up and the test passed
+    # anyway; at 0.25 the cash is three quarters of the book.
+    if buying:
+        assert resize_turnover + resize_charge == Decimal("66418.30")
+        assert resize_turnover + resize_charge < cash_after_entry
+    # ... and the buy is inside §5.5's don't-chase limit, the other way a
+    # top-up can be silently declined.
+    assert resize_open <= (close_at_july * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(
+        _PAISE, rounding=ROUND_FLOOR
     )
-    cash_at_july = equity_at_july - held_qty * close_at_july
-    if direction == "falling":
-        assert would_resize_to > held_qty  # a top-up
-        assert (would_resize_to - held_qty) * close_at_july < cash_at_july / 4
-    else:
-        assert would_resize_to < held_qty  # a reduction
-    # And the naive shape -- re-entering the whole new target size rather
-    # than ordering the delta -- is affordable too, so neither reading of
-    # "resize" is silently blocked by the cash check. This is the assertion
-    # that was missing at weight 0.5.
-    assert would_resize_to * close_at_july < cash_at_july
+
+    # --- the quantity actually held afterwards -----------------------------
+    cash_after_resize = (
+        cash_after_entry - resize_turnover - resize_charge
+        if buying
+        else cash_after_entry + resize_turnover - resize_charge
+    )
+    assert run.equity_curve[-1][1] == cash_after_resize + target * closes[-1]
+    # Whole shares, exactly representable at `holdings.qty`'s NUMERIC(18,8):
+    # `_target_qty` floors, so a re-weight can never ask for a fraction of a
+    # share and the column's eight decimal places are never exercised by one.
+    for fill in run.fills:
+        assert fill.qty == fill.qty.to_integral_value()
+        assert fill.qty == fill.qty.quantize(_QTY_SCALE)
+    assert entry_qty + (resize_qty if buying else -resize_qty) == target
+
+    # --- turnover and cost drag both carry the re-weight -------------------
+    # The expected curve is built here rather than read back: cash is flat
+    # between fills and the holding changes only on the resize day, so every
+    # point is one multiplication.
+    expected_curve = [INITIAL_CASH] + [
+        (cash_after_entry + entry_qty * closes[i])
+        if i <= july_index
+        else (cash_after_resize + target * closes[i])
+        for i in range(1, len(YEAR_DAYS))
+    ]
+    assert [value for _day, value in run.equity_curve] == expected_curve
+    mean_equity = sum(expected_curve, Decimal(0)) / len(expected_curve)
+    assert len(run.equity_curve) - 1 == TRADING_DAYS_PER_YEAR  # annualisation factor 1
+    traded = entry_qty * entry_price + resize_qty * resize_price
+    entry_only = entry_qty * entry_price
+    assert run.result.turnover == pytest.approx(float(traded / mean_equity), rel=1e-12)
+    # **The no-resize counterfactual, stated as a separate magnitude.** R1
+    # traded the entry and nothing else, so its numerator was `entry_only`;
+    # the two figures are plainly different numbers, which is what stops the
+    # assertion above from being satisfied by a run that skipped the resize.
+    expected_turnover = {"rising": 0.3789919960071435, "falling": 0.34222239626653955}[direction]
+    expected_entry_only = {"rising": 0.19363315894851157, "falling": 0.2688348956828367}[direction]
+    assert run.result.turnover == pytest.approx(expected_turnover, rel=1e-9)
+    assert float(entry_only / mean_equity) == pytest.approx(expected_entry_only, rel=1e-9)
+    assert float(entry_only / mean_equity) < run.result.turnover
+
+    # `cost_drag` is (CAGR before costs) - (CAGR after), and with 253 closes
+    # the exponent is 1, so it is exactly the friction over initial cash.
+    entry_friction = entry_qty * (entry_price - closes[1]) + entry_charge
+    resize_friction = resize_qty * abs(resize_price - resize_open) + resize_charge
+    expected_friction = {
+        "rising": (Decimal("438.85"), Decimal("384.23")),
+        "falling": (Decimal("413.12"), Decimal("114.30")),
+    }[direction]
+    assert (entry_friction, resize_friction) == expected_friction
+    assert run.result.cost_drag == pytest.approx(
+        float((entry_friction + resize_friction) / INITIAL_CASH), rel=1e-9
+    )
+    # The half R1 was missing, as its own assertion: the drag is strictly
+    # more than the entry's friction alone.
+    assert run.result.cost_drag > float(entry_friction / INITIAL_CASH)
+    assert run.result.cagr_after_costs == pytest.approx(
+        float(run.equity_curve[-1][1] / INITIAL_CASH - 1), rel=1e-12
+    )
 
 
-async def test_reselecting_a_held_position_at_a_different_weight_is_refused(
+async def test_reselecting_a_held_position_at_a_different_weight_is_resized_not_refused(
     db_session: AsyncSession,
 ) -> None:
-    """Ruling 1 cannot honour a reweight, so it refuses one rather than
-    discarding it -- the same philosophy `_check_exit_shape` applies.
+    """M3a's `test_reselecting_a_held_position_at_a_different_weight_is_
+    refused`, inverted: `_refuse_reweight` is gone and the weight is carried
+    out instead of raised on.
 
     This is the path `clenow_momentum` (ATR risk-parity sizing) and
-    `mom_regime` ("scaled to cash in Risk-off mood") will take in M3c: both
-    recompute a weight per rebalance for names they keep holding, and for
-    `mom_regime` that *is* the strategy. Failing loudly beats reporting a
-    CAGR for a strategy nobody wrote.
+    `mom_regime` ("scaled to cash in Risk-off mood") take: both recompute a
+    weight per rebalance for names they keep holding, and for `mom_regime` a
+    weight change on a held name *is* the strategy. Under R1 this fixture
+    raised `ValueError`; Task 6 could not have been built while it did.
+
+    A flat ₹100 series isolates the weight: equity barely moves, so the whole
+    change in the target quantity comes from 0.5 -> 0.25 and not from drift.
     """
     instrument = await make_instrument(db_session, symbol="REWT", isin="INEREWT0001")
     for day in YEAR_DAYS:
@@ -603,17 +747,64 @@ async def test_reselecting_a_held_position_at_a_different_weight_is_refused(
             TargetPosition(instrument_id=instrument.id, weight=Decimal(weights[index]))
         ]
     )
-    with pytest.raises(ValueError, match=r"already held at weight 0\.5 and this rebalance asks"):
-        await run_simulation(
-            db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
-        )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    entry_qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.5"))
+    entry_price = _slipped(Decimal("100"), entry_qty, buy=True)
+    entry_turnover = (entry_qty * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    cash = INITIAL_CASH - entry_turnover - _charges(entry_turnover, buy=True)
+    assert (entry_qty, entry_price, cash) == (
+        Decimal(4877),
+        Decimal("100.06"),
+        Decimal("511427.94"),
+    )
+
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    assert equity_at_july == Decimal("999127.94")
+    target = _target_qty(equity_at_july, Decimal("100"), Decimal("0.25"))
+    trimmed = entry_qty - target
+    assert (target, trimmed) == (Decimal(2436), Decimal(2441))
+    trim_price = _slipped(Decimal("100"), trimmed, buy=False)
+    trim_turnover = (trimmed * trim_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    assert (trim_price, trim_turnover) == (Decimal("99.94"), Decimal("243953.54"))
+
+    assert [(f.reason, f.side, f.qty, f.price) for f in run.fills] == [
+        (FillReason.ENTRY, OrderSide.BUY, entry_qty, entry_price),
+        (FillReason.RESIZE, OrderSide.SELL, trimmed, trim_price),
+    ]
+    assert run.fills[1].charge == _charges(trim_turnover, buy=False)
+    # Halved weight, roughly halved holding -- and the "roughly" is the
+    # friction of two fills, not a rounding artefact: 2436 against 4877/2.
+    assert target * 2 < entry_qty
 
 
-async def test_reselecting_a_held_position_at_the_same_weight_is_not_refused(
+async def test_a_constant_weight_reselection_still_re_weights_to_the_drifted_target(
     db_session: AsyncSession,
 ) -> None:
-    """The five fixed-count index replicas re-select at a constant weight, so
-    the refusal above must not catch them."""
+    """M3a's `test_reselecting_a_held_position_at_the_same_weight_is_not_
+    refused`, inverted -- and this is the test that carries the *second-order*
+    point of the R1 measurement.
+
+    The five fixed-count index replicas (`nifty200_mom30`, `midcap150_mom50`,
+    `quality50`, `lowvol50`, `dual_momentum`) re-select at a **constant**
+    weight, which is why M3a expected them to "pass through unchanged". They
+    do not: a constant weight is not a constant quantity. On a flat ₹100
+    series the only thing that moves is equity -- down by the entry's own
+    ₹1,572.06 of friction -- and that alone moves the 50% target from 4,877
+    shares to 4,873, so the July rebalance sells **4**.
+
+    **That tiny trade is the cheapest available demonstration of why R1's
+    understatement is not confined to weight-changing entrants, and of the
+    cost shape it exposes**: ₹399.76 of turnover pays ₹15.75 of charges --
+    3.9% -- because §4.4's depository charge is a flat ₹15.34 per sell
+    regardless of size. A no-trade band would suppress trades like this one,
+    and it was rejected: the engine has no minimum order value
+    (`trading/validation.py`), so a band would be an unstated parameter whose
+    only effect on the figures is to understate turnover -- the exact
+    direction of error R1 was reversed to stop.
+    """
     instrument = await make_instrument(db_session, symbol="SAMEW", isin="INESAMW0001")
     for day in YEAR_DAYS:
         await make_candle(db_session, instrument.id, day, close="100")
@@ -624,7 +815,210 @@ async def test_reselecting_a_held_position_at_the_same_weight_is_not_refused(
         db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
     )
     assert len(entrant.calls) == 2
-    assert len(run.fills) == 1
+
+    entry_qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.5"))
+    entry_price = _slipped(Decimal("100"), entry_qty, buy=True)
+    entry_turnover = (entry_qty * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    entry_charge = _charges(entry_turnover, buy=True)
+    friction = entry_qty * (entry_price - Decimal("100")) + entry_charge
+    assert friction == Decimal("872.06")
+
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    assert equity_at_july == INITIAL_CASH - friction
+    target = _target_qty(equity_at_july, Decimal("100"), Decimal("0.5"))
+    assert (entry_qty, target) == (Decimal(4877), Decimal(4873))
+
+    trim_price = _slipped(Decimal("100"), Decimal(4), buy=False)
+    trim_turnover = (Decimal(4) * trim_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    trim_charge = _charges(trim_turnover, buy=False)
+    assert (trim_turnover, trim_charge) == (Decimal("399.76"), Decimal("15.75"))
+    assert trim_charge > trim_turnover * Decimal("0.03")  # the flat ₹15.34 dominates
+
+    assert [(f.reason, f.side, f.qty, f.charge) for f in run.fills] == [
+        (FillReason.ENTRY, OrderSide.BUY, entry_qty, entry_charge),
+        (FillReason.RESIZE, OrderSide.SELL, Decimal(4), trim_charge),
+    ]
+    assert run.result.trades == 0  # a trim closes no round trip
+
+
+@pytest.mark.parametrize("direction", ["rising", "falling"])
+async def test_a_resized_position_reports_its_round_trip_on_an_average_basis(
+    db_session: AsyncSession, direction: str
+) -> None:
+    """A position that is re-weighted and then removed: one trade, priced off
+    an **average** cost basis rather than a FIFO lot queue (`_Position`).
+
+    A **quarterly** entrant over the same 253 days gives four rebalances
+    (05 Jan, 01 Apr, 01 Jul, 01 Oct), so `DRIFT` can be entered, re-weighted
+    and *removed* inside one window -- which `trades`, `hit_rate` and the two
+    averages cannot be witnessed without, since a re-weight on its own never
+    closes anything. `OTHER` takes its place from the July rebalance on, so
+    the removal is a real selection change and not an empty basket.
+
+    Two things are pinned that nothing else in this file reaches:
+
+    - **The closed return is computed against the basis of the shares still
+      held**, charges included on both ends. A top-up raises that basis, a
+      trim lowers it pro-rata, and the resulting figure is what `hit_rate`,
+      `avg_win` and `avg_loss` read.
+    - **A trim leaves the per-share basis unchanged**, which is the property
+      that makes "average basis, no lots" coherent: the shares sold cost
+      what the shares kept cost, because nothing distinguishes them. Checked
+      to the paise the pro-rata reduction is quantized at, which is the only
+      place the arithmetic can lose anything.
+    """
+    drift = await make_instrument(db_session, symbol="DRIFT", isin="INEDRFT0001")
+    other = await make_instrument(db_session, symbol="OTHER", isin="INEOTHR0001")
+    closes = [
+        Decimal(100 + offset) if direction == "rising" else Decimal(352 - offset)
+        for offset in range(len(YEAR_DAYS))
+    ]
+    for day, close in zip(YEAR_DAYS, closes, strict=True):
+        await make_candle(db_session, drift.id, day, close=str(close))
+        await make_candle(db_session, other.id, day, close="100")
+    await db_session.flush()
+
+    weight = Decimal("0.25")
+    picks = [drift.id, drift.id, other.id, other.id]
+    entrant = Entrant(
+        lambda index, _day: [TargetPosition(instrument_id=picks[index], weight=weight)],
+        rebalance=RebalanceSchedule.QUARTERLY,
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+    assert entrant.calls == [
+        date(2026, 1, 5),
+        date(2026, 4, 1),
+        date(2026, 7, 1),
+        date(2026, 10, 1),
+    ]
+
+    april, july = YEAR_DAYS.index(date(2026, 4, 1)), YEAR_DAYS.index(date(2026, 7, 1))
+    assert (april, july) == (62, 127)
+
+    entry_qty = _target_qty(INITIAL_CASH, closes[0], weight)
+    entry_price = _slipped(closes[1], entry_qty, buy=True)
+    entry_turnover = (entry_qty * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    paid = entry_turnover + _charges(entry_turnover, buy=True)
+
+    equity_at_april = dict(run.equity_curve)[date(2026, 4, 1)]
+    target = _target_qty(equity_at_april, closes[april], weight)
+    resize_qty = abs(target - entry_qty)
+    buying = target > entry_qty
+    resize_price = _slipped(closes[april + 1], resize_qty, buy=buying)
+    resize_turnover = (resize_qty * resize_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    resize_charge = _charges(resize_turnover, buy=buying)
+    expected = {
+        "rising": (Decimal(2438), Decimal(1728), Decimal(710), False),
+        "falling": (Decimal(692), Decimal(805), Decimal(113), True),
+    }[direction]
+    assert (entry_qty, target, resize_qty, buying) == expected
+
+    if buying:
+        basis = paid + resize_turnover + resize_charge
+    else:
+        # Pro-rata out, quantized to paise -- the one division in the whole
+        # accounting, and therefore the only place precision is at stake.
+        basis = paid - (paid * resize_qty / entry_qty).quantize(_PAISE, rounding=ROUND_HALF_UP)
+        # The per-share basis survives the trim, to within that quantization.
+        assert abs(basis / target - paid / entry_qty) < Decimal("0.01")
+
+    exit_price = _slipped(closes[july + 1], target, buy=False)
+    exit_turnover = (target * exit_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    exit_charge = _charges(exit_turnover, buy=False)
+    closed = (exit_turnover - exit_charge - basis) / basis
+    expected_closed = {"rising": 1.2497994012207227, "falling": -0.3477918421655758}[direction]
+    assert float(closed) == pytest.approx(expected_closed, rel=1e-12)
+
+    assert run.result.trades == 1  # `OTHER` is still open at `end`
+    assert [(f.instrument_id, f.reason, f.qty) for f in run.fills] == [
+        (drift.id, FillReason.ENTRY, entry_qty),
+        (drift.id, FillReason.RESIZE, resize_qty),
+        (drift.id, FillReason.REMOVAL, target),
+        (other.id, FillReason.ENTRY, run.fills[3].qty),
+        (other.id, FillReason.RESIZE, run.fills[4].qty),
+    ]
+    if direction == "rising":
+        assert run.result.hit_rate == 1.0
+        assert run.result.avg_win == pytest.approx(expected_closed, rel=1e-12)
+        assert run.result.avg_loss == 0.0
+    else:
+        assert run.result.hit_rate == 0.0
+        assert run.result.avg_win == 0.0
+        assert run.result.avg_loss == pytest.approx(expected_closed, rel=1e-12)
+
+
+async def test_a_sell_larger_than_the_holding_is_refused(db_session: AsyncSession) -> None:
+    """`_execute`'s oversell refusal, called directly because nothing builds
+    such an order.
+
+    Every sell this module constructs is either a removal of `position.qty`,
+    a trigger on `position.qty`, or a trim of `held - target` with
+    `target >= 0`, so the branch is unreachable through the supported path --
+    the same shape as `_triggers`' `entry_date >= day` backstop, and kept for
+    the same reason. **It is not an invention either: the live engine refuses
+    the identical thing** (`trading/validation.py`: "short selling is not
+    supported"), so a backtester that quietly closed the position and booked
+    the extra shares would disagree with the engine §5.7 requires it to be
+    comparable against.
+
+    Deleting the raise leaves `order.qty == position.qty` false and
+    `order.qty > position.qty` falling into the partial branch, which drives
+    `position.qty` negative and credits cash for shares the book never held.
+    """
+    instrument = await make_instrument(db_session, symbol="OVER", isin="INEOVER0001")
+    days = weekdays(date(2026, 1, 5), 3)
+    for day in days:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    simulation = backtest_module._Simulation(
+        db_session,
+        Entrant(lambda _i, _d: []),
+        days=days,
+        rates=RATES,
+        initial_cash=INITIAL_CASH,
+    )
+    assert await simulation._bar(instrument.id, days[1]) is not None
+
+    positions = {
+        instrument.id: backtest_module._Position(
+            qty=Decimal(10),
+            entry_date=days[0],
+            paid=Decimal("1000.00"),
+            exit_date=None,
+            plan=ExitPlan(stop_loss=None, target=None),
+        )
+    }
+    order = backtest_module._Order(
+        instrument_id=instrument.id,
+        side=OrderSide.SELL,
+        qty=Decimal(11),
+        reference=None,
+        limit=None,
+        slips=True,
+        reason=FillReason.RESIZE,
+    )
+    with pytest.raises(ValueError, match=r"is held at 10 and a resize sell asks for 11"):
+        await simulation._execute(order, days[1], INITIAL_CASH, positions)
+    # Exactly the holding is fine, and closes the position.
+    whole = await simulation._execute(
+        backtest_module._Order(
+            instrument_id=instrument.id,
+            side=OrderSide.SELL,
+            qty=Decimal(10),
+            reference=None,
+            limit=None,
+            slips=True,
+            reason=FillReason.REMOVAL,
+        ),
+        days[1],
+        INITIAL_CASH,
+        positions,
+    )
+    assert whole is not None
+    assert positions == {}
 
 
 # --------------------------------------- constraint 1: one `as_of`, always --
@@ -683,7 +1077,7 @@ async def test_a_bonus_inside_the_window_moves_the_equity_curve_by_no_more_than_
     assert returns[ex_date] == 0.0
     assert returns[date(2026, 1, 14)] == 0.0
     # The one real move is the entry, and it is the cost of the entry.
-    qty = _entry_qty(INITIAL_CASH, Decimal("1000"))
+    qty = _target_qty(INITIAL_CASH, Decimal("1000"))
     price = _slipped(Decimal("1000"), qty, buy=True)
     turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
     settled = INITIAL_CASH - turnover - _charges(turnover, buy=True) + qty * Decimal("1000")
@@ -918,7 +1312,6 @@ async def test_the_entry_day_backstop_suppresses_a_trigger_directly(
             paid=Decimal("1000.00"),
             exit_date=None,
             plan=ExitPlan(stop_loss=Decimal("95"), target=Decimal("120")),
-            weight=Decimal("1"),
         )
 
     # Entered today: suppressed, even though the bar's low of ₹90 is through
@@ -1201,13 +1594,16 @@ async def test_an_entry_the_cash_cannot_cover_is_not_taken(db_session: AsyncSess
     is available**; otherwise logged `not_taken`".
 
     **This rule earns a test of its own because it is strong enough to hide
-    other tests' failures.** It is what made the first attempt at
+    other tests' failures.** It is what made the first attempt at M3a's
     `test_a_rebalance_does_not_resize_a_position_it_reselects` vacuous in the
     rising direction, and what made the original rising-series test look as
     though it pinned Ruling 1 when it did not: a fully invested book declines
     the next buy for cash, so "no second fill" proves nothing about *why*.
     A mechanism that can mask an assertion should itself be pinned, so that
-    it is a known quantity rather than an ambient one.
+    it is a known quantity rather than an ambient one -- and it still can
+    mask one now that the rebalance re-weights, which is why the top-up in
+    `test_a_rebalance_resizes_a_position_it_reselects` asserts its own
+    affordability instead of assuming it.
 
     Two names at weight 0.6 ask for 120% of the book. The first fills; the
     second needs ₹5,86,346.59 against ₹4,13,653.41 left, and is dropped with
@@ -1231,7 +1627,7 @@ async def test_an_entry_the_cash_cannot_cover_is_not_taken(db_session: AsyncSess
     )
 
     # Derivation: both orders are sized identically, and only one fits.
-    qty = _entry_qty(INITIAL_CASH, Decimal("100"), Decimal("0.6"))
+    qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.6"))
     assert qty == Decimal(5853)
     price = _slipped(Decimal("100"), qty, buy=True)
     turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
@@ -1334,7 +1730,7 @@ async def test_the_equity_curve_marks_holdings_at_the_close_not_the_open(
 
     # The entry is sized on the ₹100 signal close and fills at the ₹90 open,
     # which is inside §5.5's ₹102.00 cap. Derived, not read back.
-    qty = _entry_qty(INITIAL_CASH, Decimal("100"))
+    qty = _target_qty(INITIAL_CASH, Decimal("100"))
     price = _slipped(Decimal("90"), qty, buy=True)
     assert (qty, price) == (Decimal(9755), Decimal("90.05"))
     turnover = (qty * price).quantize(_PAISE, rounding=ROUND_HALF_UP)
@@ -1402,7 +1798,7 @@ async def test_an_open_above_the_dont_chase_limit_is_not_taken(db_session: Async
     # thing that can have stopped it. Derived here, not read back from the
     # module: half the portfolio sized on the ₹100 close, filled at the ₹103
     # open it would have chased.
-    qty = _entry_qty(INITIAL_CASH, Decimal("100"), weight=Decimal("0.5"))
+    qty = _target_qty(INITIAL_CASH, Decimal("100"), weight=Decimal("0.5"))
     assert qty == Decimal(4877)
     chased = _slipped(Decimal("103"), qty, buy=True)
     turnover = (qty * chased).quantize(_PAISE, rounding=ROUND_HALF_UP)
@@ -1739,9 +2135,10 @@ def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule:
     and used to fall through to the semiannual return -- the **least
     frequent** cadence, and so the flattering direction: a weekly entrant
     silently rebalanced twice a year, reporting a CAGR, turnover and cost drag
-    for a strategy nobody wrote. `_refuse_reweight`, the module's loud refusal
-    for the *other* unimplementable instruction, would never fire either,
-    because the entrant simply would not be asked.
+    for a strategy nobody wrote. Nothing downstream would notice: the
+    re-weight at each of those two phantom rebalances is a perfectly
+    well-formed set of orders, so the only symptom is a cadence the entrant
+    never declared.
 
     `"daily"` and `"weekly"` are the two that were most dangerous (they name
     real members, so a config file or registry row reads as correct);
@@ -1788,8 +2185,11 @@ async def test_score_curve_agrees_with_the_simulation_on_the_same_curve(
     assert scored.max_drawdown == run.result.max_drawdown
     assert scored.sharpe == run.result.sharpe
     # ... and the simulation's own figure is not trivially zero, or agreeing
-    # with it would prove nothing.
-    assert run.result.cagr_after_costs == pytest.approx(2.44674909, rel=1e-12)
+    # with it would prove nothing. The same figure
+    # `test_a_rising_series_yields_the_hand_computed_cagr` derives by hand,
+    # July's re-weight included -- it read 2.44674909 until M3c reversed
+    # Ruling 1 and the rebalance started trimming this position.
+    assert run.result.cagr_after_costs == pytest.approx(2.42385217, rel=1e-12)
 
 
 def test_score_curve_reports_structural_zeros_for_a_traded_nothing() -> None:

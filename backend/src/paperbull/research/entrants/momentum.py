@@ -29,14 +29,25 @@ thin universe or a run of `None` scores can hand back fewer than
 `basket_size` names -- `index_universe_at` already returns fewer than asked
 when the point-in-time universe is thinner, and this module does the same
 when `risk_adjusted_momentum` scores fewer than `basket_size` members
-`None`-free. Renormalising to the names actually held would change a held
-position's weight the next time the eligible count differs -- exactly the
-resize M3a Ruling 1's `_refuse_reweight` exists to catch. Pegging the
-denominator to the nominal basket size instead means a name selected on two
-different rebalance dates always gets the identical weight, no matter how
-many other names were eligible each time, which is what makes the no-resize
-invariant automatic here rather than something this module has to enforce
-by hand -- Task 6's `clenow_momentum` is where that stops being automatic.
+`None`-free. Renormalising to the names actually held would make a held
+position's *weight* depend on how many other names happened to be eligible
+that day, so the book would be re-weighted by a fact about the fixture
+rather than by anything §5.7 states. Pegging the denominator to the nominal
+basket size instead means a name selected on two different rebalance dates
+always gets the identical weight.
+
+**That is a statement about the weight, not about the quantity, and M3c's
+R1 measurement is where the difference turned out to matter.** Under M3a's
+Ruling 1 a constant weight meant a re-selected name was never traded again,
+and `_refuse_reweight` existed to refuse the entrants that did change a
+weight. M3c reversed that ruling
+(`docs/superpowers/notes/2026-11-19-r1-measurement.md`): a rebalance now
+re-weights every name it keeps to `_target_qty(equity, weight, close)`, so
+this entrant *does* trade at every rebalance even though its weights never
+move -- equity and prices do. Measured on this entrant over four semi-annual
+rebalances, that drift correction is 43% of its turnover and 57% of its cost
+drag. A fixed denominator is still the right reading of "top N"; it simply
+never implied a fixed share count.
 
 **A `None` score means ineligible, never zero.** `risk_adjusted_momentum`
 returns `None` for an instrument with fewer than `TWELVE_MONTH_SESSIONS + 1`

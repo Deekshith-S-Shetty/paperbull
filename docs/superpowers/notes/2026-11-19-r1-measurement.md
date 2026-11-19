@@ -1,0 +1,234 @@
+# R1 settled: a rebalance re-weights what it re-selects
+
+**M3c, Task 5.** This note discharges M3a **Ruling 14**, whose own words were:
+*"R1 stands for M3a, recorded as a known understatement, and M3c must settle it
+with a measurement before any momentum replica ships."* Task 3 built the
+replica; this is the measurement, and the ruling it produced.
+
+**Ruling: R1 is reversed.** `_refuse_reweight` is deleted and a rebalance now
+re-weights every position it re-selects, to the same target quantity a fresh
+entry would have taken. The reversal is a visible test change rather than a
+silently changed number — `test_a_rebalance_does_not_resize_a_position_it_reselects`
+became `test_a_rebalance_resizes_a_position_it_reselects` on the same fixture
+asserting the opposite outcome, which is the form Ruling 14 asked for.
+
+---
+
+## The correction the brief needs first, because it changes what was measured
+
+The task brief and Ruling 14 both describe the quantity at stake as a *weight*:
+"`NIFTY200_MOM30` is equal-weight at a fixed `1/30`, so it re-weights only when
+the basket composition changes — the difference may be modest."
+
+**That is not what this entrant does, and the difference is why the measured
+effect is 43% rather than 0.3%.** `entrants/momentum.py` pins the weight to
+`1 / basket_size`, *not* `1 / len(selected)` — its own docstring says so and
+`test_every_selected_weight_is_one_thirtieth` pins it. So the declared weight
+of a `nifty200_mom30` position is `0.033333` on **every** rebalance, whatever
+the basket composition does. `_refuse_reweight` compared declared weights, so
+it never fired for this entrant at all, in either direction. Under the brief's
+reading there would have been nothing to measure.
+
+What R1 actually suppressed is the **quantity**. `1/30` of ₹10,00,000 at a
+close of ₹1,000 and `1/30` of ₹12,00,000 at a close of ₹1,400 are the same
+weight and different share counts, so a constant-weight book drifts away from
+its own target between rebalances and R1 declined to correct it. Ruling 14's
+prose has this right where its summary does not — "an equal-weight book
+therefore drifts between rebalances" — and the drift is the whole measurement.
+
+Consequence for the brief's second-order claim: it holds, but weakly.
+Equal-weight entrants are *not* the ones where R1 "barely bites". They are the
+ones where it bites invisibly, because the guard that was supposed to make the
+behaviour loud could not see a constant weight. An ATR-sized entrant would at
+least have **raised**. This figure is still a lower bound for `clenow_momentum`,
+which re-weights for drift *and* for a changed risk-parity weight, but it is
+not a small one.
+
+---
+
+## The fixture
+
+`backend/tests/research/test_r1_resize.py`, which is the measurement harness
+and is kept so the figures can be reproduced. Both columns below come from
+`_summary(run)` in that file; the "no resize" column was taken at commit
+`e3f3d3d` with the file added and nothing else changed, the "re-weight" column
+at this commit. Reproduce either with:
+
+```bash
+cd backend && uv run pytest tests/research/test_r1_resize.py -q -s
+```
+
+| | |
+|---|---|
+| entrant | `NIFTY200_MOM30` (`research/entrants/momentum.py`), unmodified: universe 200, basket 30, weight `1/30` quantized to `0.033333`, `SEMIANNUAL` |
+| window | 2027-01-04 … 2028-12-29, **520 weekdays**, four semi-annual buckets |
+| rebalance days | 2027-01-04, 2027-07-01, 2028-01-03, 2028-07-03 (fills the next session) |
+| instruments | **35** — five more than `basket_size`, so the basket's composition can change |
+| candles | **772 per instrument**: 252 sessions before the window plus its own 520. The first rebalance therefore sees exactly **253** closes, which is `TWELVE_MONTH_SESSIONS + 1`, `risk_adjusted_momentum`'s own floor. One fewer and every score is `None`, every selection is empty, and every assertion about resizing passes vacuously |
+| prices | `close(t) = 1000 · Π(1 + drift) · (1 ± AMP)`, `open = high = low = close` |
+| `AMP` | **0.005**, alternating sign every session. Never zero, so `realised_volatility` never collapses and no score is `None` for that reason. **Half** `test_momentum_entrants.py`'s 0.01, and that matters: at 0.01 the largest day-to-day rise is `1.004 × 1.01 / 0.99 − 1` = **2.44%**, above §5.5's +2% don't-chase limit, so every buy queued on a down-wobble day would be refused at the open and the measurement would have been of the don't-chase rule |
+| drift ladder | `0.004 − rung × 0.0002`, `rung = (instrument + 7 × (t // 126)) mod 35` — the assignment rotates seven rungs every six months, so the 12-month ranking is a different permutation at each rebalance and names enter and leave |
+| turnover | ₹1,000 cr on every bar of every instrument, so `index_universe_at`'s turnover ranking is a tie broken by `instrument_id` (all 35 names are inside a "top 200") and §4.2's impact term is negligible against a ₹10L book |
+| charges | the seeded rates restated in `test_backtest.py::RATES`; initial cash ₹10,00,000 (§5.7) |
+
+---
+
+## The figures
+
+| metric | R1: no resize (`e3f3d3d`) | R1 reversed: re-weight | change |
+|---|---|---|---|
+| **`cagr_after_costs`** | `0.08929285353880156` | `0.09293371720141552` | **+0.364 pp** (+4.08%) |
+| **`turnover`** | `0.7225244033129309` | `1.0334943307009332` | **+43.04%** |
+| **`cost_drag`** | `0.001309354154967135` | `0.0020522603943613493` | **+56.74%** |
+| `max_drawdown` | `0.009861844807248166` | `0.010046844839118996` | +1.88% |
+| `sharpe` | `0.6337965430646465` | `0.6612109894650481` | +4.33% |
+| `hit_rate` | `0.0` | `0.0` | — |
+| `avg_win` | `0.0` | `0.0` | — |
+| `avg_loss` | `-0.2897989249291297` | `-0.280964000140929` | 3.05% less bad |
+| **`trades`** | `15` | `15` | **0** |
+| fills | 55 | 129 | +74 |
+| — by reason | entry 40, removal 15 | entry 45, removal 15, **resize 69** | |
+| charges paid | ₹2,126.26 | ₹3,468.76 | +63.14% |
+| traded value | ₹16,39,729.64 | ₹23,37,327.79 | +42.54% |
+| final equity | ₹11,92,615.09 | ₹12,00,839.32 | +₹8,224.23 |
+| fills per day | 05 Jan 27: 30 entry<br>02 Jul 27: 5 removal, 4 entry<br>04 Jan 28: 5 removal, 3 entry<br>04 Jul 28: 5 removal, 3 entry | 05 Jan 27: 30 entry<br>02 Jul 27: 5 removal, 5 entry, 22 resize<br>04 Jan 28: 5 removal, 5 entry, 23 resize<br>04 Jul 28: 5 removal, 5 entry, 24 resize | |
+| **names held after each rebalance** | **30, 29, 27, 25** | **30, 30, 30, 30** | |
+
+### Four readings of that table
+
+**1. The understatement is material, and it is in exactly the two metrics
+Ruling 14 named.** §5.4 lists turnover and cost drag among the deciding
+metrics, and R1 understated this entrant's by **43%** and **57%**. §5.7 records
+"~4–5% p.a. cost drag from turnover" as the expectation these figures are
+checked against; a 57% understatement of the drag is not a rounding difference
+against an expectation stated to one significant figure.
+
+**2. R1 did not flatter this entrant's CAGR — it depressed it.** Ruling 14
+predicted the error would "flatter exactly the entrants it applies to", via the
+understated cost drag. True of the cost metrics; **false of the primary
+metric** on this fixture, where re-weighting *earned* 0.36 pp of CAGR net of
+the extra ₹1,342.50 of charges, and improved drawdown and Sharpe too. That is
+fixture-specific and must not be generalised — a rotating momentum ladder makes
+re-weighting profitable, because trimming the names about to rotate down and
+topping up the ones rotating up is the strategy's own edge. The honest statement
+is the one that does not depend on the fixture: **R1 reported the wrong number
+for turnover and cost drag with a known sign, and the wrong number for CAGR
+with an unknown sign.** Both are disqualifying for a figure that selects what
+the product recommends; the second is worse, because nothing bounds it.
+
+**3. The second half of the cost is not about cost at all: R1 could not hold
+the basket.** Under R1 the book held 30 names, then 29, 27, 25. Five names left
+at each rebalance and only four, three and three replacements were affordable —
+§5.6 declined the rest, because a book that cannot trim its winners has no cash
+to buy with. **A `nifty200_mom30` replica holding 25 names is not a replica of a
+top-30 index**, and no field in `BacktestResult` says so. With the re-weight,
+all five replacements fill at every rebalance and the basket stays at 30. This
+was not predicted by Ruling 14 and is the finding this measurement adds to it.
+
+**4. The trade-shaped metrics do not move, which is the design working.**
+`trades` is 15 both ways, and `hit_rate`/`avg_win`/`avg_loss` move only because
+the removals' cost basis changed. A re-weight closes no round trip — see the
+accounting below — so reversing R1 did not quietly redefine what "a trade" is.
+
+---
+
+## What was implemented
+
+`research/backtest.py`. The rule is one sentence: **a selected name's quantity
+is `_target_qty(equity, weight, close)`, whatever it was yesterday**, and the
+difference is ordered as a delta.
+
+- `_refuse_reweight` is **deleted**, with `_Order.weight` and `_Position.weight`
+  — both existed only to feed it.
+- `_entry_qty` is renamed **`_target_qty`**: it now sizes a re-weight as well
+  as an entry, and the rename is the signal.
+- `_Simulation._rebalance` computes `target − held` for every selected name:
+  `held == 0` is an `ENTRY`, a positive delta on a held name is a `RESIZE`
+  top-up, a negative one a `RESIZE` trim, **zero is not an order at all**, and a
+  dropped name is still a `REMOVAL` of its whole quantity. One dict keyed by
+  `instrument_id`, so a name can never be both removed and re-weighted.
+- `FillReason.RESIZE` is new, so the turnover this reversal added is
+  identifiable in `BacktestRun.fills` rather than mixed into basket churn.
+- `_execute` learned three things: a buy into a held position *adds* to it
+  rather than replacing it; a sell smaller than the holding is partial; a sell
+  **larger** than the holding raises. The last mirrors the live engine's own
+  refusal (`trading/validation.py`: "short selling is not supported") rather
+  than inventing a guard.
+- `_gross_curve` accumulates quantities instead of assigning them. **This is
+  the easiest thing in the change to get wrong and the hardest to notice**: an
+  assignment or a bare `pop` corrupts only the *gross* curve, so
+  `cagr_after_costs` stays correct while `cost_drag` — the one field that makes
+  the cost model auditable from outside — moves silently. Sabotage S3 below is
+  that exact mutation.
+
+### The accounting: average basis, not lots
+
+`_Position.paid` is no longer "cash out at entry"; it is what the **currently
+held** quantity cost, charges included. A top-up adds its cash out; a trim
+removes `paid × sold / qty` quantized to paise, which leaves `paid / qty`
+unchanged; the removal reports its return against whatever is left.
+
+A FIFO lot queue was rejected rather than skipped. Lots would let a trim
+realise the gain on specific shares, which matters for tax and not at all for
+§5.4: no metric reads a per-share basis, and the four trade-shaped fields are
+per **position** — entry to removal — which is the unit §5.7 defines when it
+says a rebalance strategy "exits on removal at next rebalance". So **a trim
+realises nothing and closes no round trip.** A position never resized has
+exactly M3a's accounting, so no figure moved for an entrant that does not
+re-weight.
+
+### Two alternatives rejected, with the reasons
+
+**A different denominator for the sell side.** `_target_qty` divides by the
+don't-chase limit grown by §4.1's `CASH_BUFFER` — the worst price a *buy* can
+fill at. There is no affordability question on a trim, so `equity × weight /
+close` looks truer. It was rejected because it would make the target differ
+from the quantity an entry had just taken, so the first rebalance after **every**
+entry would top up by ~2.5% for no reason the strategy asked for — turnover
+would then be *overstated*, which is the error R1 was reversed to stop, in the
+other direction. One function means `held == target` exactly when nothing has
+drifted, which is what keeps a rebalance from trading for free.
+
+**A no-trade band.** On a flat series a constant-weight 50% position drifts by
+exactly its own entry friction, and the July rebalance sells **4 shares**:
+₹399.76 of turnover paying ₹15.75 of charges — **3.9%** — because §4.4's
+depository charge is a flat ₹15.34 per sell regardless of size. No real manager
+trades that. A band was still rejected: the engine enforces no minimum order
+value (`trading/validation.py` has none), so a band would be an unstated
+parameter, and its only effect on the figures is to understate turnover. It is
+pinned as a live cost in
+`test_a_constant_weight_reselection_still_re_weights_to_the_drifted_target`
+rather than hidden, so whoever wants a band later argues against a number.
+
+### The one residual silent discard
+
+A re-selection still does **not** carry its exit triple: a held position keeps
+the `target`/`stop`/`exit_date` it was entered with, and a re-selection naming
+different ones is discarded without a word. **This pre-dates the reversal** —
+`_refuse_reweight` compared weights only, so a changed triple at an equal
+weight was already dropped — and it is unreachable from every entrant shipped
+so far, since each rebalance replica emits the all-`None` shape. Recorded here
+for whoever first ships an entrant that is both triple-barriered and
+rebalanced; the fix is either to apply the new triple or to refuse it, and that
+is a separate ruling from this one.
+
+---
+
+## Why Task 6 is now possible
+
+`clenow_momentum` sizes by ATR risk parity, which recomputes a weight per
+rebalance for names it keeps holding, so it hit `_refuse_reweight` by design and
+could not have been built while it raised. It no longer raises, and the delta
+path it needs is the same one this measurement exercises 69 times. `mom_regime`
+("`nifty200_mom30`'s selection, scaled to cash in Risk-off mood") is unblocked
+by the same change — for that entrant a weight change on held names *is* the
+mechanic.
+
+What Task 6 inherits, and should not have to rediscover: a re-weight is sized by
+`_target_qty`, so an ATR weight arrives as a weight and the buffered denominator
+is applied to it exactly as to an entry; a top-up is subject to §5.5's
+don't-chase limit and §5.6's affordability, so an ATR weight that rises sharply
+may be only partly honoured, and the shortfall is silent (there is no
+`not_taken` record in `BacktestRun`); and the basket-completeness observation
+above applies with more force to a risk-parity book, where weights move every
+rebalance rather than only quantities.

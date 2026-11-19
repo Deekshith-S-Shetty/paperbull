@@ -95,48 +95,72 @@ until tomorrow: a same-day entry and exit would be two orders for one
 instrument on one date. It is also the honest reading of a daily bar, which
 records no intraday sequence.
 
-**One thing `_execute` does deliberately: `positions.pop(instrument_id)` has
-no default.** A second sell of an already-closed position raises `KeyError`
-rather than selling shares the book does not hold, so if the netting above is
-ever removed the result is a crash and not a silent double charge. That is
-the better failure, and it is the reason to leave the bare `pop` alone --
-"hardening" it to `pop(..., None)` would convert exactly the hazard
-`costs.py` warns about from loud to silent. (Measured: with the netting
-removed and the `pop` made tolerant, one 9,755-share position sells twice on
-one date and the ₹15.34 depository charge is collected twice, ₹30.68.)
+**One thing `_execute` does deliberately: it looks a sell's position up with
+a bare `positions[instrument_id]`, with no default and no `.get`.** A second
+sell of an already-closed position raises `KeyError` rather than selling
+shares the book does not hold, so if the netting above is ever removed the
+result is a crash and not a silent double charge. That is the better failure,
+and it is the reason to leave the bare subscript alone -- "hardening" it to
+`.get(..., None)` would convert exactly the hazard `costs.py` warns about
+from loud to silent. (Measured: with the netting removed and the lookup made
+tolerant, one 9,755-share position sells twice on one date and the ₹15.34
+depository charge is collected twice, ₹30.68.) Since Ruling 1 was reversed a
+sell may be *partial*, so the `pop` is now conditional on the quantity -- and
+a sell for **more** than is held is refused outright rather than allowed to
+close the position and overdraw the book.
 
 ----------------------------------------------------------------------------
 Rulings this module makes, and why
 ----------------------------------------------------------------------------
 
-**1. A rebalance does not resize a position it re-selects.** §5.7 states one
-rebalance mechanic -- "rebalance strategies exit on removal at next
-rebalance" -- and §5.6 sizes a position when it is *bought*. Nothing in the
-spec asks for drift correction, and inventing it would add turnover, and
-therefore cost drag, to every entrant that the spec never asked for. So an
-entry happens only into a flat position; a re-selection of something already
-held at the same weight is not an order. An equal-weight book therefore
-drifts between rebalances.
+**1. A rebalance re-weights every position it re-selects, to the same target
+quantity a fresh entry would have taken.** M3a ruled the opposite -- an entry
+only into a flat position, a re-selection left untouched, and
+`_refuse_reweight` raising on a changed weight -- and recorded in the same
+breath why that was probably wrong: a real semi-annual momentum index *does*
+re-weight at rebalance, so not re-weighting **understates turnover and
+therefore cost drag**, two of §5.4's deciding metrics, for every rebalance
+entrant. M3a could not settle it because it had no entrant to measure.
+`docs/superpowers/notes/2026-11-19-r1-measurement.md` is the measurement that
+settled it, on `nifty200_mom30` over four semi-annual rebalances; the figures
+and the reasoning live there and are not restated here.
 
-**This ruling is a blocker for two of §5.7's own v1 entrants, not a
-refinement, and it does not fail silently.** `clenow_momentum` sizes by
-**ATR risk parity** and `mom_regime` is `nifty200_mom30`'s selection
-**"scaled to cash in Risk-off mood"** -- both recompute a *weight* per
-rebalance for names the entrant keeps holding, and for `mom_regime` that is
-the entrant's core mechanic rather than a cost-accuracy detail. Under this
-ruling those weights could only be discarded, so `_refuse_reweight` raises
-instead: a re-selection naming a weight different from the one a position was
-entered at is refused, exactly as `_check_exit_shape` refuses a shape this
-module cannot honour. Reversing the ruling is M3c's work, and it brings lot
-accounting back with it (see `_Position`). The five fixed-count index
-replicas (`nifty200_mom30`, `midcap150_mom50`, `quality50`, `lowvol50`,
-`dual_momentum`) re-select at a constant weight and are unaffected, as is
-Task 7's `nifty50_bh`.
+The rule now has one sentence: **a selected name's quantity is
+`_target_qty(equity, weight, close)`, whatever it was yesterday.** That makes
+the book's composition a function of (equity, weight, price) alone and not of
+the path of previous rebalances, which is what "re-weight to target" means.
+A held name's target is computed by **the same function, with the same
+buffered denominator, as a fresh entry** -- deliberately, because any other
+denominator would make `held == target` false even when nothing had drifted
+and every rebalance would then trade for no reason. The difference is ordered
+as a delta: a top-up is a buy of `target - held` (checked against §5.5's
+don't-chase limit and §5.6's affordability like any other buy), a trim is a
+sell of `held - target`, and a zero delta is not an order at all.
 
-`test_a_rebalance_does_not_resize_a_position_it_reselects` pins the no-resize
-behaviour **where the resize would have been affordable**, in both
-directions, so a reversal in M3c shows up as a changed test rather than a
-changed number.
+**Two consequences, both deliberate.** A position is no longer "entered whole
+and exited whole", so a cost basis has to survive a partial fill -- it is an
+**average** basis, pro-rata on a trim, never a FIFO lot queue (see
+`_Position`). And a trim closes no round trip: `trades`, `hit_rate`,
+`avg_win` and `avg_loss` stay per-position, entry to removal, which is the
+unit §5.7's own "exit on removal at next rebalance" describes.
+
+This is what `clenow_momentum`'s ATR risk parity and `mom_regime`'s risk-off
+scaling needed; both recompute a weight per rebalance for names they keep
+holding, and `_refuse_reweight` raised on exactly that. It is gone, and
+`test_a_rebalance_resizes_a_position_it_reselects` is M3a's
+`test_a_rebalance_does_not_resize_a_position_it_reselects` inverted in place,
+so the reversal is a visible test change rather than a silently changed
+number.
+
+**What a re-selection still does not carry is its exit triple.** A held
+position keeps the `target`/`stop`/`exit_date` it was entered with, and a
+re-selection naming different ones is discarded without a word. That
+pre-dates this ruling -- M3a's `_refuse_reweight` compared weights only, so a
+changed triple at an equal weight was already dropped -- and it is unreachable
+from any entrant shipped so far, since every rebalance replica emits the
+all-`None` shape. It is recorded in the measurement note as the one residual
+silent discard, for whoever first ships an entrant that is both
+triple-barriered and rebalanced.
 
 **2. A queued order wins over a trigger on the same day, and takes the
 open's price.** The queued order executes at the open, which is the first
@@ -331,6 +355,14 @@ class FillReason:
 
     ENTRY = "entry"
     REMOVAL = "removal"
+    RESIZE = "resize"
+    """A re-weight of a position the rebalance kept: a top-up or a trim.
+
+    Distinct from `ENTRY` and `REMOVAL` so the turnover Ruling 1's reversal
+    added is identifiable in `BacktestRun.fills` rather than mixed into the
+    basket's own churn -- which is the whole quantity
+    `docs/superpowers/notes/2026-11-19-r1-measurement.md` measures.
+    """
 
 
 @dataclass(frozen=True)
@@ -518,8 +550,8 @@ def _rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]
     registry row or a config file is exactly how a raw string arrives. Every
     sibling refusal in this package raises on an unknown value (`trade_cost`
     and `apply_slippage` on `side`, `align_to_tick` on `direction`,
-    `_check_exit_shape` on a partial triple, `_refuse_reweight` on a
-    re-weight); this is now consistent with them instead of being the one
+    `_check_exit_shape` on a partial triple, `_execute` on a sell larger than
+    the holding); this is now consistent with them instead of being the one
     silent default.
     """
     if schedule is RebalanceSchedule.DAILY:
@@ -567,45 +599,6 @@ def _check_exit_shape(position: TargetPosition) -> None:
         )
 
 
-def _refuse_reweight(instrument_id: int, *, held: Decimal, wanted: Decimal) -> None:
-    """Refuse a rebalance that asks to change a held position's weight.
-
-    Ruling 1 does not resize a position it re-selects, so a `TargetPosition`
-    naming a different weight for something already held is an instruction
-    this module **cannot carry out**. Accepting it and dropping it would be
-    the one thing worse than refusing it: the entrant's intended book and the
-    simulated book would diverge silently, inside the figure that selects
-    what the product recommends. This applies the same philosophy as
-    `_check_exit_shape` -- refuse what cannot be honoured -- to the one other
-    instruction `TargetPosition` can carry that this module does not
-    implement.
-
-    **Two of §5.7's own v1 entrants will hit this, by design, and that is the
-    point.** `clenow_momentum` sizes by **ATR risk parity**, which recomputes
-    a weight per rebalance for names it keeps holding; `mom_regime` is
-    `nifty200_mom30`'s selection **"scaled to cash in Risk-off mood"**, so a
-    mood change is *expressed* as a weight change on held names -- for that
-    entrant it is the core mechanic, not a cost-accuracy detail. Neither can
-    be run correctly until Ruling 1 is reversed and intra-rebalance resizing
-    is implemented (with the lot accounting that brings back; see
-    `_Position`). Until then they fail loudly here instead of quietly
-    reporting a CAGR for a strategy nobody wrote.
-
-    Nothing in M3a reaches this: Task 7's only entrant is `nifty50_bh`, and
-    the five fixed-count index replicas (`nifty200_mom30`, `midcap150_mom50`,
-    `quality50`, `lowvol50`, `dual_momentum`) re-select at a constant weight,
-    so they pass through unchanged.
-    """
-    if held != wanted:
-        raise ValueError(
-            f"instrument {instrument_id} is already held at weight {held}"
-            f" and this rebalance asks for {wanted}: a rebalance does not resize a"
-            f" position it re-selects (Ruling 1), so this weight could only be"
-            f" discarded. Reversing that ruling is what `clenow_momentum`'s ATR"
-            f" risk-parity sizing and `mom_regime`'s risk-off scaling need."
-        )
-
-
 @dataclass(frozen=True)
 class _Order:
     """One netted order, carrying its pre-slippage reference rather than a
@@ -633,11 +626,6 @@ class _Order:
     target: Decimal | None = None
     stop: Decimal | None = None
     exit_date: date | None = None
-    # The weight the strategy asked for, carried so `_refuse_reweight` can
-    # compare it against the weight a held position was entered at. Defaults
-    # to zero because a sell closes a position rather than sizing one, and a
-    # sell's weight is never compared against anything.
-    weight: Decimal = Decimal(0)
 
 
 def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order]) -> list[_Order]:
@@ -666,21 +654,39 @@ def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order
 
 @dataclass
 class _Position:
-    """A held position. Entered whole and exited whole, so there are no lots.
+    """A held position, carrying an **average** cost basis, not lots.
 
-    That is a consequence of Ruling 1 (a rebalance never resizes what it
-    re-selects) plus the affordability rule (an unaffordable entry is not
-    taken rather than part-filled): every position is one clean round trip,
-    which is why `trades`, `hit_rate` and the two averages need no pro-rata
-    apportionment of an entry charge across partial exits.
+    Ruling 1's reversal means a position can be topped up and trimmed between
+    its entry and its removal, so `paid` is no longer "cash out at entry": it
+    is the cash the *currently held* `qty` cost, charges included, and
+    `paid / qty` is the average rupee-per-share basis.
+
+    **The alternative was a FIFO lot queue, and it was rejected rather than
+    skipped.** Lots would let a trim realise the gain or loss of specific
+    shares, which matters for tax reporting and matters not at all for §5.4's
+    metrics: none of CAGR, drawdown, Sharpe, turnover or cost drag reads a
+    per-share basis, and the four trade-shaped fields (`trades`, `hit_rate`,
+    `avg_win`, `avg_loss`) are per *position* -- entry to removal -- which is
+    the unit §5.7 defines when it says a rebalance strategy "exits on removal
+    at next rebalance". A queue would add a data structure, a selection
+    policy and a second definition of "a trade" to compute figures nothing
+    reports.
+
+    So the arithmetic is: a top-up adds its cash out to `paid` and its
+    quantity to `qty`; a trim removes `paid x sold / qty`, which leaves
+    `paid / qty` **unchanged** -- the trimmed shares cost what the held ones
+    cost, because they are indistinguishable by construction -- and realises
+    nothing; the removal that takes `qty` to zero reports its return against
+    whatever `paid` is left. A position that is never resized has exactly
+    M3a's accounting, so no existing figure moves for the entrants that do
+    not re-weight.
     """
 
     qty: Decimal
     entry_date: date
-    paid: Decimal  # cash out at entry, charges included
+    paid: Decimal  # cash out for the held qty, charges included
     exit_date: date | None
     plan: ExitPlan  # transient, never added to a session
-    weight: Decimal  # as entered; `_refuse_reweight` compares against this
 
 
 class _Simulation:
@@ -755,6 +761,24 @@ class _Simulation:
         the simulation's `end`-dated one. `select(data.as_of, data)` so the
         two sources of "now" in §5.7's signature cannot drift (see
         `strategy.py`).
+
+        Every selected name is sized to `_target_qty(equity, weight, close)`
+        and the **difference** against what is held becomes the order, which
+        is Ruling 1 after M3c reversed it: a name that was not held is an
+        entry, one whose target rose is a top-up, one whose target fell is a
+        trim, one that is already at target is not an order at all, and one
+        that was dropped from the selection is a removal of its whole
+        quantity. All five shapes are one dict keyed by `instrument_id`, so a
+        name cannot be both removed and re-weighted on the same day.
+
+        **A trim can suppress a trigger on the same bar, and that is
+        `_net_day_orders`' rule rather than a new one.** A queued order wins
+        and takes the open's price (Ruling 2), so a stop that would have
+        fired later in the bar is not ordered -- but a trim leaves the
+        position open with its plan intact, so the stop is still armed and
+        fires on the next bar that breaches it. Unreachable from any entrant
+        shipped so far: a rebalance replica emits no exit triple, so there is
+        no trigger to suppress.
         """
         data = PointInTimeData(self._session, day)
         targets = await self._strategy.select(data.as_of, data)
@@ -767,7 +791,7 @@ class _Simulation:
         orders: dict[int, _Order] = {}
         for instrument_id in positions:
             if instrument_id in wanted:
-                continue  # still selected: left alone, never resized (Ruling 1)
+                continue  # still selected: re-weighted below, not removed
             orders[instrument_id] = _Order(
                 instrument_id=instrument_id,
                 side=OrderSide.SELL,
@@ -778,33 +802,44 @@ class _Simulation:
                 reason=FillReason.REMOVAL,
             )
         for instrument_id, target in wanted.items():
-            if instrument_id in positions:
-                _refuse_reweight(
-                    instrument_id,
-                    held=positions[instrument_id].weight,
-                    wanted=target.weight,
-                )
-                continue  # already held at the same weight (Ruling 1)
             bar = await self._bar(instrument_id, day)
             if bar is None:
-                continue  # no price on the signal day: nothing to size against
-            qty = _entry_qty(equity, target.weight, bar.close)
-            if qty <= 0:
+                # No price on the signal day: nothing to size against, so a
+                # new name is not entered and a held one keeps the quantity
+                # it has rather than being re-weighted against a stale price.
+                continue
+            held = positions[instrument_id].qty if instrument_id in positions else Decimal(0)
+            wanted_qty = _target_qty(equity, target.weight, bar.close)
+            delta = wanted_qty - held
+            if delta == 0:
+                continue  # already at target: a rebalance that trades nothing
+            if delta < 0:
+                orders[instrument_id] = _Order(
+                    instrument_id=instrument_id,
+                    side=OrderSide.SELL,
+                    qty=-delta,
+                    reference=None,  # fills at tomorrow's open
+                    limit=None,  # the don't-chase cap is a buyer's rule
+                    slips=True,
+                    reason=FillReason.RESIZE,
+                )
                 continue
             orders[instrument_id] = _Order(
                 instrument_id=instrument_id,
                 side=OrderSide.BUY,
-                qty=qty,
+                qty=delta,
                 reference=None,  # fills at tomorrow's open
                 # §5.5: the limit is +2% over the *reference close of t*, and
                 # `bar.close` is that close read from the single-`as_of` path.
                 limit=_dont_chase_limit(bar.close),
                 slips=True,
-                reason=FillReason.ENTRY,
-                weight=target.weight,
-                target=target.target,
-                stop=target.stop,
-                exit_date=target.exit_date,
+                reason=FillReason.ENTRY if held == 0 else FillReason.RESIZE,
+                # The exit triple rides only on an order that *opens* a
+                # position; a top-up into a held one keeps the plan it was
+                # entered with (see Ruling 1's last paragraph).
+                target=target.target if held == 0 else None,
+                stop=target.stop if held == 0 else None,
+                exit_date=target.exit_date if held == 0 else None,
             )
         return orders
 
@@ -982,22 +1017,48 @@ class _Simulation:
             if turnover + charge > cash:
                 return None  # §5.6: "otherwise logged `not_taken`"
             cash -= turnover + charge
-            positions[order.instrument_id] = _Position(
-                qty=order.qty,
-                entry_date=day,
-                paid=turnover + charge,
-                exit_date=order.exit_date,
-                weight=order.weight,
-                # A **transient** `ExitPlan`, never added to a session and
-                # never persisted: it exists only so `evaluate_candle` can be
-                # reused rather than §4.3's gap rule and stop-before-target
-                # ordering reimplemented here. M3a writes nothing.
-                plan=ExitPlan(stop_loss=order.stop, target=order.target),
-            )
+            open_position = positions.get(order.instrument_id)
+            if open_position is None:
+                positions[order.instrument_id] = _Position(
+                    qty=order.qty,
+                    entry_date=day,
+                    paid=turnover + charge,
+                    exit_date=order.exit_date,
+                    # A **transient** `ExitPlan`, never added to a session and
+                    # never persisted: it exists only so `evaluate_candle` can
+                    # be reused rather than §4.3's gap rule and
+                    # stop-before-target ordering reimplemented here. This
+                    # module writes nothing.
+                    plan=ExitPlan(stop_loss=order.stop, target=order.target),
+                )
+            else:
+                # A top-up: the average basis absorbs it, and `entry_date`
+                # stays the position's own inception so the one-order-per-day
+                # backstop in `_triggers` keeps measuring from there.
+                open_position.qty += order.qty
+                open_position.paid += turnover + charge
         else:
-            position = positions.pop(order.instrument_id)
+            # Bare subscript, no `.get`: a sell of something not held must
+            # raise rather than overdraw the book. See the module docstring.
+            position = positions[order.instrument_id]
+            if order.qty > position.qty:
+                raise ValueError(
+                    f"instrument {order.instrument_id} is held at {position.qty} and a"
+                    f" {order.reason} sell asks for {order.qty}: this module never"
+                    f" shorts, so a sell larger than the holding is a bug in whatever"
+                    f" built the order, not a position to close"
+                )
             cash += turnover - charge
-            closed = (turnover - charge - position.paid) / position.paid
+            if order.qty == position.qty:
+                del positions[order.instrument_id]
+                closed = (turnover - charge - position.paid) / position.paid
+            else:
+                # A trim realises nothing and closes no round trip: the basis
+                # goes out pro-rata, which leaves `paid / qty` unchanged.
+                position.paid -= (position.paid * order.qty / position.qty).quantize(
+                    MONEY_SCALE, rounding=ROUND_HALF_UP
+                )
+                position.qty -= order.qty
         fill = Fill(
             trade_date=day,
             instrument_id=order.instrument_id,
@@ -1101,6 +1162,16 @@ class _Simulation:
 
         Quantities and dates are identical to the real run, so holdings are
         identical day by day and only the cash path differs.
+
+        **The holdings are accumulated, not assigned**, and that is the half
+        of Ruling 1's reversal that is easy to miss. While every fill either
+        opened or closed a position, `held[id] = fill.qty` and
+        `held.pop(id)` were correct; with top-ups and trims they are not --
+        an assignment would throw away the shares a top-up added to, and a
+        bare `pop` would drop a whole holding on a partial sell. Either one
+        corrupts the *gross* curve only, so `cagr_after_costs` would stay
+        right while `cost_drag` -- the one field that exists to make the cost
+        model auditable -- silently moved.
         """
         cash = self._initial_cash
         held: dict[int, Decimal] = {}
@@ -1114,10 +1185,14 @@ class _Simulation:
                 value = (fill.qty * price).quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
                 if fill.side == OrderSide.BUY:
                     cash -= value
-                    held[fill.instrument_id] = fill.qty
+                    held[fill.instrument_id] = held.get(fill.instrument_id, Decimal(0)) + fill.qty
                 else:
                     cash += value
-                    held.pop(fill.instrument_id, None)
+                    remaining = held.get(fill.instrument_id, Decimal(0)) - fill.qty
+                    if remaining > 0:
+                        held[fill.instrument_id] = remaining
+                    else:
+                        held.pop(fill.instrument_id, None)
             total = cash
             for instrument_id, qty in held.items():
                 close = self._last_close(instrument_id, day)
@@ -1259,9 +1334,9 @@ def _dont_chase_limit(reference: Decimal) -> Decimal:
     )
 
 
-def _entry_qty(equity: Decimal, weight: Decimal, reference: Decimal) -> Decimal:
-    """Whole shares an entry buys: §5.6's weighted allocation of portfolio
-    value, divided by the worst price the order can fill at.
+def _target_qty(equity: Decimal, weight: Decimal, reference: Decimal) -> Decimal:
+    """Whole shares a selected name should hold: §5.6's weighted allocation of
+    portfolio value, divided by the worst price the order can fill at.
 
     The denominator is the don't-chase limit grown by the engine's own
     `CASH_BUFFER` (§4.1's 0.5% slippage allowance, `trading/validation.py`),
@@ -1271,6 +1346,20 @@ def _entry_qty(equity: Decimal, weight: Decimal, reference: Decimal) -> Decimal:
     higher, and then pays slippage and charges on top. 0.5% covers the ~0.12%
     buy-side charge at the seeded rates with room to spare, and the exact
     affordability check still happens at the fill.
+
+    **It is called `_target_qty` and not `_entry_qty` because Ruling 1's
+    reversal gave it a second caller with the first one's denominator, on
+    purpose.** A re-weight of a held name is sized by this same function, so
+    the buffered denominator applies to a trim -- where there is no
+    affordability question to answer -- as much as to the entry it was
+    designed for. A "truer" denominator for the sell side (`equity x weight /
+    close`) was rejected: it would make the target differ from the quantity
+    an entry had just taken, so the first rebalance after every entry would
+    top up by ~2.5% for no reason the strategy asked for, and turnover --
+    the figure Ruling 1 was reversed to stop *understating* -- would then be
+    overstated instead. One function means `held == target` exactly when
+    nothing has drifted, which is the property that keeps a rebalance from
+    trading for free.
     """
     limit = _dont_chase_limit(reference)
     if limit <= 0:
