@@ -822,7 +822,7 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
     is what keeps them closed, because `pit.py` itself contains neither
     spelling and so cannot witness its own matcher.
 
-    It is a syntactic check and therefore has two honest limits, stated here
+    It is a syntactic check and therefore has three honest limits, stated here
     so a future failure is diagnosed rather than deleted:
 
     - **It will fire on a legitimate refactor** -- hoisting the bound into a
@@ -835,6 +835,19 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
       right** -- `<= self._as_of` on the wrong column, say. The example tests
       and the Hypothesis properties are what cover that; this one covers the
       bound's *existence*, which is what the two surviving sabotages attacked.
+    - **A method that issues no `select(...)` of its own is invisible to this
+      walk by construction, and two such methods now exist** -- `universe()`
+      and `index_universe()` both delegate (to `universe_at` and
+      `index_universe_at`), so `_selected_models` finds nothing in either and
+      neither can ever be reported here, fenced or not. Their
+      point-in-time-ness is real but is proven **behaviourally**, by
+      `test_the_universe_is_the_one_at_as_of` and
+      `test_the_index_universe_is_the_one_at_as_of`, each of which fails when
+      `self._as_of` is swapped for a wall-clock date. So the guarantee is
+      layered rather than absent -- but a third delegating accessor added
+      without its own behavioural test would be covered by **nothing**, and
+      this test's silence would not say so. It passing is not evidence about
+      any delegating method.
     """
     tree = ast.parse(Path(inspect.getfile(pit_module)).read_text())
     unfenced: list[str] = []
