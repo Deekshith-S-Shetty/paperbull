@@ -184,6 +184,71 @@ def _six_month_wiring_fixture() -> list[Candle]:
     return out
 
 
+def _true_range_with_an_overnight_gap() -> list[Candle]:
+    """21 candles: an anchor, 19 flat-true-range-2 sessions (same high/low
+    construction as `_true_range_blocks`), then one session that gaps
+    sharply down from the prior close.
+
+    Every fixture elsewhere in this file is built so the previous close
+    lands inside the current session's own high-low band -- `_ramp`'s gap
+    and span are both constant and the gap never exceeds the span;
+    `_true_range_blocks`'s sessions are each centred on the same unmoving
+    100, so the "prior close" is always inside that session's own
+    high/low. That means the two gap terms in `max(high - low, abs(high -
+    prev_close), abs(low - prev_close))` never win in either fixture, so a
+    mutation that deletes them and keeps only the bare `high - low` span is
+    invisible to every test that came before this one.
+
+    The final candle here breaks that: its prior close is 100, but the
+    session itself gaps down to a 60-70 band entirely below that close --
+    the shape of an overnight move on bad news, which is exactly when a
+    position's true risk is highest and an understated ATR would oversize
+    it most. `|low - prev_close| = 40` is the largest of the three terms,
+    not `high - low = 10` -- not a marginal difference but a different
+    figure entirely, so a mean that includes it (`3.90`) and one that
+    doesn't (`2.40`, the bare-span figure) are unmistakably different
+    literals, verified independently below.
+    """
+    start = date(2026, 1, 1)
+    close = Decimal("100")
+    half = Decimal("1")  # true range 2 for every flat session
+    out = [
+        Candle(
+            trade_date=start,
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+            volume=1_000,
+            delivery_pct=None,
+        )
+    ]
+    for i in range(1, 20):
+        out.append(
+            Candle(
+                trade_date=start + timedelta(days=i),
+                open=close - Decimal("0.25"),
+                high=close + half,
+                low=close - half,
+                close=close,
+                volume=1_000,
+                delivery_pct=None,
+            )
+        )
+    out.append(
+        Candle(
+            trade_date=start + timedelta(days=20),
+            open=Decimal("68"),
+            high=Decimal("70"),
+            low=Decimal("60"),
+            close=Decimal("65"),
+            volume=1_000,
+            delivery_pct=None,
+        )
+    )
+    return out
+
+
 def test_total_return_over_the_requested_sessions() -> None:
     # 100 -> 150 over the last 10 sessions of an 11-candle series: +50%.
     candles = _ramp(11, "100", "5")
@@ -462,3 +527,44 @@ def test_regression_slope_r2_default_window_is_ninety_sessions() -> None:
     # default by coincidence.
     candles = _ramp(120, "100", "1")
     assert regression_slope_r2(candles) == Decimal("1.457182")
+
+
+# --- The overnight-gap term, and the two named-but-untested guards -------
+#
+# Every ATR fixture above -- `_flat`, `_ramp`, `_true_range_blocks` -- is
+# built so the previous close always lands inside the *current* session's
+# own high-low band, which means the two gap terms in `max(high - low,
+# abs(high - prev_close), abs(low - prev_close))` never win and a mutation
+# that deletes both, keeping only the bare high-low span, is invisible to
+# every test above this line. That mutation is a real risk specifically
+# because it is wrong in the dangerous direction: `clenow_momentum` sizes
+# `weight = risk_per_position / (atr / price)`, and the gap term exists for
+# exactly the case -- an overnight move on bad news -- where true risk is
+# highest; collapsing it to the bare span understates risk most on the
+# names where it matters most, and silently oversizes those positions.
+
+
+def test_average_true_range_widens_for_an_overnight_gap() -> None:
+    # See `_true_range_with_an_overnight_gap`'s docstring. 19 sessions of
+    # true range 2, then one session that gaps down entirely below the
+    # prior close: that session's true range is `|60 - 100| = 40`, not the
+    # bare span `70 - 60 = 10`, so the 20-session mean is
+    # `(19*2 + 40) / 20 = 3.90` -- confirmed by an independent script
+    # applying the documented max() formula directly, not by calling this
+    # function. A bare-high-low mutation gives `(19*2 + 10) / 20 = 2.40`
+    # instead: a different figure, not a marginally smaller one.
+    candles = _true_range_with_an_overnight_gap()
+    assert average_true_range(candles, sessions=20) == Decimal("3.90")
+
+
+def test_regression_slope_r2_is_none_for_a_lookback_below_two_sessions() -> None:
+    # A one-session regression has no slope to fit -- numpy.polyfit needs at
+    # least two points. This is the `sessions < 2` half of the guard that
+    # `len(candles) < sessions` alone does not cover (an ample candle supply
+    # does not save a degenerate lookback).
+    assert regression_slope_r2(_ramp(10, "100", "1"), sessions=1) is None
+
+
+def test_average_true_range_is_none_when_there_are_too_few_candles() -> None:
+    # sessions=20 needs 21 candles; this fixture has 10.
+    assert average_true_range(_ramp(10, "100", "1"), sessions=20) is None
