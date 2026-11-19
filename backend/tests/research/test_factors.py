@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+from paperbull.market_data.candles.queries import Candle
 from paperbull.research.factors import (
     average_true_range,
     realised_volatility,
@@ -8,8 +9,6 @@ from paperbull.research.factors import (
     risk_adjusted_momentum,
     total_return,
 )
-
-from paperbull.market_data.candles.queries import Candle
 
 # `Candle` (market_data/candles/queries.py:21-28) is
 # (trade_date, open, high, low, close, volume, delivery_pct) -- `volume` and
@@ -49,6 +48,134 @@ def _ramp(n: int, first: str, step: str) -> list[Candle]:
                 open=close - Decimal("0.50"),
                 high=close + Decimal("1.00"),
                 low=close - Decimal("1.00"),
+                close=close,
+                volume=1_000,
+                delivery_pct=None,
+            )
+        )
+    return out
+
+
+def _true_range_blocks(blocks: list[tuple[int, str]]) -> list[Candle]:
+    """A flat-close (100) candle series whose true range is pinned to a
+    different constant in each block, oldest block first, so a window
+    spanning different blocks has a different, hand-computable mean true
+    range.
+
+    Close stays at 100 throughout: true range for a session is then exactly
+    its high-low span (`100 + tr/2`, `100 - tr/2`), since the gap to the
+    unmoving prior close (`tr/2`) is always smaller than the span itself
+    (`tr`), so `max(span, gap, gap) == span == tr` every session. One anchor
+    candle precedes the first block, since the first true range in any
+    window needs a prior close.
+
+    This exists because `_flat` and `_ramp` are each piecewise-uniform in
+    the one dimension `average_true_range` measures -- `_flat`'s true range
+    is 0 every session and `_ramp`'s is a constant 2.00 every session (its
+    high-low span and gap-from-prior-close never change) -- so neither can
+    witness a window-width bug in either direction: the mean of a constant
+    does not move no matter how much of it you average. A fixture whose
+    per-session true range *varies* across the window is required to see
+    that at all.
+    """
+    start = date(2026, 1, 1)
+    close = Decimal("100")
+    out = [
+        Candle(
+            trade_date=start,
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+            volume=1_000,
+            delivery_pct=None,
+        )
+    ]
+    day = 1
+    for count, tr in blocks:
+        half = Decimal(tr) / 2
+        for _ in range(count):
+            out.append(
+                Candle(
+                    trade_date=start + timedelta(days=day),
+                    open=close - Decimal("0.25"),
+                    high=close + half,
+                    low=close - half,
+                    close=close,
+                    volume=1_000,
+                    delivery_pct=None,
+                )
+            )
+            day += 1
+    return out
+
+
+def _three_block_candles() -> list[Candle]:
+    """26 sessions of three distinct constant per-session growth rates,
+    oldest block first: 5 sessions falling 5%/session, 5 sessions rising
+    5%/session, 15 sessions rising 1%/session. Each block has a constant
+    *log* return (`ln(0.95)`, `ln(1.05)`, `ln(1.01)`), so a window's
+    standard deviation and regression fit depend, in a hand-traceable way,
+    on exactly which blocks it spans -- window=15 sees only the newest
+    (pure, single-rate) block, window=20 adds the middle block, window=25
+    adds the oldest block too. Decimal throughout and exact: 0.95, 1.05 and
+    1.01 all have denominators that are powers of 2 and 5, so every
+    multiplication terminates.
+
+    `realised_volatility` and `regression_slope_r2` read only `close`, so
+    `open`/`high`/`low` are pinned equal to it here -- this fixture's job is
+    width/magnitude sensitivity, not field-reading correctness (`_ramp`
+    already covers that separately for `total_return` and `average_true_range`).
+    """
+    start = date(2026, 1, 1)
+    closes = [Decimal("100")]
+    for count, factor in ((5, "0.95"), (5, "1.05"), (15, "1.01")):
+        f = Decimal(factor)
+        for _ in range(count):
+            closes.append(closes[-1] * f)
+    return [
+        Candle(
+            trade_date=start + timedelta(days=i),
+            open=c,
+            high=c,
+            low=c,
+            close=c,
+            volume=1_000,
+            delivery_pct=None,
+        )
+        for i, c in enumerate(closes)
+    ]
+
+
+def _six_month_wiring_fixture() -> list[Candle]:
+    """300 flat sessions at 100, except a single one-session dip to 50 at
+    exactly 126 sessions before the last candle (`candles[-127]`).
+
+    `risk_adjusted_momentum`'s whole call chain (`total_return`,
+    `realised_volatility`) reads only `close`, so `open`/`high`/`low` are
+    pinned equal to it here. The 12-month leg is unaffected by anything
+    below -- both of its endpoints (`candles[-253]` and `candles[-1]`) are
+    the flat 100 regardless of the dip's position -- so the *sign* of the
+    whole score depends only on whether the 6-month leg's start lands
+    exactly on the dip: at exactly 126 sessions back it reads `50 -> 100`
+    (a 100% return); at 120, or at any other lookback that misses session
+    -127, it reads the flat `100 -> 100` (zero). This isolates the
+    `SIX_MONTH_SESSIONS` constant's exact value from `TWELVE_MONTH_SESSIONS`,
+    and from the composition-rule ambiguity `risk_adjusted_momentum`'s other
+    tests deliberately don't pin -- the assertion here is a sign, not a
+    magnitude, exactly like those other tests, but the *fixture* is built so
+    that sign only comes out right when the lookback is exactly 126.
+    """
+    start = date(2026, 1, 1)
+    out = []
+    for i in range(300):
+        close = Decimal("50") if i == 300 - 127 else Decimal("100")
+        out.append(
+            Candle(
+                trade_date=start + timedelta(days=i),
+                open=close,
+                high=close,
+                low=close,
                 close=close,
                 volume=1_000,
                 delivery_pct=None,
@@ -141,6 +268,19 @@ def test_risk_adjusted_momentum_penalises_volatility_at_the_same_endpoints() -> 
     assert jagged_score < smooth_score
 
 
+def test_risk_adjusted_momentum_six_month_leg_uses_exactly_126_sessions() -> None:
+    # See `_six_month_wiring_fixture`'s docstring for the full argument. In
+    # short: a single one-session dip sits at exactly 126 sessions before
+    # the last candle, and the 12-month leg is unaffected by it either way
+    # (both its endpoints are the surrounding flat 100). So the score is
+    # positive only if the 6-month leg's lookback is exactly 126 -- 120, or
+    # anything else that misses the dip, reads a flat 100 -> 100 (zero
+    # return) and the whole score collapses to exactly zero, failing this
+    # assertion.
+    score = risk_adjusted_momentum(_six_month_wiring_fixture())
+    assert score is not None and score > Decimal(0)
+
+
 def test_regression_slope_r2_of_a_perfect_ramp_has_r2_of_one() -> None:
     # A geometric ramp is a straight line in log space, so R^2 == 1 and the
     # product is the annualised slope itself. Asserting a specific positive
@@ -184,3 +324,100 @@ def test_average_true_range_uses_the_high_low_span() -> None:
     # is what distinguishes them.
     atr = average_true_range(_ramp(40, "100", "1"), sessions=20)
     assert atr is not None and atr >= Decimal("2.00")
+
+
+# --- Magnitude and window-width tests -------------------------------------
+#
+# The tests above this line are the brief's original 14. Ordering/sign
+# assertions (`> 0`, `smooth_score < jagged_score`, `smooth_score >
+# noisy_score`) are the right tool for `risk_adjusted_momentum`'s ambiguous
+# composition rule and for `regression_slope_r2`'s R^2 factor -- a literal
+# there would pin this task's own choice of reading, or the implementation's
+# own arithmetic, rather than the property. But an ordering assertion cannot
+# witness a *scale*: a function returning exactly half the correct
+# volatility, or averaging over the wrong number of sessions, passes every
+# sign/ordering test above unchanged, because halving (or mis-widowing) a
+# positive number leaves it positive and leaves `smooth > noisy` comparisons
+# untouched. `_flat`/`_ramp` make this worse, not just unlucky: `_ramp`'s
+# true range and `_flat`'s are both constant across the whole series, so no
+# window width can move their mean in either direction -- the brief's ATR
+# fixture cannot witness a lookback bug at all, in principle, not just in
+# this test suite's particular choice of width. The three fixtures above
+# (`_true_range_blocks`, `_three_block_candles`, `_six_month_wiring_fixture`)
+# exist to close that gap: each has a hand-computable magnitude that moves
+# measurably when the window width is wrong, verified independently of this
+# module (via a standalone script applying the same documented formula, not
+# by calling the function under test) before being written in as a literal.
+
+
+def test_average_true_range_pins_an_exact_magnitude() -> None:
+    # Blocks of true range 8 (oldest 5 sessions), 5 (next 5), 2 (most recent
+    # 15) -- the default 20-session window sees the newest 15 (tr=2) plus
+    # the next 5 back (tr=5): mean = (15*2 + 5*5) / 20 = 55/20 = 2.75.
+    candles = _true_range_blocks([(5, "8"), (5, "5"), (15, "2")])
+    assert average_true_range(candles, sessions=20) == Decimal("2.75")
+
+
+def test_average_true_range_window_width_in_either_direction_changes_the_value() -> None:
+    # Same fixture as above. Narrowing to 15 sessions sees only the newest
+    # block (pure tr=2, mean = 2.00); widening to 25 pulls in the oldest
+    # block too (mean = (15*2 + 5*5 + 5*8) / 25 = 95/25 = 3.80). Both differ
+    # from the 20-session baseline of 2.75, and from each other, so a
+    # lookback wrong in *either* direction is caught -- not only one, which
+    # is the failure shape a piecewise-uniform fixture (like `_ramp`'s)
+    # cannot rule out.
+    candles = _true_range_blocks([(5, "8"), (5, "5"), (15, "2")])
+    assert average_true_range(candles, sessions=15) == Decimal("2.00")
+    assert average_true_range(candles, sessions=25) == Decimal("3.80")
+
+
+def test_realised_volatility_pins_an_exact_magnitude() -> None:
+    # `_three_block_candles`: the default 20-session window spans the
+    # middle block (5 sessions at +5%) and the newest block (15 sessions at
+    # +1%) -- two distinct constant log returns, giving a non-zero,
+    # hand-computable annualised standard deviation. Value confirmed by an
+    # independent script applying the documented formula (log returns,
+    # population std, * sqrt(252)) directly via numpy, not by calling this
+    # function.
+    candles = _three_block_candles()
+    assert realised_volatility(candles, 20) == Decimal("0.266980")
+
+
+def test_realised_volatility_window_width_in_either_direction_changes_the_value() -> None:
+    # Same fixture. Narrowing to 15 sessions sees *only* the newest block,
+    # which has one constant growth rate throughout -- every log return in
+    # that window is identical, so the standard deviation is exactly zero
+    # (a strong, easily hand-verified value, not a coincidence of rounding).
+    # Widening to 25 sessions pulls in the oldest block's -5%/session leg
+    # too, adding far more spread than the middle block alone, so the
+    # annualised figure roughly doubles versus the 20-session baseline.
+    # 0, 0.266980 and 0.509912 are three distinct values, so a lookback
+    # wrong in either direction is caught.
+    candles = _three_block_candles()
+    assert realised_volatility(candles, 15) == Decimal("0")
+    assert realised_volatility(candles, 25) == Decimal("0.509912")
+
+
+def test_regression_slope_r2_pins_an_exact_magnitude() -> None:
+    # Same `_three_block_candles` fixture, read by `regression_slope_r2`'s
+    # own windowing (the last `sessions` closes, not `sessions + 1`): the
+    # default 20-session window spans the middle (+5%) and newest (+1%)
+    # blocks, a single kink in log-price space, giving a fit with R^2 well
+    # below 1. Value confirmed the same way as the volatility literals
+    # above -- an independent script applying numpy.polyfit and
+    # numpy.corrcoef directly to this fixture's closes.
+    candles = _three_block_candles()
+    assert regression_slope_r2(candles, sessions=20) == Decimal("3.285013")
+
+
+def test_regression_slope_r2_window_width_in_either_direction_changes_the_value() -> None:
+    # Narrowing to 15 sessions sees only the newest block, a single constant
+    # growth rate with no kink -- a perfect fit, R^2 == 1, and the lowest of
+    # the three annualised*R^2 products despite the best fit, because the
+    # +1%/session block is the gentlest slope of the three. Widening to 25
+    # sessions adds the oldest block's -5%/session leg, the sharpest kink of
+    # all three windows and the lowest R^2. 2.507483 (15), 3.285013 (20, the
+    # baseline above) and 2.823597 (25) are three distinct values.
+    candles = _three_block_candles()
+    assert regression_slope_r2(candles, sessions=15) == Decimal("2.507483")
+    assert regression_slope_r2(candles, sessions=25) == Decimal("2.823597")
