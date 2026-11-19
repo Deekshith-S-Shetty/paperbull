@@ -581,7 +581,7 @@ Write each docstring to carry the decision it embodies: the 126/252 session conv
 - [ ] **Step 4: Run them and watch them pass.**
 
 Run: `cd backend && uv run pytest tests/research/test_factors.py -v`
-Expected: 13 passed.
+Expected: 14 passed.
 
 - [ ] **Step 5: Sabotage, with asserted match counts.** Protocol as in Task 1.
 
