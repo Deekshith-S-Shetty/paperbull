@@ -478,6 +478,52 @@ def test_risk_adjusted_momentum_is_none_for_a_zero_volatility_series() -> None:
     assert risk_adjusted_momentum(_flat(300)) is None
 
 
+def test_risk_adjusted_momentum_returns_a_positive_score_for_a_rising_series() -> None:
+    # The two tests above are both negative, and an implementation returning
+    # None unconditionally would satisfy both. Worse, the three entrants that
+    # rank on this would then select nothing while their own tests still
+    # passed, because those seed the *score*, not the candles. So this is the
+    # test that makes the function exist at all.
+    score = risk_adjusted_momentum(_ramp(300, "100", "1"))
+    assert score is not None and score > Decimal(0)
+
+
+def test_risk_adjusted_momentum_is_negative_for_a_falling_series() -> None:
+    score = risk_adjusted_momentum(_ramp(300, "400", "-1"))
+    assert score is not None and score < Decimal(0)
+
+
+def test_risk_adjusted_momentum_penalises_volatility_at_the_same_endpoints() -> None:
+    # This is the test that pins the "÷ volatility" half. Two series with the
+    # SAME first and last close, one smooth and one jagged: the jagged one must
+    # score lower. A sabotage that dropped the division entirely would make
+    # them equal, and no assertion above would notice.
+    #
+    # Deliberately NOT asserting a literal score. The value depends on the
+    # annualisation factor, the lookback convention and whichever reading of
+    # §5.7's ambiguous combination rule this task takes -- so a literal here
+    # would pin the implementation's own arithmetic rather than the property,
+    # and would have to be rewritten by whoever changes the reading. The
+    # ordering is the property that survives those choices.
+    smooth = _ramp(300, "100", "1")
+    jagged = list(smooth)
+    for i in range(1, len(jagged) - 1, 2):
+        c = jagged[i]
+        jagged[i] = Candle(
+            trade_date=c.trade_date,
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close * Decimal("0.85"),
+            volume=c.volume,
+            delivery_pct=c.delivery_pct,
+        )
+    smooth_score = risk_adjusted_momentum(smooth)
+    jagged_score = risk_adjusted_momentum(jagged)
+    assert smooth_score is not None and jagged_score is not None
+    assert jagged_score < smooth_score
+
+
 def test_regression_slope_r2_of_a_perfect_ramp_has_r2_of_one() -> None:
     # A geometric ramp is a straight line in log space, so R^2 == 1 and the
     # product is the annualised slope itself. Asserting a specific positive
@@ -535,7 +581,7 @@ Write each docstring to carry the decision it embodies: the 126/252 session conv
 - [ ] **Step 4: Run them and watch them pass.**
 
 Run: `cd backend && uv run pytest tests/research/test_factors.py -v`
-Expected: 11 passed.
+Expected: 13 passed.
 
 - [ ] **Step 5: Sabotage, with asserted match counts.** Protocol as in Task 1.
 
@@ -690,6 +736,8 @@ def test_it_reports_the_spec_s_identity() -> None:
 
 Build the fixtures following `tests/research/test_nifty50_bh.py` and Task 1's tests — read both first. Universe size is 500, basket 50, so seed enough names to make the boundary meaningful without seeding 500.
 
+**Each name needs 253 candles, and the plan would have misled you here.** `realised_volatility(candles, 252)` spans 252 return periods and therefore needs **253 closes**. The obvious reading of "seed 60 instruments with distinct volatilities" is a handful of candles each — which makes every score `None`, every selection empty, and the boundary assertion vacuous **while passing**, because an empty selection contains neither the 50th nor the 51st name. Seed 253 sessions per name, and assert the selection is non-empty before asserting its boundary.
+
 - [ ] **Step 2: Run them and watch them fail.**
 
 - [ ] **Step 3: Implement.** Same shape as Task 3 with the comparator reversed and `realised_volatility(candles, 252)` as the score.
@@ -760,7 +808,9 @@ git commit -m "feat(research): settle R1 with a measurement, per M3a Ruling 14"
 - Consumes: `index_universe_at` (Task 1); `regression_slope_r2` and `average_true_range` (Task 2); whatever Task 5 decided about resizing; `PointInTimeData` — including `async def index_series(series_key, lookback) -> list[SeriesPoint]` and `market_data/series/keys.py`'s `NIFTY_50`.
 - Produces: `ClenowMomentum` and `CLENOW_MOMENTUM: Strategy`, `code = "clenow_momentum"`.
 
-§5.7: *"Clenow 'Stocks on the Move' | Positional | Annualised 90-day regression slope × R²; ATR risk-parity sizing; buy only when Nifty 50 > 200-DMA; weekly rebalance"*. So `Horizon.POSITIONAL`, `RebalanceSchedule.DAILY`? **No — `WEEKLY`.**
+§5.7: *"Clenow 'Stocks on the Move' | Positional | Annualised 90-day regression slope × R²; ATR risk-parity sizing; buy only when Nifty 50 > 200-DMA; weekly rebalance"*.
+
+So `Horizon.POSITIONAL` and **`RebalanceSchedule.WEEKLY`** — the row says *weekly*, and this is the only entrant in the plan that rebalances that often, which is also why it is the one whose turnover and cost drag will be largest. §5.7's own closing note says swing strategies carry ~4–5 % p.a. cost drag from turnover; a weekly rebalance is where that shows up.
 
 Three mechanics, each needing its own test:
 
@@ -852,7 +902,7 @@ git commit -m "feat(research): dual_momentum"
       horizon: Horizon
       cagr_after_costs: float
       max_drawdown: float
-      constraint_met: bool                   # drawdown <= 25% in the default view
+      constraint_met: bool                   # max_drawdown <= DRAWDOWN_LIMIT, in BOTH views
       incumbent_retained: bool               # True when hysteresis kept the incumbent
 
   DRAWDOWN_LIMIT = 0.25
@@ -875,7 +925,11 @@ git commit -m "feat(research): dual_momentum"
 - *"A challenger replaces the champion only if it leads by ≥ 1 % CAGR over the full out-of-sample window (hysteresis to avoid flip-flopping)."*
 - *"Once ≥ 12 months of live results exist, live CAGR is weighted equally with backtest CAGR in the rule."*
 
-**Two things the spec leaves open; decide and document both.** First, whether "≥ 1 %" is one percentage point of CAGR or a 1 % relative improvement — **take percentage points**, because §5.7 writes CAGR thresholds as percentages throughout and a relative reading makes the hysteresis vanish for low-CAGR slots. Second, what happens when **no** entrant meets the drawdown constraint in the default view: return `None` rather than silently falling back to the max-return ranking, because a slot with no constraint-satisfying entrant is a real state the product must show, and a silent fallback would present a 40%-drawdown entrant as if it had passed the gate.
+**Three things the spec leaves open; all three are ruled here, so implement them as stated and say in your report if you disagree.**
+
+1. **"≥ 1 %" is one percentage point of CAGR, not a 1 % relative improvement.** §5.7 writes CAGR thresholds as percentages throughout, and a relative reading makes the hysteresis vanish for low-CAGR slots — a challenger beating a 2 % incumbent by 1 % relative is a 0.02-point lead, which is noise.
+2. **When no entrant meets the drawdown constraint in the default view, return `None`.** Do not silently fall back to the max-return ranking: a slot with no constraint-satisfying entrant is a real state the product must show, and a fallback would present a 40 %-drawdown entrant as though it had passed the gate.
+3. **`constraint_met` always reports `max_drawdown <= DRAWDOWN_LIMIT`, in both views.** §5.7's max-return toggle has no drawdown limit, so "constraint met" has no referent there — but the field is non-optional and a constraint badge reads it, so leaving it undefined invites each caller to guess, and the plausible guesses disagree (`True` for "nothing to fail" against `False` for "unconstrained"). Ruling: it is a statement about **the entrant**, not about which view selected it. In the max-return view it is therefore exactly the warning §5.7 asks for when it says the champion is *"shown with its worst drawdown and recovery time prominently"*.
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -893,6 +947,20 @@ def test_exactly_at_the_drawdown_limit_is_included() -> None:
 
 def test_the_max_return_toggle_ignores_the_drawdown_limit() -> None:
     """Same fixture as the first test, max_return=True, opposite winner."""
+
+
+def test_constraint_met_is_false_for_a_max_return_champion_over_the_limit() -> None:
+    """Decision 3. The max-return view has no limit, but constraint_met still
+    reports the entrant's own drawdown against it -- so the badge can warn.
+    A champion selected at 30% drawdown under max_return must come back with
+    constraint_met=False, not True-because-nothing-to-fail."""
+
+
+def test_constraint_met_is_true_for_a_default_view_champion() -> None:
+    """The pair to the test above: in the default view a selected champion is
+    inside the limit by construction, so this would pass even if the field
+    were hardcoded True. It is here only so the two together pin the field --
+    alone, neither does."""
 
 
 def test_a_challenger_leading_by_less_than_one_point_does_not_replace() -> None:
@@ -942,7 +1010,7 @@ def test_an_entrant_with_no_closed_trades_is_not_a_champion() -> None:
 
 - [ ] **Step 3: Implement `champion.py`.** Pure functions over the dataclasses, no database access, no I/O. Docstrings carry the two decisions above and quote the spec clause each branch implements.
 
-- [ ] **Step 4: Run them and watch them pass.** Expected: 11 passed.
+- [ ] **Step 4: Run them and watch them pass.** Expected: 13 passed.
 
 - [ ] **Step 5: Sabotage.** Each clause must be pinned independently:
 
