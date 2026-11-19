@@ -151,6 +151,7 @@ from paperbull.market_data.corporate_actions.service import CorporateActionsServ
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
 from paperbull.platform.clock import IST
+from paperbull.research.index_universe import index_universe_at
 from paperbull.research.universe import UniverseMember, universe_at
 
 Since = NewType("Since", date)
@@ -312,6 +313,37 @@ class PointInTimeData:
     async def universe(self) -> list[UniverseMember]:
         """The survivorship-free tradeable universe on `as_of` (Task 2)."""
         return await universe_at(self._session, self._as_of)
+
+    async def index_universe(
+        self, *, size: int, lookback_days: int = 20, min_sessions: int = 15
+    ) -> list[UniverseMember]:
+        """The `size` most-traded members of the universe on `as_of` (M3c
+        Task 1's `index_universe_at`), ranked by mean turnover over
+        `lookback_days`, excluding any instrument with fewer than
+        `min_sessions` candles in that window.
+
+        Added for M3c's momentum replicas (`entrants/momentum.py` and, by the
+        same dependency shape, `lowvol50` and `clenow_momentum`), which need
+        the turnover-ranked top N rather than `universe()`'s full, unranked
+        membership and had no accessor for it until this one -- the same gap
+        `universe()` itself closes for the plain `universe_at`, one line
+        above. Like `universe()`, this issues no `select` of its own: the
+        AST fence below does not cover it, because the delegation hands
+        `self._session`/`self._as_of` straight to `index_universe_at`,
+        whose own queries live in `research/index_universe.py` and
+        `market_data/candles/queries.py` -- files this module's AST walk
+        never parses. The hand-off's point-in-time-ness is therefore proven
+        the same way `universe()`'s is: by a behavioural test
+        (`test_the_index_universe_is_the_one_at_as_of`), not a structural
+        one.
+        """
+        return await index_universe_at(
+            self._session,
+            self._as_of,
+            size=size,
+            lookback_days=lookback_days,
+            min_sessions=min_sessions,
+        )
 
     async def index_series(self, series_key: str, lookback: int) -> list[SeriesPoint]:
         """The most recent `lookback` points of `series_key` at or before `as_of`.

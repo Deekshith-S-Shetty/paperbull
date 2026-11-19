@@ -564,6 +564,35 @@ async def test_the_universe_is_the_one_at_as_of(db_session: AsyncSession) -> Non
     assert future.id not in ids, "an instrument that had not listed yet leaked into the universe"
 
 
+async def test_the_index_universe_is_the_one_at_as_of(db_session: AsyncSession) -> None:
+    """`index_universe()` hands `self._session`/`self._as_of` straight to
+    `index_universe_at` (M3c Task 1) -- it issues no `select` of its own, so
+    the AST fence below does not cover it, exactly as it does not cover
+    `universe()` above. This is the one behavioural guard on that hand-off.
+
+    **The row that makes passing-by-luck impossible is BBB's candle the day
+    *after* `as_of`, with a turnover far larger than anything else in the
+    fixture.** AAA's 20 sessions up to and including `as_of` out-turn BBB's
+    over the same window; if the delegation leaked `as_of` -- substituted
+    `date.today()`, forgot the argument, or read the session without the
+    bound at all -- BBB's oversized future candle would win the ranking
+    outright and either displace AAA from first place or widen the universe
+    to include a session that had not happened yet. Either failure is a
+    different symbol in first place, not merely a different count.
+    """
+    aaa = await make_instrument(db_session, symbol="AAA", isin="INEAAA00001")
+    bbb = await make_instrument(db_session, symbol="BBB", isin="INEBBB00001")
+    for offset in range(20):
+        day = AS_OF - timedelta(days=offset)
+        await make_candle(db_session, aaa.id, day, close="100", volume=500)
+        await make_candle(db_session, bbb.id, day, close="100", volume=100)
+    await make_candle(db_session, bbb.id, AS_OF + timedelta(days=1), close="100", volume=999_999)
+    await db_session.commit()
+
+    members = await PointInTimeData(db_session, AS_OF).index_universe(size=2)
+    assert [m.symbol for m in members] == ["AAA", "BBB"]
+
+
 async def test_the_index_series_stops_at_as_of(db_session: AsyncSession) -> None:
     """`market_series` has its own `trade_date` bound and its own off-by-one.
 

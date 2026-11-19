@@ -68,28 +68,20 @@ module's own call rather than by a thin fixture. `_MOMENTUM_LOOKBACK =
 TWELVE_MONTH_SESSIONS + 1` names the corrected value once, imported from
 `research/factors.py` rather than restated as a bare `253`.
 
-**`index_universe_at` needs a raw `AsyncSession`, and `PointInTimeData` --
-`select`'s only sanctioned argument besides `as_of` -- exposes none.**
-`Strategy.select`'s signature is `(self, as_of: date, data: PointInTimeData)`;
-`PointInTimeData`'s public surface is `candles`, `candles_since`, `universe`
-(the *unranked*, uncapped `universe_at`), `index_series` and the `as_of`
-property -- no accessor returns a session, and none wraps `index_universe_at`
-for a caller that needs the turnover-ranked top N. This task's plan sketches
-`index_universe_at(session, as_of, size=...)` in its own Step 3 without
-saying where `session` comes from, and this task's file list does not
-include `pit.py`, so adding a proxy method there is out of this task's
-remit -- and would need coordinating with Tasks 4 (`lowvol50`) and 6
-(`clenow_momentum`), which share the identical dependency shape. This module
-instead reads `data._session` directly: `research/pit.py`'s own docstring
-calls that attribute "reachable" and "private by convention only", the same
-status it gives `_as_of`, and every read `index_universe_at` performs is
-itself fenced at the `as_of` this module hands it alongside -- never a bare
-`as_of` parameter that could disagree with it (`data.as_of` is authoritative
-per `research/strategy.py`'s module docstring). So this does not reopen the
-lookahead question `pit.py` exists to close; it is an encapsulation
-compromise, not a correctness one. Flagged in this task's report as a
-question for a later task: a `PointInTimeData.index_universe(size, ...)`
-proxy would remove the need for all three entrants that share it.
+**This module calls `data.index_universe(size=...)`, never `index_universe_at`
+directly.** `Strategy.select`'s only arguments are `as_of` and `data:
+PointInTimeData`; `index_universe_at` (Task 1) needs a raw `AsyncSession`,
+which `data` does not hand out on its public surface. `PointInTimeData.
+index_universe` (`research/pit.py`) is the proxy that closes that gap --
+added alongside this task rather than worked around here, because the
+alternative (reaching into `data._session`) would have been invisible to
+`pit.py`'s own AST-based fence test (`test_every_time_series_query_is_fenced_
+at_as_of`), which only ever inspects `pit.py`'s source: a query issued from
+`entrants/momentum.py` is a query that test cannot see at all, fenced or not.
+Once that reach is normalised in one entrant, nothing stops the next one
+from doing the same without a fence -- and Tasks 4 (`lowvol50`) and 6
+(`clenow_momentum`) need the identical turnover-ranked top N, so fixing it
+here once means neither of them meets the gap at all.
 """
 
 from dataclasses import dataclass
@@ -97,7 +89,6 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 from paperbull.research.factors import TWELVE_MONTH_SESSIONS, risk_adjusted_momentum
-from paperbull.research.index_universe import index_universe_at
 from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule, Strategy, TargetPosition
 
@@ -140,11 +131,10 @@ class _MomentumReplica:
 
         `as_of` is accepted to satisfy `Strategy` and never read directly --
         `data.as_of` is authoritative (`research/strategy.py`'s module
-        docstring) and is what both `index_universe_at` and `data.candles`
-        below are fenced at. See the module docstring for why this reads
-        `data._session` directly.
+        docstring) and is what both `data.index_universe` and `data.candles`
+        below are fenced at, inside `PointInTimeData` itself.
         """
-        members = await index_universe_at(data._session, data.as_of, size=self.universe_size)
+        members = await data.index_universe(size=self.universe_size)
 
         scored: list[_Scored] = []
         for member in members:
