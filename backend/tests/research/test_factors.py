@@ -400,10 +400,12 @@ def test_realised_volatility_window_width_in_either_direction_changes_the_value(
 
 def test_regression_slope_r2_pins_an_exact_magnitude() -> None:
     # Same `_three_block_candles` fixture, read by `regression_slope_r2`'s
-    # own windowing (the last `sessions` closes, not `sessions + 1`): the
-    # default 20-session window spans the middle (+5%) and newest (+1%)
-    # blocks, a single kink in log-price space, giving a fit with R^2 well
-    # below 1. Value confirmed the same way as the volatility literals
+    # own windowing (the last `sessions` closes, not `sessions + 1`): a
+    # 20-session window spans the middle (+5%) and newest (+1%) blocks, a
+    # single kink in log-price space, giving a fit with R^2 well below 1.
+    # (20 is this fixture's sizing, not this function's own default of 90 --
+    # see test_regression_slope_r2_default_window_is_ninety_sessions below
+    # for that.) Value confirmed the same way as the volatility literals
     # above -- an independent script applying numpy.polyfit and
     # numpy.corrcoef directly to this fixture's closes.
     candles = _three_block_candles()
@@ -421,3 +423,42 @@ def test_regression_slope_r2_window_width_in_either_direction_changes_the_value(
     candles = _three_block_candles()
     assert regression_slope_r2(candles, sessions=15) == Decimal("2.507483")
     assert regression_slope_r2(candles, sessions=25) == Decimal("2.823597")
+
+
+# --- Default-value tests -----------------------------------------------
+#
+# Every call above passes `sessions=` explicitly, which means none of them
+# exercise the *default* either function declares in its own signature --
+# `regression_slope_r2(..., sessions: int = 90)` and `average_true_range(...,
+# sessions: int = 20)`. Both defaults are load-bearing, not cosmetic: 90 is
+# §5.7's own published-methodology number ("annualised 90-day regression
+# slope x R-squared"), read directly by `clenow_momentum`'s stock selection
+# if a future caller omits the argument; 20 is the ATR window `clenow_
+# momentum` sizes every position against. A caller that leaves the argument
+# out gets whatever the signature says, silently -- so the signature's own
+# number needs its own witness, separate from the window-width tests above,
+# which all pass the argument and so never touch this at all.
+
+
+def test_average_true_range_default_window_is_twenty_sessions() -> None:
+    # Reuses the exact fixture and literal from
+    # test_average_true_range_pins_an_exact_magnitude -- 20 is that test's
+    # explicit argument and this function's own default, so omitting the
+    # argument here must give the identical value.
+    candles = _true_range_blocks([(5, "8"), (5, "5"), (15, "2")])
+    assert average_true_range(candles) == Decimal("2.75")
+
+
+def test_regression_slope_r2_default_window_is_ninety_sessions() -> None:
+    # _ramp(120, "100", "1") is the brief's own fixture (used at sessions=90
+    # by test_regression_slope_r2_of_a_perfect_ramp_has_r2_of_one, which
+    # only asserts > 0). This literal was confirmed by the same independent
+    # script used for the _three_block_candles literals above, applied to
+    # this fixture's closes at sessions=90 -- and it is NOT a coincidence of
+    # a perfectly log-linear series: _ramp is arithmetic, not geometric, so
+    # its R^2 is close to but not exactly 1, and 85/90/95-session windows
+    # give measurably different values (1.434858 / 1.457182 / 1.480352),
+    # confirmed the same way, so this literal could not pass under a wrong
+    # default by coincidence.
+    candles = _ramp(120, "100", "1")
+    assert regression_slope_r2(candles) == Decimal("1.457182")
