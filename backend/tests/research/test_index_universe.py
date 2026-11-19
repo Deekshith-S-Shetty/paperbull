@@ -168,3 +168,63 @@ async def test_size_larger_than_the_universe_returns_everything_available(
 async def test_a_non_positive_size_is_refused(db_session: AsyncSession, size: int) -> None:
     with pytest.raises(ValueError, match="size"):
         await index_universe_at(db_session, date(2026, 3, 31), size=size)
+
+
+async def test_lookback_days_controls_both_the_window_and_the_ranking(
+    db_session: AsyncSession,
+) -> None:
+    """`lookback_days` must actually reach `average_daily_traded`'s `days`
+
+    argument and control the window's width -- not merely be accepted and
+    ignored, and not be silently replaced by some other constant. A fixture
+    where turnover is held constant throughout (as the other tests use)
+    cannot witness this: widening the window then has nothing different to
+    pull in, which is exactly why the `days=lookback_days + 5` sabotage did
+    not fire against those fixtures.
+
+    AAA is active in the 20 sessions right before `as_of` and was quiet for
+    the 20 before that; BBB is the exact mirror. A 20-day window (the
+    default) sees only each name's active half and ranks AAA first. A 40-day
+    window blends in each name's quiet half from the other 20 sessions and
+    flips the ranking to BBB. Two calls, differing only in `lookback_days`,
+    must produce opposite orderings -- that pins both forwarding and width at
+    once, and the two assertions catch opposite mutations of either.
+    """
+    as_of = date(2026, 3, 31)
+    aaa = await make_instrument(db_session, symbol="AAA", isin="INE900A01011")
+    bbb = await make_instrument(db_session, symbol="BBB", isin="INE901A01011")
+    for offset in range(20):
+        await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 600)
+        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 400)
+    for offset in range(20, 40):
+        await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 0)
+        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 2000)
+    await db_session.commit()
+
+    narrow = await index_universe_at(db_session, as_of, size=2, lookback_days=20)
+    assert [m.symbol for m in narrow] == ["AAA", "BBB"]
+
+    wide = await index_universe_at(db_session, as_of, size=2, lookback_days=40)
+    assert [m.symbol for m in wide] == ["BBB", "AAA"]
+
+
+async def test_min_sessions_floor_is_exactly_fifteen(db_session: AsyncSession) -> None:
+    """The floor's *value* must be 15, not merely present as some floor.
+
+    `short={"NEW": 3}` elsewhere in this file proves the floor exists, but
+    3 sessions is below 15 and below any plausible wrong value too, so it
+    cannot pin 15 specifically -- `min_sessions` could be 5 or 12 and that
+    fixture would stay green. This straddles the real boundary instead: one
+    session short of 15 and one session exactly at it. A `min_sessions` of
+    12 would wrongly admit BELOW; one of 18 would wrongly exclude AT. Either
+    way the assertion -- exactly one name, and it is AT -- catches it.
+    """
+    await _seed(
+        db_session,
+        turnovers={"BELOW": 500, "AT": 400},
+        sessions=20,
+        as_of=date(2026, 3, 31),
+        short={"BELOW": 14, "AT": 15},
+    )
+    members = await index_universe_at(db_session, date(2026, 3, 31), size=5)
+    assert [m.symbol for m in members] == ["AT"]
