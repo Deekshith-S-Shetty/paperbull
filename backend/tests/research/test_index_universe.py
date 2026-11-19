@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.index_universe import index_universe_at
+from paperbull.research.universe import UniverseMember
 from tests.research.test_universe import make_instrument
 
 
@@ -170,42 +171,57 @@ async def test_a_non_positive_size_is_refused(db_session: AsyncSession, size: in
         await index_universe_at(db_session, date(2026, 3, 31), size=size)
 
 
-async def test_lookback_days_controls_both_the_window_and_the_ranking(
+async def test_a_wrong_window_width_in_either_direction_changes_the_ranking(
     db_session: AsyncSession,
 ) -> None:
     """`lookback_days` must actually reach `average_daily_traded`'s `days`
 
-    argument and control the window's width -- not merely be accepted and
-    ignored, and not be silently replaced by some other constant. A fixture
-    where turnover is held constant throughout (as the other tests use)
-    cannot witness this: widening the window then has nothing different to
-    pull in, which is exactly why the `days=lookback_days + 5` sabotage did
-    not fire against those fixtures.
+    argument and control the window's width, in *both* directions -- not
+    merely be accepted and ignored, and not be silently replaced by some
+    other constant.
 
-    AAA is active in the 20 sessions right before `as_of` and was quiet for
-    the 20 before that; BBB is the exact mirror. A 20-day window (the
-    default) sees only each name's active half and ranks AAA first. A 40-day
-    window blends in each name's quiet half from the other 20 sessions and
-    flips the ranking to BBB. Two calls, differing only in `lookback_days`,
-    must produce opposite orderings -- that pins both forwarding and width at
-    once, and the two assertions catch opposite mutations of either.
+    This replaces an earlier version of this test (two mirrored instruments,
+    constant turnover within each 20-session half) that pinned widening but
+    could not pin narrowing, and a reviewer caught it: shrinking a window
+    that is piecewise-uniform only drops rows from inside an already-uniform
+    stretch, so the mean does not move and `days=lookback_days - 5` has
+    nothing to catch. Any piecewise-uniform fixture has this blind spot in
+    at least one direction, because a mean over a uniform stretch is
+    insensitive to how much of that stretch you take.
+
+    So here every 5-day block carries its own distinct, non-repeating value,
+    chosen so each of the three plausible windows (15, 20, 25 days) ranks the
+    two names differently:
+
+    - days 0-14 (the 15 nearest `as_of`, present in every window): AAA=100,
+      BBB=200/day -> a 15-day window ranks BBB first (1500 vs 3000).
+    - days 15-19 (pulled in once the window passes 15): AAA=1000, BBB=0/day
+      -> the 20-day window (the default, and what this test calls with)
+      ranks AAA first (6500 vs 3000).
+    - days 20-24 (pulled in only once the window passes 20): AAA=0,
+      BBB=1000/day -> a 25-day window ranks BBB first again (6500 vs 8000).
+
+    A single call with the default `lookback_days=20` asserts AAA first.
+    `days=lookback_days - 5` would actually average only the first block
+    (BBB wins); `days=lookback_days + 5` would average all three (BBB wins
+    again) -- so either direction of a wrong width flips this assertion.
     """
     as_of = date(2026, 3, 31)
     aaa = await make_instrument(db_session, symbol="AAA", isin="INE900A01011")
     bbb = await make_instrument(db_session, symbol="BBB", isin="INE901A01011")
-    for offset in range(20):
-        await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 600)
-        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 400)
-    for offset in range(20, 40):
+    for offset in range(15):
+        await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 100)
+        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 200)
+    for offset in range(15, 20):
+        await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 1000)
+        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 0)
+    for offset in range(20, 25):
         await _make_candle(db_session, aaa.id, as_of - timedelta(days=offset), 0)
-        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 2000)
+        await _make_candle(db_session, bbb.id, as_of - timedelta(days=offset), 1000)
     await db_session.commit()
 
-    narrow = await index_universe_at(db_session, as_of, size=2, lookback_days=20)
-    assert [m.symbol for m in narrow] == ["AAA", "BBB"]
-
-    wide = await index_universe_at(db_session, as_of, size=2, lookback_days=40)
-    assert [m.symbol for m in wide] == ["BBB", "AAA"]
+    members = await index_universe_at(db_session, as_of, size=2, lookback_days=20)
+    assert [m.symbol for m in members] == ["AAA", "BBB"]
 
 
 async def test_min_sessions_floor_is_exactly_fifteen(db_session: AsyncSession) -> None:
@@ -228,3 +244,63 @@ async def test_min_sessions_floor_is_exactly_fifteen(db_session: AsyncSession) -
     )
     members = await index_universe_at(db_session, date(2026, 3, 31), size=5)
     assert [m.symbol for m in members] == ["AT"]
+
+
+async def test_equal_turnover_breaks_the_tie_by_instrument_id(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`universe_at`'s query carries no `ORDER BY`, so absent an explicit
+
+    tie-break, two instruments with genuinely equal mean turnover would come
+    back from Postgres in whatever order the planner produces -- not
+    guaranteed by any contract. A constituent list that could reorder
+    between runs would make two backtests of the same strategy over the same
+    window disagree for no reason the strategy itself can see, which would
+    look like a real difference in the entrant rather than the coincidence
+    it actually is. The ranking breaks ties on `instrument_id` so the
+    ordering is total regardless of what Postgres returns.
+
+    A fixture built purely from real inserts cannot witness this: for a
+    freshly truncated table, Postgres's planner returns a Seq Scan's rows in
+    physical order, which for fresh sequential inserts is insertion order --
+    and `instrument_id` is an identity column assigned in that same
+    insertion order, so "whatever Postgres happens to return" and "sorted by
+    instrument_id" are the *same* order by construction, no matter which
+    symbol is seeded first. Dropping the tie-break key is therefore invisible
+    to any fixture that only controls insert order (confirmed empirically:
+    it was tried and 138 tests stayed green). So `universe_at` is
+    monkeypatched here to hand `index_universe_at` the two equal-turnover
+    members in the *opposite* order from their ids -- decoupling the
+    pre-sort input order from Postgres's incidental layout entirely, so only
+    the explicit tie-break (and not an accident of row order this test
+    cannot otherwise control) can produce the expected, ascending-id result.
+    """
+    ids = await _seed(
+        db_session,
+        turnovers={"AAA": 500, "BBB": 500},
+        sessions=20,
+        as_of=date(2026, 3, 31),
+    )
+    lower_symbol, higher_symbol = sorted(ids, key=lambda symbol: ids[symbol])
+    reversed_members = [
+        UniverseMember(
+            instrument_id=ids[higher_symbol],
+            isin="INEIGNORE01",
+            symbol=higher_symbol,
+            asset_class=AssetClass.NSE_EQUITY,
+        ),
+        UniverseMember(
+            instrument_id=ids[lower_symbol],
+            isin="INEIGNORE02",
+            symbol=lower_symbol,
+            asset_class=AssetClass.NSE_EQUITY,
+        ),
+    ]
+
+    async def fake_universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember]:
+        return reversed_members
+
+    monkeypatch.setattr("paperbull.research.index_universe.universe_at", fake_universe_at)
+
+    members = await index_universe_at(db_session, date(2026, 3, 31), size=2)
+    assert [m.symbol for m in members] == [lower_symbol, higher_symbol]
