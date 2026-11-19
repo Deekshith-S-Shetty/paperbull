@@ -340,8 +340,14 @@ Use the `cp`-backup protocol from the Global Constraints. For each, `grep -c` th
 | `ranked.sort(key=lambda r: (-r.turnover, …))` → `(r.turnover, …)` | the ordering test fails |
 | drop the sort line entirely | the ordering test fails |
 | `traded.days < min_sessions` → `False` | the too-few-sessions test fails |
-| `days=lookback_days` → `days=lookback_days + 5` | **may not fire** — record the result either way; if it does not, say so plainly rather than widening the fixture to make it, and note which property is therefore unwitnessed |
-| `ranked[:size]` → `ranked` | the size test and the ordering test fail |
+| `days=lookback_days` → `days=lookback_days + 5` | **fires only with the varying-turnover fixture below.** With turnover held constant across exactly `sessions` candles it cannot fire, because the window width is never exercised — every fixture has fewer candles than any widened window, and the one post-`as_of` candle is excluded by the `trade_date <= as_of` predicate rather than by a limit. Measured during Task 1. |
+| `min_sessions: int = 15` → `12` | **fires only with the straddling fixture below.** `short={"NEW": 3}` is below 15 and below any plausible wrong value, so the floor's *existence* is witnessed while its *value* is not. |
+| `ranked[:size]` → `ranked` | **only the ordering test fails, not two.** `test_size_larger_than_the_universe_returns_everything_available` uses `size=200` on a 2-member universe, so the slice is already a no-op there and the mutation is invisible to it. Measured during Task 1; this row previously predicted two failures and was wrong. |
+
+**Two constants need fixtures that straddle them, or neither is pinned.** Both of these were discovered by measurement during Task 1, after the six tests above were green:
+
+- **`lookback_days` must be witnessed by varying turnover over time**, not holding it constant. Give `AAA` high turnover in the last 20 sessions and low before, and `BBB` the mirror; call `index_universe_at` twice with explicit `lookback_days` and assert the ordering **flips**. That pins both that the parameter is forwarded and that the width matters — and the width decides which names are constituents, which decides every replica's holdings and therefore every CAGR this milestone publishes.
+- **`min_sessions` must be witnessed by a fixture that straddles it:** one name at 14 sessions (excluded) beside one at 15 (included). A single name at 3 sessions proves the floor exists but leaves its value free to be 5 or 12.
 
 - [ ] **Step 6: Commit.**
 
