@@ -249,6 +249,64 @@ def _true_range_with_an_overnight_gap() -> list[Candle]:
     return out
 
 
+def _true_range_with_an_overnight_gap_up() -> list[Candle]:
+    """The mirror of `_true_range_with_an_overnight_gap`: the final session
+    gaps sharply *up* instead of down.
+
+    That fixture leaves half of the true-range formula unwitnessed, and the
+    asymmetry was measured rather than assumed. With only the gap-down
+    fixture present, deleting `abs(high - prev_close)` while keeping
+    `abs(low - prev_close)` left all 164 tests passing, while deleting the
+    gap-*down* term fired. So `max(high - low, abs(high - prev_close),
+    abs(low - prev_close))` had one term covered and one free.
+
+    Here the prior close is 100 and the session gaps up to a 130-140 band
+    entirely above it, so the three terms are span 10, `|high - prev| = 40`
+    and `|low - prev| = 30`. The gap-up term wins outright, and the three
+    candidate implementations give three different means over 20 sessions:
+    3.90 correct, 3.40 with the gap-up term deleted, 2.40 collapsed to the
+    bare span. Verified independently of the function under test.
+    """
+    start = date(2026, 1, 1)
+    close = Decimal("100")
+    half = Decimal("1")  # true range 2 for every flat session
+    out = [
+        Candle(
+            trade_date=start,
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+            volume=1_000,
+            delivery_pct=None,
+        )
+    ]
+    for i in range(1, 20):
+        out.append(
+            Candle(
+                trade_date=start + timedelta(days=i),
+                open=close - Decimal("0.25"),
+                high=close + half,
+                low=close - half,
+                close=close,
+                volume=1_000,
+                delivery_pct=None,
+            )
+        )
+    out.append(
+        Candle(
+            trade_date=start + timedelta(days=20),
+            open=Decimal("132"),
+            high=Decimal("140"),
+            low=Decimal("130"),
+            close=Decimal("135"),
+            volume=1_000,
+            delivery_pct=None,
+        )
+    )
+    return out
+
+
 def test_total_return_over_the_requested_sessions() -> None:
     # 100 -> 150 over the last 10 sessions of an 11-candle series: +50%.
     candles = _ramp(11, "100", "5")
@@ -568,3 +626,17 @@ def test_regression_slope_r2_is_none_for_a_lookback_below_two_sessions() -> None
 def test_average_true_range_is_none_when_there_are_too_few_candles() -> None:
     # sessions=20 needs 21 candles; this fixture has 10.
     assert average_true_range(_ramp(10, "100", "1"), sessions=20) is None
+
+
+def test_average_true_range_counts_a_gap_up_above_the_session_band() -> None:
+    # The gap-down fixture covers `abs(low - prev_close)`; this covers
+    # `abs(high - prev_close)`, which was measurably free before it existed:
+    # deleting that one term alone left every test passing. 19 sessions of
+    # true range 2, then one gapping up to 130-140 from a prior close of 100,
+    # so that session's true range is `|140 - 100| = 40` -- not the bare span
+    # `140 - 130 = 10`, and not the gap-down term's `|130 - 100| = 30`. The
+    # 20-session mean is `(19*2 + 40) / 20 = 3.90`; dropping the gap-up term
+    # gives 3.40 and collapsing to the span gives 2.40, so all three
+    # implementations are distinguishable by this one literal.
+    candles = _true_range_with_an_overnight_gap_up()
+    assert average_true_range(candles, sessions=20) == Decimal("3.90")
