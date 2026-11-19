@@ -18,6 +18,17 @@ of any drift, and strictly increasing in `amp` for `amp` in `(0, 1)`.
 Confirmed against the real `realised_volatility` by running this file
 before trusting the fixture, not merely by the algebra above.
 
+**That closed form holds only because `realised_volatility` uses the
+*population* standard deviation (`ddof=0`), and this file's magnitudes depend
+on that silently.** The sample standard deviation over the same window is
+`L * sqrt(n / (n - 1))`, so every magnitude below would shift by a factor of
+about 1.002 — small enough to look like rounding and large enough to fail an
+exact assertion. The convention lives in `factors.py`'s own docstring, which
+is one hop from here; it is restated because a future change from population
+to sample std would invalidate this fixture's arithmetic with nothing in
+*this* file explaining why, and the ranking tests would keep passing while
+the magnitude tests failed for a reason that reads as a numerical bug.
+
 **Why insertion order is a permutation of volatility rank, not the rank
 itself.** On a fresh table, `instrument_id` ascends in insertion order; a
 fixture that happened to insert in rank order would let a sabotage that
