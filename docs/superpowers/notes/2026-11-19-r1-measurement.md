@@ -50,13 +50,20 @@ not a small one.
 
 `backend/tests/research/test_r1_resize.py`, which is the measurement harness
 and is kept so the figures can be reproduced. Both columns below come from
-`_summary(run)` in that file; the "no resize" column was taken at commit
-`e3f3d3d` with the file added and nothing else changed, the "re-weight" column
-at this commit. Reproduce either with:
+`_summary(run)` in that file, printed before any assertion runs. The
+"re-weight" column is this commit:
 
 ```bash
 cd backend && uv run pytest tests/research/test_r1_resize.py -q -s
 ```
+
+The "no resize" column was taken at commit `e3f3d3d` — the last commit before
+the reversal — with this file copied in and **nothing else changed**; the
+fixture half of the file (`INSTRUMENT_COUNT` through `_seed`) is byte-identical
+to what produced it. To reproduce that column, check `e3f3d3d` out, copy the
+file in, and run the same command: the summary prints, and the test then fails
+on the assertions that describe the reversed behaviour, which is the point of
+them.
 
 | | |
 |---|---|
@@ -211,6 +218,27 @@ so far, since each rebalance replica emits the all-`None` shape. Recorded here
 for whoever first ships an entrant that is both triple-barriered and
 rebalanced; the fix is either to apply the new triple or to refuse it, and that
 is a separate ruling from this one.
+
+---
+
+## Why Task 6 is now possible
+
+## Sabotage: what each half of the change is pinned by
+
+Every mutation was applied to a `cp`-backed copy, its match count asserted
+before the run and the file restored and `cmp`-verified after. All nine fired.
+
+| | mutation | fired |
+|---|---|---|
+| S1 | a positive delta on a held name emits no order (**no top-up**) | 4 tests, incl. `…resizes_a_position_it_reselects[falling]` on the fill tuple and the real entrant's resize count (12 < 20) |
+| S2 | a negative delta emits no order (**no trim**) | 7 tests, incl. `[rising]`, the constant-weight 4-share trim, and the real entrant's basket completeness (4 entries, not 5 — the trim is what funds them) |
+| S3 | `_gross_curve` assigns quantities instead of accumulating | 4 tests, and **only** their `cost_drag` assertions — `cagr_after_costs`, turnover, fills and charges were all still exactly right. This is the silent-failure shape the change is most exposed to |
+| S4 | a `RESIZE` fill pays no charge (**skips the cost model**) | 8 tests, incl. the fill-tuple charge (`0` vs `268.41`) and the round-trip return |
+| S5 | the oversell refusal is deleted | `test_a_sell_larger_than_the_holding_is_refused` |
+| S6 | a trim leaves the cost basis untouched (no pro-rata reduction) | `…average_basis[rising]`: closed return `0.5946` against `1.2498` |
+| S7 | `_rebalance_bucket` is hard-wired to `SEMIANNUAL`, ignoring the entrant | `test_the_backtester_acts_on_the_entrant_s_own_declared_cadence` (the quarterly half). Note that M3a's `test_a_semiannual_schedule_is_honoured…` does **not** fire — it is already semi-annual — which is exactly the gap this file closes |
+| S8 | the `delta == 0` guard removed, so a name already at target still orders | the real entrant only (75 fills against 69). The unit fixtures never land exactly on target, and the consequence is phantom **zero-quantity** fills: no money moves, charges and traded value are unchanged. Reported rather than engineered around |
+| S9 | a top-up **replaces** the position's quantity instead of adding to it | 3 tests, incl. basket completeness reading 35 names against 30 |
 
 ---
 
