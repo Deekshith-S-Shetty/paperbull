@@ -2185,28 +2185,44 @@ def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule:
 
 
 def test_every_decline_reason_is_a_distinct_value() -> None:
-    """Five rules, five values. **Collapsing two of them is the defect this
-    record exists to prevent**, and two constants sharing a string is the
-    cheapest way to collapse them -- a copy-paste in `DeclineReason` would
-    make `CASH` and `DONT_CHASE` indistinguishable in every assertion in this
-    file while every one of them still passed.
+    """**The only test in the suite that can see two reasons collapse**, and
+    the whole mapping is asserted rather than a count, because a count could
+    not see a *new* reason arrive.
 
-    Restated as literals rather than read off the class, for the same reason
-    the three constants at the top of this file are: an equality check
-    against the module cannot notice the module changing.
+    Every other assertion about a decline compares against
+    `DeclineReason.CASH`, `.DONT_CHASE` and friends **by name**, so two
+    constants sharing a string moves those expectations along with the value
+    and the suite stays green. This file's header states the general form of
+    that trap ("a test whose expectation tracks the value under test cannot
+    see that value change"); these constants are restated as literals for
+    exactly that reason.
+
+    **The first version of this test asserted `len(set(reasons)) == 5` over a
+    hand-listed five, and it stopped being a witness the moment a sixth
+    reason arrived.** Measured by review: with `SUPERSEDED_BY_TRIGGER` set to
+    `"cash"`, and again to `"dont_chase"`, all 191 tests passed. Reading the
+    names off the class and comparing the **whole dict** fixes both halves at
+    once -- two names sharing a value breaks the equality, and a seventh
+    reason added without being listed here breaks it too, so this test cannot
+    silently fall behind the class again.
     """
-    reasons = [
-        DeclineReason.NO_SIGNAL_BAR,
-        DeclineReason.BELOW_ONE_SHARE,
-        DeclineReason.NO_FILL_BAR,
-        DeclineReason.DONT_CHASE,
-        DeclineReason.CASH,
-    ]
-    assert len(set(reasons)) == 5
-    assert reasons == ["no_signal_bar", "below_one_share", "no_fill_bar", "dont_chase", "cash"]
+    declared = {name: value for name, value in vars(DeclineReason).items() if name.isupper()}
+    assert declared == {
+        "NO_SIGNAL_BAR": "no_signal_bar",
+        "BELOW_ONE_SHARE": "below_one_share",
+        "NO_FILL_BAR": "no_fill_bar",
+        "DONT_CHASE": "dont_chase",
+        "CASH": "cash",
+        "SUPERSEDED_BY_TRIGGER": "superseded_by_trigger",
+    }
     # Not a `FillReason` by accident either: a fill and a decline must never
-    # be confused by a caller filtering on the string.
-    assert not set(reasons) & {FillReason.ENTRY, FillReason.REMOVAL, FillReason.RESIZE}
+    # be confused by a caller filtering on the string. Asserted over the same
+    # declared mapping, so a new reason is covered here as well.
+    assert not set(declared.values()) & {
+        FillReason.ENTRY,
+        FillReason.REMOVAL,
+        FillReason.RESIZE,
+    }
 
 
 async def test_a_weight_that_buys_no_whole_share_is_declined_rather_than_silent(
@@ -2766,6 +2782,203 @@ async def test_a_top_up_refused_by_the_dont_chase_limit_reports_the_holding(
         ),
     )
     assert [(f.reason, f.qty) for f in run.fills] == [(FillReason.ENTRY, held)]
+
+
+async def test_an_exit_date_due_on_a_top_up_day_executes_both_orders(
+    db_session: AsyncSession,
+) -> None:
+    """**§4.3's clock, not the end state, is what separates the three
+    triggers** — and an earlier version of this module got that wrong in the
+    flattering direction.
+
+    §4.3's table prices a stop or a target at the **open** when the session
+    gaps through it, and an exit date at **15:20 IST** on the last trading day
+    at or before the deadline (`_triggers` prices it at `bar.close` for that
+    reason). So a stop genuinely contends with a queued order for the same
+    instant and one of them must lose — but a top-up and a same-day exit-date
+    exit are four hours apart, and **live the engine fills both**: two fills,
+    two charge sets. Suppressing the buy recorded a refusal that never
+    happened and understated turnover and cost drag, which are the two §5.4
+    metrics this module reversed Ruling 1 to stop understating.
+
+    Flat ₹100, weight 0.25 → 0.5, and the position's `exit_date` is the
+    **fill day itself**. Both orders execute, buy first:
+
+        top-up : 2,437 @ ₹100.06, charge ₹289.54   (09:15, the open)
+        exit   : 4,875 @ ₹99.94,  charge ₹520.78   (15:20, the close)
+
+    The exit sells **4,875** — the whole post-top-up holding, not the 2,438
+    `_triggers` saw when it built the order. That is `_Order.whole_position`,
+    and without it §4.3's deadline would pass with the top-up's 2,437 shares
+    still open.
+    """
+    instrument = await make_instrument(db_session, symbol="PAIRED", isin="INEPAIR0001")
+    fill_day = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    assert fill_day == date(2026, 7, 2)
+    for day in YEAR_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    weights = ["0.25", "0.5"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(
+                instrument_id=instrument.id,
+                weight=Decimal(weights[index]),
+                target=Decimal("500"),  # unreachable on a flat ₹100 series
+                stop=Decimal("1"),  # unreachable the other way
+                exit_date=fill_day,  # due exactly on the top-up's fill day
+            )
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    held = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    entry_price = _slipped(Decimal("100"), held, buy=True)
+    entry_turnover = (held * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    entry_charge = _charges(entry_turnover, buy=True)
+    cash = INITIAL_CASH - entry_turnover - entry_charge
+    assert (held, cash) == (Decimal(2438), Decimal("755764.06"))
+
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    target = _target_qty(equity_at_july, Decimal("100"), Decimal("0.5"))
+    top_up = target - held
+    assert (target, top_up) == (Decimal(4875), Decimal(2437))
+
+    top_up_price = _slipped(Decimal("100"), top_up, buy=True)
+    top_up_turnover = (top_up * top_up_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    top_up_charge = _charges(top_up_turnover, buy=True)
+    assert (top_up_price, top_up_charge) == (Decimal("100.06"), Decimal("289.54"))
+    assert top_up_turnover + top_up_charge < cash  # affordable, so cash cannot mask this
+
+    exit_price = _slipped(Decimal("100"), target, buy=False)
+    exit_turnover = (target * exit_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    exit_charge = _charges(exit_turnover, buy=False)
+    assert (exit_price, exit_charge) == (Decimal("99.94"), Decimal("520.78"))
+
+    # Three fills, and the order of the last two is §4.3's clock: the buy at
+    # the open precedes the 15:20 sell.
+    assert run.fills == (
+        Fill(
+            trade_date=YEAR_DAYS[1],
+            instrument_id=instrument.id,
+            side=OrderSide.BUY,
+            qty=held,
+            price=entry_price,
+            charge=entry_charge,
+            reason=FillReason.ENTRY,
+        ),
+        Fill(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            side=OrderSide.BUY,
+            qty=top_up,
+            price=top_up_price,
+            charge=top_up_charge,
+            reason=FillReason.RESIZE,
+        ),
+        Fill(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            side=OrderSide.SELL,
+            qty=target,  # the WHOLE post-top-up holding
+            price=exit_price,
+            charge=exit_charge,
+            reason=TriggerReason.EXIT_DATE,
+        ),
+    )
+    # One buy and one sell, so `costs.py`'s `dp_applies = (side == SELL)` is
+    # still exact: the ₹15.34 depository charge is collected once.
+    same_day = [fill for fill in run.fills if fill.trade_date == fill_day]
+    assert [fill.side for fill in same_day] == [OrderSide.BUY, OrderSide.SELL]
+    assert sum(1 for fill in same_day if fill.side == OrderSide.SELL) == 1
+
+    # Nothing was refused: the entrant asked for a top-up and got one.
+    assert run.declines == ()
+    # One round trip, closed against the averaged basis of both buys, and the
+    # book is flat afterwards -- no residue from the top-up.
+    basis = entry_turnover + entry_charge + top_up_turnover + top_up_charge
+    assert run.result.trades == 1
+    assert run.result.avg_loss == pytest.approx(
+        float((exit_turnover - exit_charge - basis) / basis), rel=1e-12
+    )
+    assert run.equity_curve[-1][1] == cash - top_up_turnover - top_up_charge + (
+        exit_turnover - exit_charge
+    )
+
+
+async def test_an_exit_date_due_on_a_trim_day_suppresses_the_trim(
+    db_session: AsyncSession,
+) -> None:
+    """The other half of the direction split, and **a divergence from the
+    live engine rather than a faithful reading of it.**
+
+    Live, a trim fills at the open and pays the ₹15.34 depository charge as
+    the day's first sell; the 15:20 exit then pays everything except DP,
+    because the engine's `dp_charge_applies` is stateful. This module's
+    `costs.py` rules `dp_applies = (side == SELL)` instead, which is exact
+    only while no instrument sells twice in a day — so executing both would
+    collect ₹15.34 twice. The trim is suppressed and **recorded**; the cost is
+    one trim's turnover on a day no entrant shipped so far can reach, and the
+    fix if one ever does is to make `costs.py`'s DP rule stateful, which is
+    that module's ruling and not this one's.
+
+    Same fixture as the top-up case with the weight moving the other way
+    (0.5 → 0.25), so the resize is a **sell** of 2,441 shares.
+    """
+    instrument = await make_instrument(db_session, symbol="TRIMEX", isin="INETRIM0001")
+    fill_day = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    for day in YEAR_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    weights = ["0.5", "0.25"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(
+                instrument_id=instrument.id,
+                weight=Decimal(weights[index]),
+                target=Decimal("500"),
+                stop=Decimal("1"),
+                exit_date=fill_day,
+            )
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    held = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.5"))
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    target = _target_qty(equity_at_july, Decimal("100"), Decimal("0.25"))
+    trim = held - target
+    assert (held, target, trim) == (Decimal(4877), Decimal(2436), Decimal(2441))
+
+    # Exactly one sell on the fill day -- the exit, for the whole holding.
+    same_day = [fill for fill in run.fills if fill.trade_date == fill_day]
+    assert [(fill.side, fill.qty, fill.reason) for fill in same_day] == [
+        (OrderSide.SELL, held, TriggerReason.EXIT_DATE)
+    ]
+    assert sum(fill.charge for fill in same_day) == _charges(
+        (held * _slipped(Decimal("100"), held, buy=False)).quantize(_PAISE, rounding=ROUND_HALF_UP),
+        buy=False,
+    )
+    # The ₹15.34 depository charge once, not twice -- which is the whole
+    # reason the trim is dropped rather than executed alongside.
+    assert RATES.dp_charge == Decimal("15.34")
+
+    # And the trim is recorded, with the holding it was computed against.
+    assert run.declines == (
+        Decline(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            qty=trim,
+            held=held,
+            reason=DeclineReason.SUPERSEDED_BY_TRIGGER,
+        ),
+    )
 
 
 # ------------------------------- score_curve: one scorer, not two --

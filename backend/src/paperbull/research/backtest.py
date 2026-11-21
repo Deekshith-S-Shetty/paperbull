@@ -73,7 +73,7 @@ wrong and the same rule fixes both, but only the per-bar-date regime is
 *identically* the unadjusted path.
 
 ----------------------------------------------------------------------------
-At most one order per instrument per day -- `costs.py` depends on it
+At most one SELL per instrument per day -- `costs.py` depends on it
 ----------------------------------------------------------------------------
 
 `research/costs.py` rules that `dp_applies = (side == SELL)` is **exactly
@@ -90,10 +90,25 @@ visible rather than emergent. Its tests are
 `test_a_trigger_and_a_queued_removal_on_one_day_net_into_a_single_sell` and
 `test_no_instrument_is_ever_ordered_twice_on_one_date`.
 
-The same rule is why a position entered at today's open is not exit-evaluated
-until tomorrow: a same-day entry and exit would be two orders for one
-instrument on one date. It is also the honest reading of a daily bar, which
-records no intraday sequence.
+**This section used to be titled "at most one *order*", and the precision
+matters now that one case breaks the wider claim.** What `dp_applies` needs
+is at most one **sell**; §4.3 puts an exit-date sell at 15:20 and a queued
+buy at the open, so a top-up and a same-day exit-date exit are **two fills
+of one instrument on one date** -- one buy, one sell, which is one sell.
+`_net_day_orders` allows exactly that pair and nothing else, orders the buy
+first, and resolves the sell's quantity at execution time
+(`_Order.whole_position`). Every other collision still resolves to a single
+order.
+
+**A position entered at today's open is still not exit-evaluated until
+tomorrow, and that rule does not rest on this one.** It would once have been
+explained as "a same-day entry and exit are two orders for one instrument",
+which the pair above now permits in one narrow case. The reason it stands is
+the stronger one, stated where it lives (`_triggers`): a daily bar records no
+intraday sequence, so an entry at the open and an exit priced from the *same*
+bar would be inventing one. An exit **date** is the single exit whose clock
+§4.3 states explicitly, in IST, which is exactly why it is the only one
+allowed to share a day with a queued order.
 
 **One thing `_execute` does deliberately: it looks a sell's position up with
 a bare `positions[instrument_id]`, with no default and no `.get`.** A second
@@ -114,9 +129,11 @@ Every refused instruction is recorded, with which rule refused it
 ----------------------------------------------------------------------------
 
 §5.6's clause is *"bought at next open if within the don't-chase limit and
-cash is available; otherwise logged `not_taken` **with reason**"*. Five
+cash is available; otherwise logged `not_taken` **with reason**"*. **Six**
 distinct rules here can refuse what an entrant asked for, and until M3c all
-five produced the same observable: a position that silently was not there.
+of them produced the same observable: a position that silently was not
+there. (Five when the record was built; the sixth,
+`SUPERSEDED_BY_TRIGGER`, arrived with the precedence fix above.)
 `BacktestRun.declines` is the record, and `DeclineReason` is the
 distinction -- **collapsing the reasons is the defect, not the absence of a
 list.**
@@ -419,10 +436,17 @@ class DeclineReason:
 
     §5.6's clause is *"bought at next open if within the don't-chase limit
     and cash is available; otherwise logged `not_taken` **with reason**"*.
-    The three words after `not_taken` are the whole point of this class: five
-    distinct rules can refuse an entrant's instruction, and until M3c they
-    all produced the identical observable -- a position that silently was not
-    there. **Collapsing them is the defect, not the absence of a list.**
+    The three words after `not_taken` are the whole point of this class:
+    **six** distinct rules can refuse an entrant's instruction, and until M3c
+    they all produced the identical observable -- a position that silently
+    was not there. **Collapsing them is the defect, not the absence of a
+    list**, and `test_every_decline_reason_is_a_distinct_value` is the only
+    thing that can see a collapse: every other test in the suite compares
+    against these constants *by name*, so two of them sharing a value moves
+    the expectation along with the value. That test asserts the whole
+    name-to-string mapping, so it also fails when a **seventh** reason is
+    added without being listed there -- which is how this class grew from
+    five to six with the suite green.
 
     This is not a tidiness concern. M3c's R1 measurement
     (`docs/superpowers/notes/2026-11-19-r1-measurement.md`) found
@@ -434,7 +458,7 @@ class DeclineReason:
     a CAGR that still looked entirely plausible. An operator reading that
     figure had nothing to read it against.
 
-    The five reasons, and where each is decided:
+    The six reasons, and where each is decided:
 
     - `NO_SIGNAL_BAR` -- `_rebalance`: the instrument has no bar on the
       rebalance day, so there is no price to size a target against. A new
@@ -501,20 +525,36 @@ class Decline:
     where the quantity is not merely zero but unknowable. A `Decimal(0)`
     there would be a different claim from the one the simulation can make.
 
-    `held` is what the book held at that moment, and it is here because it is
-    what makes a decline readable without replaying the run. `held == 0`
-    alongside a declined buy is a name the entrant selected and the book does
-    **not** have -- the basket-decay signal. `held > 0` is a re-weight or a
-    removal that did not happen, so the book holds the right name in the
-    wrong size. Both are divergences from the entrant's intended book and
-    they need different fixes, which is exactly the distinction a bare count
-    would lose.
+    `held` is the holding **at the moment of the refusal**, and nothing
+    more. It is here because it makes a decline readable without replaying
+    the run: `held == 0` is a name the entrant selected and the book does not
+    have, which is the basket-decay signal.
+
+    **`held > 0` does NOT mean "the book holds the right name in the wrong
+    size", and this docstring said that it did.** `held` records the holding
+    *before* the refusal, not the state afterwards, and the two come apart
+    for two of the six reasons:
+
+    - `BELOW_ONE_SHARE` with `held > 0` -- the target is zero shares, so the
+      holding is **sold** in the same rebalance. The book ends **flat**.
+      (Measured: all seven of these in the R1 note's ₹30,000 run end flat.)
+    - `SUPERSEDED_BY_TRIGGER` -- the trigger that displaced the resize closed
+      the whole position. The book ends **flat**.
+    - `CASH`, `DONT_CHASE`, `NO_SIGNAL_BAR` with `held > 0` -- the re-weight
+      did not happen and nothing else touched the position, so the book does
+      keep the right name in a stale size.
+
+    So **`held` must be read with the reason, never alone.** A query for
+    "names this entrant could not hold" is `held == 0`; a query for "names
+    held in the wrong size" is `held > 0` **and** a reason in `CASH`,
+    `DONT_CHASE`, `NO_SIGNAL_BAR`. `held` alone answers neither, and a bare
+    count answers nothing.
 
     `trade_date` is the day the refusal happened, which is the **rebalance**
     day for the two reasons decided in `_rebalance` and the **fill** day for
-    the three decided in `_execute`. A declined entry therefore sits one
-    trading day after the selection that wanted it, like the fill it did not
-    become.
+    the three decided in `_execute` and the one in `_net_day_orders`. A
+    declined entry therefore sits one trading day after the selection that
+    wanted it, like the fill it did not become.
     """
 
     trade_date: date
@@ -788,6 +828,21 @@ class _Order:
     # what a trigger would do anyway, so losing to one carries out its
     # instruction rather than refusing it.
     liquidates: bool = False
+    # Whether `qty` is advisory and the order sells **whatever is held when
+    # it executes**. Every trigger sets it, because §4.2 and §4.3 close the
+    # whole position rather than a stated quantity -- `qty` is still carried
+    # so a reader of the order (and `_net_day_orders`' pairing arithmetic)
+    # sees the holding it was built against.
+    #
+    # **It changes nothing for a stop or a target and is required for an
+    # exit date**, which is the whole reason it exists. Nothing can alter a
+    # holding between `_triggers` and `_execute` *except* a queued buy for
+    # the same instrument, and only an exit-date trigger is now allowed to
+    # share a day with one (see `_net_day_orders`). Setting it on all three
+    # rather than on that one case is deliberate: the invariant "a trigger
+    # closes the whole position" is then true in the code and not only in
+    # the ordering that currently protects it.
+    whole_position: bool = False
 
 
 def _net_day_orders(
@@ -810,46 +865,102 @@ def _net_day_orders(
     day's purchases, which is both what a real rebalance does and what the
     engine's own open sweep does.
 
-    **A queued RESIZE loses to a trigger, and that is M3c's ruling rather
-    than a change to M3a's.** Ruling 2 was decided when a queued order could
-    only be an entry or a removal: a removal and a stop exit the position in
-    the same direction, and an entry implies a flat position with no stop to
-    breach, so "the queued order wins" could not contradict a risk control.
-    Reversing Ruling 1 created the first queued order that *opposes* a
-    trigger, and the plain merge below let it win silently -- a stop breached
-    on a top-up day was overwritten and the simulation bought **more** shares
-    into the breach. A stop is a risk control, and adding to a position whose
-    stop has fired is the opposite of what the entrant asked for.
+    **A queued RESIZE no longer wins automatically, and that is M3c's ruling
+    rather than a change to M3a's.** Ruling 2 was decided when a queued order
+    could only be an entry or a removal: a removal and a stop exit the
+    position in the same direction, and an entry implies a flat position with
+    no stop to breach, so "the queued order wins" could not contradict a risk
+    control. Reversing Ruling 1 created the first queued order that *opposes*
+    a trigger, and a plain merge let it win silently -- a stop breached on a
+    top-up day was overwritten and the simulation bought **more** shares into
+    the breach.
 
-    **All three trigger kinds beat a resize, for one reason rather than
-    three.** A target, a stop and §4.3's exit date each close the **whole**
-    position, so a resize's premise -- that the position continues, in a
-    different size -- is false in every one of them. There is no case where
-    the position survives the trigger and the new size could still be
-    meaningful, which is what would have forced them apart.
+    **The three trigger kinds are NOT ruled together, and the reason is
+    §4.3's clock rather than the end state.** An earlier version of this
+    docstring argued that a target, a stop and an exit date each close the
+    whole position, so a resize's premise is false in all three. True of the
+    *end state*, and the end state is the only thing that matches:
 
-    The dropped resize is returned rather than discarded so the caller can
-    record it (`DeclineReason.SUPERSEDED_BY_TRIGGER`). Only a resize whose
-    instruction the trigger did **not** satisfy is returned: a resize to zero
-    shares wanted the position closed and the trigger closed it, so nothing
-    went uncarried-out there.
+        | Stop-loss | LTP <= stop ... if session opens below stop, at open |
+        | Target    | LTP >= target ... if session opens above, at open    |
+        | Exit date | 15:20 IST on last trading day <= exit date           |
+
+    A stop or a target **can fire at the open**, so it contends with a queued
+    order for the same instant and one of them has to lose. An exit date
+    fires at **15:20** -- `_triggers` prices it at `bar.close` for exactly
+    that reason -- so live, a queued buy fills at 09:15 and the exit-date
+    sell fills at 15:20: **two fills, two charge sets, four hours apart.**
+    Suppressing the buy there would record a refusal that never happened and
+    understate turnover and cost drag, which are two of §5.4's deciding
+    metrics and the pair this module reversed Ruling 1 to stop understating.
+
+    So, by trigger kind and by direction:
+
+    - **stop or target, any resize** -- the trigger wins, the resize is
+      suppressed and returned for the caller to record.
+    - **exit date + a resize BUY** -- **both execute**, buy first. The pair
+      is the one exception to "one order per instrument per day", and it is
+      safe for the reason that rule exists: `costs.py`'s
+      `dp_applies = (side == SELL)` needs at most one **sell** per instrument
+      per day, and one buy plus one sell is one sell.
+    - **exit date + a resize SELL (a trim)** -- the trim is suppressed. Two
+      sells of one instrument on one day *would* break `dp_applies`, so the
+      ₹15.34 depository charge would be collected twice where the engine
+      collects it once. **This is a known divergence from the live engine,
+      not a faithful reading of it**: live, the trim fills at the open and
+      pays DP, and the 15:20 exit pays everything except DP. Honouring that
+      needs `costs.py`'s DP rule to become stateful, which is a change to a
+      neighbouring module's own ruling and is not in this task; the
+      divergence costs one trim's turnover on a day no entrant shipped so far
+      can reach, and it is recorded rather than silent.
+
+    **The pair is ordered buy-then-sell, and the exit-date sell resolves its
+    quantity at execution time** (`_Order.whole_position`). Without the
+    ordering the sell would close the position before the buy existed;
+    without the resolution the sell would carry the pre-top-up holding and
+    leave a residue that §4.3 says must be closed. Across *different*
+    instruments sells still come before buys, so the day's proceeds fund the
+    day's purchases.
+
+    A resize to **zero shares** that loses to a trigger is not returned: it
+    wanted the position closed and the trigger closed it, so nothing the
+    entrant asked for went uncarried-out.
     """
     merged = dict(triggered)
+    paired: dict[int, _Order] = {}
     suppressed: list[_Order] = []
     for instrument_id, order in queued.items():
-        if order.reason == FillReason.RESIZE and instrument_id in triggered:
-            # The trigger stands. A full liquidation got what it wanted; a
-            # top-up or a partial trim did not.
-            if not order.liquidates:
-                suppressed.append(order)
+        trigger = triggered.get(instrument_id)
+        if trigger is None or order.reason != FillReason.RESIZE:
+            merged[instrument_id] = order  # Ruling 2, for entries and removals
             continue
-        merged[instrument_id] = order
-    return (
-        sorted(
-            merged.values(), key=lambda order: (order.side != OrderSide.SELL, order.instrument_id)
+        if trigger.reason == TriggerReason.EXIT_DATE and order.side == OrderSide.BUY:
+            paired[instrument_id] = order  # 09:15 buy, then the 15:20 sell
+            continue
+        if not order.liquidates:
+            suppressed.append(order)
+    ordered = sorted(
+        (
+            order
+            for instrument_id, order in merged.items()
+            if order.side == OrderSide.SELL and instrument_id not in paired
         ),
-        suppressed,
+        key=lambda order: order.instrument_id,
     )
+    for instrument_id in sorted(paired):
+        ordered.append(paired[instrument_id])
+        ordered.append(merged[instrument_id])
+    ordered.extend(
+        sorted(
+            (
+                order
+                for instrument_id, order in merged.items()
+                if order.side == OrderSide.BUY and instrument_id not in paired
+            ),
+            key=lambda order: order.instrument_id,
+        )
+    )
+    return ordered, suppressed
 
 
 @dataclass
@@ -1008,7 +1119,7 @@ class _Simulation:
         `fills` are locals of `run`, and the asymmetry is deliberate.** Those
         three are threaded through `_execute` because it *changes* them and
         the caller needs the new values back; declines are append-only and
-        three of the five are decided inside `_execute`, which would
+        three of the six are decided inside `_execute`, which would
         otherwise have to return a second value on every path -- including
         the ones that fill -- purely to carry a list it never reads. `run` is
         called once (`_Simulation` is documented as not reusable), so there
@@ -1045,14 +1156,32 @@ class _Simulation:
         quantity. All five shapes are one dict keyed by `instrument_id`, so a
         name cannot be both removed and re-weighted on the same day.
 
-        **A trim can suppress a trigger on the same bar, and that is
-        `_net_day_orders`' rule rather than a new one.** A queued order wins
-        and takes the open's price (Ruling 2), so a stop that would have
-        fired later in the bar is not ordered -- but a trim leaves the
-        position open with its plan intact, so the stop is still armed and
-        fires on the next bar that breaches it. Unreachable from any entrant
-        shipped so far: a rebalance replica emits no exit triple, so there is
-        no trigger to suppress.
+        **A resize NEVER suppresses a stop or a target on the same bar --
+        `_net_day_orders` decides that, and it decides the other way.** This
+        paragraph used to say the opposite, in detail, and every clause of it
+        was false from the moment the precedence was fixed: it told a reader
+        that the queued order wins, that the trigger is not ordered, and that
+        the position survives with its plan armed. It is written out here as
+        a warning rather than deleted, because the sentence that kept anyone
+        from re-checking it was *"unreachable from any entrant shipped so
+        far"* -- and the next entrant to ship, `clenow_momentum`, re-weights
+        weekly with a trailing stop.
+
+        What actually happens, with `_net_day_orders` as the single authority:
+
+        - a **stop or target** due on the resize's fill day **wins**; the
+          resize is dropped and recorded
+          (`DeclineReason.SUPERSEDED_BY_TRIGGER`), and the position is closed
+          by the trigger rather than left open;
+        - an **exit date** due on the same day runs **alongside** a top-up --
+          the buy at the open, the 15:20 sell after it -- because §4.3 puts
+          them four hours apart;
+        - an **exit date** due alongside a *trim* suppresses the trim, to
+          keep one sell per instrument per day.
+
+        Do not re-derive any of that from this method; it is
+        `_net_day_orders`' docstring that states it, with the §4.3 table the
+        split comes from.
         """
         data = PointInTimeData(self._session, day)
         targets = await self._strategy.select(data.as_of, data)
@@ -1205,6 +1334,7 @@ class _Simulation:
                 limit=None,
                 slips=decision.applies_slippage,
                 reason=decision.reason,
+                whole_position=True,
             )
         return orders
 
@@ -1290,10 +1420,17 @@ class _Simulation:
         held = (
             positions[order.instrument_id].qty if order.instrument_id in positions else Decimal(0)
         )
+        # §4.2 and §4.3 close the **whole** position, so a trigger's quantity
+        # is resolved here rather than taken from the order. It matters only
+        # when a queued buy has grown the holding since `_triggers` ran,
+        # which `_net_day_orders` allows for an exit date and nothing else --
+        # without this the exit-date sell would leave the top-up's shares
+        # behind and §4.3's deadline would pass with the position still open.
+        qty = held if order.whole_position else order.qty
         bar = await self._bar(order.instrument_id, day)
         if bar is None:
             self._decline(
-                day, order.instrument_id, qty=order.qty, held=held, reason=DeclineReason.NO_FILL_BAR
+                day, order.instrument_id, qty=qty, held=held, reason=DeclineReason.NO_FILL_BAR
             )
             return None
         reference = order.reference
@@ -1303,7 +1440,7 @@ class _Simulation:
                 self._decline(
                     day,
                     order.instrument_id,
-                    qty=order.qty,
+                    qty=qty,
                     held=held,
                     reason=DeclineReason.DONT_CHASE,
                 )
@@ -1315,7 +1452,7 @@ class _Simulation:
             price = slipped_price(
                 side=order.side,
                 reference=reference,
-                qty=order.qty,
+                qty=qty,
                 adtv=await self._adtv_for(order.instrument_id, day),
                 tick=tick,
             )
@@ -1324,8 +1461,8 @@ class _Simulation:
             # fills at its own level, with no slippage and no tick alignment
             # (`triggers.fire_trigger`). Not this module's asymmetry to fix.
             price = reference.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
-        charge = trade_cost(side=order.side, price=price, qty=order.qty, rates=self._rates)
-        turnover = (order.qty * price.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)).quantize(
+        charge = trade_cost(side=order.side, price=price, qty=qty, rates=self._rates)
+        turnover = (qty * price.quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)).quantize(
             MONEY_SCALE, rounding=ROUND_HALF_UP
         )
 
@@ -1336,14 +1473,14 @@ class _Simulation:
                 # whole, never part-filled -- which is also why `_Position`
                 # needs no lot queue for an entry.
                 self._decline(
-                    day, order.instrument_id, qty=order.qty, held=held, reason=DeclineReason.CASH
+                    day, order.instrument_id, qty=qty, held=held, reason=DeclineReason.CASH
                 )
                 return None
             cash -= turnover + charge
             open_position = positions.get(order.instrument_id)
             if open_position is None:
                 positions[order.instrument_id] = _Position(
-                    qty=order.qty,
+                    qty=qty,
                     entry_date=day,
                     paid=turnover + charge,
                     exit_date=order.exit_date,
@@ -1358,21 +1495,21 @@ class _Simulation:
                 # A top-up: the average basis absorbs it, and `entry_date`
                 # stays the position's own inception so the one-order-per-day
                 # backstop in `_triggers` keeps measuring from there.
-                open_position.qty += order.qty
+                open_position.qty += qty
                 open_position.paid += turnover + charge
         else:
             # Bare subscript, no `.get`: a sell of something not held must
             # raise rather than overdraw the book. See the module docstring.
             position = positions[order.instrument_id]
-            if order.qty > position.qty:
+            if qty > position.qty:
                 raise ValueError(
                     f"instrument {order.instrument_id} is held at {position.qty} and a"
-                    f" {order.reason} sell asks for {order.qty}: this module never"
+                    f" {order.reason} sell asks for {qty}: this module never"
                     f" shorts, so a sell larger than the holding is a bug in whatever"
                     f" built the order, not a position to close"
                 )
             cash += turnover - charge
-            if order.qty == position.qty:
+            if qty == position.qty:
                 del positions[order.instrument_id]
                 closed = (turnover - charge - position.paid) / position.paid
             else:
@@ -1380,15 +1517,15 @@ class _Simulation:
                 # trip: the basis goes out pro-rata, which leaves
                 # `paid / qty` unchanged. A sell of the whole holding takes
                 # the branch above and does close one, whatever its reason.
-                position.paid -= (position.paid * order.qty / position.qty).quantize(
+                position.paid -= (position.paid * qty / position.qty).quantize(
                     MONEY_SCALE, rounding=ROUND_HALF_UP
                 )
-                position.qty -= order.qty
+                position.qty -= qty
         fill = Fill(
             trade_date=day,
             instrument_id=order.instrument_id,
             side=order.side,
-            qty=order.qty,
+            qty=qty,
             price=price,
             charge=charge,
             reason=order.reason,

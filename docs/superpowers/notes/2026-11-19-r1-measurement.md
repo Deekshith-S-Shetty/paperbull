@@ -287,7 +287,7 @@ a sixth:
 | `NO_FILL_BAR` | `_execute` | the sized order that found no bar at the open |
 | `DONT_CHASE` | `_execute` | the sized order the §5.5 cap refused |
 | `CASH` | `_execute` | the sized order §5.6 could not afford |
-| `SUPERSEDED_BY_TRIGGER` | `_net_day_orders` | the resize a same-bar trigger displaced — added by the review round, see below |
+| `SUPERSEDED_BY_TRIGGER` | `_net_day_orders` | the resize a same-bar **stop or target** displaced, or a trim an exit date displaced — added by the review round, see below |
 
 `Decline.held` is what the book held at that moment, and it separates the two
 divergences a bare count would merge: **`held == 0`** is a name the entrant
@@ -380,27 +380,31 @@ As it now stands:
 Every mutation was applied to a `cp`-backed copy, its match count asserted
 before the run and the file restored and `cmp`-verified after. All nine fired.
 
-**The *named test* in each row is the durable part; the raw count is not.**
-A row saying "4 tests" is a property of the tree it was measured on, and this
-file's own suite grew from 182 to 191 across the three rounds below, so a
-later reader re-running a mutation should expect the count to differ and the
-named assertion not to. S1–S9 were measured at `8091bac`/`356480e` (182
-tests), D1–D10 at `e584bc1` (188), R1–R7 at `a4f5464` (191). Re-measured at
-`a4f5464`, S3 still fires 4 tests and still fires **only** their `cost_drag`
-assertions, which is the one row whose claim is qualitative rather than a
-count.
+**The rows below name the failing test and do not give a count, and that is
+a correction rather than an omission.** A count is a property of the tree it
+was measured on — this file's own suite grew 182 → 188 → 191 → 193 across the
+rounds — so every count in these tables was a figure that would drift with
+the next test added, and one of them (R4) was simply wrong: it claimed two
+tests where the mutation fires one. The named assertion is what a later
+reader can re-run and check. Counts are kept only in the two rows where the
+count *is* the claim: D8c firing **zero** tests, and R6 firing where D8c
+fired none.
+
+S1–S9 were measured at `8091bac`/`356480e`, D1–D10 at `e584bc1`, R1–R9 at
+`164e424`. Re-measured at the final tree, S3 still fires **only** `cost_drag`
+assertions, which is the one row whose claim is qualitative.
 
 | | mutation | fired |
 |---|---|---|
-| S1 | a positive delta on a held name emits no order (**no top-up**) | 4 tests, incl. `…resizes_a_position_it_reselects[falling]` on the fill tuple and the real entrant's resize count (12 < 20) |
-| S2 | a negative delta emits no order (**no trim**) | 7 tests, incl. `[rising]`, the constant-weight 4-share trim, and the real entrant's basket completeness (4 entries, not 5 — the trim is what funds them) |
-| S3 | `_gross_curve` assigns quantities instead of accumulating | 4 tests, and **only** their `cost_drag` assertions — `cagr_after_costs`, turnover, fills and charges were all still exactly right. This is the silent-failure shape the change is most exposed to |
-| S4 | a `RESIZE` fill pays no charge (**skips the cost model**) | 8 tests, incl. the fill-tuple charge (`0` vs `268.41`) and the round-trip return |
+| S1 | a positive delta on a held name emits no order (**no top-up**) | `…resizes_a_position_it_reselects[falling]` on the fill tuple, and the real entrant's resize count (12 < 20) |
+| S2 | a negative delta emits no order (**no trim**) | `…resizes_a_position_it_reselects[rising]`, the constant-weight 4-share trim, and the real entrant's basket completeness (4 entries, not 5 — the trim is what funds them) |
+| S3 | `_gross_curve` assigns quantities instead of accumulating | **only** `cost_drag` assertions, in every test that has one — `cagr_after_costs`, turnover, fills and charges all still exactly right. This is the silent-failure shape the change is most exposed to, and the row's claim is the word "only" |
+| S4 | a `RESIZE` fill pays no charge (**skips the cost model**) | the fill-tuple charge (`0` vs `268.41`) in `…_at_a_different_weight_is_resized_not_refused`, and the round-trip return in `…average_basis[falling]` |
 | S5 | the oversell refusal is deleted | `test_a_sell_larger_than_the_holding_is_refused` |
 | S6 | a trim leaves the cost basis untouched (no pro-rata reduction) | `…average_basis[rising]`: closed return `0.5946` against `1.2498` |
 | S7 | `_rebalance_bucket` is hard-wired to `SEMIANNUAL`, ignoring the entrant | `test_the_backtester_acts_on_the_entrant_s_own_declared_cadence` (the quarterly half). Note that M3a's `test_a_semiannual_schedule_is_honoured…` does **not** fire — it is already semi-annual — which is exactly the gap this file closes |
 | S8 | the `delta == 0` guard removed, so a name already at target still orders | the real entrant only (75 fills against 69). The unit fixtures never land exactly on target, and the consequence is phantom **zero-quantity** fills: no money moves, charges and traded value are unchanged. Reported rather than engineered around |
-| S9 | a top-up **replaces** the position's quantity instead of adding to it | 3 tests, incl. basket completeness reading 35 names against 30 |
+| S9 | a top-up **replaces** the position's quantity instead of adding to it | `…resizes_a_position_it_reselects[falling]` and the real entrant's basket completeness, reading 35 names against 30 |
 
 ### The decline record's own round, and the gap it found
 
@@ -412,24 +416,34 @@ Ten more mutations, same protocol, measured at `e584bc1` (188 tests).
 | D1 | the `CASH` decline is not recorded | `test_an_entry_the_cash_cannot_cover_is_not_taken` |
 | D2 | the `DONT_CHASE` decline is not recorded | `test_an_open_above_the_dont_chase_limit_is_not_taken` |
 | D3 | the `NO_FILL_BAR` decline is not recorded | `test_a_queued_order_whose_instrument_prints_no_bar_is_declined` |
-| D4 | the `BELOW_ONE_SHARE` decline is not recorded | 2 tests, incl. the real entrant's 96 (`0 == 96`) |
+| D4 | the `BELOW_ONE_SHARE` decline is not recorded | `test_a_weight_that_buys_no_whole_share_is_declined_rather_than_silent`, and the real entrant's count (`0` against the expected total) |
 | D5 | the `NO_SIGNAL_BAR` decline is not recorded | `test_a_name_with_no_bar_on_the_rebalance_day…` |
 | D6 | **two reasons collapsed** (`DONT_CHASE = "cash"`) | `test_every_decline_reason_is_a_distinct_value` **only** — see below |
 | D7 | `NO_SIGNAL_BAR`'s `qty=None` becomes `Decimal(0)` | `test_a_name_with_no_bar_on_the_rebalance_day…` |
-| D8a | `_rebalance`'s `held` is always `0` | 11 tests — but this is **not** a reporting mutation: `held` also computes `delta`, so zeroing it disables the whole re-weight path. Re-run as D8b |
+| D8a | `_rebalance`'s `held` is always `0` | widely — but this is **not** a reporting mutation: `held` also computes `delta`, so zeroing it disables the whole re-weight path. Re-run as D8b |
 | D8b | only the *reported* `held` in `_rebalance`'s record is zeroed | `test_a_name_with_no_bar_on_the_rebalance_day…` |
 | D8c | `_execute`'s `held` is always `0` (there it feeds nothing but the three records, so this one **is** pure reporting) | **did not fire** — see below |
 | D9 | the trim alone removed | 1 `CASH` decline, not the 9 of the full R1 regime: top-ups still run and spend the cash differently. Not the R1 shape, which is why D10 exists |
 | D10 | a held name is never re-weighted in either direction — **the full R1 regime** | reproduces R1's turnover and cost drag to the last digit and yields the 9-decline table above |
 
-**D6 is the most interesting firing.** Collapsing `DONT_CHASE` into `"cash"`
-left *both* per-reason tests green, because each compares against
+**D6 is the most instructive firing, and the test that caught it then failed
+to catch the same thing one reason later.** Collapsing `DONT_CHASE` into
+`"cash"` left *both* per-reason tests green, because each compares against
 `DeclineReason.DONT_CHASE` / `.CASH` symbolically — their expectations move
 with the constant they are checking. That is this file's own header warning
 ("a test whose expectation tracks the value under test cannot see that value
-change") recurring on a new field, and it is exactly why
-`test_every_decline_reason_is_a_distinct_value` restates the five strings as
-literals. It is the **only** witness for a collapse.
+change") recurring on a new field, and it is why
+`test_every_decline_reason_is_a_distinct_value` restates the strings as
+literals: it is the **only** witness for a collapse.
+
+**But it was written as `len(set(reasons)) == 5` over a hand-listed five, and
+it stopped being that witness the moment the review round added a sixth.**
+Measured by the re-review: `SUPERSEDED_BY_TRIGGER = "cash"` → 191 passed;
+`= "dont_chase"` → 191 passed. The test now reads the names off the class and
+asserts the **whole name-to-string mapping**, which fails on a collapse *and*
+on a seventh reason arriving unlisted — so it cannot fall behind the class
+again. **Tenth instance of this family on the project, and the first created
+by the fix for one of the previous nine.**
 
 ### The review round: a conflict the reversal created
 
@@ -447,15 +461,49 @@ a top-up day was overwritten and the simulation bought **2,437 more shares**
 into the breach.
 
 Ruled: **a trigger beats a RESIZE; queued entries and removals keep M3a's
-precedence.** All three trigger kinds beat it, for one reason rather than
-three — a target, a stop and §4.3's exit date each close the **whole**
-position, so a resize's premise, that the position continues in a different
-size, is false in every one. There is no case where the position survives the
-trigger and the new size could still mean something, which is what would have
-forced them apart. The suppressed resize is recorded as
-`DeclineReason.SUPERSEDED_BY_TRIGGER` — **except** when it wanted the position
-closed anyway (a target of zero shares), where the trigger carried the
-instruction out rather than refusing it.
+precedence.** The suppressed resize is recorded as
+`DeclineReason.SUPERSEDED_BY_TRIGGER` — **except** when it wanted the
+position closed anyway (a target of zero shares), where the trigger carried
+the instruction out rather than refusing it.
+
+**The first version of that ruling put all three trigger kinds together, and
+a re-review corrected it. The argument was about the end state, and the end
+state is the only thing that matches — §4.3's clock does not:**
+
+```
+| Stop-loss | LTP <= stop   ... if session opens below stop, at open   |
+| Target    | LTP >= target ... if session opens above target, at open |
+| Exit date | 15:20 IST on last trading day <= exit date | Market sell |
+```
+
+A stop or a target **can fire at the open**, so it contends with a queued
+order for the same instant and one of them must lose. An exit date fires at
+**15:20** — `_triggers` prices it at `bar.close` for exactly that reason — so
+live, a top-up fills at 09:15 and the exit-date sell fills at 15:20: **two
+fills, two charge sets, four hours apart.** Suppressing the buy recorded a
+refusal that never happened and **understated turnover and cost drag**, which
+are the two §5.4 metrics this whole task reversed R1 to stop understating.
+
+So the rule is split by trigger kind *and* by direction:
+
+- **stop or target + any resize** → the trigger wins, the resize is recorded;
+- **exit date + a resize BUY** → **both execute**, buy first. One buy and one
+  sell is still one sell, so `costs.py`'s `dp_applies = (side == SELL)`
+  survives. The exit resolves its quantity at execution time
+  (`_Order.whole_position`), or the top-up's shares would outlive §4.3's
+  deadline;
+- **exit date + a resize SELL (a trim)** → the trim is suppressed and
+  recorded. Two sells of one instrument on one day *would* break
+  `dp_applies`, collecting ₹15.34 twice. **This one is a known divergence
+  from the live engine rather than a faithful reading of it** — live, the
+  trim pays DP as the day's first sell and the 15:20 exit pays everything
+  else, because the engine's `dp_charge_applies` is stateful. Honouring that
+  needs `costs.py`'s DP rule to become stateful, which is a change to that
+  module's own ruling; the cost of not doing it is one trim's turnover on a
+  day no entrant shipped so far can reach.
+
+Both halves are pinned: `test_an_exit_date_due_on_a_top_up_day_executes_both_orders`
+and `test_an_exit_date_due_on_a_trim_day_suppresses_the_trim`.
 
 The other five, each corrected at the source:
 
@@ -496,15 +544,19 @@ divergence.
 
 | | mutation | fired |
 |---|---|---|
-| R1 | M3a's plain merge restored — a resize overwrites a trigger | 2 tests, incl. the 2,437-share buy into a breached stop |
+| R1 | M3a's plain merge restored — a resize overwrites a trigger | `test_a_trigger_beats_a_queued_resize_on_the_same_bar` (the 2,437-share buy into a breached stop) and `…only_wanted_the_position_closed_is_not_a_decline` |
 | R2 | `Decline.held` zeroed on the `DONT_CHASE` path | `test_a_top_up_refused_by_the_dont_chase_limit_reports_the_holding` |
 | R3 | the liquidation exemption removed — every suppressed resize recorded | `test_a_resize_that_only_wanted_the_position_closed_is_not_a_decline` |
-| R4 | every suppressed resize treated as a liquidation — none recorded | 2 tests |
-| R5 | `BELOW_ONE_SHARE` recorded only for an unheld name (the pre-fix shape) | 2 tests, incl. `96 == 103` |
-| R6 | `_execute`'s `held` zeroed (D8c re-run) | **2** tests now, where it fired on 0 before |
+| R4 | every suppressed resize treated as a liquidation — none recorded | `test_a_trigger_beats_a_queued_resize_on_the_same_bar` (`() == (Decline(…),)`). **This row claimed "2 tests" and the re-review measured one** — the *inversion* (R3) fires two, this mutation fires one, and the row named no test to check the count against. It is the reason this table now names tests instead of counting them |
+| R5 | `BELOW_ONE_SHARE` recorded only for an unheld name (the pre-fix shape) | `…only_wanted_the_position_closed_is_not_a_decline` and the real entrant's decline total |
+| R6 | `_execute`'s `held` zeroed (D8c re-run) | `test_a_decline_on_a_held_position…` **and** `test_a_top_up_refused_by_the_dont_chase_limit…` — **two**, where D8c fired **none** |
 | R7 | the new precedence over-reaches to entries and removals | M3a's own `test_a_trigger_and_a_queued_removal_on_one_day_net_into_a_single_sell` — the scope guard |
+| R8 | **an exit-date top-up suppressed** (the pre-N3 shape: the pair dropped rather than executed) | `test_an_exit_date_due_on_a_top_up_day_executes_both_orders` |
+| R9 | **the sixth reason collapsed** (`SUPERSEDED_BY_TRIGGER = "cash"`) | `test_every_decline_reason_is_a_distinct_value` |
 
-All seven fired, measured at `a4f5464` (191 tests).
+All nine fired. R1 and R2 were the review's two mandated mutations; R8 and R9
+are the re-review's, and all four were re-run against the final tree rather
+than only during development.
 
 ---
 
@@ -565,7 +617,36 @@ somewhere in `tests/research`, it cannot drift silently; where it is only
 prose, it can.** The no-trade band's ₹399.76 / ₹15.75 / 3.9% survived three
 rounds untouched because
 `test_a_constant_weight_reselection_still_re_weights_to_the_drifted_target`
-asserts all three. R1 and R2 are the two the
+asserts all three.
+
+### And then the re-review found six more, in the commit that wrote the above
+
+**Six of the re-review's ten items were sentences that were true before
+`a4f5464` and false after it** — the commit that established "a figure in
+prose can drift silently" drifted six of its own. Recorded because the
+pattern, not the instances, is the finding:
+
+| | what had gone false |
+|---|---|
+| N1 | `_rebalance`'s docstring still stated the **pre-fix** precedence as current — "a trim can suppress a trigger… the stop is still armed and fires on the next bar" — every clause false, 200 lines from the function that now says the opposite. Its own closing *"unreachable from any entrant shipped so far"* is why nobody re-checked it, and the next entrant to ship re-weights weekly with a trailing stop |
+| N2 | `test_every_decline_reason_is_a_distinct_value` still asserted `len(set(reasons)) == 5` over a hand-listed five, so the **sixth reason was collapsible with the suite green**. Both this note and the task report called that test "the only witness for a collapse" while it had stopped being one |
+| N3 | the precedence itself: all three trigger kinds ruled together on an end-state argument, when §4.3's clock separates them (see the review-round section above) |
+| N4 | `Decline.held`'s meaning stated as "right name, wrong size" in four places, including this note's prescription to Task 6 — and `test_r1_resize.py` called `held > 0` "structurally impossible" for `BELOW_ONE_SHARE` four lines above the assertion counting seven of them |
+| N5 | "five distinct rules" / "the five reasons" / "the three decided in `_execute`" after a sixth reason in a third site |
+| — | five figures, including R4's count and "24 of the 30 selections declined each time" — wrong twice, since the counts are 25/25/27/26 |
+
+**The structural fix, not just the corrections.** Three of the six are a
+docstring describing behaviour that moved under it, and all three were in the
+*same* module as the change. Two defences are now in place rather than
+vigilance: the sabotage tables name tests instead of counting them, so a row
+cannot drift with the next test added; and
+`test_every_decline_reason_is_a_distinct_value` asserts the whole
+name-to-string mapping read off the class, so it fails both on a collapse and
+on a new reason arriving unlisted. **The remaining exposure is prose in a
+docstring, and the only mitigation this round found that works is the one N1
+demonstrates in reverse: a "this is currently unreachable" sentence is a
+marker for "nobody will re-check this", so it is now followed by what will
+reach it.** R1 and R2 are the two the
 review named as mandatory, and both were re-run against the final tree after
 the note was finished rather than only during development.
 
@@ -598,9 +679,17 @@ is applied to it exactly as to an entry; a top-up is subject to §5.5's
 don't-chase limit and §5.6's affordability, so an ATR weight that rises sharply
 may be only partly honoured — and that shortfall is now **recorded**, in
 `BacktestRun.declines`, which the follow-on round above added precisely
-because this sentence used to end "and the shortfall is silent". For Task 6:
-`len([d for d in declines if d.held == 0])` is the basket-decay count and
-`[d for d in declines if d.held > 0]` the wrong-size one. The
+because this sentence used to end "and the shortfall is silent".
+
+**For Task 6, and this prescription was wrong in its first form:**
+`len([d for d in declines if d.held == 0])` is the basket-decay count, but
+`[d for d in declines if d.held > 0]` is **not** the wrong-size one. `held`
+is the holding at the moment of the refusal, not the state afterwards, and
+two reasons end **flat** despite `held > 0` — `BELOW_ONE_SHARE` (the holding
+is sold in the same rebalance; measured, all seven in the ₹30,000 run end
+flat) and `SUPERSEDED_BY_TRIGGER` (the trigger closed the position). The
+wrong-size query is `d.held > 0 and d.reason in {CASH, DONT_CHASE,
+NO_SIGNAL_BAR}`. **Read `held` with the reason, never alone.** The
 basket-completeness observation applies with more force to a risk-parity book,
 where weights move every rebalance rather than only quantities — and one thing
 that did not exist when this note was first written: **a trigger now beats a

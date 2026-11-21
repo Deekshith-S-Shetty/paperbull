@@ -398,8 +398,11 @@ async def test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_say
     names on it. Run the identical entrant over the identical fixture on
     **₹30,000** and `1/30` of the book is ₹1,000 against prices starting at
     ₹1,000 and compounding upward, so at every rebalance only the handful of
-    cheapest names clear one whole share. 24 of the 30 selections are
-    declined each time.
+    cheapest names clear one whole share: **25, 25, 27 and 26 of the 30
+    selections are declined**, and the book ends each rebalance holding 5, 5,
+    3 and 4 names. (This sentence said "24 of the 30 each time" through two
+    rounds of corrections; the counts are neither 24 nor equal, and they are
+    asserted below rather than described.)
 
     **Every other field reads as a working backtest**: a positive CAGR of
     ~3.08%, ten closed round trips, a curve that rises, no error and no
@@ -428,11 +431,19 @@ async def test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_say
     assert run.result.trades == 10
     assert run.equity_curve[-1][1] == Decimal("31937.03")
 
-    # The record that explains it. Every decline is `BELOW_ONE_SHARE`, and
-    # every one carries `held == 0`: a name the entrant selected and the book
-    # does not have. (`held > 0` is structurally impossible for this reason --
-    # a target of zero against a non-zero holding is a full trim, not a
-    # decline.)
+    # The record that explains it. Every decline is `BELOW_ONE_SHARE`; **96
+    # carry `held == 0` and seven carry `held > 0`**, and the comment here
+    # used to claim the second group was "structurally impossible" four lines
+    # above the assertion that counts them. It is not: a zero target against
+    # a non-zero holding sells the holding *and* records the decline, because
+    # the entrant asked for a position and the book ends without one.
+    #
+    # **So `held > 0` does not mean "right name, wrong size" -- all seven of
+    # these end flat.** `held` is the holding at the moment of the refusal,
+    # and it has to be read with the reason: `BELOW_ONE_SHARE` and
+    # `SUPERSEDED_BY_TRIGGER` end flat, while `CASH`, `DONT_CHASE` and
+    # `NO_SIGNAL_BAR` leave the position standing at a stale size. See
+    # `Decline`'s own docstring, which carried the same error.
     assert len(run.declines) == 103
     assert {decline.reason for decline in run.declines} == {DeclineReason.BELOW_ONE_SHARE}
     assert {decline.qty for decline in run.declines} == {Decimal(0)}
