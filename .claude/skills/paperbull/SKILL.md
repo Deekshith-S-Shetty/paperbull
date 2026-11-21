@@ -1,0 +1,86 @@
+---
+name: paperbull
+description: Use when working on the PaperBull paper-trading platform in this repository — understanding the project, picking up or planning a milestone (M3b, M3c, M3d, M4, M5, M6), implementing any phase of docs/superpowers/specs/2026-09-14-paperbull-design.md, or reviewing work on it. Routes to the right reference file instead of requiring the whole project in context.
+---
+
+# PaperBull
+
+A paper-trading platform for Indian equity markets (NSE). Built milestone by milestone from a single binding spec, with a plan per milestone and a ruling log recording why the code departs from its plan.
+
+**The spec is the authority:** `docs/superpowers/specs/2026-09-14-paperbull-design.md`. A plan argues *from* the spec; when they disagree the spec wins. Its §10 defines the milestones.
+
+**You do not need to read this whole project.** Read this page, then the one or two reference files your task actually needs.
+
+---
+
+## Read this before you run anything
+
+**The owner's development stack is live and in use.** Breaking it is the one mistake here with consequences outside the repo:
+
+- **Never run `make check` or `make e2e`.** Both depend on `up`, which starts the owner's containers.
+- Never write to, migrate, or drop the `paperbull` database. Reads are fine with `SET TRANSACTION READ ONLY`.
+- Never flush or write to Redis logical database **0 or 1**. Never touch ports **8000** or **5173**.
+- Testcontainers are safe, and are how the tests run.
+
+The full list, with the gate commands that *are* safe, is in [references/constraints.md](references/constraints.md).
+
+---
+
+## Where to start, by what you are doing
+
+| Your task | Read |
+|---|---|
+| "What is built, what is next, what is blocked" | [references/phases.md](references/phases.md) |
+| Planning or implementing a milestone | [references/phases.md](references/phases.md) + [references/workflow.md](references/workflow.md) |
+| Writing or reviewing code | [references/constraints.md](references/constraints.md) + [references/architecture.md](references/architecture.md) |
+| Writing or reviewing **tests** | [references/test-discipline.md](references/test-discipline.md) — the most valuable file here |
+| Finding where something lives | [references/architecture.md](references/architecture.md) |
+| Understanding a past decision | `docs/superpowers/notes/<date>-<milestone>-rulings.md` |
+
+---
+
+## State at a glance
+
+Verified 2026-11-22. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
+
+| milestone | state |
+|---|---|
+| M0 Foundations | merged |
+| M1 Market data (M1a, M1b) | merged |
+| M2 Paper trading (M2a–M2e) | merged |
+| **M3a** Strategy interface, point-in-time data, costed backtester | **merged** |
+| **M3b** Market Mood Score | **blocked on data, not on code** — see phases.md |
+| **M3c** Arena entrants + champion rule | **in progress** on branch `m3c-arena-entrants` |
+| M3d Recommendations + Arena leaderboard | not started; needs M3b *and* M3c |
+| M4 ML models · M5 Sentiment · M6 AI explanations | not started |
+
+Two things an incoming session gets wrong if nobody says them:
+
+1. **M3 was split into M3a–M3d** because §10 lists its scope in an unbuildable order — §6.2's mood weights are "fitted in the walk-forward backtest", so the backtester has to exist first.
+2. **No real backtest figure is obtainable yet.** The ten-year `make backfill` has never been run; every figure in the test suite comes from deterministic fixtures. That is deliberate, and it is also the ceiling on what the Arena can currently say.
+
+---
+
+## How work is done here
+
+Milestone → plan in `docs/superpowers/plans/` → executed task-by-task with a fresh subagent per task and a review after each → ruling log and deferred note in `docs/superpowers/notes/` → merged **locally** to `main` (there is no remote).
+
+Two conventions worth knowing immediately:
+
+- **Rulings.** When the spec, the plan and reality disagree, the decision is recorded as a ruling with its reasoning and what it costs if wrong — not fixed silently. The ruling logs are the project's memory; the live execution ledger is git-ignored and deleted.
+- **Sabotage discipline.** A test is not trusted until the code it covers has been broken and the test has been watched to fail. This has found more real defects on this project than the reviews have. [references/test-discipline.md](references/test-discipline.md) has the catalogue of ways it goes wrong.
+
+Detail in [references/workflow.md](references/workflow.md).
+
+---
+
+## Keeping these files honest
+
+These are reference pages, not a changelog. Update them when a fact changes, and prefer a command over a figure:
+
+- **A milestone merges or changes state** → update `phases.md`'s table and its "what's next".
+- **A new binding constraint is ruled** → add it to `constraints.md`.
+- **A new package or module appears** → add it to `architecture.md`.
+- **A new way a test failed to witness its property** → add it to `test-discipline.md`'s catalogue. That file earns its keep by growing.
+
+**Do not put test counts, coverage percentages or row counts in prose here.** This project has repeatedly shipped stale figures in documentation while the tests that assert the same facts stayed correct. Where a number matters, give the command that produces it.

@@ -1,0 +1,95 @@
+# Constraints: the rules that bite
+
+Two kinds. **Environment constraints** protect the owner's running system and are the only mistakes here with consequences outside the repo. **Spec constraints** are binding requirements from `docs/superpowers/specs/2026-09-14-paperbull-design.md`, several of which have already been violated once and caught in review.
+
+---
+
+## Environment: the owner's dev stack is live and in use
+
+- **Never run `make check` or `make e2e`.** Both depend on the `up` target, which starts the owner's containers. This is the single most important line on this page.
+- **Never** write to, migrate, or drop the `paperbull` database. Do not run `alembic upgrade`. Reads are fine: `PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull` with `SET TRANSACTION READ ONLY`.
+- **Never** flush or write to Redis logical database **0** or **1**.
+- **Never** touch ports **8000** (API) or **5173** (web).
+- **Never** run `make backfill`. It depends on `up`, runs for hours, and is the owner's call.
+- **Testcontainers are safe** and are how the test suite runs. Playwright run directly is isolated on ports 8001/5174 against `paperbull_e2e` and Redis db 2/3.
+
+### The gate, as individual legs that are safe to run
+
+```bash
+cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
+make coverage-domain          # per-package floors, not one floor over their union
+make api-types-check          # no dependency on `up`
+make frontend-check           # no dependency on `up`
+cd frontend && npx playwright test   # isolated on 8001/5174
+```
+
+`coverage-domain` asserts a floor of 90 **per package** (`market_data`, `trading`, `research`), deliberately not one figure over their union — a union cannot express "every package carries its weight", and its failure mode is silence rather than a red build. **Do not lower a floor to accommodate new code.**
+
+### External services
+
+- **Do not trigger rate limiting.** Upstox and NSE are both live third parties. `make backfill` paces at roughly one request per half-second; match it, and never add concurrency to an ingest path.
+- A probe of a public NSE archive file is normal operation — the project already fetches those nightly. A handful of requests to answer a question is proportionate; a sweep is not.
+
+---
+
+## Spec constraints
+
+### Money
+
+- **Money and quantities are `Decimal` with explicit `ROUND_HALF_UP`, never `float`.** Python's default is `ROUND_HALF_EVEN`; a backtester that disagreed with the engine on a tie would produce figures that cannot be compared with the live record, which §5.4 makes the primary deciding metric.
+- **No money arithmetic that is stored or sent may be computed in TypeScript.**
+- **Cash is derived by summing `cash_ledger`, never stored.**
+- **`research/numeric.py` is the only `Decimal`↔`float` boundary.** `vectorbt` computes in `float64`; performance *statistics* are ratios, not money, and `float` is correct for them. Nothing downstream of `vectorbt` may become a stored money figure. A second conversion site is a defect.
+
+### Verified column scales — check, do not recall
+
+| column | type |
+|---|---|
+| `candles_daily` open/high/low/close/prev_close | `NUMERIC(14,4)` |
+| `candles_daily.turnover` | `NUMERIC(20,2)` |
+| `holdings.qty` | `NUMERIC(18,8)` |
+| `holdings.avg_cost` | `NUMERIC(14,4)` |
+| `cash_ledger.amount` | `NUMERIC(18,2)` |
+| `corporate_actions.price_factor` | `NUMERIC(20,10)` |
+
+**`candles_daily` OHLC is `(14,4)`, not `(18,4)`.** That single error survived four layers of review on M3a: a plan asserted it, a review "corrected" a docstring inside the false premise, and a test then pinned it with a value the column cannot store. Read the migration.
+
+### Corporate actions
+
+**`price_factor` is the reciprocal** of §3.4's ratio: `qty ÷ factor`, `avg_cost × factor`. `Bonus 1:1` → `0.5` **doubles** a position; `Bonus 2:1` → `1/3` **triples**; a ₹10→₹2 split → `0.2` ×5. Reading §3.4's wording literally against the stored column **inverts every field**. `trading/corporate_actions.py`'s module docstring explains this at length — read it before touching prices.
+
+### Trading
+
+- **An index is not tradeable.** **Five guard sites** enforce it, each with a test: `trading/validation.py`, `trading/fills.py`, `trading/watchlist.py`, `market_data/instruments/service.py`, `research/backtest.py`. A strategy may *read* an index series; it may never emit a `TargetPosition` or an order for one. (`research/universe.py` also excludes indices, but it is a **filter** — it drops rows nobody asked for — rather than a guard refusing an index a caller named. Keep that distinction; a sixth "guard" was proposed once on the strength of it and correctly rejected.)
+- **Lock order is globally portfolio → holding → order**, in every writer. Any path locking more than one takes the `Portfolio` lock first. **This is a project-established convention, not a spec line** — the spec asks only for "row locks on the holding" (§2) and `SELECT … FOR UPDATE` on the holding (§4.3). The global ordering was established in M2b to avoid a deadlock between `place_order` (portfolio-then-order) and the trigger path (which would otherwise lock holding-then-portfolio); see `docs/superpowers/plans/2026-10-07-m2b-fills-and-triggers.md`. Do not go looking for it in the spec.
+- Research code is **read-only** against engine tables: no row written, no lock taken.
+- **A delayed or synthetic price must never be presented as live.**
+- **§4.3's triggers fire on different clocks**, and this has caused two defects:
+
+  | trigger | condition |
+  |---|---|
+  | Stop-loss | LTP ≤ stop; **if the session opens below the stop, at the open** |
+  | Target | LTP ≥ target; if the session opens above it, at the open |
+  | **Exit date** | **15:20 IST on the last trading day ≤ exit date** |
+
+  So a stop or target can fire at the **open** while an exit date fires near the **close**. Treating the three as interchangeable has been wrong twice.
+
+### Platform
+
+- **The clock is §2.4's injected `Clock`, never the wall clock.** Trading-day boundaries are judged in **IST**, and every crontab is written in IST.
+- **The Upstox broker token lives only in server environment variables** — never sent to the browser, never logged, never in an exception message.
+- **A socket receives only its own user's events.**
+
+### Testing
+
+- **Every correctness test runs on deterministic fixtures, never on whatever is in the database.** This is right independently, and it is also currently the only option: `candles_daily` holds ~0.16 years and `market_series` ~0.13. **No task may report a figure from live data as evidence of anything.**
+
+---
+
+## Open questions the spec itself has not resolved
+
+§10 lists implementation-time verifications. Still outstanding:
+
+- **Upstox fundamentals API coverage and fields** — blocks `quality50` and point-in-time fundamentals.
+- **NSE index methodology documents** for the replicated strategies — the turnover-ranked reconstruction in `research/index_universe.py` is a declared approximation precisely because this was never resolved.
+- **FII/DII history** — measured and answered in the negative; see [phases.md](phases.md).

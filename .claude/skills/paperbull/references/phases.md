@@ -1,0 +1,99 @@
+# Phases: what is built, what is next, what is blocked
+
+Verified 2026-11-22. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
+
+Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **ruling log** and usually a **deferred note** in `docs/superpowers/notes/`. Read the ruling log before touching a milestone's code — it is the only record of why the code departs from its own plan.
+
+---
+
+## Done
+
+| milestone | plan | notes |
+|---|---|---|
+| **M0** Foundations | `2026-09-14-m0-foundations.md` | `2026-09-14-m0-review-followups.md` |
+| **M1a** EOD market data | `2026-09-16-m1a-eod-market-data.md` | `2026-09-18-m1a-review-followups.md` |
+| **M1b** Live prices | `2026-09-19-m1b-live-prices.md` | `2026-09-22-m1b-rulings.md` |
+| **M2a** Trading core | `2026-09-28-m2a-trading-core.md` | `2026-10-01-m2a-rulings.md`, `2026-09-29-m2a-deferred.md` |
+| **M2b** Fills and triggers | `2026-10-07-m2b-fills-and-triggers.md` | `2026-10-13-m2b-rulings.md`, `2026-10-07-m2b-deferred.md` |
+| **M2c** Trading screens | `2026-10-02-m2c-trading-screens.md` | `2026-10-06-m2c-rulings.md`, `2026-10-02-m2c-deferred.md` |
+| **M2d** Snapshots and benchmark | `2026-10-17-m2d-snapshots-and-benchmark.md` | `2026-10-23-m2d-rulings.md`, `2026-10-17-m2d-deferred.md` |
+| **M2e** Corporate actions | `2026-10-30-m2e-corporate-actions.md` | `2026-10-30-m2e-rulings.md`, `2026-11-01-m2e-deferred.md` |
+| **M3a** Strategy interface, point-in-time data, costed backtester | `2026-11-03-m3a-strategy-backtester.md` | `2026-11-14-m3a-rulings.md`, `2026-11-14-m3a-deferred.md` |
+
+Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
+
+- **A backfill driver for `market_series`** — the table holding the Nifty 50 series the benchmark is scored from had **no backfill path at all**, so §5.7's leaderboard could not be built at any window length.
+- **`parse_fo_pcr` had never worked** — it read UDiFF column names while filtering the *legacy* format's instrument code, so it matched no file ever produced, and `pcr:nifty` had zero rows after two months of nightly runs. Written up in `docs/superpowers/notes/2026-11-17-market-series-depth-and-pcr.md`.
+
+---
+
+## M3: split, and why
+
+§10 lists M3's scope in an **unbuildable order**. §6.2 says the Market Mood Score's component weights are *"fitted in the walk-forward backtest"* — so the backtester must exist before the mood score, and the mood score must exist before the entrant that depends on it. The split:
+
+| sub-milestone | scope | depends on |
+|---|---|---|
+| **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
+| **M3b** ⛔ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
+| **M3c** 🔄 | §5.7's published-strategy entrants, champion rule, entrant model portfolios (§4.6), Arena leaderboard | M3a |
+| **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) |
+
+---
+
+## M3b is blocked on data, and no amount of code fixes it
+
+**Do not plan M3b without reading `docs/superpowers/notes/2026-11-17-market-series-depth-and-pcr.md`.** The measured position:
+
+- §6.2 needs every component over **rolling 3-year percentiles**. `market_series` holds roughly **0.13 years**.
+- **The index series is fine** — NSE's archive serves ten years and the backfill driver now exists.
+- **PCR is now obtainable** — the parser is fixed, and it populates on any backfill. There is a format seam around January 2024 (UDiFF above, legacy below), giving ~2.9 years from the new format alone.
+- **FII/DII has no backfillable source.** NSE's endpoint returns **one day**, no date parameter. The dated `fii_stats_<date>.xls` archive *looks* like the answer and is not: it holds FII **derivatives** statistics and **no DII at all**. NSDL — the source §6.2 itself names — is a viewstate-driven HTML scrape carrying **FPI only, no DII**.
+
+So §6.2's flow component can be at best **half** reconstructed historically. M3b's first decision is therefore a product decision, not an engineering one: find a third source, accept a percentile window that grows from today, or change what §6.2 weights. **That is the owner's call.**
+
+---
+
+## M3c: in progress
+
+Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks. **The live execution ledger is `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` — git-ignored, so read it before it is deleted; its rulings are not yet in a notes file.**
+
+| task | state |
+|---|---|
+| 1 point-in-time index universe | complete |
+| 2 shared factor primitives | complete |
+| 3 `nifty200_mom30` + `midcap150_mom50` | complete |
+| 4 `lowvol50` | complete |
+| 5 settle R1 with a measurement | complete |
+| 6 `clenow_momentum` | **next** |
+| 7 `dual_momentum` | not started |
+| 8 champion rule | not started |
+| 9 docs, ruling log, deferred note, gate | not started |
+
+### Three things M3c established that outlive it
+
+**1. There is no index-constituent membership data, anywhere.** NSE serves only an undated snapshot of *today's* membership. Backtesting against it would inject survivorship bias in the flattering direction, invisibly. §5.7 authorises the alternative in its own words — *"Index replicas are approximations of published methodologies (not licensed index data)"* — so `research/index_universe.py` reconstructs membership point-in-time from the Bhavcopy universe, **ranked by average daily turnover** because no shares-outstanding column exists. That is a declared divergence from NSE's free-float-market-cap methodology: every replica here is a replica of *a turnover-ranked N*, and its CAGR is not directly comparable to the published index's.
+
+**2. M3a's R1 was reversed.** A rebalance now **re-weights** what it re-selects. Measured on `nifty200_mom30`: **+43 % turnover, +57 % cost drag** — both §5.4 deciding metrics. The guard that had justified leaving R1 in place (`_refuse_reweight`) compared *weights*, and the equal-weight replicas peg weight to a constant, so **it could never fire for them**. R1 also could not hold the basket: 30 → 29 → 27 → 25 names, because a book that cannot trim winners has no cash to buy replacements. `docs/superpowers/notes/2026-11-19-r1-measurement.md` has the figures; M3a's ruling log carries a superseded-by block.
+
+**3. §5.6's `not_taken` log now exists** as `BacktestRun.declines`, with six distinguishable reasons. It was the mechanism by which the basket decay above stayed invisible. Query it as: basket decay is `d.held == 0`; **wrong size is `d.held > 0` *and* `d.reason in {CASH, DONT_CHASE, NO_SIGNAL_BAR}`** — not `held > 0` alone, because `held` is the holding *at the moment of refusal* and two reasons end flat despite it.
+
+### Out of scope for M3c, each with a named blocker
+
+- **`quality50`** — needs fundamentals (ROE, debt/equity, EPS growth variability). None exist in the codebase, and §10 lists "Upstox fundamentals API coverage" as an unresolved implementation-time verification. It is the first entrant that needs them.
+- **`mom_regime`** — is `nifty200_mom30` "scaled to cash in Risk-off mood", so it needs §6.2. Blocked behind M3b. **Do not stub a mood value to unblock it**; a fabricated regime label would flow into a published CAGR.
+- **`ml_swing`, `ml_positional`, `factor_longterm`** — M4.
+- **Entrant model portfolios (§4.6) and the Arena leaderboard** — deliberately split into a follow-on plan. They write through the **live trading engine** and add API plus frontend surface, where everything in M3c is read-only research. `PortfolioKind.MODEL` exists at `trading/enums.py` and still has no writer.
+
+---
+
+## After M3c
+
+In dependency order:
+
+1. **The model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves.
+2. **M3b**, once its data question is decided by the owner.
+3. **M3d**, which needs both.
+4. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface.
+5. **M5** Sentiment, **M6** AI explanations.
+
+**One operational prerequisite sits across all of them:** `make backfill START=... END=...` has never been run, so `candles_daily` holds roughly 0.16 years. It depends on `up`, takes hours, paces at about one request per half-second, and is **the owner's call** — not something to start unasked. Until it runs, every figure the Arena can produce comes from fixtures.
