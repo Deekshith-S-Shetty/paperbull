@@ -45,6 +45,8 @@ from paperbull.market_data.sessions import AssetClass
 from paperbull.research import backtest as backtest_module
 from paperbull.research.backtest import (
     BacktestResult,
+    Decline,
+    DeclineReason,
     Fill,
     FillReason,
     _rebalance_bucket,
@@ -1643,6 +1645,21 @@ async def test_an_entry_the_cash_cannot_cover_is_not_taken(db_session: AsyncSess
     assert run.fills[0].qty == qty
     assert {value for _day, value in run.equity_curve[1:]} == {cash_left + qty * Decimal("100")}
 
+    # **And §5.6's "with reason" half, which until M3c had no observable at
+    # all.** The second name is simply absent from `fills`, `equity_curve`
+    # and every metric; this is the only field that says it was *wanted* and
+    # which rule refused it. `held == 0` is the basket-decay signal -- a name
+    # the entrant selected and the book does not have.
+    assert run.declines == (
+        Decline(
+            trade_date=FLAT_DAYS[1],
+            instrument_id=second.id,
+            qty=qty,
+            held=Decimal(0),
+            reason=DeclineReason.CASH,
+        ),
+    )
+
 
 async def test_a_holding_whose_bars_stop_arriving_is_carried_at_its_last_close(
     db_session: AsyncSession,
@@ -1804,6 +1821,21 @@ async def test_an_open_above_the_dont_chase_limit_is_not_taken(db_session: Async
     turnover = (qty * chased).quantize(_PAISE, rounding=ROUND_HALF_UP)
     assert turnover + _charges(turnover, buy=True) < INITIAL_CASH, (
         "the entry must be affordable, or the affordability rule masks this test"
+    )
+
+    # The decline names the limit, **not** cash -- which is the distinction
+    # that makes the record worth having. This exact fixture is where the two
+    # rules were once indistinguishable: at weight 1 the order was both
+    # unaffordable and over the limit, and a reason-less `not_taken` could
+    # not have told a reader which one fired.
+    assert run.declines == (
+        Decline(
+            trade_date=FLAT_DAYS[1],
+            instrument_id=instrument.id,
+            qty=qty,
+            held=Decimal(0),
+            reason=DeclineReason.DONT_CHASE,
+        ),
     )
 
 
@@ -2147,6 +2179,215 @@ def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule:
     """
     with pytest.raises(ValueError, match="unknown rebalance schedule"):
         _rebalance_bucket(date(2026, 1, 5), schedule)  # type: ignore[arg-type]
+
+
+# ---------------------- §5.6's "with reason": the decline record --
+
+
+def test_every_decline_reason_is_a_distinct_value() -> None:
+    """Five rules, five values. **Collapsing two of them is the defect this
+    record exists to prevent**, and two constants sharing a string is the
+    cheapest way to collapse them -- a copy-paste in `DeclineReason` would
+    make `CASH` and `DONT_CHASE` indistinguishable in every assertion in this
+    file while every one of them still passed.
+
+    Restated as literals rather than read off the class, for the same reason
+    the three constants at the top of this file are: an equality check
+    against the module cannot notice the module changing.
+    """
+    reasons = [
+        DeclineReason.NO_SIGNAL_BAR,
+        DeclineReason.BELOW_ONE_SHARE,
+        DeclineReason.NO_FILL_BAR,
+        DeclineReason.DONT_CHASE,
+        DeclineReason.CASH,
+    ]
+    assert len(set(reasons)) == 5
+    assert reasons == ["no_signal_bar", "below_one_share", "no_fill_bar", "dont_chase", "cash"]
+    # Not a `FillReason` by accident either: a fill and a decline must never
+    # be confused by a caller filtering on the string.
+    assert not set(reasons) & {FillReason.ENTRY, FillReason.REMOVAL, FillReason.RESIZE}
+
+
+async def test_a_weight_that_buys_no_whole_share_is_declined_rather_than_silent(
+    db_session: AsyncSession,
+) -> None:
+    """**The fixture straddles the one-share boundary**, because a test that
+    only ever declined could not tell "the weight is too small" from "this
+    code never buys anything".
+
+    At a ₹100 close the denominator is ₹102.51 (§5.5's limit grown by §4.1's
+    buffer), so a weight of `0.0001` asks for `₹100 / 102.51 = 0.9755`
+    shares -- floored to **zero** -- and `0.0002` asks for `1.95`, floored to
+    **one**. One rebalance, one instrument, and the only thing that differs
+    between the two runs is the fourth decimal place of a weight.
+
+    This is not a contrived edge. §5.7 gives every entrant a ₹10L portfolio,
+    but a `nifty200_mom30` replica run on a smaller book declines its whole
+    basket this way, and **every other field looks healthy**: a plausible
+    CAGR, a non-zero trade count, no error. See
+    `test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_says_why`
+    in `test_r1_resize.py`, which is that case on the real entrant.
+    """
+    instrument = await make_instrument(db_session, symbol="TINY", isin="INETINY0001")
+    for day in FLAT_DAYS:
+        await make_candle(db_session, instrument.id, day, close="100")
+    await db_session.flush()
+
+    # Derived here: the boundary is a property of the two spec numbers.
+    assert _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.0001")) == Decimal(0)
+    assert _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.0002")) == Decimal(1)
+
+    declined = await run_simulation(
+        db_session,
+        Entrant(hold(instrument.id, "0.0001")),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+    assert declined.fills == ()
+    assert declined.declines == (
+        Decline(
+            trade_date=FLAT_DAYS[0],  # decided at the rebalance, not at a fill
+            instrument_id=instrument.id,
+            qty=Decimal(0),
+            held=Decimal(0),
+            reason=DeclineReason.BELOW_ONE_SHARE,
+        ),
+    )
+    # Nothing else in the record distinguishes this from an entrant that
+    # selected nothing -- which is exactly why the decline is needed.
+    assert declined.result.trades == 0
+    assert declined.result.cagr_after_costs == 0.0
+
+    # One decimal place up, and the same entrant buys its one share with no
+    # decline at all.
+    taken = await run_simulation(
+        db_session,
+        Entrant(hold(instrument.id, "0.0002")),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+    assert taken.declines == ()
+    assert [(f.qty, f.reason) for f in taken.fills] == [(Decimal(1), FillReason.ENTRY)]
+
+
+async def test_a_name_with_no_bar_on_the_rebalance_day_is_declined_with_an_unknown_quantity(
+    db_session: AsyncSession,
+) -> None:
+    """`NO_SIGNAL_BAR`, in **both** of the states `held` exists to separate.
+
+    There is no price to size a target against, so the quantity wanted is not
+    zero -- it is **unknowable**, and `qty is None` says so rather than
+    claiming a figure the simulation cannot compute. That is the only reason
+    carrying a `None`, and `test_every_decline_reason...` above keeps it
+    distinguishable from the genuine zero `BELOW_ONE_SHARE` reports.
+
+    - `LATE` has no bar on the January rebalance, so it is a name the entrant
+      selected and the book does **not** hold: `held == 0`.
+    - `HELD` has no bar on the July rebalance, so it is a re-weight that did
+      not happen: the book holds the right name in a stale size,
+      `held == 2438`.
+
+    Both are divergences from the intended book and they need different
+    fixes, which is the distinction a bare count would lose. Each name fills
+    on the rebalance where it *does* print a bar, so neither half of this
+    fixture is satisfied by an instrument that simply never traded.
+    """
+    held_name = await make_instrument(db_session, symbol="HELD", isin="INEHELD0001")
+    late = await make_instrument(db_session, symbol="LATE", isin="INELATE0001")
+    july = date(2026, 7, 1)
+    for day in YEAR_DAYS:
+        if day != july:
+            await make_candle(db_session, held_name.id, day, close="100")
+        if day != YEAR_DAYS[0]:
+            await make_candle(db_session, late.id, day, close="100")
+    await db_session.flush()
+    # The window's calendar still has both days -- the gaps are per
+    # instrument, not holes in the trading calendar.
+    assert july in YEAR_DAYS
+
+    entrant = Entrant(
+        lambda _index, _day: [
+            TargetPosition(instrument_id=held_name.id, weight=Decimal("0.25")),
+            TargetPosition(instrument_id=late.id, weight=Decimal("0.25")),
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+    assert entrant.calls == [YEAR_DAYS[0], july]
+
+    entry_qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    assert entry_qty == Decimal(2438)
+    assert run.declines == (
+        Decline(
+            trade_date=YEAR_DAYS[0],
+            instrument_id=late.id,
+            qty=None,
+            held=Decimal(0),
+            reason=DeclineReason.NO_SIGNAL_BAR,
+        ),
+        Decline(
+            trade_date=july,
+            instrument_id=held_name.id,
+            qty=None,
+            held=entry_qty,
+            reason=DeclineReason.NO_SIGNAL_BAR,
+        ),
+    )
+    # `HELD` was never removed and never re-weighted: it still holds the
+    # January quantity, which is what `held` on the second decline reports.
+    assert [(f.instrument_id, f.reason, f.qty) for f in run.fills] == [
+        (held_name.id, FillReason.ENTRY, entry_qty),
+        (late.id, FillReason.ENTRY, run.fills[1].qty),
+    ]
+
+
+async def test_a_queued_order_whose_instrument_prints_no_bar_is_declined(
+    db_session: AsyncSession,
+) -> None:
+    """`NO_FILL_BAR`: the rebalance sized the order, so the quantity *is*
+    known -- it is the fill day that has no price.
+
+    `GONE` prints a bar on the signal day and then stops; `FILLER` keeps the
+    window's calendar at eleven days, so the fill day exists for the
+    simulation and not for this instrument. The difference from
+    `NO_SIGNAL_BAR` is the whole point: the same missing-bar data gap refuses
+    the instruction at two different stages and leaves two different
+    remainders -- there, nothing was ever sized; here, a fully sized order
+    was dropped on its way to the open.
+    """
+    gone = await make_instrument(db_session, symbol="GONE", isin="INEGONE0001")
+    filler = await make_instrument(db_session, symbol="FILLER", isin="INEFILL0001")
+    for day in FLAT_DAYS:
+        await make_candle(db_session, filler.id, day, close="100")
+    await make_candle(db_session, gone.id, FLAT_DAYS[0], close="100")
+    await db_session.flush()
+
+    run = await run_simulation(
+        db_session,
+        Entrant(hold(gone.id, "0.25")),
+        start=FLAT_DAYS[0],
+        end=FLAT_DAYS[-1],
+        rates=RATES,
+    )
+    qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    assert qty == Decimal(2438)
+    assert run.fills == ()
+    assert run.declines == (
+        Decline(
+            trade_date=FLAT_DAYS[1],  # the fill day, not the signal day
+            instrument_id=gone.id,
+            qty=qty,
+            held=Decimal(0),
+            reason=DeclineReason.NO_FILL_BAR,
+        ),
+    )
+    # The book never left cash, and no charge was paid for the order that
+    # could not fill.
+    assert {value for _day, value in run.equity_curve} == {INITIAL_CASH}
 
 
 # ------------------------------- score_curve: one scorer, not two --

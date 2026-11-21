@@ -59,6 +59,7 @@ correctly declined to do:
   essentially the 0.05% base.
 """
 
+from collections import Counter
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -67,7 +68,7 @@ from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.research.backtest import BacktestRun, FillReason, run_simulation
+from paperbull.research.backtest import BacktestRun, DeclineReason, FillReason, run_simulation
 from paperbull.research.entrants.momentum import NIFTY200_MOM30, Nifty200Momentum30
 from paperbull.research.factors import SIX_MONTH_SESSIONS, TWELVE_MONTH_SESSIONS
 from paperbull.research.numeric import PRICE_SCALE
@@ -253,6 +254,10 @@ def _summary(run: BacktestRun) -> str:
         f"\ncharges paid     = {sum((f.charge for f in run.fills), Decimal(0))}"
         f"\ntraded value     = {sum((f.qty * f.price for f in run.fills), Decimal(0))}"
         f"\nper fill day     = {_per_day(run)}"
+        f"\ndeclines         = {len(run.declines)}"
+        f"\n  by reason      = {sorted(Counter(d.reason for d in run.declines).items())}"
+        f"\n  by day         = {sorted(Counter(d.trade_date for d in run.declines).items())}"
+        f"\n  held == 0      = {sum(1 for d in run.declines if d.held == 0)}"
     )
 
 
@@ -352,6 +357,96 @@ async def test_the_real_momentum_entrant_re_weights_every_basket_it_keeps(
     # untouched by the reversal: 15 removals, 15 trades, both ways.
     assert run.result.trades == 15
     assert len([fill for fill in run.fills if fill.reason == FillReason.REMOVAL]) == 15
+
+    # **`declines == ()` is the basket-completeness claim stated from the
+    # other side, and it is the one §5.6 asks for.** Every instruction this
+    # entrant issued over four rebalances was carried out: nothing was
+    # refused for cash, for §5.5's limit, or for a missing bar. Under R1 this
+    # same fixture declined five buys for `CASH` -- the 30/29/27/25 decay
+    # above -- and no field in `BacktestResult` said so.
+    #
+    # It is also a proof rather than a coincidence, which is why it is safe
+    # to assert as an equality. At a rebalance the book re-targets to
+    # `1/1.0251` = 97.56% of equity, and the cash it needs is
+    # `0.9756 x equity - holdings`, which is `cash - 0.0244 x equity`: a
+    # re-weighted book always has ~2.44% of equity spare, and the charges on
+    # the day's traded value are ~0.1% of it. Only the intra-day ordering
+    # could break that, and `_net_day_orders` puts every sell before every
+    # buy precisely so the day's proceeds fund the day's purchases.
+    assert run.declines == ()
+
+
+async def test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_says_why(
+    db_session: AsyncSession,
+) -> None:
+    """The hazard the decline record exists for, on the real entrant: **a
+    figure that looks entirely healthy for a replica that held a fifth of its
+    basket.**
+
+    §5.7 gives every entrant a ₹10L portfolio and the run above holds all 30
+    names on it. Run the identical entrant over the identical fixture on
+    **₹30,000** and `1/30` of the book is ₹1,000 against prices starting at
+    ₹1,000 and compounding upward, so at every rebalance only the handful of
+    cheapest names clear one whole share. 24 of the 30 selections are
+    declined each time.
+
+    **Every other field reads as a working backtest**: a positive CAGR of
+    ~3.08%, ten closed round trips, a curve that rises, no error and no
+    warning. `BacktestResult` has no field that distinguishes this from the
+    full-capital run except in magnitude, and magnitude is exactly what a
+    reader cannot audit without knowing what the entrant asked for. The
+    declines are the only place that is written down.
+
+    Asserting the **count and the reason** rather than non-emptiness, and the
+    per-rebalance count rather than only the total, because a single decline
+    recorded once would satisfy a bare `assert run.declines`.
+    """
+    await _seed(db_session)
+
+    run = await run_simulation(
+        db_session,
+        _Recording(),
+        start=WINDOW[0],
+        end=WINDOW[-1],
+        rates=RATES,
+        initial_cash=Decimal("30000"),
+    )
+
+    # The figure a reader would see, and would have no reason to doubt.
+    assert run.result.cagr_after_costs == pytest.approx(0.030846399623294607, rel=1e-9)
+    assert run.result.trades == 10
+    assert run.equity_curve[-1][1] == Decimal("31937.03")
+
+    # The record that explains it. Every decline is `BELOW_ONE_SHARE`, and
+    # every one carries `held == 0`: a name the entrant selected and the book
+    # does not have. (`held > 0` is structurally impossible for this reason --
+    # a target of zero against a non-zero holding is a full trim, not a
+    # decline.)
+    assert len(run.declines) == 96
+    assert {decline.reason for decline in run.declines} == {DeclineReason.BELOW_ONE_SHARE}
+    assert {decline.qty for decline in run.declines} == {Decimal(0)}
+    assert {decline.held for decline in run.declines} == {Decimal(0)}
+
+    # Refused at every one of the four rebalances, decided on the rebalance
+    # day itself rather than at a fill. **The per-rebalance counts are not
+    # uniform, and the asymmetry is the fixture being honest**: the drift
+    # ladder rotates, so the names cheap enough to clear one whole share
+    # differ at each rebalance. Asserting a flat 24 failed here, which is how
+    # the real shape was found rather than assumed.
+    per_day: dict[date, int] = {}
+    for decline in run.declines:
+        per_day[decline.trade_date] = per_day.get(decline.trade_date, 0) + 1
+    assert per_day == {
+        date(2027, 1, 4): 25,
+        date(2027, 7, 1): 23,
+        date(2028, 1, 3): 23,
+        date(2028, 7, 3): 25,
+    }
+    assert sorted(per_day) == SEMIANNUAL_REBALANCES
+    # Five or seven of the thirty selections cleared one share each time, so
+    # the basket the figures above describe is a fifth of the one §5.7 names.
+    assert all(count in (23, 25) for count in per_day.values())
+    assert {Nifty200Momentum30.basket_size - count for count in per_day.values()} == {5, 7}
 
 
 async def test_the_backtester_acts_on_the_entrant_s_own_declared_cadence(

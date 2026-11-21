@@ -110,6 +110,26 @@ a sell for **more** than is held is refused outright rather than allowed to
 close the position and overdraw the book.
 
 ----------------------------------------------------------------------------
+Every refused instruction is recorded, with which rule refused it
+----------------------------------------------------------------------------
+
+§5.6's clause is *"bought at next open if within the don't-chase limit and
+cash is available; otherwise logged `not_taken` **with reason**"*. Five
+distinct rules here can refuse what an entrant asked for, and until M3c all
+five produced the same observable: a position that silently was not there.
+`BacktestRun.declines` is the record, and `DeclineReason` is the
+distinction -- **collapsing the reasons is the defect, not the absence of a
+list.**
+
+M3a's whole-branch review raised this and filed it as a documentation gap.
+M3c's R1 measurement showed it was the mechanism by which a wrong book goes
+unreported: `nifty200_mom30` ran as a **25-name** replica of a top-30 index
+by its last rebalance, five `CASH` declines at a time, and the only field
+that moved was a CAGR that still looked entirely plausible. Task 6's
+`clenow_momentum` resizes more often and therefore declines more often, so
+the record is in place before it ships rather than after.
+
+----------------------------------------------------------------------------
 Rulings this module makes, and why
 ----------------------------------------------------------------------------
 
@@ -365,6 +385,55 @@ class FillReason:
     """
 
 
+class DeclineReason:
+    """Why the simulation did **not** take an order the entrant asked for.
+
+    §5.6's clause is *"bought at next open if within the don't-chase limit
+    and cash is available; otherwise logged `not_taken` **with reason**"*.
+    The three words after `not_taken` are the whole point of this class: five
+    distinct rules can refuse an entrant's instruction, and until M3c they
+    all produced the identical observable -- a position that silently was not
+    there. **Collapsing them is the defect, not the absence of a list.**
+
+    This is not a tidiness concern. M3c's R1 measurement
+    (`docs/superpowers/notes/2026-11-19-r1-measurement.md`) found
+    `nifty200_mom30` running as a **25-name** replica of a top-30 index by
+    its last rebalance: five names left at each rebalance and only four,
+    three and three of their replacements were affordable, because a book
+    that could not trim its winners had no cash to buy with. Every one of
+    those shortfalls was a `CASH` decline, and the only field that moved was
+    a CAGR that still looked entirely plausible. An operator reading that
+    figure had nothing to read it against.
+
+    The five reasons, and where each is decided:
+
+    - `NO_SIGNAL_BAR` -- `_rebalance`: the instrument has no bar on the
+      rebalance day, so there is no price to size a target against. A new
+      name is not entered; a held one keeps the quantity it has.
+    - `BELOW_ONE_SHARE` -- `_rebalance`: the target weight buys **zero whole
+      shares** at that price. One share costs more than the weight allows,
+      which is a real outcome for a small portfolio and is indistinguishable,
+      in every other field, from an entrant that selected nothing.
+    - `NO_FILL_BAR` -- `_execute`: the order was queued for the next open and
+      the instrument printed no bar that day.
+    - `DONT_CHASE` -- `_execute`: §5.5's +2% cap. The open was above the
+      limit, so the buy is not taken at all.
+    - `CASH` -- `_execute`: §5.6's affordability rule. An unaffordable buy is
+      declined whole, never part-filled.
+
+    Netting is deliberately **not** a decline. When `_net_day_orders` drops a
+    trigger in favour of a queued order for the same instrument on the same
+    day (Ruling 2), the position is still sold by the surviving order and the
+    plan stays armed -- nothing the entrant asked for went unfilled.
+    """
+
+    NO_SIGNAL_BAR = "no_signal_bar"
+    BELOW_ONE_SHARE = "below_one_share"
+    NO_FILL_BAR = "no_fill_bar"
+    DONT_CHASE = "dont_chase"
+    CASH = "cash"
+
+
 @dataclass(frozen=True)
 class Fill:
     """One simulated fill. Money is `Decimal`, as everywhere else."""
@@ -379,21 +448,65 @@ class Fill:
 
 
 @dataclass(frozen=True)
+class Decline:
+    """One instruction the simulation did not carry out, and which rule
+    refused it. See `DeclineReason`.
+
+    `qty` is the shares the order wanted, and it is **`None` exactly when
+    there was no price to size it against** -- the `NO_SIGNAL_BAR` case,
+    where the quantity is not merely zero but unknowable. A `Decimal(0)`
+    there would be a different claim from the one the simulation can make.
+
+    `held` is what the book held at that moment, and it is here because it is
+    what makes a decline readable without replaying the run. `held == 0`
+    alongside a declined buy is a name the entrant selected and the book does
+    **not** have -- the basket-decay signal. `held > 0` is a re-weight or a
+    removal that did not happen, so the book holds the right name in the
+    wrong size. Both are divergences from the entrant's intended book and
+    they need different fixes, which is exactly the distinction a bare count
+    would lose.
+
+    `trade_date` is the day the refusal happened, which is the **rebalance**
+    day for the two reasons decided in `_rebalance` and the **fill** day for
+    the three decided in `_execute`. A declined entry therefore sits one
+    trading day after the selection that wanted it, like the fill it did not
+    become.
+    """
+
+    trade_date: date
+    instrument_id: int
+    qty: Decimal | None
+    held: Decimal
+    reason: str
+
+
+@dataclass(frozen=True)
 class BacktestRun:
-    """`BacktestResult` plus the two series §5.4's metrics are computed from.
+    """`BacktestResult` plus the series and the records §5.4's metrics are
+    computed from.
 
     `run_backtest` returns only the result, because that is the interface
-    §5.4 specifies. This richer sibling exists for two reasons, both of them
+    §5.4 specifies. This richer sibling exists for three reasons, all of them
     concrete: the equity curve is what §5.7's Arena leaderboard overlays
     against Nifty 50 and what `strategy_backtests.equity_curve_ref` stores,
-    and the fill list is what makes the cost model and the one-order-per-day
-    rule assertable from a test. Recovering either by re-running the
-    simulation would be a second code path that could disagree with this one.
+    the fill list is what makes the cost model and the one-order-per-day rule
+    assertable from a test, and `declines` is **the only place the simulated
+    book can be compared against the book the entrant actually asked for**.
+    Recovering any of them by re-running the simulation would be a second
+    code path that could disagree with this one.
+
+    **A non-empty `declines` is not an error, and an empty one is a real
+    claim.** Every decline is a rule in §5.5 or §5.6 doing its job; what the
+    list buys is that the resulting divergence is legible instead of
+    invisible. Conversely `declines == ()` says every instruction the entrant
+    issued was carried out, which is the statement M3c's reversal of Ruling 1
+    turned from false into true for `nifty200_mom30` -- see `DeclineReason`.
     """
 
     result: BacktestResult
     equity_curve: tuple[tuple[date, Decimal], ...]
     fills: tuple[Fill, ...]
+    declines: tuple[Decline, ...]
 
 
 async def run_backtest(
@@ -712,6 +825,7 @@ class _Simulation:
         self._bars: dict[int, dict[date, Candle]] = {}
         self._instruments: dict[int, Instrument | None] = {}
         self._adtv: dict[tuple[int, date], Decimal | None] = {}
+        self._declines: list[Decline] = []
 
     async def run(self) -> BacktestRun:
         cash = self._initial_cash
@@ -748,6 +862,38 @@ class _Simulation:
             result=self._metrics(equity_curve, gross, returns, fills),
             equity_curve=tuple(equity_curve),
             fills=tuple(fills),
+            declines=tuple(self._declines),
+        )
+
+    def _decline(
+        self,
+        day: date,
+        instrument_id: int,
+        *,
+        qty: Decimal | None,
+        held: Decimal,
+        reason: str,
+    ) -> None:
+        """Record one refused instruction. See `DeclineReason`.
+
+        **The accumulator is instance state where `cash`, `positions` and
+        `fills` are locals of `run`, and the asymmetry is deliberate.** Those
+        three are threaded through `_execute` because it *changes* them and
+        the caller needs the new values back; declines are append-only and
+        three of the five are decided inside `_execute`, which would
+        otherwise have to return a second value on every path -- including
+        the ones that fill -- purely to carry a list it never reads. `run` is
+        called once (`_Simulation` is documented as not reusable), so there
+        is no accumulation across runs to get wrong.
+        """
+        self._declines.append(
+            Decline(
+                trade_date=day,
+                instrument_id=instrument_id,
+                qty=qty,
+                held=held,
+                reason=reason,
+            )
         )
 
     # ----------------------------------------------------------- the clock --
@@ -802,16 +948,32 @@ class _Simulation:
                 reason=FillReason.REMOVAL,
             )
         for instrument_id, target in wanted.items():
+            held = positions[instrument_id].qty if instrument_id in positions else Decimal(0)
             bar = await self._bar(instrument_id, day)
             if bar is None:
                 # No price on the signal day: nothing to size against, so a
                 # new name is not entered and a held one keeps the quantity
                 # it has rather than being re-weighted against a stale price.
+                # The quantity wanted is not zero here, it is unknown.
+                self._decline(
+                    day, instrument_id, qty=None, held=held, reason=DeclineReason.NO_SIGNAL_BAR
+                )
                 continue
-            held = positions[instrument_id].qty if instrument_id in positions else Decimal(0)
             wanted_qty = _target_qty(equity, target.weight, bar.close)
             delta = wanted_qty - held
             if delta == 0:
+                if held == 0:
+                    # The weight does not reach one whole share at this
+                    # price. Nothing is held and nothing is ordered, which in
+                    # every other field is indistinguishable from an entrant
+                    # that selected nothing at all.
+                    self._decline(
+                        day,
+                        instrument_id,
+                        qty=Decimal(0),
+                        held=held,
+                        reason=DeclineReason.BELOW_ONE_SHARE,
+                    )
                 continue  # already at target: a rebalance that trades nothing
             if delta < 0:
                 orders[instrument_id] = _Order(
@@ -982,14 +1144,35 @@ class _Simulation:
         open -- and a buy whose open is above §5.5's don't-chase limit is
         **not taken at all**, with no fill and no charge. A trigger arrives
         with the price §4.3 says it fills at.
+
+        **Each of the three `None` returns records a `Decline` naming its own
+        rule first**, so the `None` the caller sees is a summary rather than
+        the whole record. §5.6 asks for "`not_taken` **with reason**" and
+        these are three different reasons with three different remedies: a
+        missing bar is a data gap, the don't-chase limit is the strategy
+        chasing a gap it declared it would not, and cash is the book being
+        too small for the basket. See `DeclineReason`.
         """
+        held = (
+            positions[order.instrument_id].qty if order.instrument_id in positions else Decimal(0)
+        )
         bar = await self._bar(order.instrument_id, day)
         if bar is None:
+            self._decline(
+                day, order.instrument_id, qty=order.qty, held=held, reason=DeclineReason.NO_FILL_BAR
+            )
             return None
         reference = order.reference
         if reference is None:
             if order.limit is not None and bar.open > order.limit:
                 # §5.5/§5.6: not within the don't-chase limit, so not taken.
+                self._decline(
+                    day,
+                    order.instrument_id,
+                    qty=order.qty,
+                    held=held,
+                    reason=DeclineReason.DONT_CHASE,
+                )
                 return None
             reference = bar.open
         instrument = await self._instrument(order.instrument_id)
@@ -1015,7 +1198,13 @@ class _Simulation:
         closed: Decimal | None = None
         if order.side == OrderSide.BUY:
             if turnover + charge > cash:
-                return None  # §5.6: "otherwise logged `not_taken`"
+                # §5.6: "otherwise logged `not_taken` with reason". Declined
+                # whole, never part-filled -- which is also why `_Position`
+                # needs no lot queue for an entry.
+                self._decline(
+                    day, order.instrument_id, qty=order.qty, held=held, reason=DeclineReason.CASH
+                )
+                return None
             cash -= turnover + charge
             open_position = positions.get(order.instrument_id)
             if open_position is None:
