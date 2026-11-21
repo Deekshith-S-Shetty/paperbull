@@ -223,6 +223,100 @@ is a separate ruling from this one.
 
 ## Why Task 6 is now possible
 
+## The follow-on: every refused instruction is now recorded, with its reason
+
+Reading 3 above — R1 could not hold the basket — is a finding about a
+*mechanism*, not only about R1: the simulation refused five instructions per
+rebalance and no field said so. §5.6's clause is *"logged `not_taken` **with
+reason**"*; `backtest.py` quoted it with the last two words truncated, and
+**five distinct rules all produced the identical observable — a position that
+silently was not there.** M3a's whole-branch review raised this and filed it
+as a documentation gap. This measurement is what showed it was the mechanism
+by which a wrong book goes unreported, so it was closed before Task 6 rather
+than after.
+
+`BacktestRun.declines` now carries, per refused instruction, the day, the
+instrument, the quantity wanted and which rule refused it. `DeclineReason`
+keeps the five distinguishable — **collapsing them is the defect, not the
+absence of a list**:
+
+| reason | decided in | `qty` |
+|---|---|---|
+| `NO_SIGNAL_BAR` | `_rebalance` | **`None`** — no price to size against, so the quantity is unknowable rather than zero |
+| `BELOW_ONE_SHARE` | `_rebalance` | `0` — the weight buys no whole share at that price |
+| `NO_FILL_BAR` | `_execute` | the sized order that found no bar at the open |
+| `DONT_CHASE` | `_execute` | the sized order the §5.5 cap refused |
+| `CASH` | `_execute` | the sized order §5.6 could not afford |
+
+`Decline.held` is what the book held at that moment, and it separates the two
+divergences a bare count would merge: **`held == 0`** is a name the entrant
+selected and the book does not have — basket decay, the shape this
+measurement found — while **`held > 0`** is a re-weight or removal that did
+not happen, so the book holds the right name in the wrong size. Different
+faults, different fixes.
+
+### The decay, measured through the record
+
+Re-running this fixture with the re-weight disabled (sabotage D10 below)
+reproduces R1's `turnover = 0.7225244033129309` and
+`cost_drag = 0.001309354154967135` **to the last digit**, so it is that
+regime rather than an approximation of it. The decline record over that run:
+
+| rebalance | declines | reason | `held` |
+|---|---|---|---|
+| 2027-07-02 | 1 | `CASH` | 0 |
+| 2028-01-04 | 3 | `CASH` | 0 |
+| 2028-07-04 | 5 | `CASH` | 0 |
+
+**Nine, not five, and the count grows because the shortfall compounds.** Five
+names leave at each rebalance, but the entrant keeps re-selecting the ones it
+could not afford last time, so each rebalance wants five replacements *plus
+everything it still owes*: 5 wanted / 4 filled, then 6 / 3, then 8 / 3. The
+basket reads 30 → 29 → 27 → 25 and the declines read 1 → 3 → 5. Two earlier
+drafts of this note and the commit message for `e584bc1` said "five `CASH`
+declines per rebalance"; that was an inference from the entry shortfall and
+the measurement does not support it.
+
+On §5.7's own ₹10L book, with the re-weight in place, `declines == ()` over
+all four rebalances — and that is a proof rather than a coincidence. A
+re-weighted book targets `1/1.0251` = 97.56% of equity, so the cash a
+rebalance needs is `0.9756 × equity − holdings`, i.e. `cash − 0.0244 ×
+equity`: there is always ~2.44% of equity spare against charges of ~0.1% of
+the day's traded value, and `_net_day_orders` puts every sell before every
+buy so the day's proceeds fund the day's purchases.
+
+### The other hazard the record exposes, on the same entrant
+
+Run the identical `NIFTY200_MOM30` over the identical fixture on **₹30,000**
+instead of ₹10L and `1/30` of the book is ₹1,000 against prices that start at
+₹1,000 and compound upward, so only the cheapest few names clear one whole
+share:
+
+| | |
+|---|---|
+| declines | **96**, all `BELOW_ONE_SHARE`, all `qty = 0` and `held = 0` |
+| per rebalance | 25, 23, 23, 25 — not uniform, because the drift ladder rotates |
+| basket actually held | **5 to 7** of 30 |
+| `cagr_after_costs` | `0.030846399623294607` |
+| `trades` | 10 |
+| final equity | ₹31,937.03 |
+
+**Every other field reads as a working backtest**: a positive CAGR, ten closed
+round trips, a rising curve, no error and no warning. `BacktestResult` has
+nothing that distinguishes this from the full-capital run except magnitude,
+and magnitude is exactly what a reader cannot audit without knowing what the
+entrant asked for. Pinned by
+`test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_says_why`.
+
+### What is deliberately not a decline
+
+Netting. When `_net_day_orders` drops a trigger in favour of a queued order
+for the same instrument on the same day (Ruling 2), the position is still sold
+by the surviving order and its plan stays armed — nothing the entrant asked
+for went unfilled. Recorded so the next reader does not add it.
+
+---
+
 ## Sabotage: what each half of the change is pinned by
 
 Every mutation was applied to a `cp`-backed copy, its match count asserted
@@ -239,6 +333,46 @@ before the run and the file restored and `cmp`-verified after. All nine fired.
 | S7 | `_rebalance_bucket` is hard-wired to `SEMIANNUAL`, ignoring the entrant | `test_the_backtester_acts_on_the_entrant_s_own_declared_cadence` (the quarterly half). Note that M3a's `test_a_semiannual_schedule_is_honoured…` does **not** fire — it is already semi-annual — which is exactly the gap this file closes |
 | S8 | the `delta == 0` guard removed, so a name already at target still orders | the real entrant only (75 fills against 69). The unit fixtures never land exactly on target, and the consequence is phantom **zero-quantity** fills: no money moves, charges and traded value are unchanged. Reported rather than engineered around |
 | S9 | a top-up **replaces** the position's quantity instead of adding to it | 3 tests, incl. basket completeness reading 35 names against 30 |
+
+### The decline record's own round, and the gap it found
+
+Ten more mutations, same protocol. **Nine fired; one did not, and finding
+that was the point of running it.**
+
+| | mutation | fired |
+|---|---|---|
+| D1 | the `CASH` decline is not recorded | `test_an_entry_the_cash_cannot_cover_is_not_taken` |
+| D2 | the `DONT_CHASE` decline is not recorded | `test_an_open_above_the_dont_chase_limit_is_not_taken` |
+| D3 | the `NO_FILL_BAR` decline is not recorded | `test_a_queued_order_whose_instrument_prints_no_bar_is_declined` |
+| D4 | the `BELOW_ONE_SHARE` decline is not recorded | 2 tests, incl. the real entrant's 96 (`0 == 96`) |
+| D5 | the `NO_SIGNAL_BAR` decline is not recorded | `test_a_name_with_no_bar_on_the_rebalance_day…` |
+| D6 | **two reasons collapsed** (`DONT_CHASE = "cash"`) | `test_every_decline_reason_is_a_distinct_value` **only** — see below |
+| D7 | `NO_SIGNAL_BAR`'s `qty=None` becomes `Decimal(0)` | `test_a_name_with_no_bar_on_the_rebalance_day…` |
+| D8a | `_rebalance`'s `held` is always `0` | 11 tests — but this is **not** a reporting mutation: `held` also computes `delta`, so zeroing it disables the whole re-weight path. Re-run as D8b |
+| D8b | only the *reported* `held` in `_rebalance`'s record is zeroed | `test_a_name_with_no_bar_on_the_rebalance_day…` |
+| D8c | `_execute`'s `held` is always `0` (there it feeds nothing but the three records, so this one **is** pure reporting) | **did not fire** — see below |
+| D9 | the trim alone removed | 1 `CASH` decline, not the 9 of the full R1 regime: top-ups still run and spend the cash differently. Not the R1 shape, which is why D10 exists |
+| D10 | a held name is never re-weighted in either direction — **the full R1 regime** | reproduces R1's turnover and cost drag to the last digit and yields the 9-decline table above |
+
+**D6 is the most interesting firing.** Collapsing `DONT_CHASE` into `"cash"`
+left *both* per-reason tests green, because each compares against
+`DeclineReason.DONT_CHASE` / `.CASH` symbolically — their expectations move
+with the constant they are checking. That is this file's own header warning
+("a test whose expectation tracks the value under test cannot see that value
+change") recurring on a new field, and it is exactly why
+`test_every_decline_reason_is_a_distinct_value` restates the five strings as
+literals. It is the **only** witness for a collapse.
+
+**D8c did not fire, and the fix is a test rather than an argument.** All three
+`_execute` decline fixtures declined a *new* name, so `held` was already `0`
+in each and the lookup was unwitnessed for the case it exists for. Zeroing it
+left all 187 tests passing. `test_a_decline_on_a_held_position_reports_what_
+the_book_still_holds` now covers both reachable shapes — a top-up declined for
+cash on a held position (funded away by a lower-`instrument_id` buy, which
+`_net_day_orders`' ordering decides) and a removal that cannot fill, leaving
+the book holding a name the entrant dropped — and D8c fires on it. This is the
+eighth instance on this plan of a fixture that could not witness the thing it
+was written for, and the first found by a sabotage rather than by review.
 
 ---
 

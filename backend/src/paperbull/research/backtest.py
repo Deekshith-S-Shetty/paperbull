@@ -124,10 +124,15 @@ list.**
 M3a's whole-branch review raised this and filed it as a documentation gap.
 M3c's R1 measurement showed it was the mechanism by which a wrong book goes
 unreported: `nifty200_mom30` ran as a **25-name** replica of a top-30 index
-by its last rebalance, five `CASH` declines at a time, and the only field
-that moved was a CAGR that still looked entirely plausible. Task 6's
-`clenow_momentum` resizes more often and therefore declines more often, so
-the record is in place before it ships rather than after.
+by its last rebalance, and the only field that moved was a CAGR that still
+looked entirely plausible. Measured on that fixture with the re-weight
+disabled, the record would have shown **nine `CASH` declines, 1 then 3 then
+5** -- the count grows because the shortfall *compounds*: the entrant keeps
+re-selecting the names it could not afford and keeps failing to buy them, so
+each rebalance wants five replacements plus everything it still owes. Every
+one of the nine carries `held == 0`. Task 6's `clenow_momentum` resizes more
+often and therefore declines more often, so the record is in place before it
+ships rather than after.
 
 ----------------------------------------------------------------------------
 Rulings this module makes, and why

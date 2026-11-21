@@ -361,9 +361,17 @@ async def test_the_real_momentum_entrant_re_weights_every_basket_it_keeps(
     # **`declines == ()` is the basket-completeness claim stated from the
     # other side, and it is the one §5.6 asks for.** Every instruction this
     # entrant issued over four rebalances was carried out: nothing was
-    # refused for cash, for §5.5's limit, or for a missing bar. Under R1 this
-    # same fixture declined five buys for `CASH` -- the 30/29/27/25 decay
-    # above -- and no field in `BacktestResult` said so.
+    # refused for cash, for §5.5's limit, or for a missing bar.
+    #
+    # Measured on this same fixture with the re-weight disabled -- which
+    # reproduces R1's turnover and cost drag to the last digit, so it is that
+    # regime and not an approximation of it -- the record shows **nine
+    # `CASH` declines, 1 then 3 then 5**, every one with `held == 0`. The
+    # count grows because the shortfall compounds: the entrant keeps
+    # re-selecting the names it could not afford, so each rebalance wants
+    # five replacements plus everything it still owes. That is the
+    # 30/29/27/25 decay above, and no field in `BacktestResult` said a word
+    # about it.
     #
     # It is also a proof rather than a coincidence, which is why it is safe
     # to assert as an equality. At a rebalance the book re-targets to

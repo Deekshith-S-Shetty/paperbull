@@ -2390,6 +2390,143 @@ async def test_a_queued_order_whose_instrument_prints_no_bar_is_declined(
     assert {value for _day, value in run.equity_curve} == {INITIAL_CASH}
 
 
+async def test_a_decline_on_a_held_position_reports_what_the_book_still_holds(
+    db_session: AsyncSession,
+) -> None:
+    """`Decline.held` on the three reasons decided in `_execute`, in the state
+    that makes the field worth having.
+
+    **This test exists because a sabotage found its absence.** Zeroing
+    `_execute`'s `held` lookup -- a pure reporting mutation there, since the
+    variable feeds nothing but the three `_decline` calls -- left all 187
+    research tests passing: every other `_execute` decline fixture in this
+    file declines a *new* name, so `held` was already `0` in each of them and
+    the lookup was unwitnessed for the case it was written for. The field's
+    whole purpose is to separate the two divergences:
+
+    - `held == 0` -- a name the entrant selected and the book does **not**
+      have. Basket decay; the shape that hid the R1 measurement's 30/29/27/25.
+    - `held > 0` -- the book holds the right name in the **wrong size**, or
+      is still holding a name the entrant dropped. A different fault with a
+      different fix, and the one `clenow_momentum`'s ATR sizing will hit most
+      often, since it re-weights held names at every rebalance.
+
+    **Part one: a top-up declined for cash, and the ordering it depends on.**
+    `_net_day_orders` returns sells before buys and buys by `instrument_id`,
+    so `NEWNAME` (the lower id) fills first and consumes the cash the held
+    name's top-up needed. On a flat ₹100 series: `HELDNAME` enters January at
+    weight 0.4 (3,902 shares), both names are selected at 0.6 in July, and of
+    the two buys only the first fits -- ₹5,85,945.88 against ₹6,09,102.27 of
+    cash, leaving ₹23,156.39 against the ₹1,95,048.14 the 1,947-share top-up
+    wanted. Both margins are wide, so neither half is a knife-edge.
+
+    **Part two: a removal that cannot fill.** The book is left holding a name
+    the entrant dropped, which is the inverse of basket decay and equally
+    invisible in every other field.
+    """
+    # Created in this order deliberately: `_net_day_orders` breaks ties on
+    # `instrument_id`, and this test depends on which buy is served first.
+    new_name = await make_instrument(db_session, symbol="NEWNAME", isin="INENEWN0001")
+    held_name = await make_instrument(db_session, symbol="HELDNAME", isin="INEHELD0002")
+    assert new_name.id < held_name.id, "the funding order is what this fixture turns on"
+    for day in YEAR_DAYS:
+        await make_candle(db_session, new_name.id, day, close="100")
+        await make_candle(db_session, held_name.id, day, close="100")
+    await db_session.flush()
+
+    both_at_six = [
+        TargetPosition(instrument_id=new_name.id, weight=Decimal("0.6")),
+        TargetPosition(instrument_id=held_name.id, weight=Decimal("0.6")),
+    ]
+    entrant = Entrant(
+        lambda index, _day: (
+            [TargetPosition(instrument_id=held_name.id, weight=Decimal("0.4"))]
+            if index == 0
+            else both_at_six
+        ),
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    # Derivation, independent of the module: January's entry, then July's two
+    # buys against the cash January left.
+    entered = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.4"))
+    entry_price = _slipped(Decimal("100"), entered, buy=True)
+    entry_turnover = (entered * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    cash = INITIAL_CASH - entry_turnover - _charges(entry_turnover, buy=True)
+    assert (entered, cash) == (Decimal(3902), Decimal("609102.27"))
+
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    assert equity_at_july == Decimal("999302.27")
+    target = _target_qty(equity_at_july, Decimal("100"), Decimal("0.6"))
+    assert target == Decimal(5849)
+
+    first_price = _slipped(Decimal("100"), target, buy=True)
+    first_turnover = (target * first_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    first_cost = first_turnover + _charges(first_turnover, buy=True)
+    assert first_cost == Decimal("585945.88")
+    assert first_cost < cash, "the first buy must fit, or the ordering proves nothing"
+    left = cash - first_cost
+    assert left == Decimal("23156.39")
+
+    top_up = target - entered
+    top_up_price = _slipped(Decimal("100"), top_up, buy=True)
+    top_up_turnover = (top_up * top_up_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    top_up_cost = top_up_turnover + _charges(top_up_turnover, buy=True)
+    assert (top_up, top_up_cost) == (Decimal(1947), Decimal("195048.14"))
+    assert top_up_cost > left, "the top-up must not fit, or there is no decline"
+
+    assert run.declines == (
+        Decline(
+            trade_date=YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1],
+            instrument_id=held_name.id,
+            qty=top_up,
+            held=entered,  # the point of this test: NOT zero
+            reason=DeclineReason.CASH,
+        ),
+    )
+    # The book holds the right name in the wrong size: still January's 3,902.
+    assert [(f.instrument_id, f.reason, f.qty) for f in run.fills] == [
+        (held_name.id, FillReason.ENTRY, entered),
+        (new_name.id, FillReason.ENTRY, target),
+    ]
+
+    # --- part two: a removal that cannot fill ------------------------------
+    dropped = await make_instrument(db_session, symbol="DROPPED", isin="INEDROP0001")
+    filler = await make_instrument(db_session, symbol="CALFILL", isin="INECALF0001")
+    gap = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    for day in YEAR_DAYS:
+        await make_candle(db_session, filler.id, day, close="100")
+        if day != gap:
+            await make_candle(db_session, dropped.id, day, close="100")
+    await db_session.flush()
+
+    leaver = Entrant(
+        lambda index, _day: (
+            [TargetPosition(instrument_id=dropped.id, weight=Decimal("0.25"))] if index == 0 else []
+        ),
+    )
+    second = await run_simulation(
+        db_session, leaver, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+    sold_qty = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    assert sold_qty == Decimal(2438)
+    assert second.declines == (
+        Decline(
+            trade_date=gap,
+            instrument_id=dropped.id,
+            qty=sold_qty,
+            held=sold_qty,  # the removal wanted the whole holding and got none
+            reason=DeclineReason.NO_FILL_BAR,
+        ),
+    )
+    # It is still held at `end`, so it never becomes a closed round trip --
+    # the entrant's book says flat and the simulated book says 2,438 shares.
+    assert second.result.trades == 0
+    assert [(f.reason, f.qty) for f in second.fills] == [(FillReason.ENTRY, sold_qty)]
+
+
 # ------------------------------- score_curve: one scorer, not two --
 
 
