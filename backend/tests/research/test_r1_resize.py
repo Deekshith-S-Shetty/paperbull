@@ -42,7 +42,7 @@ correctly declined to do:
   module docstring records why a plain ramp cannot do this. `AMP` is
   **0.005, not that file's 0.01**, and the difference is load-bearing here
   where it is not there: a 0.01 wobble makes the largest day-to-day rise
-  `1.004 x 1.01 / 0.99 - 1` = **2.44%**, above §5.5's +2% don't-chase limit,
+  `1.004 x 1.01 / 0.99 - 1` = **2.43%**, above §5.5's +2% don't-chase limit,
   so every buy queued on a down-wobble day would be refused at the open and
   the measurement would be of the don't-chase rule rather than of resizing.
   At 0.005 the largest rise is 1.41% and every queued buy is reachable.
@@ -378,9 +378,9 @@ async def test_the_real_momentum_entrant_re_weights_every_basket_it_keeps(
     #
     # It is also a proof rather than a coincidence, which is why it is safe
     # to assert as an equality. At a rebalance the book re-targets to
-    # `1/1.0251` = 97.56% of equity, and the cash it needs is
-    # `0.9756 x equity - holdings`, which is `cash - 0.0244 x equity`: a
-    # re-weighted book always has ~2.44% of equity spare, and the charges on
+    # `1/1.0251` = 97.551% of equity, and the cash it needs is
+    # `0.97551 x equity - holdings`, which is `cash - 0.02449 x equity`: a
+    # re-weighted book always has 2.449% of equity spare, and the charges on
     # the day's traded value are ~0.1% of it. Only the intra-day ordering
     # could break that, and `_net_day_orders` puts every sell before every
     # buy precisely so the day's proceeds fund the day's purchases.

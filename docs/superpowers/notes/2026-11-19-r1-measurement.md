@@ -73,7 +73,7 @@ them.
 | instruments | **35** — five more than `basket_size`, so the basket's composition can change |
 | candles | **772 per instrument**: 252 sessions before the window plus its own 520. The first rebalance therefore sees exactly **253** closes, which is `TWELVE_MONTH_SESSIONS + 1`, `risk_adjusted_momentum`'s own floor. One fewer and every score is `None`, every selection is empty, and every assertion about resizing passes vacuously |
 | prices | `close(t) = 1000 · Π(1 + drift) · (1 ± AMP)`, `open = high = low = close` |
-| `AMP` | **0.005**, alternating sign every session. Never zero, so `realised_volatility` never collapses and no score is `None` for that reason. **Half** `test_momentum_entrants.py`'s 0.01, and that matters: at 0.01 the largest day-to-day rise is `1.004 × 1.01 / 0.99 − 1` = **2.44%**, above §5.5's +2% don't-chase limit, so every buy queued on a down-wobble day would be refused at the open and the measurement would have been of the don't-chase rule |
+| `AMP` | **0.005**, alternating sign every session. Never zero, so `realised_volatility` never collapses and no score is `None` for that reason. **Half** `test_momentum_entrants.py`'s 0.01, and that matters: at 0.01 the largest day-to-day rise is `1.004 × 1.01 / 0.99 − 1` = **2.43%**, above §5.5's +2% don't-chase limit, so every buy queued on a down-wobble day would be refused at the open and the measurement would have been of the don't-chase rule |
 | drift ladder | `0.004 − rung × 0.0002`, `rung = (instrument + 7 × (t // 126)) mod 35` — the assignment rotates seven rungs every six months, so the 12-month ranking is a different permutation at each rebalance and names enter and leave |
 | turnover | ₹1,000 cr on every bar of every instrument, so `index_universe_at`'s turnover ranking is a tie broken by `instrument_id` (all 35 names are inside a "top 200") and §4.2's impact term is negligible against a ₹10L book |
 | charges | the seeded rates restated in `test_backtest.py::RATES`; initial cash ₹10,00,000 (§5.7) |
@@ -151,16 +151,21 @@ difference is ordered as a delta.
   as an entry, and the rename is the signal.
 - `_Simulation._rebalance` computes `target − held` for every selected name:
   `held == 0` is an `ENTRY`, a positive delta on a held name is a `RESIZE`
-  top-up, a negative one a `RESIZE` trim, **zero is not an order at all**, and a
-  dropped name is still a `REMOVAL` of its whole quantity. One dict keyed by
-  `instrument_id`, so a name can never be both removed and re-weighted.
+  top-up, a negative one a `RESIZE` trim, **a zero delta is not an order at
+  all**, and a dropped name is still a `REMOVAL` of its whole quantity. One
+  dict keyed by `instrument_id`, so a name can never be both removed and
+  re-weighted. A **zero target** on a held name is the edge worth naming: it
+  sells the whole holding as a `RESIZE` *and* records a
+  `DeclineReason.BELOW_ONE_SHARE`, because the entrant asked for a position
+  and the book ends without one.
 - `FillReason.RESIZE` is new, so the turnover this reversal added is
   identifiable in `BacktestRun.fills` rather than mixed into basket churn.
 - `_execute` learned three things: a buy into a held position *adds* to it
   rather than replacing it; a sell smaller than the holding is partial; a sell
   **larger** than the holding raises. The last mirrors the live engine's own
   refusal (`trading/validation.py`: "short selling is not supported") rather
-  than inventing a guard.
+  than inventing a guard. (The follow-on round gave it a fourth: each of its
+  three `None` returns records a `Decline` naming its own rule.)
 - `_gross_curve` accumulates quantities instead of assigning them. **This is
   the easiest thing in the change to get wrong and the hardest to notice**: an
   assignment or a bare `pop` corrupts only the *gross* curve, so
@@ -171,18 +176,54 @@ difference is ordered as a delta.
 ### The accounting: average basis, not lots
 
 `_Position.paid` is no longer "cash out at entry"; it is what the **currently
-held** quantity cost, charges included. A top-up adds its cash out; a trim
-removes `paid × sold / qty` quantized to paise, which leaves `paid / qty`
-unchanged; the removal reports its return against whatever is left.
+held** quantity cost, charges included. A top-up adds its cash out; a
+**partial** sell removes `paid × sold / qty` quantized to paise, which leaves
+`paid / qty` unchanged; the sell that takes `qty` to zero reports its return
+against whatever is left.
 
 A FIFO lot queue was rejected rather than skipped. Lots would let a trim
 realise the gain on specific shares, which matters for tax and not at all for
-§5.4: no metric reads a per-share basis, and the four trade-shaped fields are
-per **position** — entry to removal — which is the unit §5.7 defines when it
-says a rebalance strategy "exits on removal at next rebalance". So **a trim
-realises nothing and closes no round trip.** A position never resized has
-exactly M3a's accounting, so no figure moved for an entrant that does not
-re-weight.
+§5.4: no metric reads a per-share basis, and the four trade-shaped fields
+(`trades`, `hit_rate`, `avg_win`, `avg_loss`) are per **position** — entry to
+exit — which is the unit §5.7 defines when it says a rebalance strategy
+"exits on removal at next rebalance". So **a partial resize realises nothing
+and closes no round trip.** A position never resized has exactly M3a's
+accounting, so no figure moved for an entrant that does not re-weight.
+
+**The word "partial" is load-bearing and an earlier version of this paragraph
+omitted it — the review round's F1.** A resize whose target is *zero shares*
+sells the whole holding, so it closes the position and does count as a trade.
+That is correct accounting rather than an exception to it, and it is common
+rather than exotic: it happens whenever `equity × weight` no longer buys one
+whole share, which the ₹30,000 run below hits seven times, supplying seven of
+its ten trades and therefore most of its `hit_rate`. The `FillReason` stays
+`RESIZE`: §5.7 defines removal as being dropped from the **selection** and
+these names were not, so `REMOVAL` would have had to mean two things — the
+defect `DeclineReason` exists to avoid, one layer up.
+
+**`paid` includes charges where the engine's `holdings.avg_cost` excludes
+them, and that is a deliberate divergence** (the review round's F6).
+`trading/fills.py` states its own rule in its first bullet — `avg_cost` is the
+weighted mean of fill *prices*, charges live in the ledger — and its
+`realised_pnl` leaves buy-side charges out, having taken them from cash on the
+day. This module needs a different quantity: `avg_win` and `avg_loss` are
+documented as per-trade *return fractions* and §5.4's primary metric is CAGR
+**after costs**, so a basis excluding the entry charge would report a return
+net of the exit charge and gross of the entry one — neither the engine's split
+nor an after-cost return. The gap is the buy-side charge rate, about **0.12%
+of the fill price**: measured on
+`test_a_resized_position_reports_its_round_trip_on_an_average_basis`'s rising
+leg, **₹0.12 on a ₹101.06 share** and **0.267 pp** on the reported round-trip
+return (1.24980 against the engine basis's 1.25247). It touches `hit_rate`,
+`avg_win` and `avg_loss` and nothing else — no money, and no other metric
+reads the basis. A reader comparing this module's `avg_win` against a live
+`realised_pnl` per trade should expect that gap and not read it as a defect.
+
+The review round also **confirmed the average-basis choice against the live
+engine**: replaying entry → top-up → trim → close through `execute_fill`
+matched cash to the paise at all four legs, and the engine has no lot queue at
+all — one `avg_cost` scalar, left unchanged on a partial sell. FIFO would have
+been the divergence, not the omission.
 
 ### Two alternatives rejected, with the reasons
 
@@ -221,24 +262,23 @@ is a separate ruling from this one.
 
 ---
 
-## Why Task 6 is now possible
-
 ## The follow-on: every refused instruction is now recorded, with its reason
 
 Reading 3 above — R1 could not hold the basket — is a finding about a
 *mechanism*, not only about R1: the simulation refused instructions at every
-rebalance — nine across the window, growing 1, 3, 5 — and no field said so. §5.6's clause is *"logged `not_taken` **with
-reason**"*; `backtest.py` quoted it with the last two words truncated, and
-**five distinct rules all produced the identical observable — a position that
-silently was not there.** M3a's whole-branch review raised this and filed it
+rebalance — nine across the window, growing 1, 3, 5 — and no field said so.
+§5.6's clause is *"logged `not_taken` **with reason**"*; `backtest.py` quoted
+it with the last two words truncated, and **five distinct rules all produced
+the identical observable — a position that silently was not there.** M3a's whole-branch review raised this and filed it
 as a documentation gap. This measurement is what showed it was the mechanism
 by which a wrong book goes unreported, so it was closed before Task 6 rather
 than after.
 
 `BacktestRun.declines` now carries, per refused instruction, the day, the
 instrument, the quantity wanted and which rule refused it. `DeclineReason`
-keeps the five distinguishable — **collapsing them is the defect, not the
-absence of a list**:
+keeps them distinguishable — **collapsing them is the defect, not the absence
+of a list**. Five when this section was written; the review round below added
+a sixth:
 
 | reason | decided in | `qty` |
 |---|---|---|
@@ -247,6 +287,7 @@ absence of a list**:
 | `NO_FILL_BAR` | `_execute` | the sized order that found no bar at the open |
 | `DONT_CHASE` | `_execute` | the sized order the §5.5 cap refused |
 | `CASH` | `_execute` | the sized order §5.6 could not afford |
+| `SUPERSEDED_BY_TRIGGER` | `_net_day_orders` | the resize a same-bar trigger displaced — added by the review round, see below |
 
 `Decline.held` is what the book held at that moment, and it separates the two
 divergences a bare count would merge: **`held == 0`** is a name the entrant
@@ -279,10 +320,10 @@ the measurement does not support it.
 
 On §5.7's own ₹10L book, with the re-weight in place, `declines == ()` over
 all four rebalances — and that is a proof rather than a coincidence. A
-re-weighted book targets `1/1.0251` = 97.56% of equity, so the cash a
-rebalance needs is `0.9756 × equity − holdings`, i.e. `cash − 0.0244 ×
-equity`: there is always ~2.44% of equity spare against charges of ~0.1% of
-the day's traded value, and `_net_day_orders` puts every sell before every
+re-weighted book targets `1/1.0251` = **97.551%** of equity, so the cash a
+rebalance needs is `0.97551 × equity − holdings`, i.e. `cash − 0.02449 ×
+equity`: there is always **2.449%** of equity spare against charges of ~0.1%
+of the day's traded value, and `_net_day_orders` puts every sell before every
 buy so the day's proceeds fund the day's purchases.
 
 ### The other hazard the record exposes, on the same entrant
@@ -295,12 +336,14 @@ share:
 | | |
 |---|---|
 | declines | **103**, all `BELOW_ONE_SHARE`, all `qty = 0`; **seven carry `held > 0`** |
+| `hit_rate` | `0.7` |
 | per rebalance | 25, 25, 27, 26 — not uniform, because the drift ladder rotates |
 | of which full liquidations | 7 `RESIZE` fills of 1 share each, which **close round trips**: 7 of the run's 10 trades, so `hit_rate = 0.7` is computed over them |
 | basket actually held | **5, 5, 3, 4** of 30, measured by replaying the fills |
 | `cagr_after_costs` | `0.030846399623294607` |
 | `trades` | 10 |
 | final equity | ₹31,937.03 |
+| fills | 24 — 14 `entry`, 7 `resize`, 3 `removal` |
 
 **Every other field reads as a working backtest**: a positive CAGR, ten closed
 round trips, a rising curve, no error and no warning. `BacktestResult` has
@@ -309,12 +352,26 @@ and magnitude is exactly what a reader cannot audit without knowing what the
 entrant asked for. Pinned by
 `test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_says_why`.
 
-### What is deliberately not a decline
+### What is, and is not, a decline when two orders collide
 
-Netting. When `_net_day_orders` drops a trigger in favour of a queued order
-for the same instrument on the same day (Ruling 2), the position is still sold
-by the surviving order and its plan stays armed — nothing the entrant asked
-for went unfilled. Recorded so the next reader does not add it.
+**This section said "netting is never a decline" and the review round proved
+it wrong within the day, so it is rewritten rather than amended.** The
+original reasoning: when `_net_day_orders` drops a trigger in favour of a
+queued order for the same instrument (Ruling 2), the position is still sold by
+the surviving order and its plan stays armed, so nothing the entrant asked for
+went unfilled. **That holds only for a queued entry or removal.** It does not
+hold for a resize, which is the case the reversal of Ruling 1 created and
+which this paragraph did not know about — see "The review round" below.
+
+As it now stands:
+
+- a queued **entry** or **removal** beating a trigger is **not** a decline —
+  the original reasoning, unchanged;
+- a queued **resize** now *loses* to the trigger, and the suppressed top-up or
+  partial trim **is** recorded (`SUPERSEDED_BY_TRIGGER`): the book ends flat
+  where the entrant wanted it held at a size;
+- a **resize to zero shares** losing to a trigger is **not** recorded — it
+  wanted the position closed and the trigger closed it.
 
 ---
 
@@ -322,6 +379,16 @@ for went unfilled. Recorded so the next reader does not add it.
 
 Every mutation was applied to a `cp`-backed copy, its match count asserted
 before the run and the file restored and `cmp`-verified after. All nine fired.
+
+**The *named test* in each row is the durable part; the raw count is not.**
+A row saying "4 tests" is a property of the tree it was measured on, and this
+file's own suite grew from 182 to 191 across the three rounds below, so a
+later reader re-running a mutation should expect the count to differ and the
+named assertion not to. S1–S9 were measured at `8091bac`/`356480e` (182
+tests), D1–D10 at `e584bc1` (188), R1–R7 at `a4f5464` (191). Re-measured at
+`a4f5464`, S3 still fires 4 tests and still fires **only** their `cost_drag`
+assertions, which is the one row whose claim is qualitative rather than a
+count.
 
 | | mutation | fired |
 |---|---|---|
@@ -337,8 +404,8 @@ before the run and the file restored and `cmp`-verified after. All nine fired.
 
 ### The decline record's own round, and the gap it found
 
-Ten more mutations, same protocol. **Nine fired; one did not, and finding
-that was the point of running it.**
+Ten more mutations, same protocol, measured at `e584bc1` (188 tests).
+**Nine fired; one did not, and finding that was the point of running it.**
 
 | | mutation | fired |
 |---|---|---|
@@ -363,6 +430,144 @@ with the constant they are checking. That is this file's own header warning
 change") recurring on a new field, and it is exactly why
 `test_every_decline_reason_is_a_distinct_value` restates the five strings as
 literals. It is the **only** witness for a collapse.
+
+### The review round: a conflict the reversal created
+
+The whole-branch review found six things. The serious one is a **defect the
+reversal introduced**, not a gap in its record.
+
+**`_net_day_orders` let a queued resize overwrite a trigger.** It was
+`merged = dict(triggered); merged.update(queued)`. M3a's Ruling 2 ("a queued
+order wins, and keeps the open's price") was sound while a queued order could
+only be an **entry** or a **removal**: a removal and a stop exit the position
+in the same direction, and an entry implies a flat position with no stop to
+breach. **A RESIZE is the first queued order that can oppose a trigger**, so
+the conflict is new and the old rule never considered it — a stop breached on
+a top-up day was overwritten and the simulation bought **2,437 more shares**
+into the breach.
+
+Ruled: **a trigger beats a RESIZE; queued entries and removals keep M3a's
+precedence.** All three trigger kinds beat it, for one reason rather than
+three — a target, a stop and §4.3's exit date each close the **whole**
+position, so a resize's premise, that the position continues in a different
+size, is false in every one. There is no case where the position survives the
+trigger and the new size could still mean something, which is what would have
+forced them apart. The suppressed resize is recorded as
+`DeclineReason.SUPERSEDED_BY_TRIGGER` — **except** when it wanted the position
+closed anyway (a target of zero shares), where the trigger carried the
+instruction out rather than refusing it.
+
+The other five, each corrected at the source:
+
+- **A resize *does* close a round trip when its target is zero shares**, so
+  "a trim closes nothing" was false in five places. Seven of the ten trades in
+  the ₹30k run are exactly that. Corrected rather than relabelled:
+  `FillReason.REMOVAL` was rejected for the case because §5.7 defines removal
+  as being dropped from the **selection**, and these names were not — giving
+  `REMOVAL` two meanings is the defect `DeclineReason` exists to avoid, one
+  layer up. A `BELOW_ONE_SHARE` decline is now recorded for a *held* name
+  whose target collapses as well (96 → 103, seven with `held > 0`), so the
+  query "names this entrant selected and could not hold" stops skipping every
+  name it had already bought.
+- **`Decline.held` on the `DONT_CHASE` path was still unwitnessed** — D8c's
+  fix was one site short, and it is the site a weekly ATR re-weight hits most.
+- **The ₹30k basket is 5, 5, 3, 4 of 30, not "5 to 7"**, which this note said
+  twice. `basket_size − declines` counts selections that cleared one share,
+  not positions: a name already held at the right size is neither ordered nor
+  declined. `_holdings_after` replays the fills and is the only thing that
+  knows.
+- **Three stale figures**, including this note still telling Task 6 "there is
+  no `not_taken` record in `BacktestRun`" one section after describing the
+  record being built. An end-to-end audit then found six more — see below.
+- **The cost basis includes charges where `holdings.avg_cost` excludes
+  them.** Documented rather than matched: `avg_win`/`avg_loss` are after-cost
+  return fractions and the engine deliberately splits buy-side charges into
+  the ledger (`trading/fills.py`'s own first bullet). The gap is the buy-side
+  charge rate — about **0.12% of the fill price**: ₹0.12 on a ₹101.06 share,
+  **0.267 pp** on the reported round-trip return. It touches `hit_rate`,
+  `avg_win` and `avg_loss` and nothing else; no money and no other metric
+  reads the basis.
+
+The review also **confirmed the average-cost choice against the live engine**:
+replaying entry → top-up → trim → close through `execute_fill` matched cash to
+the paise at all four legs, and the engine has no lot queue at all — one
+`avg_cost` scalar, left unchanged on a partial sell. FIFO would have been the
+divergence.
+
+| | mutation | fired |
+|---|---|---|
+| R1 | M3a's plain merge restored — a resize overwrites a trigger | 2 tests, incl. the 2,437-share buy into a breached stop |
+| R2 | `Decline.held` zeroed on the `DONT_CHASE` path | `test_a_top_up_refused_by_the_dont_chase_limit_reports_the_holding` |
+| R3 | the liquidation exemption removed — every suppressed resize recorded | `test_a_resize_that_only_wanted_the_position_closed_is_not_a_decline` |
+| R4 | every suppressed resize treated as a liquidation — none recorded | 2 tests |
+| R5 | `BELOW_ONE_SHARE` recorded only for an unheld name (the pre-fix shape) | 2 tests, incl. `96 == 103` |
+| R6 | `_execute`'s `held` zeroed (D8c re-run) | **2** tests now, where it fired on 0 before |
+| R7 | the new precedence over-reaches to entries and removals | M3a's own `test_a_trigger_and_a_queued_removal_on_one_day_net_into_a_single_sell` — the scope guard |
+
+All seven fired, measured at `a4f5464` (191 tests).
+
+---
+
+## The figure audit, and why this section exists
+
+**Two findings in two rounds were wrong numbers in this note rather than
+wrong code** — F4's "5 to 7 of 30" against a real 5, 5, 3, 4, and F5's three
+stale figures that survived the round written to correct figures. The second
+is the worse signal: the controller relayed the 5-to-7 figure into the ledger
+without re-checking it, so two readers carried the same wrong number. **A
+measurement note whose figures drift is worse than no note, because its entire
+value is that a later reader trusts it instead of re-measuring.** So every
+figure here was re-derived or re-measured end to end at `a4f5464`, not only in
+the sections each round edited.
+
+**Re-measured and confirmed** (the harness at `a4f5464`, which includes the
+review round's changes): every figure in the two columns of the main table;
+the four rebalance dates and the per-day fill breakdowns; `declines == ()` on
+the ₹10L book and 103 / 25,25,27,26 / 7-with-`held > 0` on the ₹30,000 one;
+baskets 30,30,30,30 and 5,5,3,4; and the whole R1 column plus its 30,29,27,25
+and nine-decline table, re-run through sabotage D10. **The review round moved
+none of them** — `nifty200_mom30` emits no exit triple, so F3's trigger
+precedence cannot fire for it, and a ₹10L book never drops a name below one
+share, so F1's extra decline cannot either. That is a measured result, not an
+inference from the diff. S3's qualitative claim — that it fires *only*
+`cost_drag` assertions — was re-run and still holds at 191 tests.
+
+**Corrected by the audit**, beyond F4 and F5:
+
+1. The accounting section still carried F1's false claim verbatim ("a trim
+   realises nothing and closes no round trip") after the code, the tests and
+   the review section had all been corrected. The one place a reader looks for
+   the accounting rule was the last place to get it.
+2. "What is deliberately not a decline" told the next reader that netting is
+   never a decline and not to add it. F3 reversed that the same day. Rewritten
+   with its own history rather than amended, since the reasoning it gives is
+   still right for entries and removals.
+3. An **orphaned duplicate `## Why Task 6 is now possible` heading** — the
+   follow-on section was inserted between a heading and its body, so the note
+   had two of them, one empty.
+4. `DeclineReason` described as "the five" after a sixth
+   (`SUPERSEDED_BY_TRIGGER`) was added.
+5. `1/1.0251` stated as **97.56%** with `0.9756` and "~2.44% spare"; it is
+   **97.551%** and **2.449%**. Wrong in the third significant figure, in the
+   one paragraph that argues `declines == ()` is a proof rather than a
+   coincidence.
+6. The largest day-to-day rise at `AMP = 0.01` stated as **2.44%**; it is
+   **2.43%** (`1.004 × 1.01/0.99 − 1`). The claim it supports — that it
+   exceeds §5.5's 2% cap — is unaffected, which is exactly why nothing caught
+   it.
+7. The `_rebalance` and `_execute` bullets in "What was implemented" still
+   described the pre-follow-on, pre-review behaviour.
+
+Items 5 and 6 are the ones worth a process note: both are arithmetic a reader
+would have to redo to catch, both support conclusions that are true anyway,
+and neither is pinned by a test. **Where a figure in this note is asserted
+somewhere in `tests/research`, it cannot drift silently; where it is only
+prose, it can.** The no-trade band's ₹399.76 / ₹15.75 / 3.9% survived three
+rounds untouched because
+`test_a_constant_weight_reselection_still_re_weights_to_the_drifted_target`
+asserts all three. R1 and R2 are the two the
+review named as mandatory, and both were re-run against the final tree after
+the note was finished rather than only during development.
 
 **D8c did not fire, and the fix is a test rather than an argument.** All three
 `_execute` decline fixtures declined a *new* name, so `held` was already `0`
@@ -402,3 +607,12 @@ that did not exist when this note was first written: **a trigger now beats a
 queued resize** (`_net_day_orders`), so an ATR top-up on a bar that breaches
 the position's stop is suppressed and recorded as
 `DeclineReason.SUPERSEDED_BY_TRIGGER` instead of buying into the breach.
+
+One last thing an ATR book will meet more often than an equal-weight one: a
+re-weight whose target falls below one whole share **closes the position and
+counts as a trade**, so `clenow_momentum`'s `trades`, `hit_rate`, `avg_win`
+and `avg_loss` will include exits the entrant never asked for by name. Pair
+the `RESIZE` reason with the quantity to separate them from partial
+re-weights, and read the `BELOW_ONE_SHARE` declines alongside: a run with many
+of those is a book too small for the basket it is selecting, not a strategy
+that kept taking profits.
