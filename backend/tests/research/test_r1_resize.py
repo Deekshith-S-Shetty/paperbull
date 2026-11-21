@@ -353,8 +353,11 @@ async def test_the_real_momentum_entrant_re_weights_every_basket_it_keeps(
     assert run.result.turnover > 0.7225244033129309
     assert run.result.cost_drag > 0.001309354154967135
 
-    # A re-weight closes no round trip, so the four trade-shaped fields are
-    # untouched by the reversal: 15 removals, 15 trades, both ways.
+    # Every re-weight here is partial -- a ₹10L book never drops a name below
+    # one share -- so none of them closes a round trip and the four
+    # trade-shaped fields are untouched by the reversal: 15 removals, 15
+    # trades, both ways. (On a small book a resize *to zero* does close one;
+    # `test_a_book_too_small_for_one_share...` is where that shows.)
     assert run.result.trades == 15
     assert len([fill for fill in run.fills if fill.reason == FillReason.REMOVAL]) == 15
 
@@ -430,10 +433,21 @@ async def test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_say
     # does not have. (`held > 0` is structurally impossible for this reason --
     # a target of zero against a non-zero holding is a full trim, not a
     # decline.)
-    assert len(run.declines) == 96
+    assert len(run.declines) == 103
     assert {decline.reason for decline in run.declines} == {DeclineReason.BELOW_ONE_SHARE}
     assert {decline.qty for decline in run.declines} == {Decimal(0)}
-    assert {decline.held for decline in run.declines} == {Decimal(0)}
+
+    # **Seven of the 103 carry `held > 0`**, and they are the half an earlier
+    # version of this test missed entirely. A held name whose target falls
+    # below one share is *sold* -- the fill is a `RESIZE` of the whole
+    # holding -- and it is recorded here too, because the entrant asked for a
+    # position and the book ends without one. Without it, the query "names
+    # this entrant selected and could not hold" silently skips every name it
+    # had already bought.
+    assert sum(1 for decline in run.declines if decline.held > 0) == 7
+    liquidations = [fill for fill in run.fills if fill.reason == FillReason.RESIZE]
+    assert len(liquidations) == 7
+    assert {fill.qty for fill in liquidations} == {Decimal(1)}
 
     # Refused at every one of the four rebalances, decided on the rebalance
     # day itself rather than at a fill. **The per-rebalance counts are not
@@ -446,15 +460,34 @@ async def test_a_book_too_small_for_one_share_reports_a_plausible_figure_and_say
         per_day[decline.trade_date] = per_day.get(decline.trade_date, 0) + 1
     assert per_day == {
         date(2027, 1, 4): 25,
-        date(2027, 7, 1): 23,
-        date(2028, 1, 3): 23,
-        date(2028, 7, 3): 25,
+        date(2027, 7, 1): 25,
+        date(2028, 1, 3): 27,
+        date(2028, 7, 3): 26,
     }
     assert sorted(per_day) == SEMIANNUAL_REBALANCES
-    # Five or seven of the thirty selections cleared one share each time, so
-    # the basket the figures above describe is a fifth of the one §5.7 names.
-    assert all(count in (23, 25) for count in per_day.values())
-    assert {Nifty200Momentum30.basket_size - count for count in per_day.values()} == {5, 7}
+
+    # **The basket is measured, not inferred.** A previous version of this
+    # test computed `basket_size - declines` and reported "5 to 7 of 30".
+    # That subtraction is not the holding: a name that is *not* declined may
+    # still be one the book already holds at the right size (no order, no
+    # decline), so the difference counts selections that cleared one share
+    # rather than positions. `_holdings_after` replays the fills, which is
+    # the only thing that knows.
+    assert [len(_holdings_after(run, fill_day)) for fill_day in SEMIANNUAL_FILL_DAYS] == [
+        5,
+        5,
+        3,
+        4,
+    ]
+    assert max(len(_holdings_after(run, day)) for day in SEMIANNUAL_FILL_DAYS) < 6
+
+    # **Seven of the ten trades are those liquidations**, so `hit_rate` is
+    # mostly computed over them -- which is correct accounting and is why
+    # `FillReason.RESIZE` must not be read as "partial".
+    assert run.result.hit_rate == 0.7
+    removals = [fill for fill in run.fills if fill.reason == FillReason.REMOVAL]
+    assert len(removals) == 3
+    assert run.result.trades == len(liquidations) + len(removals) == 10
 
 
 async def test_the_backtester_acts_on_the_entrant_s_own_declared_cadence(

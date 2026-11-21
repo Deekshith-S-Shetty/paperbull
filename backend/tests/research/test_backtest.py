@@ -840,7 +840,7 @@ async def test_a_constant_weight_reselection_still_re_weights_to_the_drifted_tar
         (FillReason.ENTRY, OrderSide.BUY, entry_qty, entry_charge),
         (FillReason.RESIZE, OrderSide.SELL, Decimal(4), trim_charge),
     ]
-    assert run.result.trades == 0  # a trim closes no round trip
+    assert run.result.trades == 0  # a *partial* resize closes no round trip
 
 
 @pytest.mark.parametrize("direction", ["rising", "falling"])
@@ -2525,6 +2525,247 @@ async def test_a_decline_on_a_held_position_reports_what_the_book_still_holds(
     # the entrant's book says flat and the simulated book says 2,438 shares.
     assert second.result.trades == 0
     assert [(f.reason, f.qty) for f in second.fills] == [(FillReason.ENTRY, sold_qty)]
+
+
+async def test_a_trigger_beats_a_queued_resize_on_the_same_bar(
+    db_session: AsyncSession,
+) -> None:
+    """**A stop breached on a top-up day must not be overwritten by the
+    top-up.** Reversing Ruling 1 created this conflict and nothing in M3a's
+    netting rule had considered it.
+
+    `_net_day_orders` merged `queued` over `triggered`, so a queued order
+    won unconditionally. That was right while a queued order could only be
+    an **entry** or a **removal**: a removal and a stop exit the position in
+    the same direction, and an entry implies a flat position with no stop to
+    breach. A **resize** is the first queued order that can oppose a trigger,
+    and under the plain merge it won silently -- the simulation bought
+    **2,437 more shares** into a breached stop, which is the opposite of what
+    the entrant asked for.
+
+    The fixture is the smallest one that reaches it: weight 0.25 in January
+    (2,438 shares, stop ₹90), weight 0.5 in July (target 4,875, so a 2,437
+    top-up is queued), and the fill day's bar prints a low of ₹89. The stop
+    now wins, the position closes whole at ₹89.95, and the resize is
+    **recorded** rather than dropped -- the entrant wanted 4,875 shares and
+    ended with none, which is precisely the class §5.6's `not_taken` exists
+    for.
+    """
+    instrument = await make_instrument(db_session, symbol="BREACH", isin="INEBRCH0001")
+    fill_day = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    assert fill_day == date(2026, 7, 2)
+    for day in YEAR_DAYS:
+        # Only the fill day breaches; every other bar is a flat ₹100.
+        low = "89" if day == fill_day else "100"
+        await make_candle(db_session, instrument.id, day, close="100", low=low)
+    await db_session.flush()
+
+    weights = ["0.25", "0.5"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(
+                instrument_id=instrument.id,
+                weight=Decimal(weights[index]),
+                target=Decimal("500"),  # unreachable on a ₹100 series
+                stop=Decimal("90"),
+                exit_date=date(2027, 1, 1),  # beyond `end`, so never due
+            )
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    held = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    entry_price = _slipped(Decimal("100"), held, buy=True)
+    entry_turnover = (held * entry_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    entry_charge = _charges(entry_turnover, buy=True)
+    paid = entry_turnover + entry_charge
+    cash = INITIAL_CASH - paid
+    assert (held, paid) == (Decimal(2438), Decimal("244235.94"))
+
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    assert equity_at_july == (cash + held * Decimal("100")).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    wanted = _target_qty(equity_at_july, Decimal("100"), Decimal("0.5"))
+    top_up = wanted - held
+    assert (wanted, top_up) == (Decimal(4875), Decimal(2437))
+
+    # The stop fills the whole holding at its own level, with slippage.
+    stop_price = _slipped(Decimal("90"), held, buy=False)
+    stop_turnover = (held * stop_price).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    stop_charge = _charges(stop_turnover, buy=False)
+    assert (stop_price, stop_charge) == (Decimal("89.95"), Decimal("242.84"))
+
+    assert run.fills == (
+        Fill(
+            trade_date=YEAR_DAYS[1],
+            instrument_id=instrument.id,
+            side=OrderSide.BUY,
+            qty=held,
+            price=entry_price,
+            charge=entry_charge,
+            reason=FillReason.ENTRY,
+        ),
+        Fill(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            side=OrderSide.SELL,
+            qty=held,  # the whole position, not `held + top_up`
+            price=stop_price,
+            charge=stop_charge,
+            reason=TriggerReason.STOP_LOSS,
+        ),
+    )
+    # One round trip, closed by the stop at a loss -- and no buy on the day
+    # the stop fired, which is the whole point.
+    assert run.result.trades == 1
+    assert run.result.hit_rate == 0.0
+    assert run.result.avg_loss == pytest.approx(
+        float((stop_turnover - stop_charge - paid) / paid), rel=1e-12
+    )
+    assert not any(fill.trade_date == fill_day and fill.side == OrderSide.BUY for fill in run.fills)
+
+    # The suppressed resize is recorded, with the holding it was computed
+    # against rather than the zero the stop left behind.
+    assert run.declines == (
+        Decline(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            qty=top_up,
+            held=held,
+            reason=DeclineReason.SUPERSEDED_BY_TRIGGER,
+        ),
+    )
+
+
+async def test_a_resize_that_only_wanted_the_position_closed_is_not_a_decline(
+    db_session: AsyncSession,
+) -> None:
+    """The one netting case that is **not** recorded, and the reason it is not.
+
+    A resize whose target is zero shares wants the whole holding sold. When a
+    trigger fires on the same bar it sells the whole holding -- so the
+    instruction was carried out, by another route and at another price, and
+    calling that `not_taken` would make `declines` mean "something happened
+    differently" instead of "something the entrant asked for did not happen".
+
+    The fixture reaches a zero target the only way one can: a book too small
+    for one share at the weight asked. ₹2,000 of capital at weight 0.25 is
+    ₹500 against a ₹100 share... which buys 4. So the *second* rebalance is
+    where the target collapses -- the stop on the fill day takes the position
+    first, and the resize that wanted the same thing is silent.
+    """
+    instrument = await make_instrument(db_session, symbol="ZEROTGT", isin="INEZERO0001")
+    fill_day = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    for day in YEAR_DAYS:
+        low = "89" if day == fill_day else "100"
+        await make_candle(db_session, instrument.id, day, close="100", low=low)
+    await db_session.flush()
+
+    # 0.25 of ₹2,000 buys 4 shares; 0.0001 of it buys none at all.
+    weights = ["0.25", "0.0001"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(
+                instrument_id=instrument.id,
+                weight=Decimal(weights[index]),
+                target=Decimal("500"),
+                stop=Decimal("90"),
+                exit_date=date(2027, 1, 1),
+            )
+        ]
+    )
+    capital = Decimal("2000")
+    run = await run_simulation(
+        db_session,
+        entrant,
+        start=YEAR_DAYS[0],
+        end=YEAR_DAYS[-1],
+        rates=RATES,
+        initial_cash=capital,
+    )
+
+    held = _target_qty(capital, Decimal("100"), Decimal("0.25"))
+    assert held == Decimal(4)
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    assert _target_qty(equity_at_july, Decimal("100"), Decimal("0.0001")) == Decimal(0)
+
+    # The stop sold the position; the resize wanted it sold. So the only
+    # decline is the `BELOW_ONE_SHARE` the zero target records in its own
+    # right -- never a `SUPERSEDED_BY_TRIGGER`.
+    assert [fill.reason for fill in run.fills] == [FillReason.ENTRY, TriggerReason.STOP_LOSS]
+    assert [decline.reason for decline in run.declines] == [DeclineReason.BELOW_ONE_SHARE]
+    assert DeclineReason.SUPERSEDED_BY_TRIGGER not in {d.reason for d in run.declines}
+
+
+async def test_a_top_up_refused_by_the_dont_chase_limit_reports_the_holding(
+    db_session: AsyncSession,
+) -> None:
+    """`Decline.held` on the `DONT_CHASE` path, which D8c's fix left one site
+    short.
+
+    The cash path got a held-position fixture and this one did not, so
+    zeroing `held` still passed here -- and this is the site an ATR entrant
+    re-weighting weekly hits most, since every rebalance queues a top-up into
+    a position it already holds. A wrong `held` there corrupts exactly the
+    `held == 0` query that separates basket decay from a stale size.
+
+    The fixture isolates the limit from drift: the series is a flat ₹100, so
+    the target moves only because the **weight** does (0.25 -> 0.6, i.e.
+    2,438 held against a 5,850 target), and the fill day alone gaps to ₹103 --
+    past the ₹102.00 cap §5.5 sets on the ₹100 signal close.
+    """
+    instrument = await make_instrument(db_session, symbol="CHASED", isin="INECHSD0001")
+    fill_day = YEAR_DAYS[YEAR_DAYS.index(date(2026, 7, 1)) + 1]
+    for day in YEAR_DAYS:
+        gapped = "103" if day == fill_day else "100"
+        await make_candle(db_session, instrument.id, day, close=gapped)
+    await db_session.flush()
+
+    weights = ["0.25", "0.6"]
+    entrant = Entrant(
+        lambda index, _day: [
+            TargetPosition(instrument_id=instrument.id, weight=Decimal(weights[index]))
+        ]
+    )
+    run = await run_simulation(
+        db_session, entrant, start=YEAR_DAYS[0], end=YEAR_DAYS[-1], rates=RATES
+    )
+
+    held = _target_qty(INITIAL_CASH, Decimal("100"), Decimal("0.25"))
+    equity_at_july = dict(run.equity_curve)[date(2026, 7, 1)]
+    wanted = _target_qty(equity_at_july, Decimal("100"), Decimal("0.6"))
+    top_up = wanted - held
+    assert (held, wanted, top_up) == (Decimal(2438), Decimal(5850), Decimal(3412))
+
+    # §5.5's cap on the signal close, and the open that cleared it.
+    cap = (Decimal("100") * (Decimal(1) + DONT_CHASE_HEADROOM)).quantize(
+        _PAISE, rounding=ROUND_FLOOR
+    )
+    assert cap == Decimal("102.00")
+    assert Decimal("103") > cap
+
+    # Affordable, so the cash rule cannot be what refused it -- the same
+    # confound `test_an_open_above_the_dont_chase_limit_is_not_taken` had to
+    # escape, one layer in.
+    chased = _slipped(Decimal("103"), top_up, buy=True)
+    chased_turnover = (top_up * chased).quantize(_PAISE, rounding=ROUND_HALF_UP)
+    entry_turnover = (held * _slipped(Decimal("100"), held, buy=True)).quantize(
+        _PAISE, rounding=ROUND_HALF_UP
+    )
+    cash = INITIAL_CASH - entry_turnover - _charges(entry_turnover, buy=True)
+    assert chased_turnover + _charges(chased_turnover, buy=True) < cash
+
+    assert run.declines == (
+        Decline(
+            trade_date=fill_day,
+            instrument_id=instrument.id,
+            qty=top_up,
+            held=held,  # NOT zero: the book holds the right name in the wrong size
+            reason=DeclineReason.DONT_CHASE,
+        ),
+    )
+    assert [(f.reason, f.qty) for f in run.fills] == [(FillReason.ENTRY, held)]
 
 
 # ------------------------------- score_curve: one scorer, not two --

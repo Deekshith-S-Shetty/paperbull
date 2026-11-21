@@ -165,9 +165,21 @@ sell of `held - target`, and a zero delta is not an order at all.
 **Two consequences, both deliberate.** A position is no longer "entered whole
 and exited whole", so a cost basis has to survive a partial fill -- it is an
 **average** basis, pro-rata on a trim, never a FIFO lot queue (see
-`_Position`). And a trim closes no round trip: `trades`, `hit_rate`,
-`avg_win` and `avg_loss` stay per-position, entry to removal, which is the
-unit §5.7's own "exit on removal at next rebalance" describes.
+`_Position`). And a **partial** resize closes no round trip: `trades`,
+`hit_rate`, `avg_win` and `avg_loss` stay per-position, entry to exit, which
+is the unit §5.7's own "exit on removal at next rebalance" describes.
+
+**The word "partial" is load-bearing, and an earlier draft of this paragraph
+left it out.** A resize whose target is **zero shares** sells the whole
+holding, so it closes the position and does count as a trade -- which is
+correct accounting, not an exception to it. It happens whenever
+`equity x weight` no longer buys one whole share, which a small portfolio
+hits constantly: seven of the ten trades in the R1 note's ₹30,000 run are
+resizes of exactly this kind, and `hit_rate` is computed over them. The
+`FillReason` stays `RESIZE` rather than becoming `REMOVAL`: the entrant did
+not drop the name, and `REMOVAL` means "dropped from the selection" in §5.7's
+own words. Giving it two meanings is the defect `DeclineReason` exists to
+avoid, one layer up.
 
 This is what `clenow_momentum`'s ATR risk parity and `mom_regime`'s risk-off
 scaling needed; both recompute a weight per rebalance for names they keep
@@ -381,12 +393,24 @@ class FillReason:
     ENTRY = "entry"
     REMOVAL = "removal"
     RESIZE = "resize"
-    """A re-weight of a position the rebalance kept: a top-up or a trim.
+    """A re-weight of a name the rebalance **kept in its selection**: a
+    top-up, a trim, or a sale of the whole holding when the target no longer
+    reaches one share.
 
     Distinct from `ENTRY` and `REMOVAL` so the turnover Ruling 1's reversal
     added is identifiable in `BacktestRun.fills` rather than mixed into the
     basket's own churn -- which is the whole quantity
     `docs/superpowers/notes/2026-11-19-r1-measurement.md` measures.
+
+    **It is not a synonym for "partial", and a reader must not use it as
+    one.** A `RESIZE` whose target is zero shares is a full exit and closes a
+    round trip; `_Position` says why that is correct accounting. `REMOVAL`
+    was rejected for that case because §5.7 defines removal as being dropped
+    from the selection, and this name was not -- a label that meant both
+    would be the same defect `DeclineReason` exists to avoid. To separate
+    them in a query, pair the reason with the quantity: a `RESIZE` that
+    equals the whole holding is the liquidating kind, and
+    `DeclineReason.BELOW_ONE_SHARE` is recorded alongside it.
     """
 
 
@@ -425,11 +449,25 @@ class DeclineReason:
       limit, so the buy is not taken at all.
     - `CASH` -- `_execute`: §5.6's affordability rule. An unaffordable buy is
       declined whole, never part-filled.
+    - `SUPERSEDED_BY_TRIGGER` -- `_net_day_orders`: a queued **resize** lost
+      to a target, stop or exit-date trigger on the same bar, which closed
+      the whole position instead. See below.
 
-    Netting is deliberately **not** a decline. When `_net_day_orders` drops a
-    trigger in favour of a queued order for the same instrument on the same
-    day (Ruling 2), the position is still sold by the surviving order and the
-    plan stays armed -- nothing the entrant asked for went unfilled.
+    **Netting is a decline only in the one case where something the entrant
+    asked for did not happen, and that case did not exist until M3c.** M3a's
+    Ruling 2 ("a queued order wins") could not discard an instruction: a
+    queued removal and a trigger exit the position in the same direction, and
+    a queued entry implies a flat position with no trigger to collide with.
+    Reversing Ruling 1 created the first queued order that can *oppose* a
+    trigger, and the precedence had to change with it -- `_net_day_orders`
+    now lets the trigger win, because adding to a position whose stop has
+    fired is the opposite of what the entrant asked for.
+
+    So the earlier blanket claim that "netting is not a decline" is retained
+    only for entries and removals. A **top-up or a partial trim** that loses
+    to a trigger is recorded: the book ends flat where the entrant wanted it
+    held at a size. A **resize to zero shares** is not: it wanted the
+    position closed and the trigger closed it.
     """
 
     NO_SIGNAL_BAR = "no_signal_bar"
@@ -437,6 +475,7 @@ class DeclineReason:
     NO_FILL_BAR = "no_fill_bar"
     DONT_CHASE = "dont_chase"
     CASH = "cash"
+    SUPERSEDED_BY_TRIGGER = "superseded_by_trigger"
 
 
 @dataclass(frozen=True)
@@ -744,10 +783,18 @@ class _Order:
     target: Decimal | None = None
     stop: Decimal | None = None
     exit_date: date | None = None
+    # Whether this order takes the holding to zero. Only a RESIZE sets it,
+    # and only `_net_day_orders` reads it: a resize that liquidates wants
+    # what a trigger would do anyway, so losing to one carries out its
+    # instruction rather than refusing it.
+    liquidates: bool = False
 
 
-def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order]) -> list[_Order]:
-    """At most **one** order per instrument per day.
+def _net_day_orders(
+    queued: Mapping[int, _Order], triggered: Mapping[int, _Order]
+) -> tuple[list[_Order], list[_Order]]:
+    """At most **one** order per instrument per day. Returns `(orders,
+    suppressed_resizes)`.
 
     **`research/costs.py`'s `dp_applies = (side == SELL)` depends on this
     function.** That ruling is exact only while no instrument sells twice in
@@ -757,16 +804,51 @@ def _net_day_orders(queued: Mapping[int, _Order], triggered: Mapping[int, _Order
     depository charge would be collected twice where the engine collects it
     once.
 
-    A queued order wins, and keeps the open's price: it executes at the
-    session open, before anything inside the bar (Ruling 2). Sells are
-    returned before buys so that the day's proceeds can fund the day's
-    purchases, which is both what a real rebalance does and what the engine's
-    own open sweep does.
+    A queued **entry or removal** wins, and keeps the open's price: it
+    executes at the session open, before anything inside the bar (Ruling 2).
+    Sells are returned before buys so that the day's proceeds can fund the
+    day's purchases, which is both what a real rebalance does and what the
+    engine's own open sweep does.
+
+    **A queued RESIZE loses to a trigger, and that is M3c's ruling rather
+    than a change to M3a's.** Ruling 2 was decided when a queued order could
+    only be an entry or a removal: a removal and a stop exit the position in
+    the same direction, and an entry implies a flat position with no stop to
+    breach, so "the queued order wins" could not contradict a risk control.
+    Reversing Ruling 1 created the first queued order that *opposes* a
+    trigger, and the plain merge below let it win silently -- a stop breached
+    on a top-up day was overwritten and the simulation bought **more** shares
+    into the breach. A stop is a risk control, and adding to a position whose
+    stop has fired is the opposite of what the entrant asked for.
+
+    **All three trigger kinds beat a resize, for one reason rather than
+    three.** A target, a stop and §4.3's exit date each close the **whole**
+    position, so a resize's premise -- that the position continues, in a
+    different size -- is false in every one of them. There is no case where
+    the position survives the trigger and the new size could still be
+    meaningful, which is what would have forced them apart.
+
+    The dropped resize is returned rather than discarded so the caller can
+    record it (`DeclineReason.SUPERSEDED_BY_TRIGGER`). Only a resize whose
+    instruction the trigger did **not** satisfy is returned: a resize to zero
+    shares wanted the position closed and the trigger closed it, so nothing
+    went uncarried-out there.
     """
     merged = dict(triggered)
-    merged.update(queued)
-    return sorted(
-        merged.values(), key=lambda order: (order.side != OrderSide.SELL, order.instrument_id)
+    suppressed: list[_Order] = []
+    for instrument_id, order in queued.items():
+        if order.reason == FillReason.RESIZE and instrument_id in triggered:
+            # The trigger stands. A full liquidation got what it wanted; a
+            # top-up or a partial trim did not.
+            if not order.liquidates:
+                suppressed.append(order)
+            continue
+        merged[instrument_id] = order
+    return (
+        sorted(
+            merged.values(), key=lambda order: (order.side != OrderSide.SELL, order.instrument_id)
+        ),
+        suppressed,
     )
 
 
@@ -791,13 +873,43 @@ class _Position:
     reports.
 
     So the arithmetic is: a top-up adds its cash out to `paid` and its
-    quantity to `qty`; a trim removes `paid x sold / qty`, which leaves
-    `paid / qty` **unchanged** -- the trimmed shares cost what the held ones
-    cost, because they are indistinguishable by construction -- and realises
-    nothing; the removal that takes `qty` to zero reports its return against
-    whatever `paid` is left. A position that is never resized has exactly
-    M3a's accounting, so no existing figure moves for the entrants that do
-    not re-weight.
+    quantity to `qty`; a partial sell removes `paid x sold / qty`, which
+    leaves `paid / qty` **unchanged** -- the shares sold cost what the held
+    ones cost, because they are indistinguishable by construction -- and
+    realises nothing; the sell that takes `qty` to zero reports its return
+    against whatever `paid` is left. A position that is never resized has
+    exactly M3a's accounting, so no existing figure moves for the entrants
+    that do not re-weight.
+
+    **`paid` includes charges and the engine's `holdings.avg_cost` excludes
+    them. That is a deliberate divergence, and it is recorded here because
+    §5.4 makes backtest-versus-live the deciding comparison.**
+    `trading/fills.py` states its own rule in its first bullet: *"`avg_cost`
+    is the weighted mean of fill prices. Charges are not folded into the cost
+    basis; they live in the ledger"*, and its `realised_pnl` is
+    `(price - avg_cost) x qty` minus that sell's own charges -- so the engine
+    deliberately leaves **buy-side** charges out of realised P&L, having
+    already taken them from cash on the day they were paid.
+
+    This module needs a different quantity. `avg_win` and `avg_loss` are
+    documented as per-trade *return fractions* and §5.4's primary metric is
+    CAGR **after costs**, so a basis excluding the entry charge would report
+    a return net of the exit charge and gross of the entry one -- neither the
+    engine's P&L split nor an after-cost return. Including it makes the
+    fraction a true round-trip return.
+
+    **The divergence touches three fields and no money.** `trades` is
+    unaffected, the cash path is identical (it is the ledger arithmetic, not
+    this basis, that moves cash), and the equity curve, CAGR, drawdown,
+    Sharpe, turnover and cost drag never read `paid`. Only `hit_rate`,
+    `avg_win` and `avg_loss` do. The size is the buy-side charge rate, about
+    **0.12% of the fill price** at the seeded rates: measured on
+    `test_a_resized_position_reports_its_round_trip_on_an_average_basis`'s
+    rising leg, the basis differs by **₹0.12 on a ₹101.06 share** and the
+    reported round-trip return by **0.267 percentage points** (1.24980
+    against the engine basis's 1.25247). At a ₹1,000 share it is ~₹1.2.
+    A reader comparing this module's `avg_win` against a live `realised_pnl`
+    per trade should expect that gap and not read it as a defect.
     """
 
     qty: Decimal
@@ -844,7 +956,18 @@ class _Simulation:
 
         for day in self._days:
             triggered = await self._triggers(positions, day)
-            orders = _net_day_orders(queued, triggered)
+            orders, superseded = _net_day_orders(queued, triggered)
+            for dropped in superseded:
+                # Recorded before the trigger executes, so `held` is the
+                # holding the resize was computed against rather than the
+                # zero the trigger is about to leave behind.
+                self._decline(
+                    day,
+                    dropped.instrument_id,
+                    qty=dropped.qty,
+                    held=positions[dropped.instrument_id].qty,
+                    reason=DeclineReason.SUPERSEDED_BY_TRIGGER,
+                )
             queued = {}
             for order in orders:
                 filled = await self._execute(order, day, cash, positions)
@@ -966,19 +1089,24 @@ class _Simulation:
                 continue
             wanted_qty = _target_qty(equity, target.weight, bar.close)
             delta = wanted_qty - held
+            if wanted_qty == 0:
+                # **The weight does not reach one whole share at this price,
+                # and that is one condition with two outcomes.** Nothing is
+                # held: nothing can be ordered. Something is held: it is sold
+                # below, because a target of zero shares is a target. Both
+                # are recorded, because in both the entrant asked for a
+                # position and the book ends without one -- `held` is what
+                # tells a reader which happened, and without the second the
+                # query "names this entrant selected and could not hold"
+                # misses every name it had already bought.
+                self._decline(
+                    day,
+                    instrument_id,
+                    qty=Decimal(0),
+                    held=held,
+                    reason=DeclineReason.BELOW_ONE_SHARE,
+                )
             if delta == 0:
-                if held == 0:
-                    # The weight does not reach one whole share at this
-                    # price. Nothing is held and nothing is ordered, which in
-                    # every other field is indistinguishable from an entrant
-                    # that selected nothing at all.
-                    self._decline(
-                        day,
-                        instrument_id,
-                        qty=Decimal(0),
-                        held=held,
-                        reason=DeclineReason.BELOW_ONE_SHARE,
-                    )
                 continue  # already at target: a rebalance that trades nothing
             if delta < 0:
                 orders[instrument_id] = _Order(
@@ -989,6 +1117,7 @@ class _Simulation:
                     limit=None,  # the don't-chase cap is a buyer's rule
                     slips=True,
                     reason=FillReason.RESIZE,
+                    liquidates=wanted_qty == 0,
                 )
                 continue
             orders[instrument_id] = _Order(
@@ -1247,8 +1376,10 @@ class _Simulation:
                 del positions[order.instrument_id]
                 closed = (turnover - charge - position.paid) / position.paid
             else:
-                # A trim realises nothing and closes no round trip: the basis
-                # goes out pro-rata, which leaves `paid / qty` unchanged.
+                # A *partial* sell realises nothing and closes no round
+                # trip: the basis goes out pro-rata, which leaves
+                # `paid / qty` unchanged. A sell of the whole holding takes
+                # the branch above and does close one, whatever its reason.
                 position.paid -= (position.paid * order.qty / position.qty).quantize(
                     MONEY_SCALE, rounding=ROUND_HALF_UP
                 )

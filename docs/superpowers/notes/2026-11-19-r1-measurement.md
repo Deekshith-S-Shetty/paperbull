@@ -226,8 +226,8 @@ is a separate ruling from this one.
 ## The follow-on: every refused instruction is now recorded, with its reason
 
 Reading 3 above — R1 could not hold the basket — is a finding about a
-*mechanism*, not only about R1: the simulation refused five instructions per
-rebalance and no field said so. §5.6's clause is *"logged `not_taken` **with
+*mechanism*, not only about R1: the simulation refused instructions at every
+rebalance — nine across the window, growing 1, 3, 5 — and no field said so. §5.6's clause is *"logged `not_taken` **with
 reason**"*; `backtest.py` quoted it with the last two words truncated, and
 **five distinct rules all produced the identical observable — a position that
 silently was not there.** M3a's whole-branch review raised this and filed it
@@ -294,9 +294,10 @@ share:
 
 | | |
 |---|---|
-| declines | **96**, all `BELOW_ONE_SHARE`, all `qty = 0` and `held = 0` |
-| per rebalance | 25, 23, 23, 25 — not uniform, because the drift ladder rotates |
-| basket actually held | **5 to 7** of 30 |
+| declines | **103**, all `BELOW_ONE_SHARE`, all `qty = 0`; **seven carry `held > 0`** |
+| per rebalance | 25, 25, 27, 26 — not uniform, because the drift ladder rotates |
+| of which full liquidations | 7 `RESIZE` fills of 1 share each, which **close round trips**: 7 of the run's 10 trades, so `hit_rate = 0.7` is computed over them |
+| basket actually held | **5, 5, 3, 4** of 30, measured by replaying the fills |
 | `cagr_after_costs` | `0.030846399623294607` |
 | `trades` | 10 |
 | final equity | ₹31,937.03 |
@@ -390,7 +391,14 @@ What Task 6 inherits, and should not have to rediscover: a re-weight is sized by
 `_target_qty`, so an ATR weight arrives as a weight and the buffered denominator
 is applied to it exactly as to an entry; a top-up is subject to §5.5's
 don't-chase limit and §5.6's affordability, so an ATR weight that rises sharply
-may be only partly honoured, and the shortfall is silent (there is no
-`not_taken` record in `BacktestRun`); and the basket-completeness observation
-above applies with more force to a risk-parity book, where weights move every
-rebalance rather than only quantities.
+may be only partly honoured — and that shortfall is now **recorded**, in
+`BacktestRun.declines`, which the follow-on round above added precisely
+because this sentence used to end "and the shortfall is silent". For Task 6:
+`len([d for d in declines if d.held == 0])` is the basket-decay count and
+`[d for d in declines if d.held > 0]` the wrong-size one. The
+basket-completeness observation applies with more force to a risk-parity book,
+where weights move every rebalance rather than only quantities — and one thing
+that did not exist when this note was first written: **a trigger now beats a
+queued resize** (`_net_day_orders`), so an ATR top-up on a bar that breaches
+the position's stop is suppressed and recorded as
+`DeclineReason.SUPERSEDED_BY_TRIGGER` instead of buying into the breach.
