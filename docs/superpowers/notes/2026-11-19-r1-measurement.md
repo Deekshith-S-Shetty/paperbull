@@ -553,10 +553,14 @@ divergence.
 | R7 | the new precedence over-reaches to entries and removals | M3a's own `test_a_trigger_and_a_queued_removal_on_one_day_net_into_a_single_sell` — the scope guard |
 | R8 | **an exit-date top-up suppressed** (the pre-N3 shape: the pair dropped rather than executed) | `test_an_exit_date_due_on_a_top_up_day_executes_both_orders` |
 | R9 | **the sixth reason collapsed** (`SUPERSEDED_BY_TRIGGER = "cash"`) | `test_every_decline_reason_is_a_distinct_value` |
+| R10 | a **seventh** reason added without being listed in the distinctness test | `test_every_decline_reason_is_a_distinct_value` — the half the old `len(set(...)) == 5` form could never see |
+| R11 | the pair ordered **sell-then-buy**, inverting §4.3's clock | `test_an_exit_date_due_on_a_top_up_day_executes_both_orders` |
+| R12 | `_Order.whole_position` ignored, so the exit-date sell keeps the pre-top-up quantity | `test_an_exit_date_due_on_a_top_up_day_executes_both_orders` — the residue hazard |
+| R13 | the exit-date **trim** paired too, giving two sells of one instrument on one day | `test_an_exit_date_due_on_a_trim_day_suppresses_the_trim` |
 
-All nine fired. R1 and R2 were the review's two mandated mutations; R8 and R9
-are the re-review's, and all four were re-run against the final tree rather
-than only during development.
+All thirteen fired. R1 and R2 were the review's two mandated mutations, R8 and
+R9 the re-review's; R1 and R7 were re-confirmed against the final tree after
+the precedence split, since both touch the branch N3 rewrote.
 
 ---
 
