@@ -1042,18 +1042,24 @@ git commit -m "feat(research): §5.7's champion rule"
 ## Task 9: Docs, the ruling log, the deferred note, and the gate
 
 **Files:**
-- Create: `docs/superpowers/notes/<date>-m3c-rulings.md`, `docs/superpowers/notes/<date>-m3c-deferred.md`
+- **Modify (it already exists): `docs/superpowers/notes/2026-11-22-m3c-rulings.md`**
+- Create: `docs/superpowers/notes/<date>-m3c-deferred.md`
 - Modify: `README.md`
 
-- [ ] **Step 1: The ruling log — first, because its source is deleted.** Write it from `.superpowers/sdd/<this plan's basename>/progress.md`, which is **git-ignored and will not survive this branch**. Follow `docs/superpowers/notes/2026-11-14-m3a-rulings.md`'s shape.
+- [ ] **Step 1: EXTEND the existing ruling log — do not create a new one.**
 
-  **Do not trust a ruling count quoted anywhere**, including in this plan — M3a's plan quoted a range that went stale and would have dropped five rulings. Enumerate from the ledger and report how many you found. Expect several to be prose rather than headings; on M3a, `grep RULING` found 15 of 20.
+  **`docs/superpowers/notes/2026-11-22-m3c-rulings.md` already exists and is committed.** It was written mid-milestone, after Task 6, because the live ledger is git-ignored and this milestone was handed across a session boundary with twenty-nine rulings living only in that one untracked file. It covers **Tasks 1–6** and says so at the top.
 
-  These must be unmistakable, because each changes a figure someone reads:
-  - **The turnover-ranked index universe** (Pre-flight 1 and 2). The reconstruction is survivorship-free, but it ranks by liquidity where the published methodology ranks by free-float market cap, so every replica's CAGR is a replica of *a turnover-ranked N* and is not directly comparable to the published index's.
-  - **Whatever Task 5 ruled about R1**, with its measured numbers. If R1 was reversed, say that M3a's figures understated turnover and cost drag and by how much.
-  - **`factors.py`'s session conventions** (126/252 sessions, not calendar months) and which reading of §5.7's ambiguous "6 & 12-month returns ÷ volatility" was taken.
-  - **Whatever Task 7 concluded about `dual_momentum`'s third leg.**
+  Your job is to **append Tasks 7, 8 and 9's rulings to it and remove its INCOMPLETE banner**, keeping its existing thematic organisation (M3a's house style: facts that would make a reimplementation wrong, the rulings that outlive the milestone, rulings that changed the design, the test-discipline catalogue). Do **not** reorganise what is there, and do **not** start a second file.
+
+  Read `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **30 onward** — those exist nowhere else. **Do not trust a ruling count quoted anywhere**, including in this plan or in the log itself: M3a's plan quoted a range that went stale and would have dropped five rulings. Enumerate from the ledger and report how many you found, noting that several are prose rather than headings.
+
+  Already covered in the existing log, so do not duplicate: the turnover-ranked index universe; R1's reversal with its measured +43 % turnover and +57 % cost drag and *why the guard that justified it could never fire*; §4.3's clock splitting trigger precedence; the `costs.py` DP divergence; `factors.py`'s session conventions and the ambiguous-composition reading; and `Decline.held`'s real meaning.
+
+  **Still to add when their tasks run:**
+  - **Whatever Task 7 concludes about `dual_momentum`'s third leg** — whether a gold/liquid proxy exists at all, and whether the entrant ships with two legs plus cash.
+  - **Task 8's champion-rule decisions.** Three were pre-ruled and need recording with their reasoning: "≥ 1 %" is one percentage **point** of CAGR rather than a relative improvement; **`None`** when no entrant meets the drawdown constraint, never a silent fall back to the max-return ranking; and `constraint_met` reporting the **entrant** in both views rather than the view that selected it.
+  - **Whether `clenow_momentum` should have a trailing stop.** §5.7's row states no stop rule, so it shipped stopless — which leaves Task 5's stop-vs-resize trigger precedence correct and **witnessed by no entrant**. Clenow's published method does use a trailing stop and these entrants are "replicated from public methodology", so this is a spec-versus-methodology question and belongs in the log either way.
 
 - [ ] **Step 2: The deferred note**, with these already known:
   - **`quality50` is blocked on fundamentals** — §10's unresolved verification (Pre-flight 4). It is the first entrant that needs them.
