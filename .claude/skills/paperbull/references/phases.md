@@ -55,7 +55,9 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 ## M3c: in progress
 
-Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks. **The live execution ledger is `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` — git-ignored, so read it before it is deleted; its rulings are not yet in a notes file.**
+Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks.
+
+**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–6** (29 rulings), written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one**, re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings 30 onward.
 
 | task | state |
 |---|---|
@@ -79,7 +81,7 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 .superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
 ```
 
-`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: complete` line per finished task, and roughly thirty numbered rulings that no committed file yet contains.
+`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: complete` line per finished task, and the numbered rulings. **Rulings 1–29 (Tasks 1–6) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 7–9 add exists only here until Task 9 extends that file.
 
 ```bash
 L=.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
