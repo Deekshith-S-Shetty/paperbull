@@ -57,16 +57,16 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks.
 
-**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–6** (29 rulings), written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one**, re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings 30 onward.
+**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–6, all reviewed — 31 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **32 onward**.
 
 | task | state |
 |---|---|
-| 1 point-in-time index universe | complete |
-| 2 shared factor primitives | complete |
-| 3 `nifty200_mom30` + `midcap150_mom50` | complete |
-| 4 `lowvol50` | complete |
-| 5 settle R1 with a measurement | complete |
-| 6 `clenow_momentum` | complete |
+| 1 point-in-time index universe | complete, reviewed |
+| 2 shared factor primitives | complete, reviewed |
+| 3 `nifty200_mom30` + `midcap150_mom50` | complete, reviewed |
+| 4 `lowvol50` | complete, reviewed |
+| 5 settle R1 with a measurement | complete, reviewed |
+| 6 `clenow_momentum` | complete, reviewed |
 | 7 `dual_momentum` | **next** |
 | 8 champion rule | not started |
 | 9 docs, ruling log, deferred note, gate | not started |
@@ -81,7 +81,7 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 .superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
 ```
 
-`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: complete` line per finished task, and the numbered rulings. **Rulings 1–29 (Tasks 1–6) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 7–9 add exists only here until Task 9 extends that file.
+`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: COMPLETE` line per finished task, and the numbered rulings. **Rulings 1–31 (Tasks 1–6) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 7–9 add exists only here until Task 9 extends that file.
 
 ```bash
 L=.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
