@@ -219,16 +219,26 @@ async def test_it_ranks_by_regression_slope_r2_descending(db_session: AsyncSessi
     as_of = _day(FULL_HISTORY_SESSIONS - 1)
     await _seed_regime(db_session, _bullish_regime(as_of))
 
+    # Inserted in `(i * 37) % 25` order, never in rank order -- see
+    # `test_lowvol50.py`'s identical idiom and the module docstring's
+    # reasoning: on a fresh table `instrument_id` ascends in insertion
+    # order, so a fixture that happened to insert best-rank-first would let
+    # a sabotage that sorts by `instrument_id` instead of by score pass by
+    # accident (confirmed: this exact sabotage was tried against the
+    # straight-insertion-order version of this fixture during the Step 5
+    # verification round, and it did not fire until this scramble was
+    # added -- see the task report).
     ids: dict[str, int] = {}
     for i in range(25):
-        symbol = f"CLN{i:02d}"
+        rank = (i * 37) % 25
+        symbol = f"CLN{rank:02d}"
         ids[symbol] = await _seed_instrument(
             db_session,
             symbol=symbol,
-            isin=f"INECLN{i:03d}1",
+            isin=f"INECLN{rank:03d}1",
             end_date=as_of,
             sessions=FULL_HISTORY_SESSIONS,
-            drift=_drift(i),
+            drift=_drift(rank),
             offset=Decimal("20"),
         )
     short = await _seed_instrument(
