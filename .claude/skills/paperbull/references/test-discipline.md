@@ -65,7 +65,9 @@ The code is right, the assertion is right, and the fixture never creates the sit
 
 ### D. The test never reaches the code
 
-- **A lookback one short of what the function needs.** `risk_adjusted_momentum` needs 253 closes; seed 252 and every score is `None`, every selection is empty, and a *boundary* assertion passes **because an empty list contains neither the 30th name nor the 31st.** This boundary has bitten three times on one plan. An N-session lookback needs N+1 closes.
+- **A lookback one short of what the function needs.** `risk_adjusted_momentum` needs 253 closes; seed 252 and every score is `None`, every selection is empty, and a *boundary* assertion passes **because an empty list contains neither the 30th name nor the 31st.** This boundary has bitten four times on one plan.
+
+  **Do not generalise it to "N sessions needs N+1 closes" — that rule is false for half the factors, and asserting it was itself one of the four.** It holds where the factor is computed over *returns*, because a return needs two closes: `total_return(c, 252)` and `realised_volatility(c, 252)` each need **253**, and `risk_adjusted_momentum` inherits the larger. It does **not** hold where the factor is fitted over *closes*: `regression_slope_r2(c, sessions=90)` returns a value at **90** and `None` at 89, because a line is fitted through 90 points. **Check the function, not the arithmetic you expect** — measured with a three-point probe at 89/90/91, which costs seconds.
 - **A default no call exercises.** Every test passed `sessions=` explicitly, so the *parameter* was witnessed and the **default value** was free. A default is a constant; the same rule applies to it.
 - **A structurally unreachable guard.** `if position.entry_date >= day` can never be true, because `_triggers` runs before any position is created that day. No fixture can make the mutation fire — which is a finding, not a failure. (It was kept as a documented backstop with a direct unit test, rather than deleted: removing a guard because the engine cannot *currently* reach it invites the next refactor to reach it.)
 

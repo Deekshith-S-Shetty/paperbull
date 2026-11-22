@@ -64,8 +64,8 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 3 `nifty200_mom30` + `midcap150_mom50` | complete |
 | 4 `lowvol50` | complete |
 | 5 settle R1 with a measurement | complete |
-| 6 `clenow_momentum` | **next** |
-| 7 `dual_momentum` | not started |
+| 6 `clenow_momentum` | complete |
+| 7 `dual_momentum` | **next** |
 | 8 champion rule | not started |
 | 9 docs, ruling log, deferred note, gate | not started |
 
@@ -115,6 +115,13 @@ The rulings that must be unmistakable in it, because each changes a figure someo
 **4. Then:** the whole-branch review on the most capable model, one fix wave, a scoped re-review, and the merge decision — **which is the owner's, not yours.** Merge locally; there is no remote.
 
 ---
+
+### What Task 6 added that Task 7 and 8 should know
+
+- **`clenow_momentum` is the first *stateful* entrant.** It keeps `self._held`, because the `Strategy` protocol gives `select()` no way to see current holdings — yet §5.7's "buy only when Nifty 50 > 200-DMA" must constrain **entries** without liquidating the book when the gate shuts. Verified end to end in a 14-week simulation: zero entries after the gate closes, while removals and resizes of held names continue.
+- **Its sizing is a greedy fill in rank order, not a total rescale** — and the reason is a testability one worth preserving. A total rescale makes the `(0, 1]` weight clamp **mathematically unreachable by any fixture**, so the clamp could never be witnessed. Under the greedy design the clamp sabotage fires.
+- **It sets no stop, target or exit date**, because §5.7's row states no stop rule. So despite `backtest.py`'s docstring anticipating "a trailing stop" for this entrant, **nothing in the shipped set exercises the stop-vs-resize trigger precedence Task 5 built.** That precedence is correct and currently unwitnessed by any entrant — which is the shape this project treats as a warning sign, so say so rather than assuming coverage.
+- **Its declines are empty at ₹10L and ₹3L**, despite genuine weekly basket turnover: capacity-capped risk-parity sizing leaves slack that `nifty200_mom30`'s tight equal-weight commitment lacks. Only at ₹50,000 did declines appear, and all were `BELOW_ONE_SHARE` — never `CASH`.
 
 ### Three things M3c established that outlive it
 
