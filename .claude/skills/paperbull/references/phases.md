@@ -69,6 +69,53 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 8 champion rule | not started |
 | 9 docs, ruling log, deferred note, gate | not started |
 
+### Resuming M3c in a new session — the operational procedure
+
+**Read this before dispatching anything.** The handoff depends on one untracked file, and that is a known fragility rather than an oversight.
+
+**1. The authoritative task state is the ledger, and it is git-ignored.**
+
+```
+.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
+```
+
+`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: complete` line per finished task, and roughly thirty numbered rulings that no committed file yet contains.
+
+```bash
+L=.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
+grep -nE "^## Task [0-9]+: (complete|COMPLETE)" "$L"   # which tasks are done
+sed -n '1,60p' "$L"                                    # the STATUS AT A GLANCE block
+grep -ncE "^#{2,3} RULING|^#{2,3} Ruling" "$L"         # headed rulings; more are prose
+```
+
+**`git log` cannot substitute for it.** Commit subjects here are semantic, not task-numbered — `fix(research): §4.3's clock splits the trigger precedence` does not say "Task 5". So reading the log tells you what changed and not where you are.
+
+**If the ledger is gone**, reconstruct from: the table above, this plan's task list, and `git log --oneline 7529f9a..HEAD -- backend/`. You will recover the *state* and lose the *rulings* — which is precisely the loss the ruling-log convention exists to prevent, so treat it as a real setback rather than a nuisance.
+
+**2. Dispatch the next task** using `superpowers:subagent-driven-development`. Per task:
+
+The `superpowers:subagent-driven-development` skill ships the helper scripts and knows its own base directory once loaded — use `scripts/task-brief` from there rather than a hardcoded path, since the plugin path is version-pinned and machine-specific:
+
+```bash
+<skill-dir>/scripts/task-brief docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md N
+git rev-parse HEAD      # record BASE before dispatching; the review package needs it
+```
+
+A dispatch should carry: the brief path, the interfaces the task consumes **verified against the tree** (plan text has drifted twice on this plan), the global constraints, and the sabotage discipline from [test-discipline.md](test-discipline.md). It should **not** carry a history of prior tasks.
+
+**3. Task 9 has a hard obligation: write the ruling log first, not last.** It is the step that copies the ledger's rulings into `docs/superpowers/notes/<date>-m3c-rulings.md` before the branch and its ledger are deleted. Expect roughly thirty, several in prose rather than headings — do not trust a count quoted anywhere, including here; enumerate from the file and report what you found.
+
+The rulings that must be unmistakable in it, because each changes a figure someone reads:
+
+- **R1 reversed** (+43 % turnover, +57 % cost drag), and *why the guard that justified leaving it alone could never fire*.
+- **The turnover-ranked index universe** — a declared divergence from NSE's free-float-market-cap methodology, so every replica's CAGR is a replica of *a turnover-ranked N*.
+- **§4.3's clock splitting trigger precedence** — a stop or target can fire at the open, an exit date fires at 15:20, and treating the three alike has been wrong twice.
+- **The `costs.py` DP divergence** — a known, priced departure from the live engine rather than a faithful reading of it.
+
+**4. Then:** the whole-branch review on the most capable model, one fix wave, a scoped re-review, and the merge decision — **which is the owner's, not yours.** Merge locally; there is no remote.
+
+---
+
 ### Three things M3c established that outlive it
 
 **1. There is no index-constituent membership data, anywhere.** NSE serves only an undated snapshot of *today's* membership. Backtesting against it would inject survivorship bias in the flattering direction, invisibly. §5.7 authorises the alternative in its own words — *"Index replicas are approximations of published methodologies (not licensed index data)"* — so `research/index_universe.py` reconstructs membership point-in-time from the Bhavcopy universe, **ranked by average daily turnover** because no shares-outstanding column exists. That is a declared divergence from NSE's free-float-market-cap methodology: every replica here is a replica of *a turnover-ranked N*, and its CAGR is not directly comparable to the published index's.
