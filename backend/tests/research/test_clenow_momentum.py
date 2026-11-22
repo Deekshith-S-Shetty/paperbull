@@ -169,6 +169,23 @@ def _bullish_regime(end_date: date) -> list[tuple[date, Decimal]]:
     return [(end_date - timedelta(days=199 - t), Decimal(10000 + 10 * t)) for t in range(200)]
 
 
+def _flat_regime(end_date: date) -> list[tuple[date, Decimal]]:
+    """200 Nifty 50 points ending at `end_date`, every one identical, so the
+    latest level **exactly equals** the trailing 200-point mean.
+
+    This is the one fixture that reaches the gate's equality boundary, and it
+    exists because the sibling bearish test's *name* claims "at or below"
+    while its fixture only ever reaches *below*. §5.7 says "buy only when
+    Nifty 50 **>** 200-DMA", so equality must block -- and a `>` relaxed to
+    `>=` is invisible to any fixture that never lands on the boundary.
+
+    Exact by construction rather than by luck: the mean of 200 identical
+    `Decimal`s is that `Decimal`, so there is no rounding slack to argue
+    about and the comparison is tested at the precise point it turns over.
+    """
+    return [(end_date - timedelta(days=199 - t), Decimal(10000)) for t in range(200)]
+
+
 def _bearish_regime(end_date: date) -> list[tuple[date, Decimal]]:
     """200 Nifty 50 points ending at `end_date`, strictly falling: latest
     (`12000 - 10*199 = 10010`) is below the trailing mean (`11005`) -- the
@@ -381,6 +398,34 @@ async def test_the_gate_blocks_entries_when_nifty_50_is_at_or_below_its_200_dma(
     selected = await ClenowMomentum().select(data.as_of, data)
 
     assert selected == []
+
+
+async def test_the_gate_blocks_entries_when_nifty_50_exactly_equals_its_200_dma(
+    db_session: AsyncSession,
+) -> None:
+    """§5.7 says "buy only when Nifty 50 **>** 200-DMA", so equality blocks.
+
+    The sibling bearish test is named "at or below" and only reaches *below*,
+    which leaves `>` relaxed to `>=` invisible -- a boundary no fixture lands
+    on is a boundary no test pins. A flat 200-point regime puts the latest
+    level exactly on the mean, so this is the only test that can tell `>`
+    from `>=`.
+    """
+    as_of = _day(FULL_HISTORY_SESSIONS - 1)
+    await _seed_regime(db_session, _flat_regime(as_of))
+    await _seed_instrument(
+        db_session,
+        symbol="HISLOPE",
+        isin="INEHISLOPE1",
+        end_date=as_of,
+        sessions=FULL_HISTORY_SESSIONS,
+        drift=Decimal("0.004"),
+        offset=Decimal("20"),
+    )
+    await db_session.commit()
+
+    data = PointInTimeData(db_session, as_of)
+    assert await ClenowMomentum().select(data.as_of, data) == []
 
 
 async def test_the_gate_allows_entries_when_nifty_50_is_above_its_200_dma(

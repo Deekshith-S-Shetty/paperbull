@@ -59,6 +59,25 @@ confirmed directly: `test_a_very_low_atr_stock_is_clamped_into_bounds`
 removes it and the test fails, which a rescale-by-total design could not
 produce for any fixture built against it.
 
+**The cost of that choice, which is real and is not a defect: the greedy fill
+is path-dependent.** A name's final weight depends on which *higher-ranked*
+names were processed before it, because it is clamped against whatever
+capacity they left. So two stocks with identical slope and identical ATR can
+receive different weights purely by rank position, and the last name admitted
+before capacity runs out gets a weight unrelated to its own risk — the
+property risk parity is supposed to deliver.
+
+That is a genuine departure from a rescale-by-total, which is
+scale-invariant and gives every name a weight proportional to its own
+`1 / (atr / price)` regardless of ordering. It is accepted here because the
+clamp is the only guard against a near-zero-ATR name demanding a weight
+outside `(0, 1]`, and under a rescale that guard is **provably unreachable by
+any fixture** — an unenforceable guard being the worse of the two failures on
+a project that has now found four of them. If a later milestone wants
+scale-invariant weights, the trade to re-open is "rescale by total **and**
+validate the pre-rescale maximum separately", which keeps both properties at
+the price of two passes.
+
 **3. The regime gate.** `_regime_is_bullish` reads the last `
 NIFTY_50_DMA_LOOKBACK` (200) points of `index_series(NIFTY_50, lookback=
 200)` and compares the latest value against the plain mean of all 200 --
