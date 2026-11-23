@@ -1,0 +1,290 @@
+"""§5.7's champion rule: which entrant leads each horizon slot.
+
+§5.7, verbatim, **per horizon slot, re-evaluated after each walk-forward
+cycle and monthly on live results**:
+
+- *"Default view: champion = highest out-of-sample CAGR after costs among
+  entrants with max drawdown <= 25 %."*
+- *"'Max return' toggle: champion = highest CAGR after costs with no drawdown
+  limit, shown with its worst drawdown and recovery time prominently."*
+- *"A challenger replaces the champion only if it leads by >= 1 % CAGR over
+  the full out-of-sample window (hysteresis to avoid flip-flopping)."*
+- *"Once >= 12 months of live results exist, live CAGR is weighted equally
+  with backtest CAGR in the rule."*
+
+**Pure functions over results, with no database and no I/O.** This module
+reads `BacktestResult`s, never a `Strategy`, so it never runs an entrant.
+Ruling 31 (the stateful `clenow_momentum` singleton) therefore cannot reach
+it: the caller that produced the results owns that hazard.
+
+Rulings the spec leaves open, each stated where it bites:
+
+- "≥ 1 %" is one percentage point of CAGR, not a 1 % relative improvement.
+  (Task 8 brief, decision 1.)
+- In the default view, no entrant inside the limit gives `None`, never a
+  fall back to the max-return ranking. (Decision 2.)
+- `Champion.constraint_met` describes the entrant, in both views. (Decision
+  3; M3c Ruling 4.)
+- An entrant must have **traded** to be champion, and that is read from
+  `turnover`, not from `trades`. See `has_traded`.
+- Thresholds are compared at `_PLACES` decimal places. See `_at_places`.
+- Once live counts, the drawdown gate reads the worse of the two views. See
+  `effective_drawdown`.
+- Hysteresis applies in both views, each with its own incumbent. See
+  `choose_champion`.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from paperbull.research.backtest import BacktestResult
+from paperbull.research.strategy import Horizon
+
+DRAWDOWN_LIMIT = 0.25
+"""§5.7's default-view constraint: max drawdown <= 25 %, inclusive.
+`BacktestResult.max_drawdown` is a positive magnitude, so this is too."""
+
+HYSTERESIS_CAGR = 0.01
+"""§5.7's "leads by >= 1 % CAGR", read as one percentage point of CAGR.
+
+A relative reading makes the hysteresis vanish exactly where it matters
+least to lose it: against a 2 % incumbent, a 1 % relative lead is 0.02
+points, which is noise. §5.7 writes every CAGR threshold as a percentage."""
+
+LIVE_WEIGHTING_MONTHS = 12
+"""§5.7's "once >= 12 months of live results exist"."""
+
+_PLACES = 10
+"""Decimal places at which a threshold comparison is made.
+
+**Why at all.** CAGR and drawdown are binary floats, and ordinary decimal
+figures miss the thresholds by float noise: `0.18 - 0.17` is
+`0.009999999999999981`, so a challenger exactly one point ahead would fail a
+bare `>= 0.01`. And a book falling from ₹12,00,000.12 to ₹9,00,000.09 is down
+exactly 25 %, but `score_curve` reports `0.2500000000000001`, so a bare
+`<= 0.25` excludes an entrant sitting on §5.7's inclusive limit. Both are
+pinned in the tests.
+
+**Why rounding, not a tolerance.** `x <= limit + eps` makes `<=` and `<`
+the same comparison at the limit, so the inclusivity §5.7 states could not
+be witnessed by any test. After rounding, `<=` and `<` still differ at
+exactly 0.25, so the boundary tests can see the operator.
+
+**Why 10.** That is a ten-millionth of a percentage point, so no real
+difference is erased. The float noise above is around 1e-17, so 10 places
+absorb it with room to spare. **Cost if wrong:** two entrants whose CAGRs
+differ by less than 5e-11 are treated as tied and decided by `code`."""
+
+
+@dataclass(frozen=True)
+class Entrant:
+    """One entrant's standing in one horizon slot: its out-of-sample backtest
+    and, once it has run live, its since-launch paper-trading result.
+
+    `live_months` counts the months of live results behind `live`. A
+    positive count with `live=None` is refused at construction. At 12 or
+    more it would otherwise silently fall back to the backtest alone and
+    skip §5.7's weighting. Below 12 it is the same caller bug, caught
+    before it can bite. `live` with `live_months=0` is allowed: a live
+    record younger than a month exists but does not count yet.
+    """
+
+    code: str
+    horizon: Horizon
+    backtest: BacktestResult
+    live: BacktestResult | None = None
+    live_months: int = 0
+
+    def __post_init__(self) -> None:
+        if self.live_months < 0:
+            raise ValueError(f"{self.code}: live_months must be >= 0, got {self.live_months}")
+        if self.live_months > 0 and self.live is None:
+            raise ValueError(
+                f"{self.code}: {self.live_months} months of live results claimed "
+                f"but no live result given"
+            )
+
+
+@dataclass(frozen=True)
+class Champion:
+    """A slot's champion under one view.
+
+    **`cagr_after_costs` and `max_drawdown` are the figures the rule read,
+    not the entrant's raw backtest figures.** Before 12 live months they are
+    the backtest's own. From 12 months `cagr_after_costs` is the mean of
+    backtest and live CAGR (`effective_cagr`), and `max_drawdown` is the
+    worse of the two (`effective_drawdown`). A leaderboard that shows these
+    next to an entrant's raw backtest column will show different numbers
+    for a live-weighted champion, and that difference is the weighting.
+
+    `constraint_met` is `max_drawdown <= DRAWDOWN_LIMIT`, on the figure
+    above, **in both views** (M3c Ruling 4). It describes the entrant, not
+    the view that chose it. In the default view it is True by construction.
+    In the max-return view it is the warning §5.7 asks for when it says the
+    champion is *"shown with its worst drawdown ... prominently"*.
+
+    `incumbent_retained` is True only when hysteresis **changed the
+    outcome**: the incumbent is champion although another entrant ranked
+    higher. An incumbent that leads outright is champion on its figures,
+    and the field is False.
+    """
+
+    code: str
+    horizon: Horizon
+    cagr_after_costs: float
+    max_drawdown: float
+    constraint_met: bool
+    incumbent_retained: bool
+
+
+def _live_counts(entrant: Entrant) -> BacktestResult | None:
+    """The live result, if §5.7's 12-month threshold admits it to the rule."""
+    if entrant.live_months >= LIVE_WEIGHTING_MONTHS:
+        return entrant.live
+    return None
+
+
+def effective_cagr(entrant: Entrant) -> float:
+    """The CAGR §5.7's rule ranks on.
+
+    *"Once >= 12 months of live results exist, live CAGR is weighted equally
+    with backtest CAGR in the rule."* So it is the mean of the two from 12
+    months, and the backtest figure alone before that."""
+    live = _live_counts(entrant)
+    if live is None:
+        return entrant.backtest.cagr_after_costs
+    return (entrant.backtest.cagr_after_costs + live.cagr_after_costs) / 2
+
+
+def effective_drawdown(entrant: Entrant) -> float:
+    """The drawdown the default view's constraint reads.
+
+    **Ruled: the worse of backtest and live, once live counts.** §5.7
+    weights only CAGR, but a drawdown is a worst case, not an estimate, and
+    averaging two worst cases understates both. A strategy that has fallen
+    35 % live must not keep passing a 25 % gate on its backtest. The same
+    12-month threshold is used, so live data enters the rule at one point.
+
+    **Cost if wrong:** if §5.7 meant the gate to read the backtest alone,
+    this is stricter than the spec, and a slot can lose its default-view
+    champion, or show `None`, on a live drawdown. Before 12 months a live
+    drawdown past the limit does not gate at all. §5.6 shows live and
+    backtested results separately, so it stays visible there."""
+    live = _live_counts(entrant)
+    if live is None:
+        return entrant.backtest.max_drawdown
+    return max(entrant.backtest.max_drawdown, live.max_drawdown)
+
+
+def has_traded(entrant: Entrant) -> bool:
+    """Whether the entrant's backtest book ever traded: `turnover > 0`.
+
+    **Not `trades > 0`.** `BacktestResult.trades` counts **closed** round
+    trips, and the backtester never forces an open position shut at the
+    window's end. An entrant that bought once and held throughout reports
+    `trades == 0` although it traded. `dual_momentum` does exactly that
+    through a long uptrend, and Ruling 32 moved it onto `run_backtest` so it
+    could be champion.
+
+    `turnover` is the traded value of every fill (buys included) over mean
+    equity, annualised. So it is above zero once any order filled, and it is
+    exactly `0.0` for a book with no fill. That is what `nifty50_bh` reports
+    through `run_backtest`, and what `score_curve` reports for every series
+    it scores. The criterion is what keeps the benchmark, a returns series
+    with no portfolio, out of a slot.
+
+    **Read from the backtest only.** A live result scored from a portfolio
+    curve through `score_curve` has `turnover == 0.0` structurally, so
+    reading it there would disqualify every live entrant. **Cost if
+    wrong:** an entrant that never traded in its out-of-sample window but
+    has since traded live stays ineligible."""
+    return entrant.backtest.turnover > 0
+
+
+def _at_places(value: float) -> float:
+    return round(value, _PLACES)
+
+
+def within_drawdown_limit(drawdown: float) -> bool:
+    """§5.7's *"max drawdown <= 25 %"*, inclusive, at `_PLACES`."""
+    return _at_places(drawdown) <= DRAWDOWN_LIMIT
+
+
+def _displaces(challenger: float, incumbent: float) -> bool:
+    """§5.7's *"leads by >= 1 % CAGR"*: one point or more, inclusive, at
+    `_PLACES`."""
+    return _at_places(challenger - incumbent) >= HYSTERESIS_CAGR
+
+
+def choose_champion(
+    entrants: Sequence[Entrant],
+    *,
+    horizon: Horizon,
+    max_return: bool = False,
+    incumbent: str | None = None,
+) -> Champion | None:
+    """§5.7's champion for `horizon` under one view, or `None`.
+
+    1. **The slot.** Only entrants whose `horizon` is `horizon` compete.
+    2. **Eligibility.** The entrant must have traded (`has_traded`). In the
+       default view its `effective_drawdown` must also be within
+       `DRAWDOWN_LIMIT`. The max-return view has *"no drawdown limit"*.
+    3. **No eligible entrant gives `None`.** In the default view that is
+       the constraint speaking, and it is not followed by a fall back to the
+       max-return ranking: that would present a 40 %-drawdown entrant as
+       though it had passed the gate (decision 2).
+    4. **The leader** is the highest `effective_cagr`, compared at
+       `_PLACES`. **A tie goes to the lower `code`**, so the result does not
+       depend on the order the caller listed entrants in.
+    5. **Hysteresis.** `incumbent` is the code of this view's current
+       champion. It defends the title only if it is in this slot and
+       eligible in this view. An incumbent that has retired, belongs to
+       another slot, or has failed the constraint defends nothing, and the
+       leader wins outright. An eligible incumbent stays champion unless the
+       leader's `effective_cagr` leads its own by `HYSTERESIS_CAGR` or more.
+       That is the figure the rule ranks on, so live weighting reaches the
+       defence too.
+
+    **Hysteresis applies in both views, each with its own incumbent.**
+    §5.7's clause is not scoped to a view, and `strategy_champions` is keyed
+    on `(horizon, ranking)`, so each ranking has its own champion with its
+    own `since`. The caller passes the incumbent of the view it asks for.
+    **Cost if wrong:** if hysteresis was meant for the default view only,
+    the max-return champion changes hands less often than intended, by up
+    to one point of CAGR.
+
+    Raises `ValueError` if two entrants share a `code`: the tie-break and
+    the incumbent lookup both assume a code names one entrant.
+    """
+    codes = [entrant.code for entrant in entrants]
+    duplicates = sorted({code for code in codes if codes.count(code) > 1})
+    if duplicates:
+        raise ValueError(f"entrant codes must be unique; repeated: {duplicates}")
+
+    slot = [entrant for entrant in entrants if entrant.horizon == horizon]
+    eligible = [
+        entrant
+        for entrant in slot
+        if has_traded(entrant)
+        and (max_return or within_drawdown_limit(effective_drawdown(entrant)))
+    ]
+    if not eligible:
+        return None
+
+    leader = min(eligible, key=lambda entrant: (-_at_places(effective_cagr(entrant)), entrant.code))
+    held = next((entrant for entrant in eligible if entrant.code == incumbent), None)
+    retained = (
+        held is not None
+        and held is not leader
+        and not _displaces(effective_cagr(leader), effective_cagr(held))
+    )
+    winner = held if retained and held is not None else leader
+    drawdown = effective_drawdown(winner)
+    return Champion(
+        code=winner.code,
+        horizon=winner.horizon,
+        cagr_after_costs=effective_cagr(winner),
+        max_drawdown=drawdown,
+        constraint_met=within_drawdown_limit(drawdown),
+        incumbent_retained=retained,
+    )
