@@ -161,6 +161,18 @@ def test_a_drawdown_just_over_the_limit_is_excluded() -> None:
     assert (chosen.code, chosen.constraint_met) == ("over", False)
 
 
+def test_a_drawdown_three_ten_billionths_over_is_excluded() -> None:
+    """**`_PLACES` pinned from below.** 0.2500000003 is 3e-10 over the
+    limit: real at 10 places, erased at 9 (it rounds to 0.250000000). So
+    this fails if the comparison rounds to 9 places or fewer. Its pair,
+    `test_a_cagr_gap_under_the_rounding_window_is_a_tie`, pins the other
+    side. Together they pin exactly 10, which the previous fixture (1e-9
+    over) cannot do alone."""
+    entrants = [entrant("over", 0.30, 0.2500000003), entrant("safe", 0.20, 0.10)]
+
+    assert champion_of(entrants).code == "safe"
+
+
 def test_the_max_return_toggle_ignores_the_drawdown_limit() -> None:
     """Same fixture as the first test, max_return=True, opposite winner."""
     entrants = [entrant("deep", 0.30, 0.30), entrant("safe", 0.20, 0.20)]
@@ -575,6 +587,17 @@ def test_a_weighted_tie_is_still_a_tie() -> None:
         entrant("alpha", 0.15),
     ]
     assert (0.20 + 0.10) / 2 > 0.15  # the premise
+
+    assert champion_of(entrants).code == "alpha"
+
+
+def test_a_cagr_gap_under_the_rounding_window_is_a_tie() -> None:
+    """**`_PLACES` pinned from above**, and the docstring's own "cost if
+    wrong" made concrete. CAGRs 4e-11 apart are equal at 10 places, so the
+    lower code wins the tie. At 11 places or more the gap survives and
+    `zeta` wins, so this fails."""
+    entrants = [entrant("zeta", 0.18000000004), entrant("alpha", 0.18)]
+    assert 0.18000000004 > 0.18  # the premise
 
     assert champion_of(entrants).code == "alpha"
 

@@ -101,8 +101,11 @@ exactly 0.25, so the boundary tests can see the operator.
 percentage point: a hundred-millionth of a point, so no real difference is
 erased. A one-paisa excess on a ₹10 lakh book is 1e-8 as a fraction, two
 orders above the rounding window. The float noise above is 1e-17 to 1e-16,
-so 10 places absorb it with room to spare. **Cost if wrong:** two entrants whose CAGRs
-differ by less than 5e-11 are treated as tied and decided by `code`."""
+so 10 places absorb it with room to spare. **Cost if wrong:** two entrants
+whose CAGRs differ by less than 5e-11 are treated as tied and decided by
+`code`. The value is pinned exactly: a drawdown 3e-10 over the limit must be
+excluded (fails at 9 places) and a CAGR gap of 4e-11 must tie (fails at 11
+or more)."""
 
 
 @dataclass(frozen=True)

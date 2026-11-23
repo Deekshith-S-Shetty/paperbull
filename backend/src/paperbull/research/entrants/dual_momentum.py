@@ -15,9 +15,9 @@ row is the benchmark, not a contender for a horizon slot. An earlier version
 of this module scored a stitched index rotation through `score_curve`. That
 was overruled (M3c Task 7 fix round), for three reasons. Like every
 series `score_curve` scores, it reported `turnover=0.0`, a book that never
-filled, which Task 8's champion rule disqualifies (`champion.has_traded`), so
-the entrant could never win Long-term and nothing would say why. It put a pre-cost CAGR in a
-field named `cagr_after_costs`. And it could not hold the live model
+filled, which Task 8's champion rule disqualifies (`champion.has_traded`),
+so the entrant could never win Long-term and nothing would say why. It put a
+pre-cost CAGR in a field named `cagr_after_costs`. And it could not hold the live model
 portfolio §4.6 gives every entrant. The stitch was deleted rather than kept
 alongside, because a second, flattering scoring path is the one a leaderboard
 would pick up.
