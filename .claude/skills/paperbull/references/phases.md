@@ -57,7 +57,7 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks.
 
-**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–7, all reviewed — 37 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **38 onward**.
+**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–8, all reviewed — 54 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **55 onward**.
 
 | task | state |
 |---|---|
@@ -68,8 +68,8 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 5 settle R1 with a measurement | complete, reviewed |
 | 6 `clenow_momentum` | complete, reviewed |
 | 7 `dual_momentum` | complete, reviewed |
-| 8 champion rule | **next** |
-| 9 docs, ruling log, deferred note, gate | not started |
+| 8 champion rule | complete, reviewed |
+| 9 docs, ruling log, deferred note, gate | **next** |
 
 ### Resuming M3c in a new session — the operational procedure
 
@@ -81,7 +81,7 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 .superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
 ```
 
-`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: COMPLETE` line per finished task, and the numbered rulings. **Rulings 1–37 (Tasks 1–7) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 8–9 add exists only here until Task 9 extends that file.
+`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: COMPLETE` line per finished task, and the numbered rulings. **Rulings 1–54 (Tasks 1–8) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Task 9 adds exists only here until Task 9 extends that file.
 
 ```bash
 L=.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
