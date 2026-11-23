@@ -55,6 +55,27 @@ does not. It would also leave the Midcap leg unscorable until 2024, a year
 after MID150BEES listed, which makes the ineligibility cost below a year
 longer than it needs to be.
 
+**The comparison is mildly biased, in a known direction.** Nifty 50 and
+Midcap 150 are *price* indices: they exclude their constituents' dividends
+(roughly 1-1.5 % a year for Nifty 50). Gold's return is an ETF price net of
+its expense ratio (well under 1 %). On balance gold is favoured over the
+equity legs by around half a point a year, and every leg looks slightly worse
+against the absolute-momentum zero than a total-return version would, so
+the entrant goes to cash a little more often. These are market-typical
+figures, not measured ones. The data holds no total-return or gold-spot
+series that would remove the bias.
+
+**The equity window is counted in index points, not anchored to a date.**
+`index_series(key, 253)` returns the last 253 points at or before `as_of`.
+A missing point in `market_series` (measured: 5 of 44 candle sessions lack
+one, two mid-history and two where the series lags the candles) stretches
+the window past 252 sessions, or ends it a day or two before the signal
+day. Gold's window is 253 candles that always end on the signal day. So the
+legs can be ranked over slightly different spans. The drift makes the
+equity signal stale, never early, so there is no look-ahead. Requiring an
+index point on `as_of` was rejected: on a day the series lags the candles,
+it would drop both equity legs and hand the decision to gold or cash.
+
 **One unmeasured risk on the gold leg.** `data.candles` adjusts for
 corporate actions, and `corporate_actions` records none for GOLDBEES
 (measured). If GOLDBEES had a historical unit split that was never recorded,
@@ -84,6 +105,13 @@ separate work:
   a month in cash while a valid Nifty 50 or gold leg went unheld. The check
   also matches the backtester's own rule exactly: a target with no bar on
   the signal day is not sized.
+
+  One consequence is named rather than prevented. A single missed print on the
+  winning leg's ETF hands the month to the runner-up, because `select` cannot
+  see current holdings and so cannot "keep what it holds". The same happens on
+  a partial data day (one is stored: 2026-10-23 holds a single candle row)
+  that falls on a month's first session. Measured, the three ETFs have a bar
+  on every one of the 39 index days, so transient gaps are rare.
 
 **What that costs:** before MID150BEES listed, this entrant is a two-leg
 rotation (Nifty 50 vs gold) under the `dual_momentum` name. Its early-period
