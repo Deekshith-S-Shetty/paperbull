@@ -57,7 +57,7 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks.
 
-**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–6, all reviewed — 31 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **32 onward**.
+**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–7, all reviewed — 37 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **38 onward**.
 
 | task | state |
 |---|---|
@@ -67,8 +67,8 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 4 `lowvol50` | complete, reviewed |
 | 5 settle R1 with a measurement | complete, reviewed |
 | 6 `clenow_momentum` | complete, reviewed |
-| 7 `dual_momentum` | **next** |
-| 8 champion rule | not started |
+| 7 `dual_momentum` | complete, reviewed |
+| 8 champion rule | **next** |
 | 9 docs, ruling log, deferred note, gate | not started |
 
 ### Resuming M3c in a new session — the operational procedure
@@ -81,7 +81,7 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 .superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
 ```
 
-`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: COMPLETE` line per finished task, and the numbered rulings. **Rulings 1–31 (Tasks 1–6) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 7–9 add exists only here until Task 9 extends that file.
+`.gitignore` ignores all of `.superpowers/`, so this file exists only on the machine that produced it and **`git clean -fdx` destroys it.** It carries the `STATUS AT A GLANCE` block, a `## Task N: COMPLETE` line per finished task, and the numbered rulings. **Rulings 1–37 (Tasks 1–7) are now safely committed** in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; anything Tasks 8–9 add exists only here until Task 9 extends that file.
 
 ```bash
 L=.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md
@@ -117,6 +117,11 @@ The rulings that must be unmistakable in it, because each changes a figure someo
 **4. Then:** the whole-branch review on the most capable model, one fix wave, a scoped re-review, and the merge decision — **which is the owner's, not yours.** Merge locally; there is no remote.
 
 ---
+
+### What Task 7 added that Task 8 should know
+
+- **`dual_momentum` trades ETFs (NIFTYBEES / MID150BEES / GOLDBEES) through `run_backtest`**, resolved by ISIN via `data.universe()`. It was first built as a stitched index series and overruled (Ruling 32). A stitch reports `trades=0`, which the champion rule's "must have traded" clause would have disqualified without saying why. **Do not reintroduce a stitched scoring path for a competing entrant.**
+- It is stateless. `nifty50_bh` remains the only entrant scored from a series, and it is the benchmark, not a competitor.
 
 ### What Task 6 added that Task 7 and 8 should know
 
