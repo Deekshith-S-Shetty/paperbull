@@ -74,6 +74,47 @@ Detail in [references/workflow.md](references/workflow.md).
 
 ---
 
+## Starting a session on this project
+
+**Keep the prompt short.** `CLAUDE.md` loads automatically and this skill routes from there, so a prompt that re-explains the project wastes the context the work needs. Name the goal and the stopping condition; nothing else.
+
+**To continue an in-progress milestone:**
+
+```
+Continue M3c on branch m3c-arena-entrants. Use the paperbull skill.
+Run the next task with subagent-driven-development, review after each,
+and stop before merging — the merge decision is mine.
+```
+
+**To plan and build a new milestone:**
+
+```
+Plan and build <milestone> for PaperBull. Use the paperbull skill.
+Read references/phases.md first — some milestones are blocked on data
+rather than code, and the pre-flight comes before the plan.
+Stop before merging.
+```
+
+**To review or audit without changing anything:**
+
+```
+Review <what> in PaperBull. Use the paperbull skill, and read
+references/test-discipline.md before judging any test.
+Read-only: do not modify files.
+```
+
+### Always include the stopping condition
+
+**"Stop before merging"** — or whatever the real boundary is. Merging to `main` is the owner's decision, and a session told only "build M3d" will reasonably carry on through it. The four things that stop execution on this project are listed in [references/workflow.md](references/workflow.md); everything else is a ruling, recorded and carried on, which is what makes these sessions able to run unattended for long stretches.
+
+### What not to put in the prompt
+
+- **Project background.** It is in these files, verified, and the prompt version will be a paraphrase that drifts.
+- **Test counts, coverage figures, row counts.** They go stale between the prompt being written and the session running. The gate commands produce the current ones.
+- **Task state.** For an in-progress milestone the ledger is authoritative; for a finished one, `git log` and the notes are. A prompt asserting "Tasks 1–6 are done" is a claim that can be wrong, and `references/phases.md` tells the session how to check.
+
+---
+
 ## Keeping these files honest
 
 These are reference pages, not a changelog. Update them when a fact changes, and prefer a command over a figure:
