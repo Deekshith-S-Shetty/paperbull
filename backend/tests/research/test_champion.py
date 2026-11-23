@@ -147,6 +147,20 @@ def test_an_exact_quarter_drawdown_scored_from_a_real_curve_is_included() -> Non
     assert chosen.constraint_met is True
 
 
+def test_a_drawdown_just_over_the_limit_is_excluded() -> None:
+    """**The limit pinned from above** (catalogue A: the fixtures at 0.25 and
+    0.26 straddled no value in between). 0.250000001 is one paisa over on a
+    ₹1 crore book. It must be excluded. That pins the limit's value to within
+    1e-9 of 0.25, and pins the comparison to at least 9 decimal places: any
+    rounding coarse enough to call this 0.25 admits it. The max-return view
+    still selects it, with `constraint_met=False`."""
+    entrants = [entrant("over", 0.30, 0.250000001), entrant("safe", 0.20, 0.10)]
+
+    assert champion_of(entrants).code == "safe"
+    chosen = champion_of(entrants, max_return=True)
+    assert (chosen.code, chosen.constraint_met) == ("over", False)
+
+
 def test_the_max_return_toggle_ignores_the_drawdown_limit() -> None:
     """Same fixture as the first test, max_return=True, opposite winner."""
     entrants = [entrant("deep", 0.30, 0.30), entrant("safe", 0.20, 0.20)]
@@ -207,19 +221,48 @@ def test_entrants_in_other_horizon_slots_are_ignored() -> None:
     assert (chosen.code, chosen.horizon) == ("positional", POSITIONAL)
 
 
+# --------------------------------------------------------- the benchmark --
+
+
+def test_the_benchmark_is_never_champion_whatever_its_figures() -> None:
+    """§5.7's entrant table gives `nifty50_bh` the horizon "benchmark", not a
+    slot. The code has it in Long-term (`nifty50_bh.py`), so it must be kept
+    out **by its code**. Here it has every figure that would otherwise win:
+    real turnover (as if scored through a tradeable replica), the highest
+    CAGR, and a drawdown inside the limit. It loses in both views, and it
+    cannot defend as an incumbent either."""
+    entrants = [
+        entrant("nifty50_bh", 0.30, 0.10, horizon=LONG_TERM, turnover=0.2),
+        entrant("lowvol50", 0.12, 0.12, horizon=LONG_TERM),
+    ]
+
+    assert champion_of(entrants, horizon=LONG_TERM).code == "lowvol50"
+    assert champion_of(entrants, horizon=LONG_TERM, max_return=True).code == "lowvol50"
+    defended = champion_of(entrants, horizon=LONG_TERM, incumbent="nifty50_bh")
+    assert (defended.code, defended.incumbent_retained) == ("lowvol50", False)
+
+
+def test_a_slot_holding_only_the_benchmark_has_no_champion() -> None:
+    entrants = [entrant("nifty50_bh", 0.30, 0.10, horizon=LONG_TERM, turnover=0.2)]
+
+    assert choose_champion(entrants, horizon=LONG_TERM) is None
+    assert choose_champion(entrants, horizon=LONG_TERM, max_return=True) is None
+
+
 # ------------------------------------------------- has the entrant traded --
 
 
 def test_an_entrant_that_never_traded_is_not_a_champion() -> None:
     """**Renamed from the brief's "no closed trades", because that criterion
     is wrong** (see the next test). An entrant whose book never placed an
-    order has `turnover == 0.0`, which is what `nifty50_bh` reports both
-    through `run_backtest` and through `score_curve`. Scored from its series
-    it carries a real index CAGR, so it is given the slot's highest CAGR
-    here: if the activity filter went missing it would win, rather than lose
-    on its figures and hide the gap (catalogue A)."""
+    order has `turnover == 0.0`. A full window with no fill is the absence of
+    a test, and such a book has no picks for the Recommendations page. It is
+    given the slot's highest CAGR, so that if the filter went missing it
+    would win, instead of losing on its figures and hiding the gap
+    (catalogue A). This is a real entrant, not the benchmark, which is
+    excluded by code (see above)."""
     entrants = [
-        entrant("benchmark", 0.25, 0.10, turnover=0.0, trades=0),
+        entrant("never_filled", 0.25, 0.10, turnover=0.0, trades=0),
         entrant("traded", 0.12, 0.10),
     ]
 
@@ -243,6 +286,37 @@ def test_a_held_book_with_no_closed_trade_is_eligible() -> None:
     assert champion_of(entrants).code == "holder"
 
 
+def test_any_positive_turnover_counts_as_traded() -> None:
+    """Turnover is annualised, so one buy held over a long window is small:
+    about 0.05 over twenty years. That book traded. A "materiality"
+    threshold on turnover would quietly disqualify a long-window holder."""
+    entrants = [
+        entrant("holder", 0.25, 0.10, turnover=0.05, trades=0),
+        entrant("trader", 0.12, 0.10),
+    ]
+
+    assert champion_of(entrants).code == "holder"
+
+
+def test_activity_is_read_from_the_backtest_not_from_live() -> None:
+    """A live result scored from a portfolio curve through `score_curve` has
+    `turnover == 0.0` structurally. That is the shape built here, at 12
+    months so live counts. The entrant traded in its backtest and stays
+    eligible. Reading activity from live would disqualify every live
+    entrant."""
+    live_from_curve = scored(0.25, 0.10, turnover=0.0, trades=0)
+    weighted = Entrant(
+        code="weighted",
+        horizon=POSITIONAL,
+        backtest=scored(0.25, 0.10),
+        live=live_from_curve,
+        live_months=12,
+    )
+    entrants = [weighted, entrant("flat", 0.12)]
+
+    assert champion_of(entrants).code == "weighted"
+
+
 # ------------------------------------------------------------ hysteresis --
 
 
@@ -256,6 +330,18 @@ def test_a_challenger_leading_by_less_than_one_point_does_not_replace() -> None:
     assert (chosen.code, chosen.incumbent_retained) == ("incumbent", True)
     # The figure reported is the incumbent's own, not the leader's.
     assert chosen.cagr_after_costs == 0.18
+
+
+def test_a_challenger_leading_by_just_under_one_point_does_not_replace() -> None:
+    """**The threshold's value pinned from below.** The 0.6-point lead above
+    pins only that some threshold above 0.006 exists. A lead of 0.99 points
+    must also be held off, which pins the threshold to (0.0099, 0.01]."""
+    assert round(0.1899 - 0.18, 10) < 0.01  # the premise
+    entrants = [entrant("incumbent", 0.18), entrant("challenger", 0.1899)]
+
+    chosen = champion_of(entrants, incumbent="incumbent")
+
+    assert (chosen.code, chosen.incumbent_retained) == ("incumbent", True)
 
 
 def test_a_challenger_leading_by_more_than_one_point_replaces() -> None:
@@ -508,12 +594,16 @@ async def test_the_activity_criterion_holds_for_real_backtests(db_session: Async
     `run_backtest`.** `dual_momentum` buys NIFTYBEES on Jan 2 and holds it to
     the window's end (the next monthly rebalance, Feb 2, is outside it), so
     it reports `trades == 0` with real turnover. `nifty50_bh` never places an
-    order, so it reports `turnover == 0.0`. Both are in the Long-term slot.
+    order, so it reports `turnover == 0.0`.
 
-    The benchmark's CAGR here is 0.0, and the holder's is negative (it paid
-    costs on a flat price), so on figures alone the benchmark would win.
-    The holder is champion only because the criterion reads turnover, not
-    closed trades."""
+    `nifty50_bh` is excluded by code whatever it reports. So its result is
+    also entered under a second code, `stayed_in_cash`: it is exactly what
+    `run_backtest` reports for **any** book that never filled, such as an
+    entrant that sat in cash all window. That entrant's CAGR is 0.0, and the
+    holder's is negative (it paid costs on a flat price), so on figures
+    alone the cash-sitter would win. The holder is champion only because the
+    criterion reads turnover > 0, not closed trades. This is the bear-window
+    cost `has_traded` names, measured."""
     nifty = levels(272, at={i: "110" for i in range(261, 272)})  # +10% from Jan 1
     midcap = levels(272, at={i: "90" for i in range(261, 272)})  # -10%
     await seed_series(db_session, NIFTY, nifty)
@@ -543,6 +633,7 @@ async def test_the_activity_criterion_holds_for_real_backtests(db_session: Async
 
     entrants = [
         Entrant(code=NIFTY50_BH.code, horizon=NIFTY50_BH.horizon, backtest=benchmark),
+        Entrant(code="stayed_in_cash", horizon=LONG_TERM, backtest=benchmark),
         Entrant(code=DUAL_MOMENTUM.code, horizon=DUAL_MOMENTUM.horizon, backtest=held.result),
     ]
 

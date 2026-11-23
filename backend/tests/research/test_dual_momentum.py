@@ -668,9 +668,11 @@ async def test_a_rotation_after_a_gap_down_is_declined_for_cash(
 async def test_the_entrant_rotates_through_all_three_etfs_and_closes_trades(
     db_session: AsyncSession,
 ) -> None:
-    """**End to end: the property Task 8's champion rule depends on.** The
-    entrant trades, closes round trips, and holds the winning ETF after each
-    rotation.
+    """**End to end through the real backtester.** The entrant trades,
+    closes round trips, and holds the winning ETF after each rotation. Task
+    8's champion rule reads only that the book filled (`turnover > 0`), not
+    closed round trips: a book that bought and held reports `trades == 0`
+    and is still eligible (`test_champion.py`).
 
     Index levels (base 100 for all of 2025):
     - Nifty 110 from Jan 1: +10% at every rebalance.
@@ -716,5 +718,5 @@ async def test_the_entrant_rotates_through_all_three_etfs_and_closes_trades(
     ]
     assert run.declines == ()
     assert run.result.trades == 2
-    assert run.result.trades > 0
+    assert run.result.turnover > 0.0  # what the champion rule reads
     assert run.result.cost_drag > 0.0  # real charges were paid

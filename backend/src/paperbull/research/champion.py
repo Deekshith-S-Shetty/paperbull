@@ -25,8 +25,11 @@ Rulings the spec leaves open, each stated where it bites:
   fall back to the max-return ranking. (Decision 2.)
 - `Champion.constraint_met` describes the entrant, in both views. (Decision
   3; M3c Ruling 4.)
+- The benchmark is never champion. It is excluded by code, not by any
+  figure. See `BENCHMARK_CODES`.
 - An entrant must have **traded** to be champion, and that is read from
-  `turnover`, not from `trades`. See `has_traded`.
+  `turnover`, not from `trades`. See `has_traded`, which also states what
+  this costs in a bear window.
 - Thresholds are compared at `_PLACES` decimal places. See `_at_places`.
 - Once live counts, the drawdown gate reads the worse of the two views. See
   `effective_drawdown`.
@@ -38,7 +41,31 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from paperbull.research.backtest import BacktestResult
+from paperbull.research.entrants.nifty50_bh import NIFTY50_BH
 from paperbull.research.strategy import Horizon
+
+BENCHMARK_CODES: frozenset[str] = frozenset({NIFTY50_BH.code})
+"""Entrants that are references, never contenders for a slot.
+
+§5.7's entrant table gives `nifty50_bh` the horizon slot **"benchmark"**,
+not swing, positional or long-term. It is what every slot is compared
+against, and it has no picks for the Recommendations page to show (*"The
+Recommendations page for a horizon shows the champion's current picks"*).
+So it is removed from every slot before eligibility is considered, in both
+views, and it cannot defend as an incumbent.
+
+**The code and the spec disagree about its horizon, and this is where that
+is absorbed.** `Nifty50BuyAndHold.horizon` is `Horizon.LONG_TERM`
+(`nifty50_bh.py`), because `Horizon` has no benchmark member, so the
+benchmark *is* in the long-term slot as far as the type is concerned.
+Changing that is out of Task 8's scope. Until it changes, exclusion by code
+is what keeps the benchmark out. It used to be kept out only incidentally,
+because every path that scores it reports `turnover == 0.0`. That would stop
+holding the day it is scored through a tradeable replica such as
+NIFTYBEES, which is the move Ruling 32 made for `dual_momentum`.
+
+The code is taken from `nifty50_bh.py` rather than restated, so a rename
+there cannot silently re-admit it."""
 
 DRAWDOWN_LIMIT = 0.25
 """§5.7's default-view constraint: max drawdown <= 25 %, inclusive.
@@ -70,9 +97,11 @@ the same comparison at the limit, so the inclusivity §5.7 states could not
 be witnessed by any test. After rounding, `<=` and `<` still differ at
 exactly 0.25, so the boundary tests can see the operator.
 
-**Why 10.** That is a ten-millionth of a percentage point, so no real
-difference is erased. The float noise above is around 1e-17, so 10 places
-absorb it with room to spare. **Cost if wrong:** two entrants whose CAGRs
+**Why 10.** Ten places is 1e-10 as a fraction, which is 1e-8 of a
+percentage point: a hundred-millionth of a point, so no real difference is
+erased. A one-paisa excess on a ₹10 lakh book is 1e-8 as a fraction, two
+orders above the rounding window. The float noise above is 1e-17 to 1e-16,
+so 10 places absorb it with room to spare. **Cost if wrong:** two entrants whose CAGRs
 differ by less than 5e-11 are treated as tied and decided by `code`."""
 
 
@@ -165,6 +194,14 @@ def effective_drawdown(entrant: Entrant) -> float:
     35 % live must not keep passing a 25 % gate on its backtest. The same
     12-month threshold is used, so live data enters the rule at one point.
 
+    **The consequence, in so many words: a live max drawdown since launch
+    never decreases.** Unlike the weighted CAGR, which can recover, one bad
+    live stretch after month 12 removes the entrant from the default view
+    **permanently**. Hysteresis cannot hold it, because it is no longer
+    eligible. With decision 2 (no fallback), **live data alone can empty a
+    slot**. For example, backtest drawdown 12 % but live 27 % at 12 months,
+    as the slot's only entrant, gives `None`.
+
     **Cost if wrong:** if §5.7 meant the gate to read the backtest alone,
     this is stricter than the spec, and a slot can lose its default-view
     champion, or show `None`, on a live drawdown. Before 12 months a live
@@ -188,10 +225,30 @@ def has_traded(entrant: Entrant) -> bool:
 
     `turnover` is the traded value of every fill (buys included) over mean
     equity, annualised. So it is above zero once any order filled, and it is
-    exactly `0.0` for a book with no fill. That is what `nifty50_bh` reports
-    through `run_backtest`, and what `score_curve` reports for every series
-    it scores. The criterion is what keeps the benchmark, a returns series
-    with no portfolio, out of a slot.
+    exactly `0.0` for a book with no fill. Any positive figure counts, however
+    small: one buy held for twenty years annualises to about 0.05, and that
+    is a book that traded.
+
+    **This is not the benchmark's guard.** `nifty50_bh` also reports
+    `turnover == 0.0`, but it is excluded by code (`BENCHMARK_CODES`), so
+    that it stays excluded however it is scored.
+
+    **Why an entrant that never traded cannot be champion.** A full
+    out-of-sample window with zero fills is the absence of a test, not a
+    result: the strategy's selection rule was never exercised against a
+    price. And a champion drives the product (*"The Recommendations page for
+    a horizon shows the champion's current picks"*), but a book that never
+    filled has no picks to show.
+
+    **Cost if wrong, and it is a real departure from a literal §5.7.** In a
+    bear window, an entrant that *rightly* stayed in cash throughout loses
+    the slot to one that lost money. Examples are `clenow_momentum` with its
+    Nifty > 200-DMA gate shut, `mom_regime` in Risk-off, and
+    `dual_momentum` with every leg negative. Such an entrant reports a CAGR
+    of 0.0 and a drawdown of 0.0, so §5.7 read literally would make it
+    champion over, say, a -8 % `nifty200_mom30`. This rule makes the -8 %
+    entrant champion instead. That is most likely in a short (6-month)
+    walk-forward window. The owner has been told.
 
     **Read from the backtest only.** A live result scored from a portfolio
     curve through `score_curve` has `turnover == 0.0` structurally, so
@@ -225,7 +282,8 @@ def choose_champion(
 ) -> Champion | None:
     """§5.7's champion for `horizon` under one view, or `None`.
 
-    1. **The slot.** Only entrants whose `horizon` is `horizon` compete.
+    1. **The slot.** Only entrants whose `horizon` is `horizon` compete, and
+       never one in `BENCHMARK_CODES`.
     2. **Eligibility.** The entrant must have traded (`has_traded`). In the
        default view its `effective_drawdown` must also be within
        `DRAWDOWN_LIMIT`. The max-return view has *"no drawdown limit"*.
@@ -261,7 +319,11 @@ def choose_champion(
     if duplicates:
         raise ValueError(f"entrant codes must be unique; repeated: {duplicates}")
 
-    slot = [entrant for entrant in entrants if entrant.horizon == horizon]
+    slot = [
+        entrant
+        for entrant in entrants
+        if entrant.horizon == horizon and entrant.code not in BENCHMARK_CODES
+    ]
     eligible = [
         entrant
         for entrant in slot
