@@ -131,11 +131,36 @@ def total_return(candles: Sequence[Candle], sessions: int) -> Decimal | None:
     10-session return needs 11 closes. Returns `None` when `candles` is
     shorter than that, or when `sessions` is not positive, rather than
     raising.
+
+    The arithmetic lives in `level_return`, which this delegates to with the
+    closes -- see that function for why there are two names and one body.
     """
-    if sessions < 1 or len(candles) < sessions + 1:
+    return level_return([candle.close for candle in candles], sessions)
+
+
+def level_return(levels: Sequence[Decimal], sessions: int) -> Decimal | None:
+    """`total_return`'s arithmetic over a bare chronological level series.
+
+    **This exists because an index series has no `close`.**
+    `PointInTimeData.index_series` returns `SeriesPoint`s, whose level is
+    `.value`, and `dual_momentum` ranks Nifty 50 against Nifty Midcap 150 by
+    exactly the 12-month return `total_return` computes for a stock. Writing
+    that return a second time in the entrant would be the per-entrant
+    lookback arithmetic this module exists to prevent, and wrapping index
+    levels in fake `Candle`s would invent an open, a high, a low and a volume
+    nobody observed. So the one body lives here, over plain levels, and
+    `total_return` is the candle-shaped spelling of it: both are wrong
+    together or right together.
+
+    Same contract as `total_return`: `(levels[-1] - levels[-1 - sessions]) /
+    levels[-1 - sessions]`, needing `sessions + 1` levels, and `None` -- never
+    a raise, never a zero -- when there are too few, when `sessions` is not
+    positive, or when the starting level is zero.
+    """
+    if sessions < 1 or len(levels) < sessions + 1:
         return None
-    start = candles[-(sessions + 1)].close
-    end = candles[-1].close
+    start = levels[-(sessions + 1)]
+    end = levels[-1]
     if start == 0:
         return None
     return (end - start) / start
