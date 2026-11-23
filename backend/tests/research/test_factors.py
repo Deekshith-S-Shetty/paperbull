@@ -324,6 +324,14 @@ def test_total_return_is_none_when_there_are_too_few_candles() -> None:
     assert total_return(_ramp(5, "100", "5"), 10) is None
 
 
+def test_total_return_is_none_from_a_zero_start() -> None:
+    # 0 -> 100: the ratio is undefined, and `None` (not a zero or a raise)
+    # is the contract. Before this test only test_dual_momentum.py witnessed
+    # this path, through `level_return`, which `total_return` delegates to.
+    candles = _flat(1, "0") + _flat(10, "100")
+    assert total_return(candles, 10) is None
+
+
 def test_realised_volatility_of_a_flat_series_is_zero() -> None:
     assert realised_volatility(_flat(30), 20) == Decimal(0)
 

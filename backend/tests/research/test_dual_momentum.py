@@ -1,28 +1,23 @@
-"""§5.7's `dual_momentum`: Nifty 50 vs Nifty Midcap 150, hold the winner, cash
-if absolute momentum is negative.
+"""§5.7's `dual_momentum`: Nifty 50 vs Midcap 150 vs gold, traded through ETFs.
 
-The entrant is scored from a stitched rotation series, the way `nifty50_bh`
-is scored from its own, so `select` returns `[]` -- and a `select` that
-returns `[]` is indistinguishable from `nifty50_bh`'s. **Every test of the
-decision therefore goes through the two public mechanics that are not
-`select`:** `winner(data)`, the leg (or `None` for cash) chosen as of
-`data.as_of`, and `stitched_curve(...)`, the curve each month's choice
-earns. A test of "the winner" written against `select` would be vacuous.
+The legs are scored from the Nifty 50 / Midcap 150 index series and from
+GOLDBEES's own candles. The trades go to NIFTYBEES, MID150BEES and GOLDBEES,
+resolved by ISIN through `data.universe()`, and the whole thing runs through
+`run_backtest`. The decision tests use `winner(data)` and `select`. The
+cadence, weight and rotation tests use a real `run_simulation`, so the
+backtester's monthly rebalance and the cost model are what produce the fills.
 
-**Constants are restated as literals here, never imported** (test
-discipline catalogue B): the 252-session window, the 253 points it needs,
-and the two series keys' string values. A test that imported
-`TWELVE_MONTH_SESSIONS` would move with a `252 -> 365` mutation and see
-nothing.
+**Constants are restated as literals here, never imported** (catalogue B):
+the 252-session window, the 253 points it needs, the series keys, the three
+ISINs and the weight. A test that imported an ISIN would follow a wrong one.
 
 **Every expected figure is derived by hand from the fixture levels** stated
-next to it, never read back from `dual_momentum.py`.
+next to it.
 
-Fixture dates are consecutive weekdays from 2025-01-01. 2025 has 261 of
-them (it starts on a Wednesday: 52 weeks plus one day), so index 261 is
-2026-01-01 -- the first trading day of January 2026 -- and index 283 is
-2026-02-02, the first of February. Both are asserted as literals where a
-test depends on them.
+Fixture dates are consecutive weekdays from 2025-01-01. 2025 has 261 of them,
+so index 261 is 2026-01-01 (the first trading day of January 2026), 283 is
+2026-02-02 and 303 is 2026-03-02. Each is asserted as a literal where a test
+depends on it.
 """
 
 from collections.abc import Mapping, Sequence
@@ -32,8 +27,11 @@ from decimal import Decimal
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.series.models import MarketSeriesPoint
-from paperbull.research.backtest import score_curve
+from paperbull.market_data.sessions import AssetClass
+from paperbull.research.backtest import BacktestRun, DeclineReason, FillReason, run_simulation
 from paperbull.research.entrants.dual_momentum import (
     DUAL_MOMENTUM,
     LEGS,
@@ -42,21 +40,37 @@ from paperbull.research.entrants.dual_momentum import (
 )
 from paperbull.research.factors import level_return
 from paperbull.research.pit import PointInTimeData
-from paperbull.research.strategy import Horizon, RebalanceSchedule
+from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
+from paperbull.trading.charges import ChargeRates
+from paperbull.trading.enums import OrderSide
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
-# `DUAL_MOMENTUM` is annotated `Strategy`, which has no `winner` or
-# `stitched_curve`; the decision tests use a `DualMomentum` so they type-check
-# as written. The class has no per-instance state, and the identity test
-# below asserts the singleton *is* a `DualMomentum`.
+# `DUAL_MOMENTUM` is annotated `Strategy`, which has no `winner`. The decision
+# tests use a `DualMomentum` so they type-check as written. The class has no
+# per-instance state, and the identity test asserts the singleton is one.
 ENTRANT = DualMomentum()
 
-# The two keys' values, restated (catalogue B). `series/keys.py` derives them
-# from the NSE index names; a test importing the constants would follow a
-# wrong derivation.
 NIFTY = "index:nifty_50"
 MIDCAP = "index:nifty_midcap_150"
+NIFTYBEES_ISIN = "INF204KB14I2"
+MID150BEES_ISIN = "INF204KB1V68"
+GOLDBEES_ISIN = "INF204KB17I5"
+
+# The seeded rates (alembic/versions/0013_charge_rates.py), restated as in
+# test_backtest.py.
+RATES = ChargeRates(
+    brokerage_pct=Decimal("0"),
+    brokerage_flat=Decimal("0"),
+    stt_pct=Decimal("0.001"),
+    exchange_txn_pct=Decimal("0.0000297"),
+    ipft_pct=Decimal("0.000001"),
+    sebi_pct=Decimal("0.000001"),
+    stamp_duty_pct=Decimal("0.00015"),
+    gst_pct=Decimal("0.18"),
+    dp_charge=Decimal("15.34"),
+)
+TURNOVER_PER_DAY = Decimal("10000000000.00")  # ₹1,000 cr: slippage stays at its 0.05% base
 
 
 def weekdays(anchor: date, count: int) -> list[date]:
@@ -69,26 +83,28 @@ def weekdays(anchor: date, count: int) -> list[date]:
     return days
 
 
-DAYS = weekdays(date(2025, 1, 1), 300)
-JAN_1 = 261  # 2026-01-01, the first trading day of January 2026
-FEB_2 = 283  # 2026-02-02, the first trading day of February 2026
+DAYS = weekdays(date(2025, 1, 1), 320)
+JAN_1, FEB_2, MAR_2 = 261, 283, 303
 
 
 def levels(count: int, base: str = "100", at: Mapping[int, str] | None = None) -> list[str]:
     """`count` levels at `base`, with `at` overriding individual indices
-    (negative indices count from the end, as in a list)."""
+    (negative indices count from the end)."""
     out = [base] * count
     for index, value in (at or {}).items():
         out[index] = value
     return out
 
 
-async def seed(db_session: AsyncSession, series_key: str, values: Sequence[str]) -> None:
+# ---------------------------------------------------------------- fixtures --
+
+
+async def seed_series(db_session: AsyncSession, key: str, values: Sequence[str]) -> None:
     """`values[i]` on `DAYS[i]`."""
     for day, value in zip(DAYS, values, strict=False):
         db_session.add(
             MarketSeriesPoint(
-                series_key=series_key,
+                series_key=key,
                 trade_date=day,
                 value=Decimal(value),
                 source="test",
@@ -98,361 +114,607 @@ async def seed(db_session: AsyncSession, series_key: str, values: Sequence[str])
     await db_session.flush()
 
 
-async def winner_after(db_session: AsyncSession, count: int) -> str | None:
-    """The winner as of `DAYS[count - 1]`, the day the `count`-th point lands."""
-    return await ENTRANT.winner(PointInTimeData(db_session, DAYS[count - 1]))
+async def make_etf(
+    db_session: AsyncSession, *, symbol: str, isin: str, listing_date: date | None = None
+) -> int:
+    instrument = Instrument(
+        isin=isin,
+        symbol=symbol,
+        name=symbol,
+        series="EQ",
+        listing_date=listing_date,
+        symbol_as_of=date(2025, 1, 1),
+        asset_class=AssetClass.NSE_EQUITY,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    db_session.add(instrument)
+    await db_session.flush()
+    return instrument.id
+
+
+async def bars(
+    db_session: AsyncSession,
+    instrument_id: int,
+    indices: Sequence[int],
+    close: str | Sequence[str],
+    *,
+    opens: Mapping[int, str] | None = None,
+) -> None:
+    """One candle on `DAYS[i]` for each `i` in `indices`. `close` is either one
+    level for every bar or one per index. `opens` overrides the open by index."""
+    closes = [close] * len(indices) if isinstance(close, str) else list(close)
+    for index, value in zip(indices, closes, strict=True):
+        last = Decimal(value)
+        first = Decimal((opens or {}).get(index, value))
+        db_session.add(
+            CandleDaily(
+                instrument_id=instrument_id,
+                trade_date=DAYS[index],
+                open=first,
+                high=max(first, last),
+                low=min(first, last),
+                close=last,
+                prev_close=last,
+                volume=int(TURNOVER_PER_DAY / last),
+                turnover=TURNOVER_PER_DAY,
+                source="test",
+            )
+        )
+    await db_session.flush()
+
+
+async def make_proxies(
+    db_session: AsyncSession, *, midcap_listing: date | None = None
+) -> dict[str, int]:
+    """The three ETFs under their real ISINs, with no candles yet."""
+    return {
+        "nifty_50": await make_etf(db_session, symbol="NIFTYBEES", isin=NIFTYBEES_ISIN),
+        "midcap_150": await make_etf(
+            db_session, symbol="MID150BEES", isin=MID150BEES_ISIN, listing_date=midcap_listing
+        ),
+        "gold": await make_etf(db_session, symbol="GOLDBEES", isin=GOLDBEES_ISIN),
+    }
+
+
+async def setup_signal(
+    db_session: AsyncSession,
+    *,
+    nifty: Sequence[str],
+    midcap: Sequence[str],
+    gold: Sequence[str] | None = None,
+) -> tuple[dict[str, int], date]:
+    """Index levels for the two equity legs, a NIFTYBEES and a MID150BEES bar
+    on the as-of day (so both proxies are tradeable), and GOLDBEES candles from
+    `gold` on `DAYS[0..]`. With `gold=None`, GOLDBEES has a single bar on the
+    as-of day: tradeable, but one candle has no 12-month return, so gold is
+    ineligible."""
+    assert len(nifty) == len(midcap)
+    last = len(nifty) - 1
+    await seed_series(db_session, NIFTY, nifty)
+    await seed_series(db_session, MIDCAP, midcap)
+    ids = await make_proxies(db_session)
+    await bars(db_session, ids["nifty_50"], [last], "250")
+    await bars(db_session, ids["midcap_150"], [last], "200")
+    if gold is None:
+        await bars(db_session, ids["gold"], [last], "100")
+    else:
+        await bars(db_session, ids["gold"], range(len(gold)), gold)
+    return ids, DAYS[last]
+
+
+async def chosen(db_session: AsyncSession, as_of: date) -> str | None:
+    pick = await ENTRANT.winner(PointInTimeData(db_session, as_of))
+    return None if pick is None else pick.leg
 
 
 # ------------------------------------------------------------- identity --
 
 
 def test_identity_matches_the_spec_s_row() -> None:
-    """§5.7: `dual_momentum | ... | Long-term | Monthly: ...`. The legs are
-    Nifty 50 and Nifty Midcap 150 **in that priority order** -- the order
-    is the tie-break, so it is part of the identity -- and no third leg
-    (the gold/liquid omission the module docstring names)."""
+    """§5.7: `dual_momentum | ... | Long-term | Monthly: ...`. Three legs,
+    **in tie-break priority order**, each with its proxy's ISIN and the
+    series that scores it (gold: its own candles)."""
     assert DUAL_MOMENTUM.code == "dual_momentum"
     assert DUAL_MOMENTUM.horizon is Horizon.LONG_TERM
     assert DUAL_MOMENTUM.rebalance is RebalanceSchedule.MONTHLY
-    assert LEGS == ("index:nifty_50", "index:nifty_midcap_150")
+    assert [(leg.name, leg.proxy_isin, leg.series_key) for leg in LEGS] == [
+        ("nifty_50", "INF204KB14I2", "index:nifty_50"),
+        ("midcap_150", "INF204KB1V68", "index:nifty_midcap_150"),
+        ("gold", "INF204KB17I5", None),
+    ]
     assert isinstance(DUAL_MOMENTUM, DualMomentum)
-
-
-async def test_select_emits_nothing_even_when_there_is_a_winner(
-    db_session: AsyncSession,
-) -> None:
-    """An index is not tradeable, so `select` is always `[]` -- and this
-    fixture has a real winner, so the test also shows `select` is not
-    silently "the winner, or `[]` when cash"."""
-    await seed(db_session, NIFTY, levels(253, at={-1: "120"}))
-    await seed(db_session, MIDCAP, levels(253, at={-1: "110"}))
-    data = PointInTimeData(db_session, DAYS[252])
-    assert await ENTRANT.winner(data) == NIFTY
-    assert await DUAL_MOMENTUM.select(data.as_of, data) == []
 
 
 # --------------------------------------------------------- level_return --
 
 
 def test_level_return_needs_253_levels_for_a_252_session_return() -> None:
-    """The bridge `total_return` now delegates to, over bare levels. A
-    252-session return is a ratio of two levels 252 steps apart, so it needs
-    253 of them -- measured here at 252/253, not assumed."""
     values = [Decimal("100")] * 252 + [Decimal("110")]
     assert level_return(values, 252) == Decimal("0.1")
     assert level_return(values[1:], 252) is None
     assert level_return([Decimal("0"), *values[1:]], 252) is None  # a zero start
 
 
+# ---------------------------------------------------------------- select --
+
+
+async def test_select_emits_the_winner_s_etf_at_weight_one(db_session: AsyncSession) -> None:
+    """Nifty +20%, Midcap +10%: the winner is Nifty 50, so `select` emits
+    NIFTYBEES (never the index) at weight 1."""
+    ids, as_of = await setup_signal(
+        db_session, nifty=levels(253, at={-1: "120"}), midcap=levels(253, at={-1: "110"})
+    )
+    data = PointInTimeData(db_session, as_of)
+    assert await DUAL_MOMENTUM.select(data.as_of, data) == [
+        TargetPosition(instrument_id=ids["nifty_50"], weight=Decimal("1"))
+    ]
+
+
+async def test_select_is_empty_for_cash(db_session: AsyncSession) -> None:
+    _, as_of = await setup_signal(
+        db_session, nifty=levels(253, at={-1: "95"}), midcap=levels(253, at={-1: "90"})
+    )
+    data = PointInTimeData(db_session, as_of)
+    assert await DUAL_MOMENTUM.select(data.as_of, data) == []
+
+
 # ---------------------------------------------------------------- winner --
 
 
 @pytest.mark.parametrize(
-    "nifty_end,midcap_end,expected",
+    "nifty_end,midcap_end,gold_end,expected",
     [
-        # Nifty +20%, Midcap +10% -> Nifty.
-        ("120", "110", NIFTY),
-        # Nifty +10%, Midcap +20% -> Midcap. With the first case, a
-        # comparison inverted to "lowest wins" fails one of the two, and a
-        # constant answer fails one of the two.
-        ("110", "120", MIDCAP),
-        # Nifty -10%, Midcap +5% -> Midcap: the cash rule looks at the
-        # winner, not at whether *any* leg is negative.
-        ("90", "105", MIDCAP),
+        ("120", "110", "105", "nifty_50"),  # +20 / +10 / +5
+        ("110", "120", "105", "midcap_150"),  # +10 / +20 / +5
+        ("105", "110", "130", "gold"),  # +5 / +10 / +30
+        # Nifty -10%, Midcap +5%, gold -2%: the cash rule looks at the winner,
+        # not at whether any leg is negative.
+        ("90", "105", "98", "midcap_150"),
     ],
 )
 async def test_the_highest_12_month_return_wins(
-    db_session: AsyncSession, nifty_end: str, midcap_end: str, expected: str
+    db_session: AsyncSession, nifty_end: str, midcap_end: str, gold_end: str, expected: str
 ) -> None:
-    await seed(db_session, NIFTY, levels(253, at={-1: nifty_end}))
-    await seed(db_session, MIDCAP, levels(253, at={-1: midcap_end}))
-    assert await winner_after(db_session, 253) == expected
-
-
-async def test_the_return_is_over_exactly_252_sessions(db_session: AsyncSession) -> None:
-    """The window is the level 252 steps back, not 251, 253 or 126.
-
-    254 points each. The level at -253 (252 steps back) is 100 for both, so
-    the true 12-month returns are Nifty 110/100-1 = +10%, Midcap
-    105/100-1 = +5% -> **Nifty**. Every neighbouring window gives Midcap:
-
-    - 253 steps (start at -254): Nifty 110/200-1 = -45%, Midcap 105/50-1 = +110%
-    - 251 steps (start at -252): Nifty 110/120-1 = -8.3%, Midcap +5%
-    - 126 steps (start at -127): Nifty 110/200-1 = -45%, Midcap +5%
-    """
-    await seed(
+    """Each leg wins one case, so an inverted comparison or a constant answer
+    fails at least two of them."""
+    _, as_of = await setup_signal(
         db_session,
-        NIFTY,
-        levels(254, at={-254: "200", -253: "100", -252: "120", -127: "200", -1: "110"}),
+        nifty=levels(253, at={-1: nifty_end}),
+        midcap=levels(253, at={-1: midcap_end}),
+        gold=levels(253, at={-1: gold_end}),
     )
-    await seed(db_session, MIDCAP, levels(254, at={-254: "50", -253: "100", -1: "105"}))
-    assert await winner_after(db_session, 254) == NIFTY
+    assert await chosen(db_session, as_of) == expected
+
+
+@pytest.mark.parametrize("gold_end,expected", [("108", "nifty_50"), ("115", "gold")])
+async def test_the_return_is_over_exactly_252_sessions(
+    db_session: AsyncSession, gold_end: str, expected: str
+) -> None:
+    """The window is the level 252 steps back, and **no other**.
+
+    There are 254 points per leg. For Nifty and gold, every level except the
+    one 252 steps back (-253) and the last (-1) is 200. So **any** other start
+    gives Nifty 110/200-1 = -45% and gold about -46% or -42%. Midcap is 100
+    throughout with a last level of 105, so it returns +5% for every window.
+
+    - Correct window: Nifty +10%, Midcap +5%, gold +8% / +15% -> Nifty / gold.
+    - Any wrong window on the index path: Nifty -45% -> the 108 case goes to
+      gold (+8% > +5%).
+    - Any wrong window on the gold path: gold < 0 -> the 115 case goes to
+      Nifty.
+
+    A *shorter* window keeps every leg eligible from the 253 points fetched,
+    and so does a longer one when the fetch grows with it (254 are present).
+    Either way this fails on the return's value, not on eligibility.
+    """
+    nifty = levels(254, base="200", at={-253: "100", -1: "110"})
+    midcap = levels(254, at={-1: "105"})
+    gold = levels(254, base="200", at={-253: "100", -1: gold_end})
+    _, as_of = await setup_signal(db_session, nifty=nifty, midcap=midcap, gold=gold)
+    assert await chosen(db_session, as_of) == expected
 
 
 async def test_the_decision_is_fenced_at_as_of(db_session: AsyncSession) -> None:
-    """A level after `as_of` cannot move the decision. As of the 253rd day
-    Nifty +10% beats Midcap +5%; the 254th day's Midcap level of 1000 would
-    make Midcap the winner if it were read."""
-    await seed(db_session, NIFTY, levels(254, at={-2: "110", -1: "110"}))
-    await seed(db_session, MIDCAP, levels(254, at={-2: "105", -1: "1000"}))
-    assert await winner_after(db_session, 253) == NIFTY
-    assert await winner_after(db_session, 254) == MIDCAP  # and it is read once it lands
+    """A level after `as_of` cannot move the decision. On the 253rd day Nifty
+    +10% beats Midcap +5%. The 254th day's Midcap level of 1000 would make
+    Midcap the winner if it were read, and it is read once that day is
+    `as_of`."""
+    ids, _ = await setup_signal(
+        db_session,
+        nifty=levels(254, at={-2: "110", -1: "110"}),
+        midcap=levels(254, at={-2: "105", -1: "1000"}),
+    )
+    await bars(db_session, ids["nifty_50"], [252], "250")
+    await bars(db_session, ids["midcap_150"], [252], "200")
+    await bars(db_session, ids["gold"], [252], "100")
+    assert await chosen(db_session, DAYS[252]) == "nifty_50"
+    assert await chosen(db_session, DAYS[253]) == "midcap_150"
 
 
 async def test_all_legs_negative_is_cash_not_the_least_bad_leg(
     db_session: AsyncSession,
 ) -> None:
-    """Nifty -5%, Midcap -10%. The least-bad leg is Nifty; the answer is
-    cash. This is the test removing the absolute-momentum rule must fail."""
-    await seed(db_session, NIFTY, levels(253, at={-1: "95"}))
-    await seed(db_session, MIDCAP, levels(253, at={-1: "90"}))
-    assert await winner_after(db_session, 253) is None
+    """Nifty -5%, Midcap -10%, gold -1%. The least-bad leg is gold. The
+    answer is cash."""
+    _, as_of = await setup_signal(
+        db_session,
+        nifty=levels(253, at={-1: "95"}),
+        midcap=levels(253, at={-1: "90"}),
+        gold=levels(253, at={-1: "99"}),
+    )
+    assert await chosen(db_session, as_of) is None
 
 
 async def test_a_winner_at_exactly_zero_is_held_not_cash(db_session: AsyncSession) -> None:
     """§5.7: "cash if absolute momentum **negative**". Zero is not negative.
-
-    The fixture sits *exactly* on the boundary: Nifty is 100 at both ends of
-    its window, a 12-month return of exactly 0, and it is the winner
-    because Midcap is -10%. A rule written as `<= 0` would go to cash here.
-    The neighbour just below the boundary is the next test, so the pair sees
-    both sides: Nifty at 99.99 (-0.01%) is cash.
-    """
-    await seed(db_session, NIFTY, levels(253))  # 100 -> 100: exactly 0
-    await seed(db_session, MIDCAP, levels(253, at={-1: "90"}))
-    assert await winner_after(db_session, 253) == NIFTY
+    Nifty is 100 at both ends of its window, exactly 0, and it is the winner
+    because Midcap is -10% and gold -5%. A `<= 0` rule goes to cash here. The
+    next test is the neighbour just below the boundary."""
+    _, as_of = await setup_signal(
+        db_session,
+        nifty=levels(253),
+        midcap=levels(253, at={-1: "90"}),
+        gold=levels(253, at={-1: "95"}),
+    )
+    assert await chosen(db_session, as_of) == "nifty_50"
 
 
 async def test_a_winner_just_below_zero_is_cash(db_session: AsyncSession) -> None:
-    await seed(db_session, NIFTY, levels(253, at={-1: "99.99"}))
-    await seed(db_session, MIDCAP, levels(253, at={-1: "90"}))
-    assert await winner_after(db_session, 253) is None
+    _, as_of = await setup_signal(
+        db_session, nifty=levels(253, at={-1: "99.99"}), midcap=levels(253, at={-1: "90"})
+    )
+    assert await chosen(db_session, as_of) is None
 
 
-async def test_a_tie_goes_to_nifty_50(db_session: AsyncSession) -> None:
-    """Both legs +10%. Nifty 50 is first in `LEGS`, so it wins the tie."""
-    await seed(db_session, NIFTY, levels(253, at={-1: "110"}))
-    await seed(db_session, MIDCAP, levels(253, at={-1: "110"}))
-    assert await winner_after(db_session, 253) == NIFTY
+async def test_a_three_way_tie_goes_to_nifty_50(db_session: AsyncSession) -> None:
+    _, as_of = await setup_signal(
+        db_session,
+        nifty=levels(253, at={-1: "110"}),
+        midcap=levels(253, at={-1: "110"}),
+        gold=levels(253, at={-1: "110"}),
+    )
+    assert await chosen(db_session, as_of) == "nifty_50"
+
+
+async def test_a_midcap_gold_tie_goes_to_midcap(db_session: AsyncSession) -> None:
+    """Nifty +5%, Midcap and gold both +10%: Midcap is before gold in the
+    priority."""
+    _, as_of = await setup_signal(
+        db_session,
+        nifty=levels(253, at={-1: "105"}),
+        midcap=levels(253, at={-1: "110"}),
+        gold=levels(253, at={-1: "110"}),
+    )
+    assert await chosen(db_session, as_of) == "midcap_150"
 
 
 def test_the_tie_break_is_the_priority_not_the_mapping_s_order() -> None:
-    """Catalogue C: in the database test above, `winner` builds its returns
-    in `LEGS` order, so "first inserted wins" and "highest priority wins"
-    are the same order by construction and that test cannot tell them
-    apart. Here the input order is controlled directly: the mapping lists
-    Midcap **first**, and Nifty must still win; then the priority is
-    reversed with the mapping unchanged, and Midcap must win. Neither
-    insertion order nor key spelling can produce both answers."""
-    tied = {MIDCAP: Decimal("0.1"), NIFTY: Decimal("0.1")}
-    assert pick_winner(tied, priority=(NIFTY, MIDCAP)) == NIFTY
-    assert pick_winner(tied, priority=(MIDCAP, NIFTY)) == MIDCAP
+    """Catalogue C: `winner` builds its returns in `LEGS` order, so "first
+    inserted wins" and "highest priority wins" coincide in the database tests
+    above. Here the input order is the reverse of the priority, and then the
+    priority is reversed with the mapping unchanged."""
+    tied = {"gold": Decimal("0.1"), "midcap_150": Decimal("0.1"), "nifty_50": Decimal("0.1")}
+    assert pick_winner(tied, priority=("nifty_50", "midcap_150", "gold")) == "nifty_50"
+    assert pick_winner(tied, priority=("gold", "midcap_150", "nifty_50")) == "gold"
 
 
 def test_pick_winner_on_bare_returns() -> None:
-    """The pure rule, with each case written out: highest wins, `None` is
-    ineligible, no eligible leg is cash, a negative winner is cash, zero is
-    held."""
-    priority = (NIFTY, MIDCAP)
-    assert pick_winner({NIFTY: Decimal("0.05"), MIDCAP: Decimal("0.2")}, priority) == MIDCAP
-    assert pick_winner({NIFTY: Decimal("0.05"), MIDCAP: None}, priority) == NIFTY
-    assert pick_winner({NIFTY: None, MIDCAP: None}, priority) is None
+    priority = ("nifty_50", "midcap_150", "gold")
+    assert pick_winner({"nifty_50": Decimal("0.05"), "gold": Decimal("0.2")}, priority) == "gold"
+    assert pick_winner({"nifty_50": Decimal("0.05"), "gold": None}, priority) == "nifty_50"
+    assert pick_winner({"nifty_50": None, "gold": None}, priority) is None
     assert pick_winner({}, priority) is None
-    assert pick_winner({NIFTY: Decimal("-0.01"), MIDCAP: None}, priority) is None
-    assert pick_winner({NIFTY: Decimal("0"), MIDCAP: Decimal("-0.5")}, priority) == NIFTY
+    assert pick_winner({"nifty_50": Decimal("-0.01")}, priority) is None
+    assert pick_winner({"nifty_50": Decimal("0"), "gold": Decimal("-0.5")}, priority) == "nifty_50"
+
+
+def test_pick_winner_refuses_a_leg_missing_from_the_priority() -> None:
+    """A leg with no place in the tie-break has no defined rank."""
+    with pytest.raises(ValueError):
+        pick_winner({"nifty_50": Decimal("0.1"), "silver": Decimal("0.2")}, ("nifty_50",))
 
 
 # ----------------------------------------------------- insufficient history --
 
 
 async def test_a_leg_with_252_points_is_ineligible_not_zero(db_session: AsyncSession) -> None:
-    """Midcap has 252 points -- one short of a 252-session return -- and a
-    +100% move across them; Nifty has 253 and -5%.
+    """Midcap has 252 points (one short) and a +100% move across them. Nifty
+    has 253 points and -5%. Gold is ineligible.
 
-    If the short leg were scored as **zero** it would beat Nifty's -5% and
-    be held. If it were scored on what it has, its +100% would win. It is
-    ineligible, so the only eligible leg is Nifty at -5%, and the answer
-    is **cash**. (Ruling: one ineligible leg does not disqualify the other
-    -- the next test shows a valid leg is still held.)"""
-    await seed(db_session, NIFTY, levels(253, at={-1: "95"}))
-    # Midcap starts one day later: DAYS[1]..DAYS[252].
-    midcap = levels(252, at={-1: "200"})
-    for day, value in zip(DAYS[1:253], midcap, strict=True):
-        db_session.add(
-            MarketSeriesPoint(
-                series_key=MIDCAP,
-                trade_date=day,
-                value=Decimal(value),
-                source="test",
-                updated_at=NOW,
-            )
-        )
+    Scored as zero, Midcap would beat Nifty's -5% and be held. Scored on what
+    it has, its +100% would win. It is ineligible, so the only eligible leg is
+    Nifty at -5%, and the answer is **cash**."""
+    _, as_of = await setup_signal(
+        db_session, nifty=levels(253, at={-1: "95"}), midcap=levels(253, at={-1: "200"})
+    )
+    # Remove Midcap's first point, leaving 252 as of `as_of`.
+    point = await db_session.get(MarketSeriesPoint, {"series_key": MIDCAP, "trade_date": DAYS[0]})
+    assert point is not None
+    await db_session.delete(point)
     await db_session.flush()
-    assert await winner_after(db_session, 253) is None
+    assert await chosen(db_session, as_of) is None
 
 
-async def test_one_ineligible_leg_leaves_the_other_to_be_held(
+async def test_one_ineligible_leg_leaves_the_others_to_be_held(
     db_session: AsyncSession,
 ) -> None:
-    """Nifty 253 points, +5%; Midcap 252 points, +100% -> Nifty is held.
-    The other side of the boundary, Midcap at 253 points with the same
-    +100%, makes Midcap the winner -- so 253 is eligible and 252 is not."""
-    await seed(db_session, NIFTY, levels(253, at={-1: "105"}))
-    midcap = levels(253, at={-1: "200"})
-    # 252 Midcap points as of DAYS[252]: start at DAYS[1].
-    for day, value in zip(DAYS[1:253], midcap[1:], strict=True):
-        db_session.add(
-            MarketSeriesPoint(
-                series_key=MIDCAP,
-                trade_date=day,
-                value=Decimal(value),
-                source="test",
-                updated_at=NOW,
-            )
-        )
-    await db_session.flush()
-    assert await winner_after(db_session, 253) == NIFTY
-
-    # Add the missing first point: now 253 Midcap points, +100%.
-    db_session.add(
-        MarketSeriesPoint(
-            series_key=MIDCAP,
-            trade_date=DAYS[0],
-            value=Decimal("100"),
-            source="test",
-            updated_at=NOW,
-        )
+    """Gold: 253 candles, +100%. Nifty +5%, Midcap -10%. With all 253, gold
+    wins. Delete gold's oldest candle, leaving 252: gold is ineligible, and
+    Nifty is still held. So the boundary is 253 eligible and 252 not, and one
+    ineligible leg does not send the entrant to cash."""
+    ids, as_of = await setup_signal(
+        db_session,
+        nifty=levels(253, at={-1: "105"}),
+        midcap=levels(253, at={-1: "90"}),
+        gold=levels(253, at={-1: "200"}),
     )
+    assert await chosen(db_session, as_of) == "gold"
+
+    oldest = await db_session.get(
+        CandleDaily, {"instrument_id": ids["gold"], "trade_date": DAYS[0]}
+    )
+    assert oldest is not None
+    await db_session.delete(oldest)
     await db_session.flush()
-    assert await winner_after(db_session, 253) == MIDCAP
+    assert await chosen(db_session, as_of) == "nifty_50"
 
 
 async def test_no_history_at_all_is_cash(db_session: AsyncSession) -> None:
-    assert await winner_after(db_session, 253) is None
+    await make_proxies(db_session)
+    assert await chosen(db_session, DAYS[252]) is None
 
 
-# --------------------------------------------------------------- cadence --
+# ------------------------------------------------------ proxy eligibility --
 
 
-def test_rebalance_days_are_the_first_trading_day_of_each_month_in_the_window() -> None:
-    """A window starting mid-month rebalances on its own first day, then on
-    the first trading day of each later month -- the rule
-    `backtest.py`'s `_rebalance_bucket` applies to a monthly entrant.
-    2026-01-28 (Wed) .. 2026-03-04 (Wed): Feb 1 and Mar 1 2026 are Sundays,
-    so the month starts are Feb 2 and Mar 2."""
-    calendar = weekdays(date(2026, 1, 28), 26)
-    assert calendar[-1] == date(2026, 3, 4)
-    assert ENTRANT.rebalance_days(calendar) == [
-        date(2026, 1, 28),
-        date(2026, 2, 2),
-        date(2026, 3, 2),
+@pytest.mark.parametrize(
+    "listing,expected",
+    [
+        (date(2026, 6, 1), "nifty_50"),  # listed after as_of: not in the universe
+        (date(2025, 1, 1), "midcap_150"),  # listed before: eligible
+        (None, "midcap_150"),  # unknown listing date: universe_at admits it
+    ],
+)
+async def test_a_proxy_not_yet_listed_makes_its_leg_ineligible(
+    db_session: AsyncSession, listing: date | None, expected: str
+) -> None:
+    """Midcap's index return (+50%) is the best, but MID150BEES's listing
+    date is after `as_of` (2025-12-19), so the leg is never scored and never
+    traded: Nifty (+10%) wins. The other two cases show the fixture
+    discriminates: once the ETF is listed, Midcap wins."""
+    await seed_series(db_session, NIFTY, levels(253, at={-1: "110"}))
+    await seed_series(db_session, MIDCAP, levels(253, at={-1: "150"}))
+    ids = await make_proxies(db_session, midcap_listing=listing)
+    for name in ("nifty_50", "midcap_150", "gold"):
+        await bars(db_session, ids[name], [252], "100")
+    assert DAYS[252] == date(2025, 12, 19)
+    assert await chosen(db_session, DAYS[252]) == expected
+
+
+@pytest.mark.parametrize("bar_on_as_of,expected", [(False, "nifty_50"), (True, "midcap_150")])
+async def test_a_proxy_with_no_bar_on_as_of_makes_its_leg_ineligible(
+    db_session: AsyncSession, bar_on_as_of: bool, expected: str
+) -> None:
+    """The condition that bites on real data, where every ETF has a NULL
+    `listing_date`. MID150BEES is in the universe, but its only bar is the day
+    *before* `as_of`. It cannot be traded on the signal day, so Midcap's +50%
+    is not ranked and Nifty's +10% wins. With a bar on `as_of`, Midcap wins."""
+    await seed_series(db_session, NIFTY, levels(253, at={-1: "110"}))
+    await seed_series(db_session, MIDCAP, levels(253, at={-1: "150"}))
+    ids = await make_proxies(db_session)
+    await bars(db_session, ids["nifty_50"], [252], "250")
+    await bars(db_session, ids["midcap_150"], [252] if bar_on_as_of else [251], "200")
+    await bars(db_session, ids["gold"], [252], "100")
+    assert await chosen(db_session, DAYS[252]) == expected
+
+
+async def test_the_proxy_is_found_by_isin_not_by_symbol(db_session: AsyncSession) -> None:
+    """A decoy named `MID150BEES` with another ISIN, and the real ISIN under
+    a different symbol (as after a rename). Midcap wins (+50%), and the pick
+    is the real-ISIN instrument."""
+    await seed_series(db_session, NIFTY, levels(253, at={-1: "110"}))
+    await seed_series(db_session, MIDCAP, levels(253, at={-1: "150"}))
+    nifty = await make_etf(db_session, symbol="NIFTYBEES", isin=NIFTYBEES_ISIN)
+    decoy = await make_etf(db_session, symbol="MID150BEES", isin="INF000000001")
+    real = await make_etf(db_session, symbol="RENAMEDMID", isin=MID150BEES_ISIN)
+    for instrument_id in (nifty, decoy, real):
+        await bars(db_session, instrument_id, [252], "200")
+    pick = await ENTRANT.winner(PointInTimeData(db_session, DAYS[252]))
+    assert pick is not None
+    assert (pick.leg, pick.instrument_id) == ("midcap_150", real)
+
+
+# ------------------------------------------------------- through run_backtest --
+
+
+async def simulate(db_session: AsyncSession, start: int, end: int) -> BacktestRun:
+    return await run_simulation(
+        db_session, DUAL_MOMENTUM, start=DAYS[start], end=DAYS[end], rates=RATES
+    )
+
+
+def trades_of(run: BacktestRun, names: Mapping[int, str]) -> list[tuple[date, str, str, str]]:
+    return [
+        (fill.trade_date, names[fill.instrument_id], fill.side, fill.reason) for fill in run.fills
     ]
 
 
-def _rotation_fixture() -> tuple[list[str], list[str]]:
-    """Levels by index into `DAYS`, for the stitch tests.
-
-    Warm-up: both legs 100 for indices 0..260 (all of 2025).
-
-    - Jan 1 (261): Nifty 110 (+10% on its 12-month window, which starts at
-      index 9 = 100), Midcap 90 (-10%). **Decision at Jan 1: Nifty.**
-    - Jan 2 (262): Nifty 121 (+10% on the day). Flat after through Feb 2.
-    - Feb 2 (283): Midcap 200. Nifty is 121 (+21% on a window starting at
-      index 31 = 100), Midcap +100%. **Decision at Feb 2: Midcap.**
-    - Feb 3 (284): Midcap 220 (+10% on the day), Nifty 60.5 (-50%).
-    """
-    nifty = ["100"] * 261 + ["110"] + ["121"] * 22 + ["60.5"]
-    midcap = ["100"] * 261 + ["90"] * 22 + ["200", "220"]
-    assert len(nifty) == len(midcap) == 285
-    return nifty, midcap
-
-
-async def test_each_month_s_choice_earns_the_returns_after_it_is_made(
+async def test_a_mid_month_change_waits_for_the_next_monthly_rebalance(
     db_session: AsyncSession,
 ) -> None:
-    """**The look-ahead test.** The leg chosen at a rebalance day's close
-    earns from that close to the next rebalance, never the step *into* the
-    day it was chosen on.
+    """**The cadence test, through `run_backtest`.**
 
-    Window: Jan 1 (261) .. Feb 3 (284), 24 points. By hand from
-    `_rotation_fixture`, base 1:
+    - Jan 1 (261): Nifty 110 (+10%), Midcap 90 (-10%). Nifty is chosen and
+      NIFTYBEES is bought at Jan 2's open.
+    - Jan 2 (262, a Friday) onward: Midcap 300 (+200%), now the better leg.
+    - Feb 2 (283): the next monthly rebalance chooses Midcap. NIFTYBEES is
+      sold and MID150BEES bought at Feb 3's open.
 
-    - Jan 1: 1 (the first point). Nifty chosen.
-    - Jan 2: Nifty 110 -> 121 = x1.1 -> **1.1**; flat through Jan 30.
-    - Feb 2: still holding Nifty (chosen Jan 1), 121 -> 121 -> **1.1**.
-      Midcap chosen at the close.
-    - Feb 3: Midcap 200 -> 220 = x1.1 -> **1.21**.
-
-    The look-ahead stitch -- applying Feb 2's choice (Midcap) to the step
-    *into* Feb 2 -- would give 1.1 x 200/90 = 2.444... on Feb 2. A stitch
-    that never switches would give 1.1 x 60.5/121 = 0.55 on Feb 3.
+    Window Jan 1 to Feb 3. Monthly gives exactly three fills. A weekly cadence
+    would rotate at Jan 6 (after Monday Jan 5's rebalance), and a daily one at
+    Jan 5.
     """
-    nifty, midcap = _rotation_fixture()
-    await seed(db_session, NIFTY, nifty)
-    await seed(db_session, MIDCAP, midcap)
-    assert (DAYS[JAN_1], DAYS[FEB_2]) == (date(2026, 1, 1), date(2026, 2, 2))
+    nifty = levels(285, at={i: "110" for i in range(261, 285)})
+    midcap = levels(285, at={261: "90", **{i: "300" for i in range(262, 285)}})
+    await seed_series(db_session, NIFTY, nifty)
+    await seed_series(db_session, MIDCAP, midcap)
+    ids = await make_proxies(db_session)
+    window = range(261, 285)
+    await bars(db_session, ids["nifty_50"], window, "250")
+    await bars(db_session, ids["midcap_150"], window, "200")
+    await bars(db_session, ids["gold"], window, "100")  # 24 candles: ineligible
+    assert (DAYS[262], DAYS[283], DAYS[284]) == (
+        date(2026, 1, 2),
+        date(2026, 2, 2),
+        date(2026, 2, 3),
+    )
 
-    curve = await ENTRANT.stitched_curve(db_session, end=DAYS[284], sessions=24)
+    run = await simulate(db_session, 261, 284)
 
-    assert [day for day, _ in curve] == DAYS[261:285]
-    expected = [Decimal("1")] + [Decimal("1.1")] * 22 + [Decimal("1.21")]
-    assert [value for _, value in curve] == expected
-
-    # Scored by the same function as every other entrant. 24 points span 23
-    # return periods, so CAGR = 1.21 ** (252 / 23) - 1.
-    scored = score_curve(curve)
-    assert scored.cagr_after_costs == pytest.approx(1.21 ** (252 / 23) - 1, rel=1e-9)
-    assert scored.trades == 0
-
-
-async def test_a_mid_month_change_waits_for_the_next_month(db_session: AsyncSession) -> None:
-    """**The cadence test.** Monthly means a better leg appearing mid-month
-    is not switched into until the next month's first trading day.
-
-    - Jan 1 (261): Nifty 110 (+10%), Midcap 90 (-10%). Nifty chosen.
-    - Jan 2 (262, a Friday): Midcap 300 (+200%) -- now the better leg.
-    - Jan 5 (263, Monday of the next ISO week): unchanged.
-    - Jan 6 (264): Nifty 110 -> 99 (-10%), Midcap 300 -> 600 (x2).
-
-    Window Jan 1 .. Jan 7 (261..265). Monthly holds Nifty all window:
-    **1, 1, 1, 0.9, 0.9**. A daily cadence switches at Jan 2's close and a
-    weekly one at Jan 5's; either gives 2 on Jan 6.
-    """
-    nifty = ["100"] * 261 + ["110"] * 3 + ["99"] * 2
-    midcap = ["100"] * 261 + ["90"] + ["300"] * 2 + ["600"] * 2
-    await seed(db_session, NIFTY, nifty)
-    await seed(db_session, MIDCAP, midcap)
-
-    curve = await ENTRANT.stitched_curve(db_session, end=DAYS[265], sessions=5)
-
-    assert [day for day, _ in curve] == DAYS[261:266]
-    assert [value for _, value in curve] == [
-        Decimal("1"),
-        Decimal("1"),
-        Decimal("1"),
-        Decimal("0.9"),
-        Decimal("0.9"),
+    names = {ids["nifty_50"]: "NIFTYBEES", ids["midcap_150"]: "MID150BEES"}
+    assert trades_of(run, names) == [
+        (date(2026, 1, 2), "NIFTYBEES", OrderSide.BUY, FillReason.ENTRY),
+        (date(2026, 2, 3), "NIFTYBEES", OrderSide.SELL, FillReason.REMOVAL),
+        (date(2026, 2, 3), "MID150BEES", OrderSide.BUY, FillReason.ENTRY),
     ]
+    assert run.declines == ()
 
 
-async def test_a_window_without_history_is_flat_cash(db_session: AsyncSession) -> None:
-    """Ten points of each leg: no decision can be made, so the entrant sits
-    in cash -- a flat curve, which `score_curve` reads as a 0% CAGR."""
-    await seed(db_session, NIFTY, ["100", "150"] * 5)
-    await seed(db_session, MIDCAP, ["100", "150"] * 5)
-    curve = await ENTRANT.stitched_curve(db_session, end=DAYS[9], sessions=10)
-    assert [value for _, value in curve] == [Decimal("1")] * 10
-    assert score_curve(curve).cagr_after_costs == 0.0
+async def test_weight_one_fills_on_entry_and_on_rotation(db_session: AsyncSession) -> None:
+    """**Weight 1 actually fills** (catalogue A: assert the fill, not merely
+    the absence of an error).
+
+    Entry: equity ₹10,00,000 and NIFTYBEES closes at 250, so the don't-chase
+    limit is 255.00 and the sizing denominator is 255 x 1.005 = 256.275.
+    10,00,000 / 256.275 = 3902.06..., so **3902** shares. At weight 0.5 it
+    would be 1951.
+
+    Rotation: NIFTYBEES's whole 3902 is sold at Feb 3's open and its proceeds
+    fund MID150BEES. Close 200 gives a denominator of 204 x 1.005 = 205.02.
+    The book is about ₹9.98 lakh (₹10 lakh less about ₹2.5k of entry
+    charges and slippage), so the target is about 4870 shares. It is
+    asserted as a band derived from those bounds, and it must have filled
+    with no decline.
+    """
+    nifty = levels(285, at={i: "110" for i in range(261, 285)})
+    midcap = levels(285, at={261: "90", **{i: "300" for i in range(262, 285)}})
+    await seed_series(db_session, NIFTY, nifty)
+    await seed_series(db_session, MIDCAP, midcap)
+    ids = await make_proxies(db_session)
+    window = range(261, 285)
+    await bars(db_session, ids["nifty_50"], window, "250")
+    await bars(db_session, ids["midcap_150"], window, "200")
+    await bars(db_session, ids["gold"], window, "100")
+
+    run = await simulate(db_session, 261, 284)
+
+    entry, removal, rotation = run.fills
+    assert (entry.instrument_id, entry.side, entry.qty) == (
+        ids["nifty_50"],
+        OrderSide.BUY,
+        Decimal("3902"),
+    )
+    assert (removal.instrument_id, removal.side, removal.qty) == (
+        ids["nifty_50"],
+        OrderSide.SELL,
+        Decimal("3902"),
+    )
+    assert rotation.instrument_id == ids["midcap_150"]
+    assert rotation.side == OrderSide.BUY
+    # 9,95,000 / 205.02 = 4853.2 and 10,00,000 / 205.02 = 4877.6.
+    assert Decimal("4853") <= rotation.qty <= Decimal("4877")
+    assert run.declines == ()
 
 
-async def test_a_held_leg_missing_a_level_is_refused(db_session: AsyncSession) -> None:
-    """The calendar is Nifty 50's own dates, so a gap can only be in the
-    other leg. `_rotation_fixture` holds Midcap from Feb 2; drop Midcap's
-    Feb 3 level and the Feb 2 -> Feb 3 step has no level to earn. The stitch
-    must refuse, naming the leg and the date, rather than treat the missing
-    step as flat (which would silently be cash)."""
-    nifty, midcap = _rotation_fixture()
-    await seed(db_session, NIFTY, nifty)
-    await seed(db_session, MIDCAP, midcap[:284])  # no Feb 3 Midcap level
-    with pytest.raises(ValueError, match=r"index:nifty_midcap_150.*2026-02-03"):
-        await ENTRANT.stitched_curve(db_session, end=DAYS[284], sessions=24)
+@pytest.mark.parametrize("nifty_open,bought", [("245.00", True), ("244.00", False)])
+async def test_a_rotation_after_a_gap_down_is_declined_for_cash(
+    db_session: AsyncSession, nifty_open: str, bought: bool
+) -> None:
+    """**The cost of weight 1, pinned where the margin runs out.** The setup
+    matches the previous test, except NIFTYBEES opens below its 250 close on
+    the rotation day (Feb 3).
+
+    By hand: the new buy is sized at equity / (1.02 x 1.005), so it costs
+    about 0.9773 of the book including slippage and charges. The book is
+    about 0.977 NIFTYBEES and 0.023 cash. Selling at a gap-down g, with about
+    0.15% of slippage and charges, leaves 1 - 0.977(g + 0.0015). That covers
+    the buy only while g <= 0.0227 / 0.977 - 0.0015, about 2.2%. So a 2.0%
+    gap (245.00) still rotates, and a 2.4% gap (244.00) is declined `CASH`,
+    leaving the entrant in cash until the next monthly rebalance."""
+    nifty = levels(285, at={i: "110" for i in range(261, 285)})
+    midcap = levels(285, at={261: "90", **{i: "300" for i in range(262, 285)}})
+    await seed_series(db_session, NIFTY, nifty)
+    await seed_series(db_session, MIDCAP, midcap)
+    ids = await make_proxies(db_session)
+    window = range(261, 285)
+    await bars(db_session, ids["nifty_50"], window, "250", opens={284: nifty_open})
+    await bars(db_session, ids["midcap_150"], window, "200")
+    await bars(db_session, ids["gold"], window, "100")
+
+    run = await simulate(db_session, 261, 284)
+
+    fills = [(f.instrument_id, f.side) for f in run.fills]
+    declines = [(d.trade_date, d.instrument_id, d.reason) for d in run.declines]
+    assert fills[:2] == [(ids["nifty_50"], OrderSide.BUY), (ids["nifty_50"], OrderSide.SELL)]
+    if bought:
+        assert fills[2:] == [(ids["midcap_150"], OrderSide.BUY)]
+        assert declines == []
+    else:
+        assert fills[2:] == []
+        assert declines == [(date(2026, 2, 3), ids["midcap_150"], DeclineReason.CASH)]
+
+
+async def test_the_entrant_rotates_through_all_three_etfs_and_closes_trades(
+    db_session: AsyncSession,
+) -> None:
+    """**End to end: the property Task 8's champion rule depends on.** The
+    entrant trades, closes round trips, and holds the winning ETF after each
+    rotation.
+
+    Index levels (base 100 for all of 2025):
+    - Nifty 110 from Jan 1: +10% at every rebalance.
+    - Midcap 90 in January (-10% at Jan 1), 200 from Feb 2 (+100%).
+    - GOLDBEES candles 100 every day until Mar 2, then 300 (+200%). Gold is
+      exactly 0% at Jan 1 and Feb 2, so it is eligible but behind.
+
+    Decisions: Jan 1 -> Nifty, Feb 2 -> Midcap, Mar 2 -> gold. Each fills
+    at the next open. Window Jan 1 to Mar 4: five fills, two closed trades
+    (NIFTYBEES, then MID150BEES), and GOLDBEES held at the end.
+    """
+    assert DAYS[MAR_2] == date(2026, 3, 2)
+    nifty = levels(306, at={i: "110" for i in range(261, 306)})
+    midcap = levels(
+        306, at={**{i: "90" for i in range(261, 283)}, **{i: "200" for i in range(283, 306)}}
+    )
+    await seed_series(db_session, NIFTY, nifty)
+    await seed_series(db_session, MIDCAP, midcap)
+    ids = await make_proxies(db_session)
+    window = range(261, 306)
+    await bars(db_session, ids["nifty_50"], window, "250")
+    await bars(db_session, ids["midcap_150"], window, "200")
+    await bars(
+        db_session,
+        ids["gold"],
+        range(306),
+        ["100"] * 303 + ["300"] * 3,
+    )
+
+    run = await simulate(db_session, 261, 305)
+
+    names = {
+        ids["nifty_50"]: "NIFTYBEES",
+        ids["midcap_150"]: "MID150BEES",
+        ids["gold"]: "GOLDBEES",
+    }
+    assert trades_of(run, names) == [
+        (date(2026, 1, 2), "NIFTYBEES", OrderSide.BUY, FillReason.ENTRY),
+        (date(2026, 2, 3), "NIFTYBEES", OrderSide.SELL, FillReason.REMOVAL),
+        (date(2026, 2, 3), "MID150BEES", OrderSide.BUY, FillReason.ENTRY),
+        (date(2026, 3, 3), "MID150BEES", OrderSide.SELL, FillReason.REMOVAL),
+        (date(2026, 3, 3), "GOLDBEES", OrderSide.BUY, FillReason.ENTRY),
+    ]
+    assert run.declines == ()
+    assert run.result.trades == 2
+    assert run.result.trades > 0
+    assert run.result.cost_drag > 0.0  # real charges were paid

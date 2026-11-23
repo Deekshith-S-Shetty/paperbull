@@ -1,175 +1,194 @@
-"""§5.7's `dual_momentum`: Antonacci-style dual momentum over Indian indices.
+"""§5.7's `dual_momentum`: Antonacci-style dual momentum, traded through ETFs.
 
 §5.7's row, verbatim: `dual_momentum | Dual momentum (Antonacci-style) |
 Long-term | Monthly: Nifty 50 vs Midcap 150 vs liquid/gold proxy by 12-month
-return; hold the winner, cash if absolute momentum negative`. Two momentum
-tests, applied once a month: **relative** (which leg has the highest
-12-month return) and **absolute** (is that winner's return negative -- if
-so, hold cash instead).
+return; hold the winner, cash if absolute momentum negative`. There are two
+momentum tests, applied once a month. **Relative** momentum picks the leg with
+the highest 12-month return. **Absolute** momentum then holds cash instead if
+that winner's return is negative.
 
-**This entrant ships two legs, not three, and the omission is named here
-rather than filled with a proxy.** M3c Task 7 resolved the third leg
-empirically (`task-7-report.md`, Step 1). The instruments exist --
-`GOLDBEES` (Nippon India ETF Gold BeES, ISIN `INF204KB17I5`) and
-`LIQUIDBEES` are both in `instruments` -- but neither can be a leg of this
-entrant as it is built:
+**It is a portfolio entrant, run through `run_backtest`, not a scored
+series.** §5.7 says every entrant is "a plug-in run through the same data
+..., the same cost/slippage model, the same backtester and the same
+paper-trading engine". Only `nifty50_bh`'s row says "Index series", and that
+row is the benchmark, not a contender for a horizon slot. An earlier version
+of this module scored a stitched index rotation through `score_curve`. That
+was overruled (M3c Task 7 fix round), for three reasons. It reported
+`trades=0`, which Task 8's champion rule disqualifies, so the entrant could
+never win Long-term and nothing would say why. It put a pre-cost CAGR in a
+field named `cagr_after_costs`. And it could not hold the live model
+portfolio §4.6 gives every entrant. The stitch was deleted rather than kept
+alongside, because a second, flattering scoring path is the one a leaderboard
+would pick up.
 
-- **A liquid ETF's price is not its return.** `LIQUIDBEES` pays its yield as
-  daily dividend units, so its close sits at ~1000 forever (measured:
-  999.99 to 1000.00 across every stored session). A 12-month *price*
-  return on it is ~0 by construction; as a leg it would be indistinguishable
-  from cash at a 0% rate, which this entrant already has, and it would hide
-  the real ~6-7% the fund earns. The liquid half of "liquid/gold" is
-  therefore represented, approximately and with that understatement, by the
-  cash rule itself.
-- **A gold leg is an instrument, and this entrant's other legs are index
-  series.** A gold leg needs `GOLDBEES`'s *candles*, reached by
-  `instrument_id`, and `PointInTimeData` has no point-in-time symbol or ISIN
-  lookup: the entrant would have to hardcode a database identity column, or
-  reach past the proxy through a raw session -- the thing
-  `entrants/momentum.py`'s docstring explains `pit.py`'s AST fence cannot
-  see. Adding that lookup to `pit.py` is outside this task. It is the
-  change that would let a gold leg be added here, and the `code` below is
-  deliberately unchanged so that adding it later changes the entrant's
-  behaviour, not its name.
+**The three legs, and what each trades.** An index is not tradeable (five
+guard sites; the one an entrant meets is `backtest.py`'s `_refuse_if_index`),
+so each leg trades an ETF:
 
-**What the omission costs:** in a period where both equity legs fall and
-gold rises, the spec's entrant would rotate into gold; this one sits in
-cash at 0%. Its Arena figure understates dual momentum's defensive return
-in exactly the regimes the third leg exists for. A gold leg backed by the
-wrong instrument would be worse -- it would change which asset the entrant
-rotates into without changing its name -- which is why there is no silent
-proxy here.
+| leg | scored from | trades | proxy ISIN |
+|---|---|---|---|
+| `nifty_50` | `index:nifty_50` series | NIFTYBEES | INF204KB14I2 |
+| `midcap_150` | `index:nifty_midcap_150` series | MID150BEES | INF204KB1V68 |
+| `gold` | GOLDBEES's own candles | GOLDBEES | INF204KB17I5 |
 
-**Scored from a stitched rotation series, not a simulated portfolio.** Both
-legs are indices, and an index is not tradeable (five guard sites; the one an
-entrant meets is `research/backtest.py`'s `_refuse_if_index`). So, like
-`nifty50_bh` (M3a Rulings 13/15/20), **`select` always returns `[]`** and
-this entrant's figure comes from a curve handed to
-`research.backtest.score_curve`. The alternative -- rotating between
-tradeable ETF proxies for the indices (`NIFTYBEES`, `MID150BEES`) -- would
-pay real costs through `run_backtest`, but it scores a fund's tracking
-error and expense ratio under the index's name, and it would make this the
-one entrant whose benchmark-shaped legs are read differently from the
-benchmark itself. The stitched series is the reading most consistent with
-how M3a scores `nifty50_bh`. **Its cost:** the stitched curve pays no
-charges or slippage on its twelve-a-year possible switches, so its CAGR is
-before costs while every portfolio entrant's is after them -- a flattering
-direction, by at most the cost of one round trip per switch.
+**Proxies are resolved by ISIN through `data.universe()`, never by
+`instrument_id` and never by symbol.** `universe()` is point-in-time and lists
+every non-index instrument as a `UniverseMember` carrying its ISIN. An
+identity column is not stable across databases. A symbol can be renamed, and
+the universe reports a renamed instrument under its *historical* symbol. An
+ISIN is the stable public identifier.
 
-**Because `select` is `[]`, it is not where the mechanic lives.** A `select`
-returning `[]` is indistinguishable from `nifty50_bh`'s, so every test of
-"the winner" written against it would be vacuous. The decision is
-therefore public and directly testable in three pieces:
+**Signal and execution use different series on purpose, and the rule is
+uniform.** Each leg is scored from the most direct price series of its
+underlying that the data holds. For the two equity legs that is the index
+itself. Its history is much longer than the ETF's (MID150BEES listed in early
+2023), and an official index level carries none of a fund's tracking error,
+dividend payouts or unit events. For gold, `market_series` holds no gold price
+series, so the ETF's own candles are the series. That is why §5.7 says "proxy"
+for that leg and for no other. The two equity returns come from
+`level_return` over 253 index points. The gold return comes from
+`total_return` over 253 GOLDBEES candles. Both are the same arithmetic, since
+`total_return` delegates to `level_return`. A ranking on all three ETFs'
+candles was considered and rejected. It would rank the equity legs on fund
+prices that any distribution or tracking error moves, which the index itself
+does not. It would also leave the Midcap leg unscorable until 2024, a year
+after MID150BEES listed, which makes the ineligibility cost below a year
+longer than it needs to be.
 
-- `pick_winner(returns, priority)` -- the pure rule over bare returns;
-- `DualMomentum.winner(data)` -- that rule over the legs' 12-month returns
-  as of `data.as_of`, `None` meaning cash;
-- `DualMomentum.stitched_curve(session, end, sessions)` -- the curve each
-  month's choice earns.
+**One unmeasured risk on the gold leg.** `data.candles` adjusts for
+corporate actions, and `corporate_actions` records none for GOLDBEES
+(measured). If GOLDBEES had a historical unit split that was never recorded,
+its unadjusted candles would show a false 12-month crash for a year. Check
+this before trusting a long backfill's gold decisions.
 
-**The rule's four edges, each a ruling:**
+**The liquid half of "liquid/gold" is excluded, for a measured reason.**
+LIQUIDBEES pays its yield as daily dividend units. Its close sits at about
+1000 indefinitely: measured at 999.99 to 1000.00 across every stored session.
+A 12-month *price* return on it is about 0 by construction, so as a leg it
+would be cash at a 0% rate under another name, and the roughly 6-7% the fund
+actually earns would stay hidden. Cash here earns 0, so that understatement
+applies to every month spent in cash.
+
+**A leg whose proxy cannot be traded on the signal day is ineligible.** It is
+never scored and never traded. There are two conditions, and each does
+separate work:
+
+- **The proxy's ISIN is not in `data.universe()`.** That is, its listing date
+  is known and later than `as_of`.
+- **The proxy has no candle on `as_of`.** This is the condition that actually
+  bites on this database. `universe_at` admits a NULL `listing_date`, and all
+  three ETFs are stored with one (measured). So on a ten-year backfill,
+  MID150BEES is *in* the universe in 2016 and simply has no bars. Without
+  this check, Midcap would score from its index, be selected, and be
+  declined by the backtester as `NO_SIGNAL_BAR`. The entrant would then sit
+  a month in cash while a valid Nifty 50 or gold leg went unheld. The check
+  also matches the backtester's own rule exactly: a target with no bar on
+  the signal day is not sized.
+
+**What that costs:** before MID150BEES listed, this entrant is a two-leg
+rotation (Nifty 50 vs gold) under the `dual_momentum` name. Its early-period
+CAGR is not what three-leg dual momentum would have earned. The entrant can
+only trade what existed, so this is a true cost, not a bias: it never holds
+an instrument that could not have been bought.
+
+**The rule, in `pick_winner`, and its four edges.**
 
 1. **Zero is held, not cash.** The spec says "cash if absolute momentum
    *negative*", and zero is not negative, so the test is `best < 0`.
-   Antonacci's own absolute-momentum test compares against a T-bill rate,
-   under which a zero return would lose to cash; here cash earns 0, so at
-   exactly zero the two are tied and the spec's literal wording decides.
-   An exact-zero 12-month return on a four-decimal index level is a
-   near-measure-zero event, so the choice is cheap either way -- it is
-   pinned so it is a decision, not an accident.
-2. **A tie goes to the earlier leg in `LEGS`** -- Nifty 50, the larger and
-   less volatile index and the Arena's own benchmark. `pick_winner` sorts
-   on `(-return, priority index)` explicitly; it does not rely on the
-   mapping's iteration order, which would coincide with `LEGS` by
-   construction in `winner` and so could not be told apart from it there.
+2. **A tie goes to the earlier leg in `LEGS`**: Nifty 50, then Midcap 150,
+   then gold. Nifty 50 comes first because it is the larger, less volatile
+   index and the Arena's benchmark. `pick_winner` sorts on `(-return,
+   priority index)` explicitly and does not rely on the mapping's iteration
+   order.
 3. **Insufficient history is ineligible, never zero.** A leg with fewer than
-   253 points has no 252-session return (`level_return` returns `None`),
-   and it is dropped before ranking. A zero would compete: it would beat a
-   negative leg and be held.
-4. **One ineligible leg does not disqualify the other.** The eligible leg
-   is ranked alone and held if it is not negative -- the house idiom every
-   sibling entrant applies to a `None` score. Nifty Midcap 150's history is
-   shorter than Nifty 50's, so early in a long backtest this entrant is
-   Nifty 50 absolute momentum alone. The alternative, cash until every leg
-   is eligible, would make the curve flat over that stretch and present a
-   data gap as a decision to hold cash; this one presents it as a
-   one-leg strategy. Both misdescribe the stretch; this one at least
-   invests.
+   253 points (or 253 candles, for gold) has no 252-session return, and it is
+   dropped before the ranking. A zero would compete: it would beat a negative
+   leg and be held.
+4. **An ineligible leg does not disqualify the others.** The eligible legs
+   are ranked among themselves. A leg missing from `priority` raises
+   `ValueError`, because it has no defined rank.
 
-**The 12-month return is `research/factors.py`'s `level_return`, the body
-`total_return` itself now delegates to.** An index series is `SeriesPoint`s
-with a `.value`, not candles with a `.close`, so `total_return` cannot read
-it; rather than restate the arithmetic here, or wrap index levels in
-`Candle`s that would invent an open, a high and a volume nobody observed,
-the one body was lifted to work over bare levels. `_RETURN_LOOKBACK` is
-`TWELVE_MONTH_SESSIONS + 1` -- 253 points for a 252-session return, the
-off-by-one every sibling entrant's docstring records.
+**Weight 1, the whole book, and why that is the largest weight that fills.**
+`TargetPosition` refuses a weight above 1, so 1 is the ceiling. It fills
+(measured, `test_weight_one_fills_on_entry_and_on_rotation`) because
+`backtest._target_qty` already sizes against the don't-chase limit grown by
+`CASH_BUFFER`, about 2.5% above the signal close. On a rotation day,
+`_net_day_orders` returns sells before buys, so the old ETF's proceeds fund
+the new one. **The cost:** that buffer is the entire margin. If the ETF
+being sold gaps down at the rotation open by more than about **2.2%**, its
+proceeds no longer cover the new buy. (Measured on a 250 close: a 245.00
+open rotates, a 244.00 open does not.) The buy is then declined `CASH`, and
+the entrant sits in cash until the next monthly rebalance. A lower weight
+would widen the margin by leaving part of the book permanently in 0% cash,
+which taxes every month to insure a few.
+`test_a_rotation_after_a_gap_down_is_declined_for_cash` pins where that
+margin runs out.
 
-**The stitch, and the alignment that keeps it honest.** The calendar is
-Nifty 50's own dates in the window (the last `sessions` points at or
-before `end`). The window's first day and the first trading day of each
-later month are rebalance days -- computed by `backtest.py`'s
-`_rebalance_bucket` with `self.rebalance`, so this entrant's cadence is the
-one definition the backtester uses, and the `rebalance` attribute is
-genuinely what drives it rather than a label (a private import, taken
-deliberately over a second copy of the bucket rule). **The decision at a
-rebalance day is made with data through that day's close, and earns from
-that close onward:** each step `d-1 -> d` earns the return of the leg
-chosen at the latest rebalance day *strictly before* `d`. Applying a
-month's choice to the step into the day it was chosen on would let the
-choice see the return it then earns -- a look-ahead the tests pin by a
-fixture where the two alignments give different curves. A held leg missing
-a level on a calendar date raises rather than earning a flat step, which
-would silently be cash. Cash earns exactly 0: no interest is credited, the
-understatement the liquid-leg paragraph above already names.
+**Cadence is `RebalanceSchedule.MONTHLY`, enforced by the backtester.**
+`run_backtest` calls `select` on the window's first day and on the first
+trading day of each later month (`_rebalance_bucket`). A better leg that
+appears mid-month is not traded until the next one. The tests check this
+through a real `run_backtest`, not by reading the enum.
 
-**`backtest.py`'s simulation is not reached by this shape.** `run_backtest`
-would call `select` on every monthly bucket day and receive `[]` each time;
-the cadence is unobservable there, exactly as `nifty50_bh`'s is. The
-cadence this entrant *has* is the stitch's, and that is where it is tested.
-
-`horizon = Horizon.LONG_TERM` and `rebalance = RebalanceSchedule.MONTHLY`,
-both as the spec row states.
+`horizon = Horizon.LONG_TERM`, as the spec row states.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from paperbull.market_data.series.keys import NIFTY_50, NIFTY_MIDCAP_150
-from paperbull.research.backtest import _rebalance_bucket
-from paperbull.research.factors import TWELVE_MONTH_SESSIONS, level_return
+from paperbull.research.factors import TWELVE_MONTH_SESSIONS, level_return, total_return
 from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule, Strategy, TargetPosition
 
-LEGS: tuple[str, ...] = (NIFTY_50, NIFTY_MIDCAP_150)
-"""The legs, **in tie-break priority order** -- see the module docstring's
-ruling 2. Nifty 50 also supplies the stitch's calendar (`CALENDAR_KEY`)."""
 
-CALENDAR_KEY = NIFTY_50
-"""The series whose dates are the stitched curve's trading days. Named
-separately from `LEGS[0]` so reordering the tie-break cannot silently move
-the calendar."""
+@dataclass(frozen=True)
+class Leg:
+    """One leg: its name, the ETF it trades (by ISIN), and the index series
+    that scores it -- `None` meaning the ETF's own candles score it."""
+
+    name: str
+    proxy_isin: str
+    series_key: str | None
+
+
+NIFTYBEES_ISIN = "INF204KB14I2"
+MID150BEES_ISIN = "INF204KB1V68"
+GOLDBEES_ISIN = "INF204KB17I5"
+
+LEGS: tuple[Leg, ...] = (
+    Leg("nifty_50", NIFTYBEES_ISIN, NIFTY_50),
+    Leg("midcap_150", MID150BEES_ISIN, NIFTY_MIDCAP_150),
+    Leg("gold", GOLDBEES_ISIN, None),
+)
+"""The legs, **in tie-break priority order** (the module docstring's edge 2)."""
 
 _RETURN_LOOKBACK = TWELVE_MONTH_SESSIONS + 1
-"""Points requested per leg: a 252-session return needs 253 levels."""
+"""Points (or candles) requested per leg: a 252-session return needs 253."""
 
-_CURVE_BASE = Decimal("1")
-"""The stitched curve's first value. `score_curve` reads only ratios, so any
-positive base scores identically; 1 makes every value a growth multiple."""
+_WEIGHT = Decimal("1")
+"""The winner's weight: the whole book. See the module docstring."""
+
+
+@dataclass(frozen=True)
+class Pick:
+    """The leg `winner` chose and the proxy instrument it trades."""
+
+    leg: str
+    instrument_id: int
 
 
 def pick_winner(returns: Mapping[str, Decimal | None], priority: Sequence[str]) -> str | None:
     """The leg to hold, or `None` for cash.
 
     `None` returns are ineligible and dropped. Among the rest, the highest
-    return wins; an exact tie goes to the leg earlier in `priority`. If the
-    winner's return is negative -- strictly; zero is held -- the answer is
-    cash. No eligible leg is cash. A key missing from `priority` raises
-    `ValueError`: a leg with no place in the tie-break has no defined rank.
+    return wins. An exact tie goes to the leg earlier in `priority`. If the
+    winner's return is negative (strictly: zero is held), the answer is
+    cash. No eligible leg also means cash. A key missing from `priority`
+    raises `ValueError`, because a leg with no place in the tie-break has no
+    defined rank.
     """
     eligible = [(leg, value) for leg, value in returns.items() if value is not None]
     if not eligible:
@@ -181,93 +200,55 @@ def pick_winner(returns: Mapping[str, Decimal | None], priority: Sequence[str]) 
 
 
 class DualMomentum:
-    """§5.7's `dual_momentum`. See the module docstring for the two-leg
-    decision, the scoring shape and the four rulings on the rule's edges."""
+    """§5.7's `dual_momentum`. See the module docstring for the legs, the
+    proxy resolution, the eligibility rule and the weight."""
 
     code = "dual_momentum"
     horizon = Horizon.LONG_TERM
     rebalance = RebalanceSchedule.MONTHLY
 
-    legs: tuple[str, ...] = LEGS
+    legs: tuple[Leg, ...] = LEGS
 
     async def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]:
-        """Always `[]`: both legs are indices, and an index is not tradeable.
-        The decision is `winner`; the score is `stitched_curve`."""
-        return []
+        """The winning leg's ETF at weight 1, or `[]` for cash.
 
-    async def winner(self, data: PointInTimeData) -> str | None:
-        """The series key to hold from `data.as_of`'s close, or `None` for
-        cash, by each leg's 252-session return at or before `data.as_of`."""
-        returns: dict[str, Decimal | None] = {}
-        for leg in self.legs:
-            points = await data.index_series(leg, lookback=_RETURN_LOOKBACK)
-            returns[leg] = level_return([point.value for point in points], TWELVE_MONTH_SESSIONS)
-        return pick_winner(returns, self.legs)
-
-    def rebalance_days(self, calendar: Sequence[date]) -> list[date]:
-        """The days of `calendar` (chronological) on which a decision is
-        made: the first, and the first of each later `self.rebalance`
-        bucket -- `backtest.py`'s own rule, by its own function."""
-        days: list[date] = []
-        previous: tuple[int, int] | None = None
-        for day in calendar:
-            bucket = _rebalance_bucket(day, self.rebalance)
-            if bucket != previous:
-                days.append(day)
-                previous = bucket
-        return days
-
-    async def stitched_curve(
-        self, session: AsyncSession, end: date, sessions: int
-    ) -> list[tuple[date, Decimal]]:
-        """The rotation's growth curve over the last `sessions` trading days
-        of `CALENDAR_KEY` at or before `end`, starting at 1.
-
-        Every read goes through a `PointInTimeData`: the levels are read as
-        of `end` (a level at `d` only ever prices the step ending at `d`),
-        and each decision is read as of its own rebalance day, so no
-        decision can see a level after the day it was made. The shape
-        `score_curve` takes, directly.
+        `as_of` is accepted to satisfy `Strategy`. `data.as_of` is the
+        authoritative date (`research/strategy.py`).
         """
-        at_end = PointInTimeData(session, end)
-        calendar = [point.trade_date for point in await at_end.index_series(CALENDAR_KEY, sessions)]
-        levels: dict[str, dict[date, Decimal]] = {}
+        pick = await self.winner(data)
+        if pick is None:
+            return []
+        return [TargetPosition(instrument_id=pick.instrument_id, weight=_WEIGHT)]
+
+    async def winner(self, data: PointInTimeData) -> Pick | None:
+        """The leg to hold from `data.as_of`'s close, or `None` for cash."""
+        proxies = {member.isin: member.instrument_id for member in await data.universe()}
+        returns: dict[str, Decimal | None] = {}
+        instruments: dict[str, int] = {}
         for leg in self.legs:
-            points = await at_end.index_series(leg, sessions)
-            levels[leg] = {point.trade_date: point.value for point in points}
+            instrument_id = proxies.get(leg.proxy_isin)
+            returns[leg.name] = None
+            if instrument_id is None:
+                continue  # not listed as of `as_of`: never scored, never traded
+            instruments[leg.name] = instrument_id
+            returns[leg.name] = await self._twelve_month_return(leg, instrument_id, data)
+        name = pick_winner(returns, [leg.name for leg in self.legs])
+        return None if name is None else Pick(leg=name, instrument_id=instruments[name])
 
-        rebalance_days = set(self.rebalance_days(calendar))
-        curve: list[tuple[date, Decimal]] = []
-        value = _CURVE_BASE
-        holding: str | None = None
-        previous: date | None = None
-        for day in calendar:
-            # The step into `day` is earned by what was held at the previous
-            # close; only then is `day`'s own decision made. Reversing these
-            # two lines is the look-ahead the tests exist to catch.
-            if previous is not None:
-                value *= _step(levels, holding, previous, day)
-            curve.append((day, value))
-            if day in rebalance_days:
-                holding = await self.winner(PointInTimeData(session, day))
-            previous = day
-        return curve
-
-
-def _step(
-    levels: Mapping[str, Mapping[date, Decimal]], holding: str | None, start: date, end: date
-) -> Decimal:
-    """The growth factor of `holding` from `start` to `end`; 1 for cash."""
-    if holding is None:
-        return Decimal(1)
-    series = levels[holding]
-    for day in (start, end):
-        if day not in series:
-            raise ValueError(
-                f"{holding} has no level on {day.isoformat()}, a day it is held "
-                f"through; a missing step would silently earn nothing"
-            )
-    return series[end] / series[start]
+    async def _twelve_month_return(
+        self, leg: Leg, instrument_id: int, data: PointInTimeData
+    ) -> Decimal | None:
+        """The leg's 252-session return, or `None` when it is ineligible.
+        This includes the case where its proxy has no bar on `as_of`."""
+        candles = await data.candles(
+            instrument_id, lookback=1 if leg.series_key is not None else _RETURN_LOOKBACK
+        )
+        if not candles or candles[-1].trade_date != data.as_of:
+            return None  # the proxy cannot be traded on the signal day
+        if leg.series_key is None:
+            return total_return(candles, TWELVE_MONTH_SESSIONS)
+        points = await data.index_series(leg.series_key, lookback=_RETURN_LOOKBACK)
+        return level_return([point.value for point in points], TWELVE_MONTH_SESSIONS)
 
 
 DUAL_MOMENTUM: Strategy = DualMomentum()
