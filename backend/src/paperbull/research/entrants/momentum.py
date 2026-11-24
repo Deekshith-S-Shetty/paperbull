@@ -4,12 +4,32 @@
 normalised momentum score from 6 & 12-month returns ÷ volatility; top 30;
 semi-annual rebalance"*, horizon Positional. `midcap150_mom50` is *"Same
 scoring on Midcap 150 universe; top 50; semi-annual"*, also Positional. The
-scoring is identical between the two rows and only two numbers differ -- the
-universe size `index_universe_at` is asked for and the basket size taken
-from the ranking -- so this module carries one private base,
-`_MomentumReplica`, and two public one-line subclasses that each supply
-`code`, `universe_size` and `basket_size`. Two near-copies of the scoring
-loop would drift the moment one of them was touched without the other.
+scoring is identical between the two rows and only the universe band and
+the basket size differ, so this module carries one private base,
+`_MomentumReplica`, and two public subclasses that each supply `code`,
+`universe_skip`, `universe_size` and `basket_size`. Two near-copies of the
+scoring loop would drift the moment one of them was touched without the
+other.
+
+**The Midcap 150 is a band, not a prefix: ranks 101-250, never the top 150.**
+NSE's Nifty Midcap 150 is the 150 names ranked after the Nifty 100 in the
+eligible universe; it excludes the Nifty 100 by definition. The first version
+of this module asked for `index_universe(size=150)`, which is the 150
+*most*-traded names -- a strict prefix of `nifty200_mom30`'s own top-200
+universe, predominantly large-cap, under a "Midcap 150" label (M3c
+whole-branch review, H2; Ruling 56). So `universe_skip` is an explicit class
+attribute: the replica asks for the top `universe_skip + universe_size` and
+drops the first `universe_skip`. `Nifty200Momentum30.universe_skip` is `0`
+and `Midcap150Momentum50.universe_skip` is `100`.
+
+Two costs, recorded with the ruling. It is a **turnover-ranked**
+approximation of ranks 101-250, the same declared divergence from NSE's
+free-float-market-cap ranking as every universe here, so the band's edges
+are where the two rankings disagree most. And early in a backtest, when the
+point-in-time universe holds fewer than 250 eligible names, the band is
+short: under 250 names it holds fewer than 150, and **at 100 or fewer it
+holds none, so the entrant selects nothing** -- an empty basket, not an
+error, exactly as `index_universe_at` returns fewer than asked.
 
 **Equal weight, `1/30` and `1/50`, and that is a reading, not a quotation.**
 §5.7's table states no weighting for either row; §5.6's 10% equal-weight is
@@ -45,9 +65,10 @@ weight. M3c reversed that ruling
 re-weights every name it keeps to `_target_qty(equity, weight, close)`, so
 this entrant *does* trade at every rebalance even though its weights never
 move -- equity and prices do. Measured on this entrant over four semi-annual
-rebalances, that drift correction is 43% of its turnover and 57% of its cost
-drag. A fixed denominator is still the right reading of "top N"; it simply
-never implied a fixed share count.
+rebalances, re-weighting raised turnover by 43% and cost drag by 57% over
+the rule that did not (equivalently, that rule understated them by 30% and
+36%); the R1 note has the raw figures. A fixed denominator is still the
+right reading of "top N"; it simply never implied a fixed share count.
 
 **A `None` score means ineligible, never zero.** `risk_adjusted_momentum`
 returns `None` for an instrument with fewer than `TWELVE_MONTH_SESSIONS + 1`
@@ -125,27 +146,35 @@ class _Scored:
 
 
 class _MomentumReplica:
-    """§5.7's shared momentum scoring, with `code`, `universe_size` and
-    `basket_size` supplied by each subclass. See the module docstring for
-    the weighting, `None`-handling and lookback decisions.
+    """§5.7's shared momentum scoring, with `code`, `universe_skip`,
+    `universe_size` and `basket_size` supplied by each subclass. See the
+    module docstring for the universe band, the weighting, `None`-handling
+    and lookback decisions.
+
+    The universe is turnover ranks `universe_skip + 1` through
+    `universe_skip + universe_size`. `universe_skip` has no default here, so
+    a third subclass must state its band rather than inherit a prefix.
     """
 
     code: str
+    universe_skip: int
     universe_size: int
     basket_size: int
     horizon = Horizon.POSITIONAL
     rebalance = RebalanceSchedule.SEMIANNUAL
 
     async def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]:
-        """Top `basket_size` by `risk_adjusted_momentum`, within the
-        `universe_size`-member turnover-ranked universe on `data.as_of`.
+        """Top `basket_size` by `risk_adjusted_momentum`, within turnover
+        ranks `universe_skip + 1 .. universe_skip + universe_size` on
+        `data.as_of`.
 
         `as_of` is accepted to satisfy `Strategy` and never read directly --
         `data.as_of` is authoritative (`research/strategy.py`'s module
         docstring) and is what both `data.index_universe` and `data.candles`
         below are fenced at, inside `PointInTimeData` itself.
         """
-        members = await data.index_universe(size=self.universe_size)
+        ranked = await data.index_universe(size=self.universe_skip + self.universe_size)
+        members = ranked[self.universe_skip :]
 
         scored: list[_Scored] = []
         for member in members:
@@ -173,14 +202,20 @@ class Nifty200Momentum30(_MomentumReplica):
     """§5.7: Nifty 200 universe, top 30, semi-annual rebalance."""
 
     code = "nifty200_mom30"
+    universe_skip = 0
     universe_size = 200
     basket_size = 30
 
 
 class Midcap150Momentum50(_MomentumReplica):
-    """§5.7: Midcap 150 universe, top 50, semi-annual rebalance."""
+    """§5.7: Midcap 150 universe, top 50, semi-annual rebalance.
+
+    The Midcap 150 is turnover ranks 101-250 -- the top 250 less the top
+    100 -- never the top 150. See the module docstring (Ruling 56).
+    """
 
     code = "midcap150_mom50"
+    universe_skip = 100
     universe_size = 150
     basket_size = 50
 

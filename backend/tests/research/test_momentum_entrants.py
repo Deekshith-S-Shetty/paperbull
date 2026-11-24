@@ -23,6 +23,7 @@ alone -- confirmed against the real `risk_adjusted_momentum` for the exact
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
@@ -269,17 +270,167 @@ async def test_it_emits_no_position_for_an_index(db_session: AsyncSession) -> No
     assert index_id not in selected_ids
 
 
+async def _bulk_seed(
+    db_session: AsyncSession,
+    *,
+    symbol: str,
+    isin: str,
+    turnover: Decimal,
+    sessions: int,
+    drift: Decimal = Decimal(0),
+) -> int:
+    """`_seed_instrument`'s series, inserted in one statement and at a
+    turnover of the caller's choosing -- for the band fixtures below, which
+    need hundreds of names ranked by turnover rather than tied on it."""
+    instrument = await make_instrument(db_session, symbol=symbol, isin=isin)
+    rows = []
+    for t in range(sessions):
+        close = _price_at(t, Decimal("1000"), drift)
+        rows.append(
+            {
+                "instrument_id": instrument.id,
+                "trade_date": AS_OF - timedelta(days=sessions - 1 - t),
+                "open": close,
+                "high": close + Decimal("1.0000"),
+                "low": close - Decimal("1.0000"),
+                "close": close,
+                "prev_close": close,
+                "volume": 1000,
+                "turnover": turnover,
+                "source": "test",
+            }
+        )
+    await db_session.execute(insert(CandleDaily), rows)
+    return instrument.id
+
+
+def _turnover_of_rank(rank: int) -> Decimal:
+    """Strictly decreasing in `rank` (1 = most traded), so the turnover
+    ranking is total and no tie-break decides a band edge."""
+    return Decimal(1_000_000 - 1_000 * rank)
+
+
+async def test_midcap150_mom50_is_turnover_ranks_101_to_250_never_the_top_100(
+    db_session: AsyncSession,
+) -> None:
+    """**H2 of the M3c whole-branch review.** NSE's Midcap 150 is the band
+    ranked after the Nifty 100, so the replica's universe is turnover ranks
+    101-250. The first version asked for the top 150, a strict prefix of
+    `nifty200_mom30`'s universe. Ruling 56.
+
+    The fixture is built so that each wrong band selects a different set:
+
+    - ranks 1-100 (`BIG`) carry the **best** momentum in the fixture
+      (`_drift(0)`), with full history. Any of them inside the universe is
+      selected, because there are 50 slots and only two other scorable names
+      -- so a skip of 0 selects fifty `BIG`s;
+    - rank 101 (`EDGE`, `_drift(10)`) and rank 250 (`LAST`, `_drift(15)`)
+      are the band's two edges, with full history. Both must be selected;
+      a band that started at 102 or stopped at 249 loses one;
+    - ranks 102-249 (`BAND`) have 20 candles: inside the turnover window,
+      so they rank, but short of the 253 `risk_adjusted_momentum` needs, so
+      they score `None` and cannot crowd the edges out;
+    - ranks 251-260 (`SMALL`, `_drift(5)`, better than both edges) are just
+      outside, so a band that ran past 250 selects them.
+
+    **The first call is the empty-band case, and it is a real one.** With
+    only the hundred `BIG` names seeded, the band is empty and the entrant
+    selects nothing -- early in a backtest, a universe of 100 or fewer
+    eligible names gives this replica no basket. `nifty200_mom30` on the
+    same data selects 30 of them, which is what proves the empty result
+    comes from the band and not from `BIG` failing to score (catalogue D).
+    """
+    assert Midcap150Momentum50.universe_skip == 100
+    assert Midcap150Momentum50.universe_size == 150
+    assert Nifty200Momentum30.universe_skip == 0
+
+    full = FULL_HISTORY_SESSIONS
+    big = {
+        await _bulk_seed(
+            db_session,
+            symbol=f"BIG{rank:03d}",
+            isin=f"INEBIG{rank:03d}01",
+            turnover=_turnover_of_rank(rank),
+            sessions=full,
+            drift=_drift(0),
+        )
+        for rank in range(1, 101)
+    }
+    await db_session.commit()
+
+    data = PointInTimeData(db_session, AS_OF)
+    assert await MIDCAP150_MOM50.select(data.as_of, data) == []
+    assert len({p.instrument_id for p in await NIFTY200_MOM30.select(data.as_of, data)} & big) == 30
+
+    edge = await _bulk_seed(
+        db_session,
+        symbol="EDGE101",
+        isin="INEEDGE10101",
+        turnover=_turnover_of_rank(101),
+        sessions=full,
+        drift=_drift(10),
+    )
+    for rank in range(102, 250):
+        await _bulk_seed(
+            db_session,
+            symbol=f"BAND{rank:03d}",
+            isin=f"INEBAND{rank:03d}1",
+            turnover=_turnover_of_rank(rank),
+            sessions=20,
+        )
+    last = await _bulk_seed(
+        db_session,
+        symbol="LAST250",
+        isin="INELAST25001",
+        turnover=_turnover_of_rank(250),
+        sessions=full,
+        drift=_drift(15),
+    )
+    small = {
+        await _bulk_seed(
+            db_session,
+            symbol=f"SMALL{rank:03d}",
+            isin=f"INESMALL{rank:03d}",
+            turnover=_turnover_of_rank(rank),
+            sessions=full,
+            drift=_drift(5),
+        )
+        for rank in range(251, 261)
+    }
+    await db_session.commit()
+
+    data = PointInTimeData(db_session, AS_OF)
+    selected = {p.instrument_id for p in await MIDCAP150_MOM50.select(data.as_of, data)}
+
+    assert not selected & big, "a top-100 name is inside the Midcap 150 universe"
+    assert not selected & small, "a name ranked past 250 is inside the Midcap 150 universe"
+    assert selected == {edge, last}
+
+
 async def test_midcap150_mom50_takes_fifty_at_one_fiftieth(
     db_session: AsyncSession,
 ) -> None:
-    """Same scoring, a different universe and a different basket size (150
-    Midcap names / top 50, instead of Nifty 200 / top 30). Asserting both
+    """Same scoring, a different universe and a different basket size (the
+    Midcap band / top 50, instead of Nifty 200 / top 30). Asserting both
     the boundary (rank 50 in, rank 51 out) and the individual weight
     (one-fiftieth) so a copy-paste that left either `basket_size = 30` or
     the nifty200 weight in this class fails here rather than in production.
+
+    A hundred `TOP` names out-trade every `MC` name, so the `MC` names are
+    turnover ranks 101-151 and sit inside the band. They have 20 candles,
+    enough to rank and too few to score, so they never take a basket slot.
     """
     assert Midcap150Momentum50.universe_size == 150
     assert Midcap150Momentum50.basket_size == 50
+
+    for rank in range(1, 101):
+        await _bulk_seed(
+            db_session,
+            symbol=f"TOP{rank:03d}",
+            isin=f"INETOP{rank:03d}01",
+            turnover=TURNOVER * 2,
+            sessions=20,
+        )
 
     ids: dict[str, int] = {}
     for i in range(51):
