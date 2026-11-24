@@ -589,14 +589,105 @@ computed by identical arithmetic rather than by two implementations that agree
 today. Running it through the ordinary simulation instead reports a CAGR of 0,
 which is correct for a book that never traded and useless as a benchmark.
 
-**Two things to know before trusting a number out of this package.** Every
+**One thing to know before trusting a number out of this package.** Every
 figure it can produce today comes from fixtures: the 10-year `make backfill` has
 never been run, and the index series the benchmark needs has no backfill path at
-all. And a rebalance deliberately does not resize a position it re-selects,
-which **understates turnover and cost drag** for any rebalance strategy -- a
-known, documented position that M3c must settle with a measurement before the
-momentum replicas ship, rather than an accident.
+all.
+
+**M3a shipped with a rebalance that deliberately did not resize a position it
+re-selects; M3c measured it and reversed it.** The original rule understated
+turnover and cost drag for every rebalance strategy -- a known, documented
+position at the time, held pending a measurement. M3c's measurement on a real
+entrant (`nifty200_mom30`, four semi-annual rebalances) found turnover and cost
+drag understated by 43% and 57%, and the guard installed to make a reversal
+"loud" could never fire for an equal-weight entrant in the first place. A
+rebalance now re-weights what it re-selects. See the Strategy Arena section
+below and `docs/superpowers/notes/2026-11-22-m3c-rulings.md`.
 
 The decisions this milestone took against its own plan and against the spec are
 in `docs/superpowers/notes/2026-11-14-m3a-rulings.md`; what it left undone is in
 `docs/superpowers/notes/2026-11-14-m3a-deferred.md`.
+
+## Strategy Arena (M3c)
+
+**Still no screen and no endpoint.** M3c adds five entrants and the champion
+rule on top of M3a's foundation; its deliverable is a champion chosen from
+figures one backtester computed, which is what makes it a foundation for M3d
+rather than a feature.
+
+| `backend/src/paperbull/research/` | What it is |
+|---|---|
+| `index_universe.py` | Point-in-time index membership, reconstructed from the survivorship-free universe, ranked by turnover |
+| `factors.py` | The scoring primitives every entrant below shares: total return, realised volatility, risk-adjusted momentum, regression slope x R-squared, ATR |
+| `entrants/momentum.py` | `nifty200_mom30`, `midcap150_mom50` -- Positional, semi-annual |
+| `entrants/lowvol50.py` | `lowvol50` -- Long-term, quarterly |
+| `entrants/clenow_momentum.py` | `clenow_momentum` -- Positional, weekly |
+| `entrants/dual_momentum.py` | `dual_momentum` -- Long-term, monthly |
+| `champion.py` | §5.7's champion rule over a set of `BacktestResult`s |
+
+**Index universes here are turnover-ranked reconstructions, not licensed index
+membership, and that divergence is load-bearing.** No table in this codebase
+holds index-constituent history, and NSE's own constituent lists carry no
+date -- they are a snapshot of *today's* membership, which would inject
+survivorship bias in the flattering direction if backtested against. §5.7
+authorises the alternative in its own words ("approximations of published
+methodologies, not licensed index data"), so `index_universe_at` reconstructs
+a point-in-time Nifty-200/Midcap-150-sized universe from the Bhavcopy universe
+and ranks it by **average daily turnover** -- not NSE's free-float market
+capitalisation, which this database cannot compute (no shares-outstanding or
+promoter-holding figures exist here). The two rankings select overlapping but
+different sets, so every replica's CAGR here is a replica of *a turnover-ranked
+N*, not a figure directly comparable to the published index.
+
+**`nifty200_mom30` / `midcap150_mom50`** rank their universe by
+`risk_adjusted_momentum` (6- and 12-month total return, divided by 12-month
+volatility) and hold the top names at a fixed `1 / basket_size` weight,
+re-selected semi-annually. **`lowvol50`** ranks the Nifty 500 by ascending
+1-year realised volatility and holds the lowest 50, quarterly. Both entrant
+families now **re-weight a position they re-select at rebalance** rather than
+leaving its share count untouched -- M3a's original rule did not, and M3c
+measured that choice before reversing it (see the M3a section above and
+`docs/superpowers/notes/2026-11-22-m3c-rulings.md`).
+
+**`clenow_momentum`** ranks by annualised 90-day regression-slope x
+R-squared and sizes each position by ATR risk parity, buying only while the
+Nifty 50 is above its own 200-day moving average -- a gate that halts new
+entries without liquidating the book, which is why it is this milestone's one
+*stateful* entrant (`self._held`; do not assume its exported singleton is safe
+to reuse across concurrent runs, see the deferred note). §5.7 states no stop
+rule for it, so it ships stopless.
+
+**`dual_momentum`** rotates monthly between NIFTYBEES, MID150BEES and
+GOLDBEES by trailing 12-month return, holding cash if the winner's own
+momentum is negative. All three legs are real, tradeable ETF proxies run
+through the same backtester as every other entrant -- not a stitched index
+series -- because §5.7 requires every entrant to run through "the same data
+... the same backtester and the same paper-trading engine", and a stitched
+series would report `turnover == 0.0` and so could never pass the champion
+rule below. LIQUIDBEES was excluded: its price sits flat at roughly 999.99-
+1000.00 every session because it distributes yield as units, which makes it
+cash under another name rather than a liquid-fund proxy.
+
+**The champion rule (`champion.py`)** implements §5.7's four clauses as pure
+functions over `BacktestResult`s, per horizon slot: the default view picks the
+highest CAGR after costs among entrants with max drawdown <= 25%; the
+max-return toggle drops that limit; a challenger needs a lead of one
+percentage point of CAGR to displace an incumbent; and once 12 months of live
+results exist, live CAGR is weighted equally with the backtest CAGR. Two
+decisions go beyond that text and are the owner's to keep or reverse --
+**the drawdown gate reads the worse of backtest and live, once live counts**,
+and **an entrant with `turnover == 0` can never be champion**, which in a bear
+window can hand the slot to a losing entrant over one that correctly sat in
+cash. Both are detailed, with their costs, in
+`docs/superpowers/notes/2026-11-24-m3c-deferred.md`.
+
+`nifty50_bh` is **excluded from every slot by code**, not by any figure
+(`BENCHMARK_CODES`), because §5.7 gives it the slot "benchmark" rather than a
+horizon -- and the champion rule reads an entrant's **`turnover`**, never its
+`trades`, to decide whether it ever traded, because `trades` counts only
+*closed* round trips and a book that bought once and is still holding would
+otherwise look exactly like one that never ran.
+
+The decisions this milestone took against its own plan and against the spec
+are in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; what it left undone
+is in `docs/superpowers/notes/2026-11-24-m3c-deferred.md`.
