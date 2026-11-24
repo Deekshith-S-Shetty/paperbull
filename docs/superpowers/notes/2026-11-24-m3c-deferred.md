@@ -4,8 +4,10 @@ M3c built §5.7's entrant set beyond the benchmark and its champion rule:
 `index_universe.py` (point-in-time, turnover-ranked index reconstruction),
 `factors.py` (the shared scoring primitives), `nifty200_mom30`,
 `midcap150_mom50`, `lowvol50`, `clenow_momentum`, `dual_momentum`, and
-`champion.py`. Six of §5.7's eleven entrant rows now exist (`nifty50_bh` from
-M3a plus these five); the champion rule applies to all of them.
+`champion.py`. §5.7's entrant table has nine rows naming eleven entrant
+codes; six of those codes now exist (`nifty50_bh` from M3a plus these five).
+The champion rule competes the five M3c entrants; `nifty50_bh` is excluded
+from every slot by code, as the benchmark (Ruling 50).
 
 The decisions this milestone actually took, and why the code departs from its
 own plan, are in `docs/superpowers/notes/2026-11-22-m3c-rulings.md` — written
@@ -98,12 +100,68 @@ nothing in M3c's work bears on them.
 through the trading engine, and a Track-record leaderboard with overlaid
 equity curves. `PortfolioKind.MODEL` exists at
 `backend/src/paperbull/trading/enums.py:53-57` and **still has no writer** —
-`grep -rn "PortfolioKind.MODEL" backend/src` finds only the enum's own
-definition. This was split out of M3c's plan because it writes through the
+`grep -rn "PortfolioKind.MODEL" backend/src` finds no line at all (the
+definition itself is spelled `MODEL = "model"` inside `class PortfolioKind`,
+so it does not match either). This was split out of M3c's plan because it writes through the
 live trading engine and adds API and frontend surface, where everything M3c
 built is read-only research with no API and no screen. The champion rule
 (`champion.py`'s `Entrant.live` / `live_months`) is already shaped to receive
 a live result once one exists; nothing populates those fields today.
+
+### The Swing slot has no champion until M4
+
+No shipped entrant declares `Horizon.SWING`. §5.7's only Swing row is
+`ml_swing`, blocked above on M4, so `choose_champion(horizon=SWING)` returns
+`None` in both views. **The consequence for M3d:** its Swing Recommendations
+page has no champion and therefore no picks to show until M4 ships an
+entrant for that slot (M3c Ruling 60). Do not fill it by promoting a
+Positional entrant; its picks are not on a Swing horizon. **Owner: M4**, with
+M3d planning around the gap.
+
+---
+
+## Whole-branch review residue: ruled, with an owner
+
+Raised by the whole-branch review (`.superpowers/sdd/2026-11-19-m3c-arena-entrants/whole-branch-review.md`)
+and closed by its fix wave as rulings, not code, because the fix belongs to a
+plan that does not exist yet.
+
+### `clenow_momentum`'s regime gate leaks after a refused entry
+
+`self._held` records what `select` returned, not what filled. A name whose
+last gate-open entry was declined (`DONT_CHASE`, `CASH`, `NO_FILL_BAR`,
+`BELOW_ONE_SHARE`) is still in `_held`, so if the gate then shuts while it is
+ranked, the backtester enters it with the gate shut — §5.7's "buy only when
+Nifty 50 > 200-DMA" is broken for that name (M3c Ruling 57).
+`test_known_limitation_a_refused_entry_is_bought_after_the_gate_shuts`
+(`backend/tests/research/test_clenow_momentum.py`) pins the current
+behaviour end to end. **The fix needs holdings visible to `select()`** —
+holdings in the `Strategy` protocol, or a `TargetPosition` marker meaning
+"resize if held, never open" that the backtester (and later the live engine)
+honours by skipping and recording a would-be entry. **Owner: the
+model-portfolio follow-on plan**, which owns the protocol's next change
+because running entrants live through the engine meets the same problem.
+When it lands, invert that test's last assertion and rename it.
+
+### Recovery time is carried by neither `BacktestResult` nor `Champion`
+
+§5.7's max-return champion is *"shown with its worst drawdown **and recovery
+time** prominently"*, and §5.7's per-entrant metric list includes recovery
+time. Nothing in `research/` computes it; `champion.py`'s docstring quotes
+the clause and no ruling assigned it until M3c Ruling 59. It is computable
+from the equity curve `run_simulation` already returns, so it is a new
+`BacktestResult` field rather than a backtester redesign. **Owner: the Arena
+leaderboard follow-on plan**, the first caller that displays it.
+
+### `Entrant.horizon` is supplied by the caller, not read from the strategy
+
+`champion.py`'s `Entrant` takes `horizon` as a constructor argument, so
+nothing ties an entrant's slot to the `Strategy.horizon` it declares — a
+caller can put `lowvol50` in the Positional slot and the rule will rank it
+there. Nothing constructs an `Entrant` in `backend/src` today (see
+"`Entrant.live` / `live_months` have no populator" below). **Owner: M3d**,
+alongside the `BENCHMARK_CODES` marker item below: the first leaderboard
+caller should build `Entrant`s from strategies, reading `horizon` off them.
 
 ---
 

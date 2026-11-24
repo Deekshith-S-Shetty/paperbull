@@ -21,7 +21,7 @@ The task brief and Ruling 14 both describe the quantity at stake as a *weight*:
 the basket composition changes — the difference may be modest."
 
 **That is not what this entrant does, and the difference is why the measured
-effect is 43% rather than 0.3%.** `entrants/momentum.py` pins the weight to
+effect is a 43% rise in turnover rather than 0.3%.** `entrants/momentum.py` pins the weight to
 `1 / basket_size`, *not* `1 / len(selected)` — its own docstring says so and
 `test_every_selected_weight_is_one_thirtieth` pins it. So the declared weight
 of a `nifty200_mom30` position is `0.033333` on **every** rebalance, whatever
@@ -105,10 +105,15 @@ them.
 
 **1. The understatement is material, and it is in exactly the two metrics
 Ruling 14 named.** §5.4 lists turnover and cost drag among the deciding
-metrics, and R1 understated this entrant's by **43%** and **57%**. §5.7 records
-"~4–5% p.a. cost drag from turnover" as the expectation these figures are
-checked against; a 57% understatement of the drag is not a rounding difference
-against an expectation stated to one significant figure.
+metrics. Reversing R1 **raised** this entrant's by **43.0%** and **56.7%**;
+read the other way, R1 **understated** them by **30.1%** and **36.2%** of the
+corrected figures. (An earlier version of this paragraph said "understated by
+43% and 57%", which is the rise expressed as if it were the shortfall —
+corrected in the M3c whole-branch fix wave, Ruling 61. Recompute from the table
+above: `1.0334943307 / 0.7225244033 − 1` and `1 − 0.7225244033 / 1.0334943307`.)
+§5.7 records "~4–5% p.a. cost drag from turnover" as the expectation these
+figures are checked against; a drag understated by more than a third is not a
+rounding difference against an expectation stated to one significant figure.
 
 **2. R1 did not flatter this entrant's CAGR — it depressed it.** Ruling 14
 predicted the error would "flatter exactly the entrants it applies to", via the

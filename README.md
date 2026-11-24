@@ -598,9 +598,11 @@ all.
 re-selects; M3c measured it and reversed it.** The original rule understated
 turnover and cost drag for every rebalance strategy -- a known, documented
 position at the time, held pending a measurement. M3c's measurement on a real
-entrant (`nifty200_mom30`, four semi-annual rebalances) found turnover and cost
-drag understated by 43% and 57%, and the guard installed to make a reversal
-"loud" could never fire for an equal-weight entrant in the first place. A
+entrant (`nifty200_mom30`, four semi-annual rebalances) found that
+re-weighting raised turnover by 43% and cost drag by 57% -- so the original
+rule had understated them by 30.1% and 36.2% -- and the guard installed to make
+a reversal "loud" could never fire for an equal-weight entrant in the first
+place. A
 rebalance now re-weights what it re-selects. See the Strategy Arena section
 below and `docs/superpowers/notes/2026-11-22-m3c-rulings.md`.
 
@@ -617,8 +619,8 @@ rather than a feature.
 
 | `backend/src/paperbull/research/` | What it is |
 |---|---|
-| `index_universe.py` | Point-in-time index membership, reconstructed from the survivorship-free universe, ranked by turnover |
-| `factors.py` | The scoring primitives every entrant below shares: total return, realised volatility, risk-adjusted momentum, regression slope x R-squared, ATR |
+| `index_universe.py` | Point-in-time index membership, reconstructed from the survivorship-free universe, ranked by turnover over the market's last 20 sessions |
+| `factors.py` | The scoring primitives every entrant below shares: level and total return, realised volatility, risk-adjusted momentum, regression slope x R-squared, ATR |
 | `entrants/momentum.py` | `nifty200_mom30`, `midcap150_mom50` -- Positional, semi-annual |
 | `entrants/lowvol50.py` | `lowvol50` -- Long-term, quarterly |
 | `entrants/clenow_momentum.py` | `clenow_momentum` -- Positional, weekly |
@@ -632,14 +634,25 @@ date -- they are a snapshot of *today's* membership, which would inject
 survivorship bias in the flattering direction if backtested against. §5.7
 authorises the alternative in its own words ("Index replicas are
 approximations of published methodologies (not licensed index data)"), so `index_universe_at` reconstructs
-a point-in-time Nifty-200/Midcap-150-sized universe from the Bhavcopy universe
-and ranks it by **average daily turnover** -- not NSE's free-float market
-capitalisation, which this database cannot compute (no shares-outstanding or
-promoter-holding figures exist here). The two rankings select overlapping but
-different sets, so every replica's CAGR here is a replica of *a turnover-ranked
-N*, not a figure directly comparable to the published index.
+point-in-time membership from the Bhavcopy universe and ranks it by **average
+daily turnover** -- not NSE's free-float market capitalisation, which this
+database cannot compute (no shares-outstanding or promoter-holding figures
+exist here). The two rankings select overlapping but different sets, so every
+replica's CAGR here is a replica of *a turnover-ranked N*, not a figure
+directly comparable to the published index.
 
-**`nifty200_mom30` / `midcap150_mom50`** rank their universe by
+Two details decide which names a replica can hold. **The turnover window is
+the market's last 20 sessions**, not each name's own last 20 candles, so a
+name that has stopped trading has no candles in it and drops out; a name that
+trades on fewer than 15 of those sessions is excluded, which also excludes a
+legitimately illiquid stock that misses sessions. And **a universe is a rank
+band, not always a prefix**: the Nifty 200 and Nifty 500 replicas take the top
+200 and top 500, but the Midcap 150 is ranks 101-250, because NSE's Midcap 150
+excludes the Nifty 100 by definition. Early in a backtest, with 100 or fewer
+eligible names, `midcap150_mom50` therefore has no universe and holds nothing.
+
+**`nifty200_mom30` / `midcap150_mom50`** rank their universe (top 200; ranks
+101-250) by
 `risk_adjusted_momentum` (6- and 12-month total return, divided by 12-month
 volatility) and hold the top names at a fixed `1 / basket_size` weight,
 re-selected semi-annually. **`lowvol50`** ranks the Nifty 500 by ascending
@@ -653,9 +666,14 @@ measured that choice before reversing it (see the M3a section above and
 R-squared and sizes each position by ATR risk parity, buying only while the
 Nifty 50 is above its own 200-day moving average -- a gate that halts new
 entries without liquidating the book, which is why it is this milestone's one
-*stateful* entrant (`self._held`; do not assume its exported singleton is safe
-to reuse across concurrent runs, see the deferred note). §5.7 states no stop
-rule for it, so it ships stopless.
+*stateful* entrant (`self._held`; do not reuse its exported singleton across
+more than one run, sequential or concurrent -- a later run inherits the
+earlier one's `_held` -- see the deferred note). **The gate has a known leak:**
+`_held` records what the entrant asked for, not what filled, so a name whose
+last gate-open entry was refused (for example by the don't-chase limit) is
+bought after the gate shuts. Fixing it needs holdings in the `Strategy`
+protocol, which is the model-portfolio follow-on plan's change; a test pins
+the current behaviour. §5.7 states no stop rule for it, so it ships stopless.
 
 **`dual_momentum`** compares Nifty 50, Midcap 150 and gold by trailing
 12-month return each month, and holds the winner, or cash if the winner's
@@ -683,6 +701,12 @@ and **an entrant with `turnover == 0` can never be champion**, which in a bear
 window can hand the slot to a losing entrant over one that correctly sat in
 cash. Both are detailed, with their costs, in
 `docs/superpowers/notes/2026-11-24-m3c-deferred.md`.
+
+**The Swing slot has no champion until M4.** No shipped entrant declares
+`Horizon.SWING`: §5.7's only Swing row is `ml_swing`, which needs M4's model
+infrastructure. So `choose_champion(horizon=SWING)` returns `None` in both
+views, and a Swing Recommendations page has no champion's picks to show until
+then.
 
 `nifty50_bh` is **excluded from every slot by code**, not by any figure
 (`BENCHMARK_CODES`), because §5.7 gives it the slot "benchmark" rather than a

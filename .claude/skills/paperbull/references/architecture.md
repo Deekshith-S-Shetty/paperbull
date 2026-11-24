@@ -40,13 +40,14 @@ Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchm
 |---|---|
 | `numeric.py` | **The only `Decimal`↔`float` boundary.** `to_float`, `from_float`, and the scale constants. |
 | `universe.py` | `universe_at(session, as_of)` — the survivorship-free, point-in-time tradeable universe. Excludes indices. |
-| `index_universe.py` | `index_universe_at(...)` — point-in-time reconstruction of an index's membership, ranked by turnover. A declared approximation; see [phases.md](phases.md). |
+| `index_universe.py` | `index_universe_at(...)` — point-in-time reconstruction of an index's membership, ranked by mean turnover over the **market's** last `lookback_days` sessions (the distinct `candles_daily.trade_date`s ≤ `as_of`), so a name that stopped trading drops out. One grouped query, not one per member. Does **not** use `average_daily_traded`, which the live engine shares. A declared approximation; see [phases.md](phases.md). |
 | `pit.py` | `PointInTimeData` — the lookahead-safe accessor. `candles`, `candles_since`, `universe`, `index_universe`, `index_series`, all `async`, all fenced at `as_of`. |
 | `strategy.py` | §5.7's `Strategy` Protocol, `TargetPosition`, `Horizon`, `RebalanceSchedule`. Types only. |
-| `factors.py` | Scoring primitives the entrants share: `total_return`, `realised_volatility`, `risk_adjusted_momentum`, `regression_slope_r2`, `average_true_range`. |
+| `factors.py` | Scoring primitives the entrants share: `level_return` (the single return body, over bare levels — `dual_momentum` scores index series with it), `total_return` (delegates to it, over candles), `realised_volatility`, `risk_adjusted_momentum`, `regression_slope_r2`, `average_true_range`. |
 | `costs.py` | Bridges the engine's own `charge_breakdown` into a per-trade cost. **No rate tables of its own.** |
 | `backtest.py` | `run_backtest`, `run_simulation`, `score_curve`, `BacktestResult`, `BacktestRun`. |
-| `entrants/` | §5.7's Arena entrants, one module each. |
+| `entrants/` | §5.7's Arena entrants, one module each. A replica's universe is a turnover-rank **band**: `universe_skip` + `universe_size` on the momentum replicas (`midcap150_mom50` is ranks 101–250). |
+| `champion.py` | §5.7's champion rule as pure functions over `BacktestResult`s: `Entrant`, `Champion`, `choose_champion`, `BENCHMARK_CODES`. Takes results, never strategies. |
 
 **Why `research/` is a separate package from `trading/`:** `trading/` is the live engine — locked, transactional, user-facing. Research is read-only and batch. Keeping them apart is also what lets `costs.py` *import* the engine's charge rules **without the engine ever importing research**. That one-way edge is load-bearing; do not invert it.
 
