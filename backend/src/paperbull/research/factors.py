@@ -1,6 +1,6 @@
 """§5.7's shared scoring primitives -- one definition of each factor, not four.
 
-Four Strategy Arena entrants (`nifty200_mom30`, `midcap150_mom50`,
+Five Strategy Arena entrants (`nifty200_mom30`, `midcap150_mom50`,
 `clenow_momentum`, `lowvol50`, and `dual_momentum` by extension) each read
 §5.7's entrant table and compute "6-month return", "volatility" or a
 "regression slope" over their own universe. If each entrant's module wrote

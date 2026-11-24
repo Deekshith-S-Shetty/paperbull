@@ -65,9 +65,10 @@ weight. M3c reversed that ruling
 re-weights every name it keeps to `_target_qty(equity, weight, close)`, so
 this entrant *does* trade at every rebalance even though its weights never
 move -- equity and prices do. Measured on this entrant over four semi-annual
-rebalances, re-weighting raised turnover by 43% and cost drag by 57% over
-the rule that did not (equivalently, that rule understated them by 30% and
-36%); the R1 note has the raw figures. A fixed denominator is still the
+rebalances, re-weighting raised turnover by 43.0% and cost drag by 56.7%
+over the rule that did not -- equivalently, that rule understated them by
+30.1% and 36.2%. The reversed figures are asserted in `test_r1_resize.py`;
+the R1 note has both sets. A fixed denominator is still the
 right reading of "top N"; it simply never implied a fixed share count.
 
 **A `None` score means ineligible, never zero.** `risk_adjusted_momentum`

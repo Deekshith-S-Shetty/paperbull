@@ -144,14 +144,29 @@ an instrument that could not have been bought.
 `CASH_BUFFER`, about 2.5% above the signal close. On a rotation day,
 `_net_day_orders` returns sells before buys, so the old ETF's proceeds fund
 the new one. **The cost:** that buffer is the entire margin. If the ETF
-being sold gaps down at the rotation open by more than about **2.2%**, its
-proceeds no longer cover the new buy. (Measured on a 250 close: a 245.00
-open rotates, a 244.00 open does not.) The buy is then declined `CASH`, and
-the entrant sits in cash until the next monthly rebalance. A lower weight
-would widen the margin by leaving part of the book permanently in 0% cash,
+being sold gaps down at the rotation open by about **2.2%** or more, its
+proceeds no longer cover the new buy. (On a 250 close: a 244.75 open, a
+2.1% gap, rotates; a 244.50 open, 2.2%, does not.) The buy is then declined
+`CASH`, and the entrant sits in cash until the next monthly rebalance. A
+lower weight would widen the margin by leaving more of the book in 0% cash,
 which taxes every month to insure a few.
-`test_a_rotation_after_a_gap_down_is_declined_for_cash` pins where that
-margin runs out.
+`test_a_rotation_after_a_gap_down_is_declined_for_cash` asserts both sides
+of that boundary.
+
+**Weight 1 is not the whole book, and holding it costs a trade a month
+(Ruling 58).** The same buffered denominator that makes weight 1 fill means
+`_target_qty` sizes a weight-1 position to about 97.5% of equity, so the
+book carries a ~2.5% cash buffer -- and since M3c reversed R1, a rebalance
+re-weights the name it keeps. So on every monthly rebalance on which the
+same leg wins, the book trades to restore that buffer: a `RESIZE` sell
+after a rise (paying the ₹15.34 depository charge, as every sell day does),
+a `RESIZE` buy after a fall, and a small trim even on a flat month, because
+the entry's charges moved equity. That is up to one small fill a month
+that "hold the winner" does not suggest, each paying one order's charges.
+The whole-branch review measured it as small against the book; no test
+asserts a figure for it, so none is quoted here. Accepted, not changed:
+suppressing a resize for one entrant would re-open R1 for it, and the
+buffer is what makes the rotation fill at all.
 
 **Cadence is `RebalanceSchedule.MONTHLY`, enforced by the backtester.**
 `run_backtest` calls `select` on the window's first day and on the first

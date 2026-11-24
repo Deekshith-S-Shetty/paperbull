@@ -627,7 +627,10 @@ async def test_weight_one_fills_on_entry_and_on_rotation(db_session: AsyncSessio
     assert run.declines == ()
 
 
-@pytest.mark.parametrize("nifty_open,bought", [("245.00", True), ("244.00", False)])
+@pytest.mark.parametrize(
+    "nifty_open,bought",
+    [("245.00", True), ("244.75", True), ("244.50", False), ("244.00", False)],
+)
 async def test_a_rotation_after_a_gap_down_is_declined_for_cash(
     db_session: AsyncSession, nifty_open: str, bought: bool
 ) -> None:
@@ -639,9 +642,14 @@ async def test_a_rotation_after_a_gap_down_is_declined_for_cash(
     about 0.9773 of the book including slippage and charges. The book is
     about 0.977 NIFTYBEES and 0.023 cash. Selling at a gap-down g, with about
     0.15% of slippage and charges, leaves 1 - 0.977(g + 0.0015). That covers
-    the buy only while g <= 0.0227 / 0.977 - 0.0015, about 2.2%. So a 2.0%
+    the buy only while g <= 0.0227 / 0.977 - 0.0015, about 2.17%. So a 2.0%
     gap (245.00) still rotates, and a 2.4% gap (244.00) is declined `CASH`,
-    leaving the entrant in cash until the next monthly rebalance."""
+    leaving the entrant in cash until the next monthly rebalance.
+
+    The middle pair is the boundary itself, one quarter-rupee tick either
+    side: 244.75 (a 2.1% gap) rotates and 244.50 (2.2%) does not. It was a
+    review probe until it was added here, and `dual_momentum.py`'s
+    docstring quotes it, so it is asserted rather than left as prose."""
     nifty = levels(285, at={i: "110" for i in range(261, 285)})
     midcap = levels(285, at={261: "90", **{i: "300" for i in range(262, 285)}})
     await seed_series(db_session, NIFTY, nifty)
