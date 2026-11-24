@@ -630,8 +630,8 @@ membership, and that divergence is load-bearing.** No table in this codebase
 holds index-constituent history, and NSE's own constituent lists carry no
 date -- they are a snapshot of *today's* membership, which would inject
 survivorship bias in the flattering direction if backtested against. §5.7
-authorises the alternative in its own words ("approximations of published
-methodologies, not licensed index data"), so `index_universe_at` reconstructs
+authorises the alternative in its own words ("Index replicas are
+approximations of published methodologies (not licensed index data)"), so `index_universe_at` reconstructs
 a point-in-time Nifty-200/Midcap-150-sized universe from the Bhavcopy universe
 and ranks it by **average daily turnover** -- not NSE's free-float market
 capitalisation, which this database cannot compute (no shares-outstanding or
@@ -657,9 +657,12 @@ entries without liquidating the book, which is why it is this milestone's one
 to reuse across concurrent runs, see the deferred note). §5.7 states no stop
 rule for it, so it ships stopless.
 
-**`dual_momentum`** rotates monthly between NIFTYBEES, MID150BEES and
-GOLDBEES by trailing 12-month return, holding cash if the winner's own
-momentum is negative. All three legs are real, tradeable ETF proxies run
+**`dual_momentum`** compares Nifty 50, Midcap 150 and gold by trailing
+12-month return each month, and holds the winner, or cash if the winner's
+own momentum is negative. The equity legs are scored from their index
+series and gold from GOLDBEES's candles; the position is taken in the
+tradeable ETF for the winning leg (NIFTYBEES, MID150BEES or GOLDBEES). It
+trades real ETFs run
 through the same backtester as every other entrant -- not a stitched index
 series -- because §5.7 requires every entrant to run through "the same data
 ... the same backtester and the same paper-trading engine", and a stitched
