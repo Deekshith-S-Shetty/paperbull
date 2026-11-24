@@ -339,11 +339,12 @@ async def test_midcap150_mom50_is_turnover_ranks_101_to_250_never_the_top_100(
     eligible names gives this replica no basket. `nifty200_mom30` on the
     same data selects 30 of them, which is what proves the empty result
     comes from the band and not from `BIG` failing to score (catalogue D).
-    """
-    assert Midcap150Momentum50.universe_skip == 100
-    assert Midcap150Momentum50.universe_size == 150
-    assert Nifty200Momentum30.universe_skip == 0
 
+    The band's two literals are pinned in the identity test below, not
+    here, so that a wrong `universe_skip` fails this test on behaviour --
+    a `0 == 100` failure would show the constant moved, not that the
+    fixture can see it move.
+    """
     full = FULL_HISTORY_SESSIONS
     big = {
         await _bulk_seed(
@@ -457,7 +458,10 @@ async def test_midcap150_mom50_takes_fifty_at_one_fiftieth(
 
 
 def test_both_entrants_report_the_spec_s_identity() -> None:
-    """codes, Horizon.POSITIONAL, RebalanceSchedule.SEMIANNUAL for both."""
+    """codes, Horizon.POSITIONAL, RebalanceSchedule.SEMIANNUAL for both, and
+    each one's universe band as literals: the top 200, and ranks 101-250."""
+    assert (Nifty200Momentum30.universe_skip, Nifty200Momentum30.universe_size) == (0, 200)
+    assert (Midcap150Momentum50.universe_skip, Midcap150Momentum50.universe_size) == (100, 150)
     assert NIFTY200_MOM30.code == "nifty200_mom30"
     assert NIFTY200_MOM30.horizon is Horizon.POSITIONAL
     assert NIFTY200_MOM30.rebalance is RebalanceSchedule.SEMIANNUAL
