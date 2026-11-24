@@ -46,12 +46,15 @@ unclamped positions' worth in one name. Run this fixture before trusting it
 and it is the first boundary case in this file where the raw formula, on its
 own, would exceed `TargetPosition`'s `(0, 1]` bound.
 
-**The regime fixtures are 200-point Nifty 50 windows, never fewer.** `data.
-index_series(NIFTY_50, lookback=200)` needs 200 points to form a 200-DMA at
-all; `ClenowMomentum._regime_is_bullish` treats fewer than 200 as "cannot
-confirm the regime", which this file reads conservatively as gate-closed
-(see the entrant module's own docstring for why). Every gate test below
-seeds exactly 200.
+**The regime fixtures are 200-point Nifty 50 windows, with one deliberate
+exception.** `data.index_series(NIFTY_50, lookback=200)` needs 200 points to
+form a 200-DMA at all; `ClenowMomentum._regime_is_bullish` treats fewer than
+200 as "cannot confirm the regime", which this file reads conservatively as
+gate-closed (see the entrant module's own docstring for why). Every gate test
+seeds exactly 200 except `test_fewer_than_200_index_points_keep_the_gate_shut`,
+which straddles that floor at 199/200 -- until it was added, the floor's
+`return False` could be flipped to `return True` with the suite green (M3c
+whole-branch review, M3).
 
 **The "existing positions are held" fixture needs two `select()` calls on
 one `ClenowMomentum` instance, not two separate instances.** `select` is
@@ -67,15 +70,19 @@ accidentally inherit from test order.
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
+from paperbull.research.backtest import DeclineReason, FillReason, run_simulation
 from paperbull.research.entrants.clenow_momentum import CLENOW_MOMENTUM, ClenowMomentum
 from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import Horizon, RebalanceSchedule
+from paperbull.trading.enums import OrderSide
+from tests.research.test_backtest import RATES
 from tests.research.test_universe import make_instrument
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
@@ -372,6 +379,100 @@ async def test_a_very_low_atr_stock_is_clamped_into_bounds(db_session: AsyncSess
     assert position.weight == Decimal("1.000000")
 
 
+async def test_capacity_runs_out_across_several_names_and_the_last_admitted_is_clamped(
+    db_session: AsyncSession,
+) -> None:
+    """**The sum-to-at-most-1 half of the greedy fill, which had no witness
+    (M3c whole-branch review, M2).** The only other clamp fixture has one
+    name, where the remaining capacity is 1, so clamping to "what remains"
+    and clamping to 1 were the same number and either could stand in for
+    the other with the suite green.
+
+    Five names, ranked by slope (`drift` 0.0005 down to 0.0001), every one
+    with `offset = 1.5`, so ATR is exactly `3.0000` (the true range's
+    `high - low` term dominates: the day-to-day close moves at most ~0.52).
+    Raw weight `0.001 / (3 / close)` is about 0.34 each, so three of them
+    already ask for more than the whole book. By hand, at the 90th close of
+    each path:
+
+    | rank | close | raw weight | weight |
+    |---|---|---|---|
+    | 1 | 1045.4933 | 0.348498 | 0.348498 |
+    | 2 | 1036.2339 | 0.345411 | 0.345411 |
+    | 3 | 1027.0555 | 0.342352 | **0.306091** -- clamped to `1 - 0.693909` |
+    | 4 | 1017.9576 | 0.339319 | cut: no capacity left |
+    | 5 | 1008.9393 | 0.336313 | cut |
+
+    So the weights sum to exactly 1, the third name is the one clamped and
+    the two lowest-ranked are the ones cut. Clamping to 1 instead of to the
+    remainder gives the third name 0.342352 and a sum of 1.036261. The names
+    are inserted lowest rank first, so `instrument_id` order is the reverse
+    of rank order and an id-ordered fill would cut the wrong names.
+    """
+    as_of = _day(FULL_HISTORY_SESSIONS - 1)
+    await _seed_regime(db_session, _bullish_regime(as_of))
+
+    drifts = ["0.0005", "0.0004", "0.0003", "0.0002", "0.0001"]
+    ids: dict[int, int] = {}
+    for rank in reversed(range(5)):
+        ids[rank] = await _seed_instrument(
+            db_session,
+            symbol=f"CAP{rank}",
+            isin=f"INECAP{rank:04d}1",
+            end_date=as_of,
+            sessions=FULL_HISTORY_SESSIONS,
+            drift=Decimal(drifts[rank]),
+            offset=Decimal("1.5"),
+        )
+    await db_session.commit()
+
+    data = PointInTimeData(db_session, as_of)
+    selected = await ClenowMomentum().select(data.as_of, data)
+
+    weights = {p.instrument_id: p.weight for p in selected}
+    assert weights == {
+        ids[0]: Decimal("0.348498"),
+        ids[1]: Decimal("0.345411"),
+        ids[2]: Decimal("0.306091"),
+    }
+    assert sum(weights.values(), Decimal(0)) == Decimal("1.000000")
+
+
+@pytest.mark.parametrize(("points", "bought"), [(199, False), (200, True)])
+async def test_fewer_than_200_index_points_keep_the_gate_shut(
+    db_session: AsyncSession, points: int, bought: bool
+) -> None:
+    """**The "insufficient data means gate shut" floor, straddled (M3c
+    whole-branch review, M3).** Every other gate fixture seeds exactly 200
+    points, so the `len(series) < 200` branch never ran and flipping its
+    `return False` to `return True` left the suite green.
+
+    Both cases are the same strictly rising ramp, the last `points` of
+    `_bullish_regime` -- latest above the mean in either -- so the only
+    difference is the count. At 200 the gate opens and the name is bought;
+    at 199 the 200-DMA cannot be formed, the gate stays shut and nothing is.
+    This matters beyond the boundary: every backtest whose index history
+    starts inside its window spends its first ~200 sessions on this branch.
+    """
+    as_of = _day(FULL_HISTORY_SESSIONS - 1)
+    await _seed_regime(db_session, _bullish_regime(as_of)[200 - points :])
+    instrument_id = await _seed_instrument(
+        db_session,
+        symbol="HISLOPE",
+        isin="INEHISLOPE1",
+        end_date=as_of,
+        sessions=FULL_HISTORY_SESSIONS,
+        drift=Decimal("0.004"),
+        offset=Decimal("20"),
+    )
+    await db_session.commit()
+
+    data = PointInTimeData(db_session, as_of)
+    selected = {p.instrument_id for p in await ClenowMomentum().select(data.as_of, data)}
+
+    assert selected == ({instrument_id} if bought else set())
+
+
 async def test_the_gate_blocks_entries_when_nifty_50_is_at_or_below_its_200_dma(
     db_session: AsyncSession,
 ) -> None:
@@ -559,3 +660,110 @@ async def test_it_emits_no_position_for_an_index(db_session: AsyncSession) -> No
     selected_ids = {p.instrument_id for p in selected}
     assert equity_id in selected_ids
     assert index_id not in selected_ids
+
+
+def _weekdays(first: date, count: int) -> list[date]:
+    days: list[date] = []
+    day = first
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+async def test_known_limitation_a_refused_entry_is_bought_after_the_gate_shuts(
+    db_session: AsyncSession,
+) -> None:
+    """**KNOWN LIMITATION, pinned so that fixing it is a deliberate act.**
+    This test asserts behaviour §5.7 does not want. Ruling 57.
+
+    `self._held` records what `select` *returned*, not what the book
+    *filled*, because the `Strategy` protocol gives `select()` no view of
+    holdings. So when a gate-open week's entry is refused, the name is in
+    `_held` anyway; if the gate then shuts while it is still ranked, it
+    passes the "already held" filter, and the backtester -- which does see
+    the book, and sees nothing held -- issues an **ENTRY**. §5.7's "buy only
+    when Nifty 50 > 200-DMA" is broken for every name refused in the last
+    open week. `DONT_CHASE` is the realistic trigger, because momentum names
+    gap up at the open; `CASH`, `NO_FILL_BAR` and `BELOW_ONE_SHARE` do the
+    same.
+
+    The fix needs holdings in the protocol, or an engine-side "resize if
+    held, never open" flag, which is a protocol change owned by the
+    model-portfolio follow-on plan (deferred note). **When it lands, the
+    `ENTRY` on 2026-06-09 below must disappear: invert the last assertion
+    and rename this test, rather than deleting it.**
+
+    The sequence, one name, weekly buckets:
+
+    - Mon 2026-06-01, rebalance, gate open (200 rising Nifty points end
+      here): AAA is selected;
+    - Tue 06-02: AAA opens 3% above Monday's close, over §5.5's +2% cap:
+      declined `DONT_CHASE`, `held == 0`;
+    - Mon 06-08, rebalance, gate shut (five Nifty points at 5,000 since):
+      AAA is still the only ranked name and is in `_held`;
+    - Tue 06-09: AAA is bought, `ENTRY`, with the gate shut.
+
+    A fresh instance on 06-08 selects nothing, which is what shows the gate
+    is shut there rather than assumed.
+    """
+    window = _weekdays(date(2026, 6, 1), 10)
+    rebalance_1, gap_day, rebalance_2, entry_day = window[0], window[1], window[5], window[6]
+    assert (rebalance_1, gap_day, rebalance_2, entry_day) == (
+        date(2026, 6, 1),
+        date(2026, 6, 2),
+        date(2026, 6, 8),
+        date(2026, 6, 9),
+    )
+    history = [d for d in _weekdays(date(2026, 1, 1), 200) if d < rebalance_1][
+        -(FULL_HISTORY_SESSIONS - 1) :
+    ]
+    days = history + window
+    assert days.index(rebalance_1) == FULL_HISTORY_SESSIONS - 1  # 90 candles at the first rebalance
+
+    regime = [
+        (rebalance_1 - timedelta(days=199 - t), Decimal(10000 + 10 * t)) for t in range(200)
+    ] + [(d, Decimal(5000)) for d in window[1:]]
+    await _seed_regime(db_session, regime)
+
+    instrument = await make_instrument(db_session, symbol="AAA", isin="INEAAA00001")
+    offset = Decimal("20")
+    for t, day in enumerate(days):
+        close = _price_at(t, Decimal("1000"), Decimal("0.001"))
+        open_ = close
+        if day == gap_day:
+            open_ = (
+                _price_at(t - 1, Decimal("1000"), Decimal("0.001")) * Decimal("1.03")
+            ).quantize(PRICE_SCALE, rounding=ROUND_HALF_UP)
+        db_session.add(
+            CandleDaily(
+                instrument_id=instrument.id,
+                trade_date=day,
+                open=open_,
+                high=max(open_, close) + offset,
+                low=close - offset,
+                close=close,
+                prev_close=close,
+                volume=1000,
+                turnover=TURNOVER,
+                source="test",
+            )
+        )
+    await db_session.commit()
+
+    fresh = PointInTimeData(db_session, rebalance_2)
+    assert await ClenowMomentum().select(fresh.as_of, fresh) == []  # the gate is shut on 06-08
+
+    run = await run_simulation(
+        db_session, ClenowMomentum(), start=window[0], end=window[-1], rates=RATES
+    )
+
+    assert [(d.trade_date, d.instrument_id, d.reason, d.held) for d in run.declines] == [
+        (gap_day, instrument.id, DeclineReason.DONT_CHASE, Decimal(0))
+    ]
+    entries = [
+        (f.trade_date, f.instrument_id, f.side) for f in run.fills if f.reason == FillReason.ENTRY
+    ]
+    # The known limitation: bought on the fill day after a gate-shut rebalance.
+    assert entries == [(entry_day, instrument.id, OrderSide.BUY)]

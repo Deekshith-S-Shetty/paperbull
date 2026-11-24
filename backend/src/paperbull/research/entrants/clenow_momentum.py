@@ -57,7 +57,11 @@ remains*, independent of what later (lower-ranked, unprocessed) names might
 have looked like, so the clamp is doing real, load-bearing work --
 confirmed directly: `test_a_very_low_atr_stock_is_clamped_into_bounds`
 removes it and the test fails, which a rescale-by-total design could not
-produce for any fixture built against it.
+produce for any fixture built against it. That fixture has one name, so the
+remaining capacity there is `1` and it cannot tell "clamp to what remains"
+from "clamp to 1";
+`test_capacity_runs_out_across_several_names_and_the_last_admitted_is_clamped`
+is the several-name witness for the sum bound itself.
 
 **The cost of that choice, which is real and is not a defect: the greedy fill
 is path-dependent.** A name's final weight depends on which *higher-ranked*
@@ -111,9 +115,26 @@ included, and `self._held` is updated to match. When the gate is shut, the
 natural ranking is computed exactly the same way (so a name that has fallen
 out of the top `basket_size` on its own merits is still dropped -- the gate
 does not freeze the ranking, only new entries) and then filtered down to
-`{name in the natural ranking} ∩ self._held`: a name already held and still
-ranked keeps being resized; a name not previously held is refused as a new
-entry regardless of how well it now ranks.
+`{name in the natural ranking} ∩ self._held`: a name already returned and
+still ranked keeps being resized; a name not previously returned is refused
+as a new entry regardless of how well it now ranks.
+
+**Known limitation: `self._held` is what this entrant *asked for*, not what
+the book *holds*, and the gate leaks through the difference (Ruling 57).**
+If a gate-open week's entry is refused by the backtester -- `DONT_CHASE`,
+`CASH`, `NO_FILL_BAR` or `BELOW_ONE_SHARE` -- the name is in `self._held`
+regardless. If the gate then shuts while the name is still ranked, it passes
+the filter above, the backtester sees nothing held, and it issues an
+**entry** with the gate shut. So "no entries while the gate is shut" holds
+only for names whose last gate-open entry actually filled. Momentum names
+gap up at the open, so `DONT_CHASE` is the realistic trigger.
+`test_known_limitation_a_refused_entry_is_bought_after_the_gate_shuts` pins
+the current behaviour end to end so that a fix flips it deliberately. The
+fix cannot live here: `select()` has no view of holdings, so it needs either
+holdings in the `Strategy` protocol or an engine-side "resize if held, never
+open" marker on `TargetPosition` -- a protocol change, owned by the
+model-portfolio follow-on plan (`docs/superpowers/notes/2026-11-24-m3c-
+deferred.md`).
 
 **The cost of that design, stated rather than hidden: a `ClenowMomentum`
 instance is no longer safe to reuse, unmodified, across two unrelated or
