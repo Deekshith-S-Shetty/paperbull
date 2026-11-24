@@ -47,7 +47,7 @@ async def _seed(
     Each symbol in `turnovers` gets `sessions` consecutive daily candles (one
     per calendar day, as in `test_candle_queries.py`'s fixtures) ending at
     `as_of`, every candle carrying the *same* turnover -- held constant so
-    the mean `average_daily_traded` computes equals the given value exactly,
+    the mean the ranking computes equals the given value exactly,
     with no rounding to reason about.
 
     - `short` overrides the session count for one symbol, to exercise the
@@ -174,11 +174,14 @@ async def test_a_non_positive_size_is_refused(db_session: AsyncSession, size: in
 async def test_a_wrong_window_width_in_either_direction_changes_the_ranking(
     db_session: AsyncSession,
 ) -> None:
-    """`lookback_days` must actually reach `average_daily_traded`'s `days`
+    """`lookback_days` must actually control the ranking window's width, in
 
-    argument and control the window's width, in *both* directions -- not
-    merely be accepted and ignored, and not be silently replaced by some
-    other constant.
+    *both* directions -- not merely be accepted and ignored, and not be
+    silently replaced by some other constant. (The window was each name's
+    own last `lookback_days` candles when this test was written; it is now
+    the market's last `lookback_days` sessions -- Ruling 55. Both names here
+    print on every session, so the two readings coincide in this fixture and
+    the tests below this one are what tell them apart.)
 
     This replaces an earlier version of this test (two mirrored instruments,
     constant turnover within each 20-session half) that pinned widening but
@@ -304,3 +307,93 @@ async def test_equal_turnover_breaks_the_tie_by_instrument_id(
 
     members = await index_universe_at(db_session, date(2026, 3, 31), size=2)
     assert [m.symbol for m in members] == [lower_symbol, higher_symbol]
+
+
+async def _run(
+    db_session: AsyncSession, instrument_id: int, *, last: date, count: int, turnover: int
+) -> None:
+    """`count` consecutive daily candles ending at `last`, at one turnover."""
+    for offset in range(count):
+        await _make_candle(db_session, instrument_id, last - timedelta(days=offset), turnover)
+
+
+async def test_a_name_that_stopped_trading_a_year_ago_loses_its_slot(
+    db_session: AsyncSession,
+) -> None:
+    """**H1 of the M3c whole-branch review, reproduced as it was measured.**
+
+    `universe_at` never drops a delisted name -- it answers existence, not
+    tradeability -- so the ranking window is the only thing that can. DEAD
+    stopped printing a year before `as_of`, on fifty times LIVE's turnover.
+    Ranked on its own last twenty candles, as the first version of this
+    module did, DEAD still clears the fifteen-session floor and takes the one
+    slot at `size=1` for every backtest date after it delisted. Ranked on the
+    market's last twenty sessions it has no candle in the window at all.
+
+    Every other fixture in this file ends each name's candles exactly on
+    `as_of`, which is why none of them could produce this input (catalogue
+    A in `test-discipline.md`). Ruling 55.
+    """
+    as_of = date(2026, 6, 30)
+    live = await make_instrument(db_session, symbol="LIVE", isin="INELIVE0001")
+    dead = await make_instrument(db_session, symbol="DEAD", isin="INEDEAD0001")
+    await _run(db_session, live.id, last=as_of, count=30, turnover=1_000)
+    await _run(db_session, dead.id, last=date(2025, 6, 30), count=30, turnover=50_000)
+    await db_session.commit()
+
+    assert [m.symbol for m in await index_universe_at(db_session, as_of, size=1)] == ["LIVE"]
+    assert [m.symbol for m in await index_universe_at(db_session, as_of, size=5)] == ["LIVE"]
+
+
+async def test_a_name_that_stopped_inside_the_window_below_the_floor_is_excluded(
+    db_session: AsyncSession,
+) -> None:
+    """STOPPED's last print is six days before `as_of`, so of the market's
+    last twenty sessions it traded on fourteen -- one below the floor of
+    fifteen. It is excluded, although it has thirty candles in all and its
+    own last twenty would clear the floor and outrank LIVE fifty times over.
+
+    The sibling below is the same shape one session the other side of the
+    floor, so the pair straddles `min_sessions` *measured inside the market
+    window*, not merely the floor's existence.
+    """
+    as_of = date(2026, 6, 30)
+    live = await make_instrument(db_session, symbol="LIVE", isin="INELIVE0001")
+    stopped = await make_instrument(db_session, symbol="STOPPED", isin="INESTOP0001")
+    await _run(db_session, live.id, last=as_of, count=30, turnover=1_000)
+    await _run(db_session, stopped.id, last=as_of - timedelta(days=6), count=30, turnover=50_000)
+    await db_session.commit()
+
+    members = await index_universe_at(db_session, as_of, size=2)
+    assert [m.symbol for m in members] == ["LIVE"]
+
+
+async def test_a_name_that_stopped_inside_the_window_is_ranked_on_its_in_window_candles(
+    db_session: AsyncSession,
+) -> None:
+    """FADING's last print is five days before `as_of`: fifteen of the
+    market's last twenty sessions, exactly at the floor, so it is ranked --
+    but **only on those fifteen**.
+
+    The ten candles before the window carry 10,000 a day, a hundred times
+    its in-window 100, and that is what makes the window's lower edge
+    observable (catalogue A: a fixture whose out-of-window candles look like
+    its in-window ones cannot see where the window starts). Counted, they
+    flip the order against LIVE's flat 500:
+
+    - market window, the correct reading: FADING = 100 < 500, LIVE first;
+    - FADING's own last twenty candles: (15 x 100 + 5 x 10,000) / 20 =
+      2,575 > 500, FADING first;
+    - every FADING candle at or before `as_of`: (15 x 100 + 10 x 10,000) / 25
+      = 4,060 > 500, FADING first.
+    """
+    as_of = date(2026, 6, 30)
+    live = await make_instrument(db_session, symbol="LIVE", isin="INELIVE0001")
+    fading = await make_instrument(db_session, symbol="FADING", isin="INEFADE0001")
+    await _run(db_session, live.id, last=as_of, count=30, turnover=500)
+    await _run(db_session, fading.id, last=as_of - timedelta(days=5), count=15, turnover=100)
+    await _run(db_session, fading.id, last=as_of - timedelta(days=20), count=10, turnover=10_000)
+    await db_session.commit()
+
+    members = await index_universe_at(db_session, as_of, size=2)
+    assert [m.symbol for m in members] == ["LIVE", "FADING"]

@@ -318,9 +318,9 @@ class PointInTimeData:
         self, *, size: int, lookback_days: int = 20, min_sessions: int = 15
     ) -> list[UniverseMember]:
         """The `size` most-traded members of the universe on `as_of` (M3c
-        Task 1's `index_universe_at`), ranked by mean turnover over
-        `lookback_days`, excluding any instrument with fewer than
-        `min_sessions` candles in that window.
+        Task 1's `index_universe_at`), ranked by mean turnover over the
+        market's last `lookback_days` sessions, excluding any instrument with
+        fewer than `min_sessions` candles in that window.
 
         Added for M3c's momentum replicas (`entrants/momentum.py` and, by the
         same dependency shape, `lowvol50` and `clenow_momentum`), which need
@@ -330,8 +330,8 @@ class PointInTimeData:
         above. Like `universe()`, this issues no `select` of its own: the
         AST fence below does not cover it, because the delegation hands
         `self._session`/`self._as_of` straight to `index_universe_at`,
-        whose own queries live in `research/index_universe.py` and
-        `market_data/candles/queries.py` -- files this module's AST walk
+        whose own queries live in `research/index_universe.py` (and
+        `research/universe.py` beneath it) -- files this module's AST walk
         never parses. The hand-off's point-in-time-ness is therefore proven
         the same way `universe()`'s is: by a behavioural test
         (`test_the_index_universe_is_the_one_at_as_of`), not a structural
