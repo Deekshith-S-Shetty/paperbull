@@ -397,3 +397,20 @@ async def test_a_name_that_stopped_inside_the_window_is_ranked_on_its_in_window_
 
     members = await index_universe_at(db_session, as_of, size=2)
     assert [m.symbol for m in members] == ["LIVE", "FADING"]
+
+
+async def test_a_date_before_any_candle_gives_an_empty_universe(db_session: AsyncSession) -> None:
+    """A backtest's first rebalance can precede every stored candle. The
+    market calendar is then empty and there is no window to rank on: the
+    universe is empty, not an error -- this is the guard that keeps a `None`
+    window start out of the aggregate's `>=`. AAA's one candle is the day
+    *after* `as_of`, so AAA exists in the universe and only the calendar is
+    empty. (This is not a lookahead witness: the aggregate is bounded at
+    `as_of` on its own, so a forward-leaking calendar alone would still
+    return nothing here.)"""
+    as_of = date(2026, 3, 31)
+    aaa = await make_instrument(db_session, symbol="AAA", isin="INEAAA00001")
+    await _make_candle(db_session, aaa.id, as_of + timedelta(days=1), 500)
+    await db_session.commit()
+
+    assert await index_universe_at(db_session, as_of, size=5) == []
