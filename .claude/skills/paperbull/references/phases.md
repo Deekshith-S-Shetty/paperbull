@@ -35,7 +35,7 @@ Plus two standalone fixes merged after M3a, both found by measuring data rather 
 |---|---|---|
 | **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
 | **M3b** ⛔ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
-| **M3c** 🔄 | §5.7's published-strategy entrants, champion rule, entrant model portfolios (§4.6), Arena leaderboard | M3a |
+| **M3c** 🔄 | §5.7's published-strategy entrants, champion rule | M3a |
 | **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) |
 
 ---
@@ -53,11 +53,11 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 ---
 
-## M3c: in progress
+## M3c: all nine tasks complete; whole-branch review and merge still pending
 
-Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks.
+Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks, all implemented and reviewed. **What remains is the whole-branch review and the owner's merge decision — see step 4 below — neither of which has run.**
 
-**The ruling log exists and is committed, but it is incomplete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–8, all reviewed — 54 rulings.** It was written early because the live ledger is git-ignored and the milestone was handed across a session boundary. **Task 9 must extend that file rather than create a new one** (its plan text and brief now say so), re-reading `.superpowers/sdd/2026-11-19-m3c-arena-entrants/progress.md` for rulings **55 onward**.
+**The ruling log is committed and complete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–9, all reviewed — 54 rulings** (Task 9 added none of its own; docs, the deferred note and the gate did not produce one). It was started mid-milestone because the live ledger is git-ignored and the milestone was handed across a session boundary, then extended in place as each later task closed — Task 9 enumerated the ledger's full 1–54 run against the committed file independently and found no gap. The deferred note is `docs/superpowers/notes/2026-11-24-m3c-deferred.md`, and Task 9's own account (ruling enumeration, README fixes, every gate leg's measured output, commit SHAs) is `.superpowers/sdd/2026-11-19-m3c-arena-entrants/task-9-report.md` — while the ledger survives.
 
 | task | state |
 |---|---|
@@ -69,7 +69,7 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 6 `clenow_momentum` | complete, reviewed |
 | 7 `dual_momentum` | complete, reviewed |
 | 8 champion rule | complete, reviewed |
-| 9 docs, ruling log, deferred note, gate | **next** |
+| 9 docs, ruling log, deferred note, gate | **complete** |
 
 ### Resuming M3c in a new session — the operational procedure
 
@@ -105,16 +105,14 @@ git rev-parse HEAD      # record BASE before dispatching; the review package nee
 
 A dispatch should carry: the brief path, the interfaces the task consumes **verified against the tree** (plan text has drifted twice on this plan), the global constraints, and the sabotage discipline from [test-discipline.md](test-discipline.md). It should **not** carry a history of prior tasks.
 
-**3. Task 9 has a hard obligation: write the ruling log first, not last.** It is the step that copies the ledger's rulings into `docs/superpowers/notes/<date>-m3c-rulings.md` before the branch and its ledger are deleted. Expect roughly thirty, several in prose rather than headings — do not trust a count quoted anywhere, including here; enumerate from the file and report what you found.
-
-The rulings that must be unmistakable in it, because each changes a figure someone reads:
+**3. Task 9 is done.** The ruling log was extended in place (`docs/superpowers/notes/2026-11-22-m3c-rulings.md`, rulings 1–54, no gap), the deferred note written (`docs/superpowers/notes/2026-11-24-m3c-deferred.md`), the README's Strategy Arena section added, and every gate leg run and passing. The rulings that are unmistakable in the log, because each changes a figure someone reads:
 
 - **R1 reversed** (+43 % turnover, +57 % cost drag), and *why the guard that justified leaving it alone could never fire*.
 - **The turnover-ranked index universe** — a declared divergence from NSE's free-float-market-cap methodology, so every replica's CAGR is a replica of *a turnover-ranked N*.
 - **§4.3's clock splitting trigger precedence** — a stop or target can fire at the open, an exit date fires at 15:20, and treating the three alike has been wrong twice.
 - **The `costs.py` DP divergence** — a known, priced departure from the live engine rather than a faithful reading of it.
 
-**4. Then:** the whole-branch review on the most capable model, one fix wave, a scoped re-review, and the merge decision — **which is the owner's, not yours.** Merge locally; there is no remote.
+**4. What remains:** the whole-branch review on the most capable model, one fix wave, a scoped re-review, and the merge decision — **which is the owner's, not yours.** Merge locally; there is no remote.
 
 ---
 
