@@ -110,8 +110,9 @@ separate work:
   One consequence is named rather than prevented. A single missed print on the
   winning leg's ETF hands the month to the runner-up, because `select` cannot
   see current holdings and so cannot "keep what it holds". The same happens on
-  a partial data day (one is stored: 2026-10-23 holds a single candle row)
-  that falls on a month's first session. Measured, the three ETFs have a bar
+  a day with no equity bars that falls on a month's first session. One is
+  stored: 2026-10-23 holds only a NIFTY 50 index candle, and the backtester's
+  calendar still counts it as a session. Measured, the three ETFs have a bar
   on every one of the 39 index days, so transient gaps are rare.
 
 **What that costs:** before MID150BEES listed, this entrant is a two-leg

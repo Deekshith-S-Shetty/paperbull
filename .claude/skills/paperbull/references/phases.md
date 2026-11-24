@@ -53,11 +53,11 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 ---
 
-## M3c: all nine tasks complete; whole-branch review and merge still pending
+## M3c: complete and reviewed; the merge decision is the owner's
 
-Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks, all implemented and reviewed. **What remains is the whole-branch review and the owner's merge decision — see step 4 below — neither of which has run.**
+Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks, all implemented and reviewed. The whole-branch review, its single fix wave and a scoped re-review are done, and the re-review's verdict is **ready to merge**. **Only the owner's merge decision remains** (step 4 below).
 
-**The ruling log is committed and complete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–9, all reviewed — 54 rulings** (Task 9 added none of its own; docs, the deferred note and the gate did not produce one). It was started mid-milestone because the live ledger is git-ignored and the milestone was handed across a session boundary, then extended in place as each later task closed — Task 9 enumerated the ledger's full 1–54 run against the committed file independently and found no gap. The deferred note is `docs/superpowers/notes/2026-11-24-m3c-deferred.md`, and Task 9's own account (ruling enumeration, README fixes, every gate leg's measured output, commit SHAs) is `.superpowers/sdd/2026-11-19-m3c-arena-entrants/task-9-report.md` — while the ledger survives.
+**The ruling log is committed and complete:** `docs/superpowers/notes/2026-11-22-m3c-rulings.md` covers **Tasks 1–9 plus the whole-branch fix wave: 61 rulings.** Rulings 1–54 come from the tasks (Task 9 added none of its own) and 55–61 from the fix wave. It was started mid-milestone because the live ledger is git-ignored and the milestone was handed across a session boundary, then extended in place as each later task closed — Task 9 enumerated the ledger's full 1–54 run against the committed file independently and found no gap. The deferred note is `docs/superpowers/notes/2026-11-24-m3c-deferred.md`, and Task 9's own account (ruling enumeration, README fixes, every gate leg's measured output, commit SHAs) is `.superpowers/sdd/2026-11-19-m3c-arena-entrants/task-9-report.md` — while the ledger survives.
 
 | task | state |
 |---|---|
@@ -112,7 +112,7 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 - **§4.3's clock splitting trigger precedence** — a stop or target can fire at the open, an exit date fires at 15:20, and treating the three alike has been wrong twice.
 - **The `costs.py` DP divergence** — a known, priced departure from the live engine rather than a faithful reading of it.
 
-**4. What remains:** the whole-branch review and its single fix wave are done (`.superpowers/sdd/2026-11-19-m3c-arena-entrants/whole-branch-review.md`, `fix-wave-report.md`; rulings 55–61). A scoped re-review of the fix wave and the merge decision remain — **the merge is the owner's, not yours.** Merge locally; there is no remote.
+**4. What remains:** the whole-branch review and its single fix wave are done (`.superpowers/sdd/2026-11-19-m3c-arena-entrants/whole-branch-review.md`, `fix-wave-report.md`; rulings 55–61). The scoped re-review is done too: ready to merge, with its Low and Nit findings closed in docs. Only the merge decision remains, and **the merge is the owner's, not yours.** Merge locally; there is no remote.
 
 ---
 

@@ -165,6 +165,26 @@ caller should build `Entrant`s from strategies, reading `horizon` off them.
 
 ---
 
+### Index candles leak into the session calendar — owner: the model-portfolio follow-on plan
+
+Both calendars are built from `candles_daily` as "distinct `trade_date`s at or
+before `as_of`": the one `index_universe_at` ranks on (Ruling 55), and the one
+M3a's backtester trades on. `candles_daily` also stores index candles from the
+yfinance path. 2026-10-23 holds **one** row, a NIFTY 50 index candle, and no
+equity rows, yet both calendars count it as a market session. Measured in the
+re-review: while that day is inside the window, every name's effective
+turnover window is 19 of 20 sessions, so the fifteen-session floor is one
+stricter. In the backtester, a rebalance that landed on such a day would find
+no equity bar for any target. That is inferred from the code, not measured,
+since 2026-10-23 is not a month's first session.
+
+**Blocker:** none technical. Building the calendar from non-index rows
+(excluding `asset_class = 'nse_index'`) is a small change. But it touches M3a's backtester
+and every fixture that seeds a calendar, and it surfaced after the
+whole-branch fix wave had been reviewed. **Owner:** the model-portfolio
+follow-on plan. It is the first to run these backtests against real data,
+where the effect would show.
+
 ## Review residue: accepted, not fixed
 
 Each of these was raised during Task 7 or Task 8's review and kept as a named
