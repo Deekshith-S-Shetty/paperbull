@@ -41,7 +41,7 @@ The full list, with the gate commands that *are* safe, is in [references/constra
 
 ## State at a glance
 
-Verified 2026-11-22. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
+Verified 2026-11-25. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
 
 | milestone | state |
 |---|---|
@@ -50,8 +50,9 @@ Verified 2026-11-22. **Re-derive rather than trust this table** — `git log --o
 | M2 Paper trading (M2a–M2e) | merged |
 | **M3a** Strategy interface, point-in-time data, costed backtester | **merged** |
 | **M3b** Market Mood Score | **blocked on data, not on code** — see phases.md |
-| **M3c** Arena entrants + champion rule | **in progress** on branch `m3c-arena-entrants` |
-| M3d Recommendations + Arena leaderboard | not started; needs M3b *and* M3c |
+| **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`) |
+| M3c follow-on: model portfolios + Arena leaderboard | not started; **next buildable** (needs only M3c) |
+| M3d Recommendations | not started; needs M3b *and* M3c |
 | M4 ML models · M5 Sentiment · M6 AI explanations | not started |
 
 Two things an incoming session gets wrong if nobody says them:
@@ -81,7 +82,7 @@ Detail in [references/workflow.md](references/workflow.md).
 **To continue an in-progress milestone:**
 
 ```
-Continue M3c on branch m3c-arena-entrants. Use the paperbull skill.
+Continue <milestone> on branch <branch>. Use the paperbull skill.
 Run the next task with subagent-driven-development, review after each,
 and stop before merging — the merge decision is mine.
 ```

@@ -1,6 +1,6 @@
 # Phases: what is built, what is next, what is blocked
 
-Verified 2026-11-22. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
+Verified 2026-11-25. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
 
 Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **ruling log** and usually a **deferred note** in `docs/superpowers/notes/`. Read the ruling log before touching a milestone's code — it is the only record of why the code departs from its own plan.
 
@@ -19,6 +19,7 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M2d** Snapshots and benchmark | `2026-10-17-m2d-snapshots-and-benchmark.md` | `2026-10-23-m2d-rulings.md`, `2026-10-17-m2d-deferred.md` |
 | **M2e** Corporate actions | `2026-10-30-m2e-corporate-actions.md` | `2026-10-30-m2e-rulings.md`, `2026-11-01-m2e-deferred.md` |
 | **M3a** Strategy interface, point-in-time data, costed backtester | `2026-11-03-m3a-strategy-backtester.md` | `2026-11-14-m3a-rulings.md`, `2026-11-14-m3a-deferred.md` |
+| **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
 
@@ -35,7 +36,7 @@ Plus two standalone fixes merged after M3a, both found by measuring data rather 
 |---|---|---|
 | **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
 | **M3b** ⛔ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
-| **M3c** 🔄 | §5.7's published-strategy entrants, champion rule | M3a |
+| **M3c** ✅ | §5.7's published-strategy entrants, champion rule | M3a |
 | **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) |
 
 ---
@@ -53,7 +54,7 @@ So §6.2's flow component can be at best **half** reconstructed historically. M3
 
 ---
 
-## M3c: complete and reviewed; the merge decision is the owner's
+## M3c: merged to `main` on 2026-11-25 (fast-forward to `53e8d5d`)
 
 Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-entrants.md`. Nine tasks, all implemented and reviewed. The whole-branch review, its single fix wave and a scoped re-review are done, and the re-review's verdict is **ready to merge**. **Only the owner's merge decision remains** (step 4 below).
 
@@ -72,6 +73,8 @@ Branch `m3c-arena-entrants`, plan `docs/superpowers/plans/2026-11-19-m3c-arena-e
 | 9 docs, ruling log, deferred note, gate | **complete** |
 
 ### Resuming M3c in a new session — the operational procedure
+
+> **Historical now that M3c is merged.** Every ruling is in the committed log, so the git-ignored ledger is no longer load-bearing. The procedure is kept because the next milestone resumes the same way.
 
 **Read this before dispatching anything.** The handoff depends on one untracked file, and that is a known fragility rather than an oversight.
 
