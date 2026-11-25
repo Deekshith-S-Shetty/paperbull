@@ -1,0 +1,84 @@
+# M3b pre-flight: the owner's three decisions, and a historical FII/DII source
+
+Written 2026-11-25. It follows on from
+`docs/superpowers/notes/2026-11-17-market-series-depth-and-pcr.md`, which
+found that §6.2's flow component had no backfillable history. M3b's plan
+argues from this note.
+
+## The owner's decisions (2026-11-25)
+
+| question | decision |
+|---|---|
+| FII/DII flows, which have no known backfillable DII history | **Keep storing daily from now on**, and **backfill history** from an open source. Failing that, use a reliable site that shows the data and can be scraped. |
+| PCR before the Jan 2024 UDiFF format seam | **Add a legacy-format parser**, so PCR gets the same ~10 years as the other components. |
+| The 10-year `make backfill` | **The owner runs it before M3b starts.** M3b's pre-flight measures real depth, and its weight fit runs on real data within the milestone. (The run was observed in progress on 2026-11-25. `job_runs` showed `market_series_backfill` working through Nov 2016.) |
+
+**Daily storage already works:** `market_series` held 32 rows each of
+`flow:fii_net` and `flow:dii_net`, from 2026-10-01 to 2026-11-25 (a
+read-only query on 2026-11-25). Nothing new is needed for "from now on". What
+M3b adds is the history before 2026-10-01.
+
+## Sources probed for FII/DII history
+
+| source | what it holds | verdict |
+|---|---|---|
+| NSE `api/fiidiiTradeReact` | today only, no date parameter | already ingested daily; no history |
+| NSE `fii_stats_<date>.xls` | FII **derivatives** statistics, no DII | wrong measurement (2026-11-17 note) |
+| NSDL `fpi.nsdl.co.in` | FPI only, behind a WebForms viewstate | half the component; fragile |
+| MSEI `downloads/equity-reports/fii-dii-activities` | FII and DII for NSE+BSE+MSE, **today only** (single date on the page) | no history |
+| BSE `categorywise_turnover.aspx` | an Angular shell over `api.bseindia.com`, today's figure | no dated archive found |
+| SEBI / NSDL / CDSL statistics | official FPI daily trends and SEBI **mutual-fund** daily trends since 2000 | official, but FPI and MF are not FII/DII as NSE defines them (DII also covers insurers, banks and pension funds) |
+| Kaggle `manish4348/fii-dii-cash-trading-activity-nse` | `Date,Dii,Fii` net only, 2014-07-09 to 2023-04-27, ODbL | **no stated provenance**, one apparently duplicated row (19/20 Mar 2020), frozen since 2023-04-28 |
+| Moneycontrol `fii_dii_activity` | not readable through the fetch tool | not evaluated |
+| **Trendlyne `macro-data/fii-dii/latest/cash-pastmonth/<DD-Mon-YYYY>/`** | **daily FII and DII gross purchase, gross sales and net, labelled "Cash Provisional", NSE + BSE** | **recommended, see below** |
+
+## Trendlyne: the recommended backfill source
+
+**The shape.** Each page covers the 30 days ending on the date in its URL,
+and embeds that table as JSON in the `data-jsondata` attribute of
+`<table id="cash-table-main-pastmonth">`. The headers are:
+`date, FII Gross Purchase, FII Gross Sales, FII Net Purchase / Sales, DII Net Purchase / Sales, DII Gross Sales, DII Gross Purchase`.
+The values are in ₹ crore, to one decimal. The first three rows are
+aggregates ("Last 30 Days", "Last 2 Weeks", "Last 1 Week") and must be
+skipped. Day rows have ISO dates.
+
+**Depth, measured.** The page for `15-Jan-2016` returns 200 and the window
+"16 Dec 2015 to 15 Jan 2016", with daily rows such as
+`2016-01-15: FII net -1123.8, DII net 688.8`. Ten years is therefore
+reachable. How far before 2016 it goes was not probed.
+
+**Accuracy, measured against our own NSE ingest.** The `14-Nov-2026` page was
+compared with `market_series` on the 17 days both hold (2026-10-15 to
+2026-11-13). **FII and DII net agreed on every day to within ₹0.05 crore**,
+which is Trendlyne's one-decimal rounding of NSE's two-decimal figure. So it
+republishes the same provisional series we ingest, not FPI/NSDL or MF/SEBI
+data under an FII/DII label. 2026-11-08 (a Sunday, the Diwali muhurat
+session) appears in both.
+
+**Crawling.** `robots.txt` does not disallow `macro-data` for generic agents
+and sets `Crawl-delay: 10`. Ten years at 30 days a page is about 125 pages,
+about 21 minutes at that delay. That is proportionate, and in line with this
+project's rule against concurrency on ingest paths.
+
+**Risks the plan must carry:**
+
+- **Terms of use were not read.** A robots.txt allowance is not a licence.
+  The owner should confirm that a one-off historical backfill for a personal
+  paper-trading tool is acceptable under Trendlyne's terms before the scraper
+  runs.
+- **It is a third-party republication**, and the page layout can change. Build
+  it as a one-off importer, not a nightly dependency: NSE stays the daily
+  source.
+- **Precision is one decimal.** Historical rows would carry 0.1 Cr precision
+  where the daily ingest carries 0.01. That is immaterial for a percentile
+  rank, but the ingest should store the value as published and not pad it.
+- **Overlap policy.** Where both exist (from 2026-10-01), NSE's own row wins,
+  and the importer must not overwrite it.
+- **Provenance.** Rows should be distinguishable by source, so a later
+  reconciliation or replacement is possible.
+
+**Fallback, if the owner rules Trendlyne out.** Use SEBI's official daily
+mutual-fund trends (since 2000) as a DII *proxy*, and NSDL/CDSL FPI daily
+trends for FII. Both are official, but neither is the NSE FII/DII series. The
+score would then mix the two definitions, before and after the backfill seam,
+and that has to be a recorded ruling.

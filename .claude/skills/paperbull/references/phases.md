@@ -35,15 +35,23 @@ Plus two standalone fixes merged after M3a, both found by measuring data rather 
 | sub-milestone | scope | depends on |
 |---|---|---|
 | **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
-| **M3b** ⛔ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
+| **M3b** ⏳ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
 | **M3c** ✅ | §5.7's published-strategy entrants, champion rule | M3a |
 | **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) |
 
 ---
 
-## M3b is blocked on data, and no amount of code fixes it
+## M3b: decided 2026-11-25, and unblocked once the owner's backfill finishes
 
-**Do not plan M3b without reading `docs/superpowers/notes/2026-11-17-market-series-depth-and-pcr.md`.** The measured position:
+**Read `docs/superpowers/notes/2026-11-25-m3b-preflight-decisions.md` first.** The owner has decided:
+
+- **FII/DII:** keep the daily NSE ingest, which already runs. Backfill history from **Trendlyne's dated "Cash Provisional" pages**, measured to match our NSE ingest to within ₹0.05 Cr on 17 days, back to at least 2016. This waits on the owner confirming Trendlyne's terms of use.
+- **PCR:** add a legacy-format parser for the years before 2024.
+- **Backfill:** the owner runs the 10-year `make backfill` before M3b starts.
+
+The section below is the 2026-11-17 position that led to those decisions. Its FII/DII conclusion is superseded.
+
+**Background: `docs/superpowers/notes/2026-11-17-market-series-depth-and-pcr.md`.** The measured position then:
 
 - §6.2 needs every component over **rolling 3-year percentiles**. `market_series` holds roughly **0.13 years**.
 - **The index series is fine** — NSE's archive serves ten years and the backfill driver now exists.

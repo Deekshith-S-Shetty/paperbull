@@ -49,7 +49,7 @@ Verified 2026-11-25. **Re-derive rather than trust this table** — `git log --o
 | M1 Market data (M1a, M1b) | merged |
 | M2 Paper trading (M2a–M2e) | merged |
 | **M3a** Strategy interface, point-in-time data, costed backtester | **merged** |
-| **M3b** Market Mood Score | **blocked on data, not on code** — see phases.md |
+| **M3b** Market Mood Score | **decided 2026-11-25**; waits on the owner's 10-year backfill and on Trendlyne's terms — see phases.md |
 | **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`) |
 | M3c follow-on: model portfolios + Arena leaderboard | not started; **next buildable** (needs only M3c) |
 | M3d Recommendations | not started; needs M3b *and* M3c |
