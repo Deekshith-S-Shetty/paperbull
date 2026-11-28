@@ -106,3 +106,37 @@ that Trendlyne still republishes NSE's series.
 **Not built: an automatic weekly gap-fill.** A Celery Beat job running the
 importer over the last 30 days would make gap repair hands-off. It would also
 turn a third-party page into a recurring dependency. Left as an owner choice.
+
+## Run 2026-11-28: the backfill, measured
+
+`make flow-history WRITE=1` (default window, ten years) printed:
+`fetched 2474 days, 2016-11-28 .. 2026-11-27`, then
+`WriteSummary(offered=4948, inserted=4880, overlap_days=34, max_overlap_diff=0.05)`.
+
+- **It left the 34 days NSE already held untouched**, and Trendlyne agreed
+  with them to within ₹0.05 Cr. That is the same figure as the original
+  17-day comparison, now over twice the sample.
+- **Coverage, from `market_series`:**
+  - 243–251 days in every full year 2017–2025, matching NSE's trading
+    calendar.
+  - The longest gap between consecutive days is 5 calendar days, a holiday
+    plus a weekend.
+  - Every FII row has a DII partner on the same date.
+  - The weekend rows are exactly the known special sessions: Budget
+    Saturdays, Diwali muhurat sessions, and the 2024 disaster-recovery drill
+    sessions.
+- **It repaired five nights the NSE job had missed:** 2026-10-29, 11-05,
+  11-06, 11-11 and 11-17. These are rows after the nightly job began on
+  2026-10-01 whose source is `trendlyne`. Five misses in about forty nights is
+  the measured case for the weekly gap-fill left as an owner choice above.
+  Without the importer, each of those days would have been permanently
+  absent from a three-year percentile.
+- **An independent corroboration:** FII +19,056.5 Cr on 2020-05-07 also
+  appears in the unrelated Kaggle dataset (19,056.49).
+
+The query that reproduces the coverage figures:
+
+```sql
+SELECT series_key, source, count(*), min(trade_date), max(trade_date)
+FROM market_series WHERE series_key LIKE 'flow:%' GROUP BY 1, 2 ORDER BY 1, 2;
+```
