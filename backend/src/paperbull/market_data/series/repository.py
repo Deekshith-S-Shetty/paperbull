@@ -58,6 +58,45 @@ async def upsert_points(
     return len(points)
 
 
+async def insert_missing_points(
+    session: AsyncSession, points: Sequence[SeriesPoint], *, source: str, clock: Clock
+) -> int:
+    """Insert only the `(series_key, trade_date)` rows that do not exist yet.
+
+    The other half of `upsert_points`: a lower-authority source fills gaps
+    and never replaces a row that is already stored, whoever wrote it.
+    Returns how many rows were actually inserted, not how many were offered.
+    """
+    if not points:
+        return 0
+    now = clock.now()
+    stmt = (
+        insert(MarketSeriesPoint)
+        .values(
+            [
+                {
+                    "series_key": p.series_key,
+                    "trade_date": p.trade_date,
+                    "value": p.value,
+                    "open": p.open,
+                    "high": p.high,
+                    "low": p.low,
+                    "source": source,
+                    "updated_at": now,
+                }
+                for p in points
+            ]
+        )
+        .on_conflict_do_nothing(
+            index_elements=[MarketSeriesPoint.series_key, MarketSeriesPoint.trade_date]
+        )
+        .returning(MarketSeriesPoint.series_key)
+    )
+    inserted = len((await session.execute(stmt)).all())
+    await session.commit()
+    return inserted
+
+
 async def load_series(
     session: AsyncSession, series_keys: Sequence[str], start: date, end: date
 ) -> dict[str, list[MarketSeriesPoint]]:
