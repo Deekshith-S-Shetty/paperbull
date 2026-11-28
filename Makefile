@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
 
 DEV_STACK = docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full
 
@@ -51,6 +51,12 @@ seed-demo: up
 backfill: up
 	cd backend && uv run alembic upgrade head && \
 	uv run python -m paperbull.market_data.backfill $(if $(START),--start $(START)) $(if $(END),--end $(END))
+
+# FII/DII history from Trendlyne: insert-only, never replaces an NSE row.
+# Fetch-only unless WRITE=1. Re-run over any window to repair a missed night.
+flow-history:
+	cd backend && uv run python -m paperbull.market_data.flow_history \
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
 
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \

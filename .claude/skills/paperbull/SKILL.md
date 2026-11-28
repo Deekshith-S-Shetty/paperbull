@@ -18,7 +18,7 @@ A paper-trading platform for Indian equity markets (NSE). Built milestone by mil
 **The owner's development stack is live and in use.** Breaking it is the one mistake here with consequences outside the repo:
 
 - **Never run `make check` or `make e2e`.** Both depend on `up`, which starts the owner's containers.
-- Never write to, migrate, or drop the `paperbull` database. Reads are fine with `SET TRANSACTION READ ONLY`.
+- **Reading and writing the `paperbull` database is allowed** (owner's ruling, 2026-11-28). Ask first before dropping, truncating or migrating it.
 - Never flush or write to Redis logical database **0 or 1**. Never touch ports **8000** or **5173**.
 - Testcontainers are safe, and are how the tests run.
 

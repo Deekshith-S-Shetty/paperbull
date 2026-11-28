@@ -7,7 +7,7 @@ Two kinds. **Environment constraints** protect the owner's running system and ar
 ## Environment: the owner's dev stack is live and in use
 
 - **Never run `make check` or `make e2e`.** Both depend on the `up` target, which starts the owner's containers. This is the single most important line on this page.
-- **Never** write to, migrate, or drop the `paperbull` database. Do not run `alembic upgrade`. Reads are fine: `PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull` with `SET TRANSACTION READ ONLY`.
+- **Reading and writing the `paperbull` database is allowed** (owner's ruling, 2026-11-28; it replaces an earlier read-only rule). Connect with `PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull`, or through the app's own session. **Ask first** before anything irreversible: `DROP`, `TRUNCATE`, a bulk `DELETE`, or a schema migration (`alembic upgrade`/`downgrade`). A write that a re-run can repeat or undo, such as an idempotent insert, an upsert or an import, needs no confirmation.
 - **Never** flush or write to Redis logical database **0** or **1**.
 - **Never** touch ports **8000** (API) or **5173** (web).
 - **Never** run `make backfill`. It depends on `up`, runs for hours, and is the owner's call.

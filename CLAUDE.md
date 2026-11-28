@@ -5,7 +5,7 @@ A paper-trading platform for Indian equity markets (NSE), built milestone by mil
 ## Read this first — the owner's dev stack is live and in use
 
 - **Never run `make check` or `make e2e`.** Both depend on the `up` target, which starts the owner's containers.
-- Never write to, migrate or drop the `paperbull` database. Do not run `alembic upgrade` or `make backfill`. **Reads are fine** (`SET TRANSACTION READ ONLY`).
+- **Reading and writing the `paperbull` database is allowed** (owner's ruling, 2026-11-28). Ask first before anything irreversible: dropping or truncating, or a schema migration (`alembic upgrade`/`downgrade`). Do not run `make backfill` unasked; it depends on `up` and takes hours.
 - Never flush or write to Redis logical database **0** or **1**. Never touch ports **8000** or **5173**.
 - Testcontainers are safe, and are how the tests run.
 
