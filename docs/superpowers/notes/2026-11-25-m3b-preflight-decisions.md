@@ -82,3 +82,27 @@ mutual-fund trends (since 2000) as a DII *proxy*, and NSDL/CDSL FPI daily
 trends for FII. Both are official, but neither is the NSE FII/DII series. The
 score would then mix the two definitions, before and after the backfill seam,
 and that has to be a recorded ruling.
+
+## Built 2026-11-28: the importer, and how present and future data are kept
+
+`backend/src/paperbull/market_data/flow_history.py`, run with
+`make flow-history [START=YYYY-MM-DD END=YYYY-MM-DD] [WRITE=1]`. It fetches
+only, unless `WRITE=1` is given.
+
+| period | source | how |
+|---|---|---|
+| **history** (before the nightly job began, 2026-10-01) | Trendlyne | one run of `make flow-history WRITE=1` over ten years |
+| **present and future** | **NSE**, unchanged | the existing nightly `sync_market_flows` job, which stays the authority |
+| **a night the NSE job missed** | Trendlyne | re-run `make flow-history WRITE=1 START=… END=…` over the gap |
+
+**Why the third row matters.** NSE's endpoint serves only the latest day. A
+night the job fails is therefore unrecoverable from NSE, and before this
+importer it was a permanent hole. The importer is **insert-only**
+(`insert_missing_points`), so running it over a range NSE already covers
+changes nothing and only fills holes. Every write also reports
+`max_overlap_diff` on the days both sources hold, which is a standing check
+that Trendlyne still republishes NSE's series.
+
+**Not built: an automatic weekly gap-fill.** A Celery Beat job running the
+importer over the last 30 days would make gap repair hands-off. It would also
+turn a third-party page into a recurring dependency. Left as an owner choice.
