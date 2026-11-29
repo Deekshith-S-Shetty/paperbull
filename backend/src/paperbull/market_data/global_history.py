@@ -70,10 +70,35 @@ day is not silently dropped.
 **Pacing.** One `daily_candles` call per ticker per run (five requests for
 the whole ten-year history), matching the one-request-per-ticker rule
 `sync_global_cues` already follows. No concurrency.
+
+**Per-ticker isolation and incremental commit (fix round, review Finding 1).**
+Each ticker is fetched, diffed and (if `write`) upserted **inside its own
+loop iteration**, matching the nightly `sync_global_cues`'s own
+`try/except Exception: continue` -- the identical property this task's
+nightly fix already relies on. So a ticker whose `daily_candles` call raises
+(a network failure, a bad symbol) is recorded in its own `TickerSummary`
+(`error` set, `offered=0`) and skipped, and critically, the four tickers
+already written before it failed **stay written**: nothing is undone, and
+the failing ticker's five-request budget is the only one worth re-running.
+
+**Ruling T2-R4 (fix round).** `bar_closed_before`'s `GLOBAL_BAR_CLOSE[ticker]`
+lookup sits *inside* the same per-ticker `try/except` as the fetch, in both
+this function and `jobs.sync_global_cues`, rather than being left to
+document-but-not-guard. `GLOBAL_TICKERS` (`series/keys.py`) and
+`GLOBAL_BAR_CLOSE` (here) are separately maintained and today hold exactly
+the same five keys (tested), so the `KeyError` an unlisted ticker would
+raise cannot fire yet. Guarding it anyway costs one line already inside an
+existing `try` block, and buys the same property every other per-ticker
+failure already has: one bad entry is isolated, not a crash. **Cost if
+wrong:** none found -- the alternative (leaving it unguarded and
+documenting the gap) risks exactly the failure mode this task's own nightly
+fix exists to prevent, for a registry-drift bug that is cheap to guard
+against now and easy to forget to guard against later.
 """
 
 import argparse
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -90,6 +115,8 @@ from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.logging import configure_logging
+
+log = logging.getLogger("paperbull.market_data.global_history")
 
 SOURCE = "yfinance"
 
@@ -152,6 +179,10 @@ class TickerSummary:
     #: The largest |new - stored| among the changed rows. `None` if none
     #: changed (including "nothing was stored yet for any of them").
     max_diff: Decimal | None
+    #: `str(exc)` if fetching this ticker raised -- `offered`/`changed` are
+    #: then `0` and `max_diff` is `None`, same as "nothing closed yet". The
+    #: other tickers' summaries and writes are unaffected (module docstring).
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +202,14 @@ async def backfill_global(
     """Fetch `[start, end]` for every ticker in `keys.GLOBAL_TICKERS`, keep
     only bars that have closed by now, and (if `write`) upsert them.
 
+    **Each ticker is fetched and (if `write`) upserted independently** --
+    the per-ticker `try/except Exception` below is the same shape
+    `sync_global_cues` already uses, and for the same reason: a ticker whose
+    fetch raises is recorded as a failure in its own `TickerSummary` and
+    skipped, but the tickers already written before it are not undone, and
+    a ticker already written is not re-upserted just because a later one
+    failed.
+
     `end` is widened by one day before being passed to `daily_candles`,
     because `yfinance` treats its own `end` as exclusive (module docstring).
     """
@@ -178,11 +217,16 @@ async def backfill_global(
         raise ValueError(f"start {start} is after end {end}")
     now = clock.now()
     per_ticker: dict[str, TickerSummary] = {}
-    points: list[SeriesPoint] = []
 
     for ticker, key in keys.GLOBAL_TICKERS.items():
-        candles = await yahoo.daily_candles(ticker, start, end + timedelta(days=1))
-        closed = [c for c in candles if bar_closed_before(ticker, c.ts.date(), now)]
+        try:
+            candles = await yahoo.daily_candles(ticker, start, end + timedelta(days=1))
+            closed = [c for c in candles if bar_closed_before(ticker, c.ts.date(), now)]
+        except Exception as exc:
+            log.warning("global history fetch failed for %s", ticker, exc_info=True)
+            per_ticker[ticker] = TickerSummary(0, 0, None, error=str(exc))
+            continue
+
         if not closed:
             per_ticker[ticker] = TickerSummary(0, 0, None)
             continue
@@ -195,10 +239,13 @@ async def backfill_global(
             if c.ts.date() in stored_by_day and stored_by_day[c.ts.date()] != c.close
         ]
         per_ticker[ticker] = TickerSummary(len(closed), len(diffs), max(diffs) if diffs else None)
-        points.extend(SeriesPoint(key, c.ts.date(), c.close, c.open, c.high, c.low) for c in closed)
 
-    if write and points:
-        await upsert_points(session, points, source=SOURCE, clock=clock)
+        if write:
+            ticker_points = [
+                SeriesPoint(key, c.ts.date(), c.close, c.open, c.high, c.low) for c in closed
+            ]
+            await upsert_points(session, ticker_points, source=SOURCE, clock=clock)
+
     return GlobalSummary(per_ticker)
 
 
@@ -217,7 +264,7 @@ async def _main(start: date, end: date, *, write: bool) -> None:
     for ticker, result in summary.per_ticker.items():
         print(
             f"{ticker}: offered={result.offered} changed={result.changed} "
-            f"max_diff={result.max_diff}",
+            f"max_diff={result.max_diff} error={result.error}",
             flush=True,
         )
     if not write:

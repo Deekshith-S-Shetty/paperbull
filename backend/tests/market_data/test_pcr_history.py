@@ -61,6 +61,24 @@ class FakeArchive:
         return self._files[url]
 
 
+class CrashingArchive:
+    """Like `FakeArchive`, but raises a plain `RuntimeError` for one URL --
+    standing in for an uncaught `NseBlocked` or exhausted transport retry
+    partway through a run, neither of which `backfill_pcr` catches."""
+
+    def __init__(self, files: dict[str, bytes], *, crash_on: str) -> None:
+        self._files = files
+        self._crash_on = crash_on
+        self.calls: list[str] = []
+
+    async def get_bytes(self, url: str, *, cache: bool) -> bytes:
+        assert cache is False
+        self.calls.append(url)
+        if url == self._crash_on:
+            raise RuntimeError("NSE blocked the crawl")
+        return self._files[url]
+
+
 # ---------------------------------------------------------------- backfill --
 
 
@@ -185,6 +203,46 @@ async def test_a_dry_run_still_fetches_but_writes_nothing(db_session: AsyncSessi
     assert summary.inserted == 0
     stored = await load_series(db_session, [keys.PCR_NIFTY], day, day)
     assert stored == {}
+
+
+async def test_a_crash_partway_through_leaves_earlier_days_persisted(
+    db_session: AsyncSession,
+) -> None:
+    """Fix round (review Finding 1): a day is inserted as soon as it is
+    parsed, not accumulated across the whole run. An exception other than
+    `NotPublished` -- an uncaught `NseBlocked`, say -- must therefore lose
+    at most the single day in flight, with every earlier day already
+    committed."""
+    days = [
+        date(2023, 12, 4),  # Mon
+        date(2023, 12, 5),  # Tue
+        date(2023, 12, 6),  # Wed
+        date(2023, 12, 7),  # Thu
+        date(2023, 12, 8),  # Fri
+        date(2023, 12, 11),  # Mon
+        date(2023, 12, 12),  # Tue
+        date(2023, 12, 13),  # Wed
+        date(2023, 12, 14),  # Thu -- the 9th weekday; the crash lands here
+        date(2023, 12, 15),  # Fri -- never reached
+    ]
+    assert len(days) == 10 and all(d.weekday() < 5 for d in days)
+    crash_day = days[8]
+    files = {
+        fo_bhavcopy_legacy_url(d): _legacy_zip(d, call_oi=1, put_oi=1)
+        for d in days
+        if d != crash_day
+    }
+    archive = CrashingArchive(files, crash_on=fo_bhavcopy_legacy_url(crash_day))
+
+    with pytest.raises(RuntimeError, match="NSE blocked"):
+        await backfill_pcr(
+            db_session, archive, start=days[0], end=days[-1], clock=CLOCK, write=True
+        )
+
+    stored = await load_series(db_session, [keys.PCR_NIFTY], days[0], days[-1])
+    persisted = {row.trade_date for row in stored.get(keys.PCR_NIFTY, [])}
+    assert persisted == set(days[:8])
+    assert len(persisted) == 8  # the exact count: the 8 days before the crash
 
 
 async def test_an_inverted_range_is_refused(db_session: AsyncSession) -> None:

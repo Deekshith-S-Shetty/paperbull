@@ -21,11 +21,19 @@ parses, on the pattern of `flow_history.py`.
   legacy-parsed row from one the nightly UDiFF job wrote.
 - **Resumable without re-fetching, but still proves the insert-only rule.**
   A day this backfill itself already wrote (`source == SOURCE`) is skipped
-  *before* any HTTP request -- that is what makes a crashed or resumed run
-  idempotent and cheap to repeat. A day some *other* source already holds a
+  *before* any HTTP request. A day some *other* source already holds a
   `pcr:nifty` row for (the nightly UDiFF job, on an overlap day) is **not**
   skipped: it is still fetched and parsed, so `insert_missing_points` has a
   real conflict to not-overwrite on every run, not only the first.
+- **Committed one day at a time (fix round, review Finding 1), not
+  accumulated and written once at the end.** `write=True` inserts each
+  day's point as soon as it is parsed, immediately after the fetch that
+  produced it. So a crash partway through -- an uncaught `NseBlocked`, an
+  exhausted `httpx.TransportError` retry, anything other than the
+  `NotPublished` this loop already catches -- loses at most the single day
+  in flight: every earlier day in the run is already committed, and the
+  "already backfilled" check above is what makes resuming from there cheap,
+  for a crash exactly as much as for a deliberate restart.
 
 **Counting, not conflating.** A weekday NSE never published (`NotPublished`)
 is a holiday, counted as `not_published`. A file NSE did publish that
@@ -118,6 +126,12 @@ async def backfill_pcr(
     A published file that yields no Nifty PCR (`parse_fo_pcr_legacy` returns
     `None`) is counted separately as `no_pcr_in_file`, kept apart from
     `not_published` for the reason the module docstring gives.
+
+    **Each day is inserted immediately after it is parsed**, not
+    accumulated across the whole loop -- see the module docstring's "fix
+    round" bullet. Any exception other than `NotPublished` (an uncaught
+    `NseBlocked`, a transport failure) propagates out of this function, but
+    every day inserted before it is already committed.
     """
     if start > end:
         raise ValueError(f"start {start} is after end {end}")
@@ -126,8 +140,7 @@ async def backfill_pcr(
         row.trade_date for row in stored.get(keys.PCR_NIFTY, []) if row.source == SOURCE
     }
 
-    fetched = skipped_stored = not_published = no_pcr_in_file = 0
-    points: list[SeriesPoint] = []
+    fetched = inserted = skipped_stored = not_published = no_pcr_in_file = 0
     day = start
     while day <= end:
         if day.weekday() >= 5:
@@ -147,13 +160,11 @@ async def backfill_pcr(
         pcr = parse_fo_pcr_legacy(data)
         if pcr is None:
             no_pcr_in_file += 1
-        else:
-            points.append(SeriesPoint(keys.PCR_NIFTY, day, pcr))
+        elif write:
+            point = SeriesPoint(keys.PCR_NIFTY, day, pcr)
+            inserted += await insert_missing_points(session, [point], source=SOURCE, clock=clock)
         day += timedelta(days=1)
 
-    inserted = 0
-    if write and points:
-        inserted = await insert_missing_points(session, points, source=SOURCE, clock=clock)
     return PcrSummary(fetched, inserted, skipped_stored, not_published, no_pcr_in_file)
 
 

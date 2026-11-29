@@ -385,6 +385,15 @@ async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> s
     many of the five tickers wrote at least one closed bar tonight, so a
     network hiccup on one ticker is simply absent from that count rather
     than failing the job.
+
+    **`bar_closed_before`'s lookup sits inside the same guard as the fetch**
+    (T2-R4). `GLOBAL_TICKERS` (this module) and `GLOBAL_BAR_CLOSE`
+    (`global_history.py`) are maintained in two different files and today
+    hold exactly the same five keys (tested), so the `KeyError` this would
+    otherwise raise for an unlisted ticker cannot fire yet -- but a future
+    editor who adds a ticker to one registry and forgets the other should
+    get "that one ticker is missing tonight", the same failure mode every
+    other per-ticker problem here already gets, not a job-wide crash.
     """
     if deps.yahoo is None:
         return "skipped=yfinance unavailable"
@@ -396,13 +405,13 @@ async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> s
             candles = await deps.yahoo.daily_candles(
                 ticker, day - timedelta(days=7), day + timedelta(days=1)
             )
+            closed = [c for c in candles if bar_closed_before(ticker, c.ts.date(), now)]
         except Exception:
             # One flaky ticker must not sink the whole job -- the return
             # value already reports a partial count (cues=N/5), so this
             # ticker is simply missing for today rather than failing the run.
             log.warning("global cue fetch failed for %s", ticker, exc_info=True)
             continue
-        closed = [c for c in candles if bar_closed_before(ticker, c.ts.date(), now)]
         if not closed:
             continue
         closed_tickers += 1

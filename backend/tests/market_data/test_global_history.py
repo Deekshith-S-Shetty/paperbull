@@ -78,6 +78,17 @@ def test_brent_weekend_bar_also_rolls_forward() -> None:
     assert bar_closed_before("BZ=F", sunday, datetime(2026, 11, 23, 22, 0, tzinfo=UTC)) is True
 
 
+def test_us_ticker_closes_at_2000_utc_in_summer_edt_not_2100() -> None:
+    """Review Finding 3: every other boundary test here is dated in
+    November (EST, UTC-5), so a DST regression -- `ZoneInfo` dropped for a
+    fixed UTC-5 offset, say -- would pass every one of them and still be
+    wrong for half the year. Friday 2026-07-17, 16:00 America/New_York is
+    EDT (UTC-4) = 20:00 UTC, one hour earlier than the November boundary."""
+    day = date(2026, 7, 17)
+    assert bar_closed_before("^GSPC", day, datetime(2026, 7, 17, 19, 59, tzinfo=UTC)) is False
+    assert bar_closed_before("^GSPC", day, datetime(2026, 7, 17, 20, 0, tzinfo=UTC)) is True
+
+
 # ------------------------------------------------------------------- backfill --
 
 
@@ -88,6 +99,22 @@ class FakeYahoo:
 
     async def daily_candles(self, symbol: str, start: date, end: date) -> list[IntradayCandle]:
         self.calls.append((symbol, start, end))
+        return self._rows.get(symbol, [])
+
+
+class FlakyYahoo:
+    """Like `FakeYahoo`, but raises for one ticker -- standing in for a
+    network failure partway through the five-ticker loop."""
+
+    def __init__(self, rows: dict[str, list[IntradayCandle]], *, fail_ticker: str) -> None:
+        self._rows = rows
+        self._fail_ticker = fail_ticker
+        self.calls: list[str] = []
+
+    async def daily_candles(self, symbol: str, start: date, end: date) -> list[IntradayCandle]:
+        self.calls.append(symbol)
+        if symbol == self._fail_ticker:
+            raise RuntimeError("yfinance boom")
         return self._rows.get(symbol, [])
 
 
@@ -159,6 +186,35 @@ async def test_a_partial_nightly_snapshot_is_corrected_by_the_backfill(
 
     stored = await load_series(db_session, [keys.USDINR], day, day)
     assert stored[keys.USDINR][0].value == Decimal("83.450000")
+
+
+async def test_a_failing_ticker_does_not_discard_the_others(db_session: AsyncSession) -> None:
+    """Fix round (review Finding 1): each ticker is fetched and (if `write`)
+    upserted inside its own loop iteration, like the nightly
+    `sync_global_cues`'s own per-ticker `try/except`. `^TNX` is the last key
+    in `keys.GLOBAL_TICKERS`' iteration order, so failing it specifically
+    proves the four *already written* tickers survive a later failure, not
+    merely that failures are tolerated in general."""
+    day = date(2026, 11, 18)
+    rows = {ticker: [_candle(day, "100.00")] for ticker in keys.GLOBAL_TICKERS if ticker != "^TNX"}
+    yahoo = FlakyYahoo(rows, fail_ticker="^TNX")
+
+    summary = await backfill_global(
+        db_session, yahoo, start=day, end=day, clock=FakeClock(_UTC_NOON), write=True
+    )
+
+    assert summary.per_ticker["^TNX"].error is not None
+    assert summary.per_ticker["^TNX"].offered == 0
+    for ticker in keys.GLOBAL_TICKERS:
+        if ticker == "^TNX":
+            continue
+        assert summary.per_ticker[ticker] == TickerSummary(1, 0, None)
+
+    surviving_keys = [key for ticker, key in keys.GLOBAL_TICKERS.items() if ticker != "^TNX"]
+    stored = await load_series(db_session, surviving_keys, day, day)
+    persisted_rows = sum(len(rows_for_key) for rows_for_key in stored.values())
+    assert persisted_rows == 4  # exact count: all four surviving tickers, one row each
+    assert keys.UST10Y not in stored  # ^TNX's own key never got a row
 
 
 async def test_a_dry_run_reports_but_writes_nothing(db_session: AsyncSession) -> None:
