@@ -67,7 +67,14 @@ def fo_zip_bytes() -> bytes:
 
 
 class FailOneTickerDownload:
-    """Stands in for yfinance.download: raises for one ticker, succeeds for the rest."""
+    """Stands in for yfinance.download: raises for one ticker, succeeds for the rest.
+
+    The bar is dated 2026-09-10, not the job's own trading date (2026-09-11),
+    because `sync_global_cues` now refuses to write a bar until
+    `bar_closed_before` says its close instant has passed -- the `deps`
+    fixture's clock sits at 2026-09-11 13:00 UTC, before *any* ticker's
+    2026-09-11 close, but after every ticker's 2026-09-10 close.
+    """
 
     def __init__(self, bad_ticker: str) -> None:
         self.bad_ticker = bad_ticker
@@ -76,7 +83,17 @@ class FailOneTickerDownload:
         symbol = tickers[0]
         if symbol == self.bad_ticker:
             raise RuntimeError("yfinance boom")
-        return {symbol: [("2026-09-11", 100.0, 101.0, 99.0, 100.5, 1000)]}
+        return {symbol: [("2026-09-10", 100.0, 101.0, 99.0, 100.5, 1000)]}
+
+
+class MultiBarDownload:
+    """Stands in for yfinance.download: the same fixed bar list for every ticker."""
+
+    def __init__(self, bars: list[tuple[str, float, float, float, float, int]]) -> None:
+        self.bars = bars
+
+    def __call__(self, tickers: list[str], **kwargs: object) -> dict[str, list[tuple[str, ...]]]:
+        return {tickers[0]: self.bars}
 
 
 def zipped(path: Path) -> bytes:
@@ -506,11 +523,59 @@ async def test_global_cues_job_reports_partial_success_when_one_ticker_fails(
     deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
 
     detail = await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
-    assert detail == "cues=4/5"
+    assert detail == "cues=4/5 rows=4"
 
     latest = await latest_points(db_session, list(keys.GLOBAL_TICKERS.values()))
     assert len(latest) == 4
     assert keys.BRENT not in latest  # BZ=F is the failing ticker
+
+
+async def test_global_cues_job_never_writes_a_bar_still_in_progress(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """Pre-flight 3's defect: the old job took `candles[-1]` unconditionally,
+    so a bar dated the job's own trading date -- not yet closed under the
+    `deps` clock (2026-09-11 13:00 UTC) -- used to be stored as if settled.
+    Only the earlier, closed bar may be written."""
+    download = MultiBarDownload(
+        [
+            ("2026-09-10", 100.0, 101.0, 99.0, 100.5, 1000),  # closed by 2026-09-11 13:00 UTC
+            ("2026-09-11", 999.0, 999.0, 999.0, 999.0, 1000),  # still in progress
+        ]
+    )
+    yahoo = YFinanceAdapter(download=download, clock=deps.clock)
+    deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
+
+    detail = await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
+    assert detail == "cues=5/5 rows=5"
+
+    latest = await latest_points(db_session, list(keys.GLOBAL_TICKERS.values()))
+    for key in keys.GLOBAL_TICKERS.values():
+        assert latest[key].trade_date == date(2026, 9, 10)
+        assert latest[key].value == Decimal("100.500000")  # never the 999.00 in-progress bar
+
+
+async def test_global_cues_job_corrects_a_partial_snapshot_a_past_run_stored(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """A night that stored a bar before it closed (the pre-fix behaviour)
+    must be corrected the next time this job's 7-day window reaches that
+    date again -- `upsert_points` is what lets the settled value win."""
+    stale_day = date(2026, 9, 10)
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.SP500, stale_day, Decimal("1.00"))],
+        source="yfinance",
+        clock=deps.clock,
+    )
+    download = MultiBarDownload([("2026-09-10", 100.0, 101.0, 99.0, 100.5, 1000)])
+    yahoo = YFinanceAdapter(download=download, clock=deps.clock)
+    deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
+
+    await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
+
+    latest = await latest_points(db_session, [keys.SP500])
+    assert latest[keys.SP500].value == Decimal("100.500000")
 
 
 def published_with(index: str, close: str) -> bytes:

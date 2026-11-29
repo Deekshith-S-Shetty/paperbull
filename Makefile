@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history pcr-history global-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
 
 DEV_STACK = docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full
 
@@ -56,6 +56,21 @@ backfill: up
 # Fetch-only unless WRITE=1. Re-run over any window to repair a missed night.
 flow-history:
 	cd backend && uv run python -m paperbull.market_data.flow_history \
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
+
+# Nifty PCR history from NSE's legacy F&O archive, before FO_UDIFF_FROM
+# (2024-01-01). Insert-only: never replaces a row the nightly UDiFF job
+# wrote. Fetch-only unless WRITE=1. Sequential, paced like every other NSE
+# ingest -- the default window is about 1,850 requests, roughly 15 minutes.
+pcr-history:
+	cd backend && uv run python -m paperbull.market_data.pcr_history \
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
+
+# Global cues (S&P 500, Nasdaq, USD/INR, Brent, US 10Y) history from
+# yfinance. Upserts (Ruling R-O): a settled bar replaces the nightly job's
+# partial snapshot from the same source. Fetch-only unless WRITE=1.
+global-history:
+	cd backend && uv run python -m paperbull.market_data.global_history \
 	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
 
 backend-check:

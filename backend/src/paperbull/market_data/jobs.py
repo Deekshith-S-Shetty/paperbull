@@ -13,6 +13,7 @@ from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_hol
 from paperbull.market_data.candles.ingest import ingest_day, update_delivery
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
+from paperbull.market_data.global_history import bar_closed_before
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.nse.http import NotPublished, NseHttp
 from paperbull.market_data.nse.parsers import (
@@ -360,9 +361,36 @@ async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> 
 
 
 async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """Settled S&P 500, Nasdaq, USD/INR, Brent and US 10Y bars into `market_series`.
+
+    **Writes only bars that have closed, never one still in progress**
+    (Pre-flight 3 / Ruling R-O, `market_data/global_history.py`). The old
+    version took `candles[-1]` from the 7-day window unconditionally --
+    measured, that stored the Monday 2026-11-16 `global:usdinr` row with
+    `updated_at` 07:27 IST Monday, carrying only about two hours of that
+    week's trading, and nothing ever revised it. `INR=X` and `BZ=F` can be
+    *dated* on a weekend while still representing the in-progress bar for
+    the week ahead (`global_history.GLOBAL_BAR_CLOSE`'s module docstring
+    explains the mechanism); `bar_closed_before` is what keeps such a bar
+    out until its real close instant has passed.
+
+    **Writes every closed bar in the window, not only the newest.** A
+    partial snapshot a past run stored for date *d* (its bar had not closed
+    yet) is corrected the next time this job's window reaches *d* again --
+    which it does for six more nights, since the window looks back seven
+    days -- rather than only on the one night *d* itself closes. `upsert_points`
+    makes re-writing an already-correct day harmless.
+
+    One flaky ticker still cannot sink the whole run: `cues=N/5` counts how
+    many of the five tickers wrote at least one closed bar tonight, so a
+    network hiccup on one ticker is simply absent from that count rather
+    than failing the job.
+    """
     if deps.yahoo is None:
         return "skipped=yfinance unavailable"
+    now = deps.clock.now()
     points: list[SeriesPoint] = []
+    closed_tickers = 0
     for ticker, key in keys.GLOBAL_TICKERS.items():
         try:
             candles = await deps.yahoo.daily_candles(
@@ -374,9 +402,10 @@ async def sync_global_cues(session: AsyncSession, deps: JobDeps, day: date) -> s
             # ticker is simply missing for today rather than failing the run.
             log.warning("global cue fetch failed for %s", ticker, exc_info=True)
             continue
-        if not candles:
+        closed = [c for c in candles if bar_closed_before(ticker, c.ts.date(), now)]
+        if not closed:
             continue
-        last = candles[-1]
-        points.append(SeriesPoint(key, last.ts.date(), last.close, last.open, last.high, last.low))
+        closed_tickers += 1
+        points.extend(SeriesPoint(key, c.ts.date(), c.close, c.open, c.high, c.low) for c in closed)
     written = await upsert_points(session, points, source="yfinance", clock=deps.clock)
-    return f"cues={written}/{len(keys.GLOBAL_TICKERS)}"
+    return f"cues={closed_tickers}/{len(keys.GLOBAL_TICKERS)} rows={written}"
