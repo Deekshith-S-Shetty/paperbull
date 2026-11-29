@@ -87,6 +87,15 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.market_flows_sync",
         "schedule": crontab(minute=0, hour=22),
     },
+    # Saturday morning: NSE's FII/DII endpoint serves only the latest day, so
+    # a night `market_flows_sync` missed is otherwise lost. This re-reads the
+    # last 30 days from Trendlyne and inserts only what is missing (never
+    # replacing an NSE row). A weekend slot keeps its ~20 s of paced requests
+    # clear of every trading-day job.
+    "flow-gap-fill-weekly": {
+        "task": "paperbull.flow_gap_fill",
+        "schedule": crontab(minute=30, hour=10, day_of_week="sat"),
+    },
     "global-cues-0600": {
         "task": "paperbull.global_cues_sync",
         "schedule": crontab(minute=0, hour=6),

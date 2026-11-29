@@ -122,6 +122,17 @@ def test_every_job_has_a_registered_task_and_schedule() -> None:
         assert task_name in celery_app.tasks
 
 
+def test_the_flow_gap_fill_runs_weekly_on_saturday_morning_ist() -> None:
+    """Weekly, on a non-trading day: its paced Trendlyne requests stay clear of
+    every trading-day job, and a 30-day window means one failed run is
+    covered by the next."""
+    assert "flow_gap_fill" in JOBS
+    schedule = BEAT_SCHEDULE["flow-gap-fill-weekly"]["schedule"]
+    assert BEAT_SCHEDULE["flow-gap-fill-weekly"]["task"] == "paperbull.flow_gap_fill"
+    # crontab numbers Sunday 0, so Saturday is 6.
+    assert (schedule.day_of_week, schedule.hour, schedule.minute) == ({6}, {10}, {30})
+
+
 def test_eod_ingest_retries_until_2300_ist() -> None:
     assert celery_app.conf.timezone == "Asia/Kolkata"
     retries = BEAT_SCHEDULE["eod-ingest-retries"]["schedule"]

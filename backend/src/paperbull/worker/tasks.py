@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
+from paperbull.market_data.flow_history import flow_gap_fill
 from paperbull.market_data.jobs import (
     JobDeps,
     MarketJob,
@@ -315,6 +316,7 @@ JOBS: dict[str, MarketJob] = {
     "purge_sessions": _purge_sessions,
     "market_series_sync": sync_market_series,
     "market_flows_sync": sync_market_flows,
+    "flow_gap_fill": flow_gap_fill,
     "global_cues_sync": sync_global_cues,
     "expire_orders": _expire_orders,
     "session_open_fills": _session_open_fills,
@@ -376,6 +378,11 @@ def market_series_sync_task() -> str:
 @celery_app.task(name="paperbull.market_flows_sync")
 def market_flows_sync_task() -> str:
     return _run("market_flows_sync")
+
+
+@celery_app.task(name="paperbull.flow_gap_fill")
+def flow_gap_fill_task() -> str:
+    return _run("flow_gap_fill")
 
 
 @celery_app.task(name="paperbull.global_cues_sync")

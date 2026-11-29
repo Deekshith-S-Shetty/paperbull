@@ -44,6 +44,11 @@ more than `SETTLED_AFTER_DAYS` ago is cached on disk, so a dry run followed by
 a writing run fetches each settled page once. A recent page is never cached,
 because its last days may not be published yet.
 
+**Two entry points.** `make flow-history` runs the one-off ten-year backfill,
+or a manual repair over any window. `flow_gap_fill` is the weekly scheduled
+job: it re-checks the last 30 days, fills any night the NSE job missed, and
+refuses to write if the overlap stops agreeing (`FlowDivergence`).
+
 **Precision.** Historical rows carry 0.1 Cr where NSE's carry 0.01. That is
 immaterial for a percentile rank, and the value is stored as published, not
 padded.
@@ -58,7 +63,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,7 +79,11 @@ from paperbull.market_data.series.repository import (
 )
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
+from paperbull.platform.jobs.runner import SkipJob
 from paperbull.platform.logging import configure_logging
+
+if TYPE_CHECKING:
+    from paperbull.market_data.jobs import JobDeps
 
 SOURCE = "trendlyne"
 
@@ -90,6 +100,17 @@ PAGE_STEP_DAYS = 28
 
 #: A window that ended this long ago is treated as settled and cached.
 SETTLED_AFTER_DAYS = 7
+
+#: How far back the weekly gap-fill looks. A month, so one failed weekly run
+#: is covered by the next.
+GAP_FILL_DAYS = 30
+
+#: The largest |stored - Trendlyne| tolerated on a day both hold, in ₹ crore,
+#: before a write is refused. Measured agreement is within 0.05 (one-decimal
+#: rounding of NSE's two decimals). 0.10 also allows for Trendlyne deriving net
+#: from separately rounded gross figures. A different series (FPI rather than
+#: FII, say) differs by hundreds of crore, so the margin cannot mask that.
+MAX_DIVERGENCE = Decimal("0.10")
 
 _TABLE_ID = "cash-table-main-pastmonth"
 _DATE = "date"
@@ -207,6 +228,15 @@ async def fetch_flow_history(
     return [found[day] for day in sorted(found)]
 
 
+class FlowDivergence(Exception):
+    """Trendlyne disagrees with a stored row by more than `MAX_DIVERGENCE`.
+
+    Raised **before** anything is written. If the overlap stops agreeing, the
+    source has stopped republishing NSE's series, and every gap it would fill
+    is suspect too.
+    """
+
+
 @dataclass(frozen=True)
 class WriteSummary:
     offered: int
@@ -219,7 +249,11 @@ class WriteSummary:
 
 
 async def write_flow_history(
-    session: AsyncSession, flows: Sequence[FlowDay], *, clock: Clock
+    session: AsyncSession,
+    flows: Sequence[FlowDay],
+    *,
+    clock: Clock,
+    max_divergence: Decimal = MAX_DIVERGENCE,
 ) -> WriteSummary:
     if not flows:
         return WriteSummary(0, 0, 0, None)
@@ -231,6 +265,12 @@ async def write_flow_history(
         for f in flows
         if f.day in fii and f.day in dii
     ]
+    worst = max(diffs) if diffs else None
+    if worst is not None and worst > max_divergence:
+        raise FlowDivergence(
+            f"Trendlyne differs from stored FII/DII by up to {worst} Cr (limit "
+            f"{max_divergence}); refusing to write {len(flows)} days"
+        )
     points = [
         point
         for f in flows
@@ -245,18 +285,45 @@ async def write_flow_history(
         inserted += await insert_missing_points(
             session, points[chunk : chunk + 1000], source=SOURCE, clock=clock
         )
-    return WriteSummary(len(points), inserted, len(diffs), max(diffs) if diffs else None)
+    return WriteSummary(len(points), inserted, len(diffs), worst)
+
+
+def trendlyne_http(cache_dir: Path) -> NseHttp:
+    """The fetcher every Trendlyne read goes through: robots.txt pacing,
+    browser headers, and its own cache directory."""
+    return NseHttp(cache_dir / "trendlyne", min_interval=MIN_INTERVAL_SECONDS, headers=_HEADERS)
+
+
+async def gap_fill(session: AsyncSession, http: PageFetcher, *, clock: Clock, day: date) -> str:
+    """Insert any FII/DII day missing from the last `GAP_FILL_DAYS`.
+
+    NSE's endpoint serves only the latest day, so a night `sync_market_flows`
+    missed cannot be recovered from NSE. In the first ~40 nights after it
+    began, it missed five. This fills them from Trendlyne without touching a
+    row NSE wrote, and its overlap check doubles as a weekly test that the
+    two sources still agree.
+    """
+    flows = await fetch_flow_history(http, day - timedelta(days=GAP_FILL_DAYS), day, today=day)
+    if not flows:
+        raise SkipJob(f"Trendlyne published no FII/DII days in the {GAP_FILL_DAYS} days to {day}")
+    summary = await write_flow_history(session, flows, clock=clock)
+    return (
+        f"days={len(flows)} inserted_rows={summary.inserted} "
+        f"overlap_days={summary.overlap_days} max_overlap_diff={summary.max_overlap_diff}"
+    )
+
+
+async def flow_gap_fill(session: AsyncSession, deps: "JobDeps", day: date) -> str:
+    """The weekly scheduled job (`worker/celery_app.py`'s `flow-gap-fill-weekly`)."""
+    async with trendlyne_http(get_settings().cache_dir) as http:
+        return await gap_fill(session, http, clock=deps.clock, day=day)
 
 
 async def _main(start: date, end: date, *, write: bool) -> None:
     settings = get_settings()
     clock = SystemClock()
     today = clock.now().astimezone(IST).date()
-    async with NseHttp(
-        settings.cache_dir / "trendlyne",
-        min_interval=MIN_INTERVAL_SECONDS,
-        headers=_HEADERS,
-    ) as http:
+    async with trendlyne_http(settings.cache_dir) as http:
         flows = await fetch_flow_history(http, start, end, today=today)
     if flows:
         print(f"fetched {len(flows)} days, {flows[0].day} .. {flows[-1].day}", flush=True)
