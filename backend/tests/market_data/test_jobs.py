@@ -42,7 +42,12 @@ from paperbull.market_data.nse.urls import (
     index_close_url,
 )
 from paperbull.market_data.series import keys
-from paperbull.market_data.series.repository import SeriesPoint, latest_points, upsert_points
+from paperbull.market_data.series.repository import (
+    SeriesPoint,
+    latest_points,
+    load_series,
+    upsert_points,
+)
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import SkipJob
@@ -560,22 +565,34 @@ async def test_global_cues_job_corrects_a_partial_snapshot_a_past_run_stored(
 ) -> None:
     """A night that stored a bar before it closed (the pre-fix behaviour)
     must be corrected the next time this job's 7-day window reaches that
-    date again -- `upsert_points` is what lets the settled value win."""
-    stale_day = date(2026, 9, 10)
+    date again -- `upsert_points` is what lets the settled value win.
+
+    The window carries **two** closed bars, an older one (the stale day
+    being corrected) and a more recent one -- the discriminating shape
+    against the pre-fix job, which took only `candles[-1]` (the most
+    recent) and so could write tonight's bar but never reach back and
+    correct an older, already-stored partial snapshot.
+    """
+    stale_day = date(2026, 9, 4)
     await upsert_points(
         db_session,
         [SeriesPoint(keys.SP500, stale_day, Decimal("1.00"))],
         source="yfinance",
         clock=deps.clock,
     )
-    download = MultiBarDownload([("2026-09-10", 100.0, 101.0, 99.0, 100.5, 1000)])
+    download = MultiBarDownload(
+        [
+            ("2026-09-04", 100.0, 101.0, 99.0, 100.5, 1000),  # the corrected, settled value
+            ("2026-09-10", 200.0, 201.0, 199.0, 200.5, 1000),  # today's closed bar
+        ]
+    )
     yahoo = YFinanceAdapter(download=download, clock=deps.clock)
     deps_with_yahoo = JobDeps(http=deps.http, clock=deps.clock, assets=deps.assets, yahoo=yahoo)
 
     await sync_global_cues(db_session, deps_with_yahoo, date(2026, 9, 11))
 
-    latest = await latest_points(db_session, [keys.SP500])
-    assert latest[keys.SP500].value == Decimal("100.500000")
+    stored = await load_series(db_session, [keys.SP500], stale_day, stale_day)
+    assert stored[keys.SP500][0].value == Decimal("100.500000")
 
 
 def published_with(index: str, close: str) -> bytes:
