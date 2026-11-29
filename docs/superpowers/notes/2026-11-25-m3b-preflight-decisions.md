@@ -93,7 +93,7 @@ only, unless `WRITE=1` is given.
 |---|---|---|
 | **history** (before the nightly job began, 2026-10-01) | Trendlyne | one run of `make flow-history WRITE=1` over ten years |
 | **present and future** | **NSE**, unchanged | the existing nightly `sync_market_flows` job, which stays the authority |
-| **a night the NSE job missed** | Trendlyne | re-run `make flow-history WRITE=1 START=… END=…` over the gap |
+| **a night the NSE job missed** | Trendlyne | automatically, every Saturday (`flow-gap-fill-weekly`, last 30 days); or by hand with `make flow-history WRITE=1 START=… END=…` |
 
 **Why the third row matters.** NSE's endpoint serves only the latest day. A
 night the job fails is therefore unrecoverable from NSE, and before this
@@ -103,9 +103,21 @@ changes nothing and only fills holes. Every write also reports
 `max_overlap_diff` on the days both sources hold, which is a standing check
 that Trendlyne still republishes NSE's series.
 
-**Not built: an automatic weekly gap-fill.** A Celery Beat job running the
-importer over the last 30 days would make gap repair hands-off. It would also
-turn a third-party page into a recurring dependency. Left as an owner choice.
+**Built 2026-11-29: the automatic weekly gap-fill** (owner's decision). The
+Celery Beat entry `flow-gap-fill-weekly` runs `flow_gap_fill` every
+**Saturday at 10:30 IST**. It re-reads the last 30 days from Trendlyne,
+inserts only missing days, and **refuses the whole write** (`FlowDivergence`)
+if any day both sources hold differs by more than ₹0.10 Cr.
+
+- **Why 30 days:** one failed weekly run is covered by the next.
+- **Why 0.10 Cr:** measured agreement is 0.05, which is rounding. A different
+  series, such as FPI instead of FII, differs by hundreds of crore.
+
+Trendlyne is therefore a recurring dependency now, but only ever as a
+gap-filler that cannot override NSE. Its first real run, on 2026-11-29,
+returned `succeeded days=20 inserted_rows=0 overlap_days=20
+max_overlap_diff=0.05`. Nothing was missing, because the backfill had filled
+the five holes the day before.
 
 ## Run 2026-11-28: the backfill, measured
 

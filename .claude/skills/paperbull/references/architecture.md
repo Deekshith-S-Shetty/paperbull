@@ -25,7 +25,7 @@ Verified 2026-11-22. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 | `corporate_actions/` | Actions and `price_factors`. **Read its docstring before touching prices** — the factor is a reciprocal. |
 | `instruments/` | `Instrument`, symbol-change history. |
 | `series/` | `market_series` — index levels, India VIX, FII/DII flows, PCR, global cues. `keys.py` holds the canonical series keys. `repository.py` has `upsert_points` (an authoritative source, which overwrites) and `insert_missing_points` (a gap-filler, which never overwrites). |
-| `flow_history.py` | FII/DII history from Trendlyne's dated pages, insert-only with `source="trendlyne"`. It is both the one-off backfill and the repair tool for a night the NSE job missed. Run it with `make flow-history [START=… END=…] [WRITE=1]`. |
+| `flow_history.py` | FII/DII history from Trendlyne's dated pages, insert-only with `source="trendlyne"`. It is both the one-off backfill (`make flow-history [START=… END=…] [WRITE=1]`) and the weekly gap-fill job `flow_gap_fill` (Saturday 10:30 IST), which refuses to write if Trendlyne and NSE stop agreeing. |
 | `nse/` | NSE adapters: `urls.py`, `http.py`, `parsers.py`. |
 | `upstox/`, `yf/`, `sources/`, `live/` | Broker and fallback adapters, the source router, the live streamer and `ReplaySource`. |
 | `backfill.py` | `run_backfill` — the per-day historical driver. |
