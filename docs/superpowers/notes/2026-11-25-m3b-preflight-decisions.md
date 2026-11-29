@@ -152,3 +152,20 @@ The query that reproduces the coverage figures:
 SELECT series_key, source, count(*), min(trade_date), max(trade_date)
 FROM market_series WHERE series_key LIKE 'flow:%' GROUP BY 1, 2 ORDER BY 1, 2;
 ```
+
+## Pre-flight measurements, 2026-11-29 (after the owner's ten-year backfill)
+
+| component (§6.2) | data | depth today | what M3b must add |
+|---|---|---|---|
+| India VIX level, 5-day change | `india_vix` | 2016-11-25 onward | nothing |
+| FII and DII net, 1-day and 5-day sums | `flow:fii_net`, `flow:dii_net` | 2016-11-28 onward | nothing (Trendlyne backfill, plus the weekly gap-fill) |
+| Breadth: A/D ratio, % above 50/200-DMA, 52-week highs minus lows | `candles_daily`, 2,470 trading days from 2016-11-25 | computable | **the computation** (none exists) |
+| Nifty put-call ratio (OI) | `pcr:nifty` | **2024-01-01 onward** | **a legacy F&O parser.** `nsearchives…/content/historical/DERIVATIVES/<YYYY>/<MON>/fo<DDMONYYYY>bhav.csv.zip` returns 200 for 2016-11-25 and 2023-12-29, with columns `INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,…,OPEN_INT,…` and index options as `OPTIDX` |
+| Nifty 50 vs 200-DMA | `index:nifty_50` | 2016-11-25 onward | **the computation** |
+| Global cues: S&P 500 and Nasdaq prior-day return; USD/INR, Brent and US 10Y 5-day change | `global:*` | **2026-10-02 onward** | **a history backfill.** `yf.download([...], start='2016-11-01')` returns daily closes for all five tickers from 2016-11-01. `YFinanceAdapter.daily_candles(symbol, start, end)` already takes a range |
+| Macro news sentiment | — | — | §6.2 says "From M5 onward": out of scope |
+| Event calendar (RBI MPC, Budget, FOMC, results, F&O expiry) | — | **nothing exists**; no config file | a ruling: it is a set of dates, not a quantity with a percentile |
+
+Two `candles_daily` days failed in the backfill (2020-07-13 `FormatDrift`,
+2022-08-08 `UnicodeDecodeError`). Breadth on those days is unobservable and
+must be treated as missing, never as zero.
