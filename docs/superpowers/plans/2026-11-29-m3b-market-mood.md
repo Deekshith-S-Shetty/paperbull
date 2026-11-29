@@ -22,7 +22,7 @@
 Every task's requirements implicitly include this section.
 
 - **Never run `make check`, `make e2e` or `make up`.** All three start the owner's containers. Run gate legs individually (Task 10 lists them).
-- **No task writes to, migrates or drops the `paperbull` database.** `CLAUDE.md` says so outright. `.claude/skills/paperbull/references/constraints.md` carries a later, looser owner ruling (2026-11-28: writes allowed, ask before migrating). **This plan follows the stricter of the two** (Ruling R-I). So every real-data write, including idempotent backfills, is one of the owner-gated steps after Task 10. **Reads are fine.** A dry run that opens its transaction `READ ONLY` is the way to measure on real data inside a task.
+- **Writes to `paperbull` are allowed; migrating it needs the owner's yes.** That is the current `CLAUDE.md` rule (owner's ruling, 2026-11-28). The plan's first draft read a stale copy that forbade every write, and R-I below is corrected accordingly. Idempotent, insert-only or re-runnable writes (the PCR and global backfills, the mood history) may run inside the milestone. **Applying migration `0021` is the one owner-gated step** (O1). **The live worker and beat containers mount `./backend`, the working tree, and reload on change.** So branch code is live the moment it is checked out: Task 7's `market-mood-2315` entry would fire against an unmigrated `paperbull`. O1 must be confirmed and applied before Task 7's schedule entry is committed.
 - **Never touch Redis db 0 or 1, or ports 8000/5173.** Testcontainers are safe. Playwright run directly is isolated on 8001/5174, `paperbull_e2e` and Redis db 2/3.
 - **Every correctness test runs on deterministic fixtures, never on database contents.** A figure from `paperbull` is a *measurement*: reported with its query and date, never a test's evidence.
 - **Money is `Decimal` with explicit `ROUND_HALF_UP`.** The mood score is a ratio, not money, but every *stored* or *served* number in this milestone (percentile, weight, score, contribution, breadth fraction) is a `Decimal` quantized `ROUND_HALF_UP`. **`research/numeric.py` (`to_float(value: Decimal) -> float`, `from_float(value: float, scale: Decimal) -> Decimal`) is the only `Decimal`↔`float` boundary.** If a statistic (Spearman, realised volatility) is computed in `float`, it goes through those two functions. A second conversion site is a defect.
@@ -216,9 +216,15 @@ The universe on day t is instruments with `asset_class = nse_equity`, **ISIN pre
 
 **Costs.** A company that moved from SME to the main board counts as main board for its SME years. The 64 unlinked splits and bonuses produce a false decline or new low on their ex-dates, and up to 200 sessions below their 200-DMA. That is a few instruments out of about 2,000 at any time. Dividends are not adjusted, which matches NSE's convention.
 
-### R-I — Migrations, and every other write. **Adopted, and stricter.**
+### R-I — Migrations, and every other write. **Adopted; the first draft's "stricter" reading is withdrawn.**
 
-Task 6 writes `0021_market_mood.py` and tests it on testcontainers, including the auto-parametrised downgrade-and-upgrade in `tests/alembic/test_migrations.py`. **Applying it to `paperbull` is owner step O1.** Beyond the controller's proposal, *every* real-data write (PCR backfill, global backfill, mood history) is an owner step too, because `CLAUDE.md` forbids any write to `paperbull`. **Cost:** the real fit runs after the milestone's tasks rather than inside them. Task 7's read-only dry run recovers most of the measurement inside the milestone.
+Task 6 writes `0021_market_mood.py` and tests it on testcontainers, including the auto-parametrised downgrade-and-upgrade in `tests/alembic/test_migrations.py`. **Applying it to `paperbull` is owner step O1**, the only owner-gated step: `CLAUDE.md` says to ask first before a schema migration. The first draft also made every real-data write an owner step, from a stale copy of `CLAUDE.md` that forbade writes. The current rule allows them. So:
+
+- **O2 and O3 (PCR and global history) run as soon as Task 2 lands.** They write only `market_series`, which already exists, and they are idempotent. Running them early means **Task 5's fit and Task 7's dry run see PCR before 2024 and the global cues**, instead of a fit missing two components.
+- **O4 and O5 (mood history) run after O1.**
+- **O6 is not needed.** The worker and beat reload from the working tree.
+
+**Cost if wrong:** none known. Each of these writes is re-runnable, and the only irreversible one (the migration) stays gated.
 
 ### R-J — Where the code lives. **New.**
 
@@ -764,9 +770,9 @@ cd frontend && npx playwright test
 
 ---
 
-## After Task 10: the owner's steps (not part of any task)
+## The real-data steps (not part of any task's tests)
 
-Each of these writes to, or migrates, `paperbull`. In order:
+O1 is owner-gated, because it is a migration, and must be applied before Task 7's schedule entry is committed. O2 and O3 run after Task 2, and O4 and O5 after O1. The controller runs them (R-I).
 
 | # | step | command | expect |
 |---|---|---|---|
@@ -805,4 +811,4 @@ Spot checks worth making, as measurements rather than tests: the 2022 sell-off (
 - **§9.3 "Unit: mood percentile/combination"** → Tasks 4 and 6. **"No-lookahead: … mood computed on data truncated at t equal those computed on full data at t"** → Task 7's truncation test, with its stated blind spot owned by Task 5.
 - **§2.2 module ownership** → breadth in `market_data`, the score in `sentiment`, and the route moved so that `market_data` never imports `sentiment` (R-J).
 - **The pre-flight data gaps** → the legacy PCR parser (Task 1) and backfill (Task 2), the global history (Task 2), plus a defect the pre-flight found in the nightly global sync (Task 2, R-O).
-- **Not done by any task, by rule** → every write to `paperbull`. Those are owner steps O1–O6 (R-I).
+- **Real-data writes** → steps O1–O5, run by the controller. Only O1, the migration, waits on the owner (R-I).
