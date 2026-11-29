@@ -82,7 +82,7 @@ cd frontend && npx playwright test   # isolated on 8001/5174
 
 ### Testing
 
-- **Every correctness test runs on deterministic fixtures, never on whatever is in the database.** This is right independently, and it is also currently the only option: `candles_daily` holds ~0.16 years and `market_series` ~0.13. **No task may report a figure from live data as evidence of anything.**
+- **Every correctness test runs on deterministic fixtures, never on whatever is in the database.** This is right independently of how much data exists. Since the ten-year backfill (2026-11-25), real data is deep enough to *measure* with, but **a figure from live data is never a test's evidence**. Report it as a measurement, with its query and date.
 
 ---
 

@@ -166,4 +166,16 @@ In dependency order:
 4. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface.
 5. **M5** Sentiment, **M6** AI explanations.
 
-**One operational prerequisite sits across all of them:** `make backfill START=... END=...` has never been run, so `candles_daily` holds roughly 0.16 years. It depends on `up`, takes hours, paces at about one request per half-second, and is **the owner's call** — not something to start unasked. Until it runs, every figure the Arena can produce comes from fixtures.
+**The ten-year backfill has run.** The owner ran `make backfill` and it finished on 2026-11-25. Depth measured on 2026-11-29 (re-measure rather than trust these):
+
+| series | from | note |
+|---|---|---|
+| `candles_daily` | 2016-11-25 | 2,470 trading days. **Two days failed:** 2020-07-13 (`FormatDrift`, every row unusable) and 2022-08-08 (`UnicodeDecodeError`). Both are unrepaired. |
+| `index:*`, `india_vix` | 2016-11-25 | ten years |
+| `flow:fii_net`, `flow:dii_net` | 2016-11-28 | from Trendlyne (`make flow-history`), NSE nightly since 2026-10-01, plus the weekly gap-fill |
+| `pcr:nifty` | **2024-01-01** | the UDiFF format only. The legacy parser for the years before is M3b scope. |
+| `global:*` | **2026-10-02** | **about two months.** `make backfill` has no global-cues path, so M3b must add one or rule them out. |
+
+```sql
+SELECT series_key, count(*), min(trade_date), max(trade_date) FROM market_series GROUP BY 1 ORDER BY 1;
+```

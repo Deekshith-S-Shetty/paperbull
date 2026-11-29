@@ -58,7 +58,7 @@ Verified 2026-11-25. **Re-derive rather than trust this table** — `git log --o
 Two things an incoming session gets wrong if nobody says them:
 
 1. **M3 was split into M3a–M3d** because §10 lists its scope in an unbuildable order — §6.2's mood weights are "fitted in the walk-forward backtest", so the backtester has to exist first.
-2. **No real backtest figure is obtainable yet.** The ten-year `make backfill` has never been run; every figure in the test suite comes from deterministic fixtures. That is deliberate, and it is also the ceiling on what the Arena can currently say.
+2. **The ten-year backfill has run (finished 2026-11-25), so real figures are now obtainable.** The tests still run on deterministic fixtures, deliberately. A figure from real data is a *measurement*, reported with the query that produced it, never a test's evidence. The depth of each series is in `references/phases.md`.
 
 ---
 

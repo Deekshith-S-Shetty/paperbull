@@ -590,9 +590,10 @@ today. Running it through the ordinary simulation instead reports a CAGR of 0,
 which is correct for a book that never traded and useless as a benchmark.
 
 **One thing to know before trusting a number out of this package.** Every
-figure it can produce today comes from fixtures: the 10-year `make backfill` has
-never been run, and the index series the benchmark needs has no backfill path at
-all.
+figure in the tests comes from fixtures, deliberately. The 10-year `make backfill`
+has now run (2026-11-25), and since a `market_series` backfill path was added it
+also carries the index series the benchmark needs. So real figures can be measured,
+and are reported as measurements rather than as test evidence.
 
 **M3a shipped with a rebalance that deliberately did not resize a position it
 re-selects; M3c measured it and reversed it.** The original rule understated
