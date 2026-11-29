@@ -222,14 +222,31 @@ def test_parse_fo_pcr_legacy_excludes_other_symbols() -> None:
 
 
 def test_parse_fo_pcr_legacy_excludes_non_optidx_instruments() -> None:
-    """FUTIDX rows are excluded from PCR calculation."""
+    """The `INSTRUMENT == "OPTIDX"` filter is a documented guard, not a
+    provable-removal test (catalogue D, `test-discipline.md`).
+
+    The fixture's FUTIDX row carries `OPTION_TYP=XX` -- the only value real
+    NSE legacy files ever give a futures row (confirmed against the real
+    2024-01-02 archive: every FUTIDX/FUTSTK row there is `XX`, never
+    `CE`/`PE`). `XX` matches neither accumulator branch, so this row is
+    already excluded by the `OPTION_TYP` check before the `INSTRUMENT` check
+    ever runs. Removing the `INSTRUMENT` filter changes nothing against real
+    data -- measured directly (T1-R2) -- for the same structural reason
+    `parse_fo_pcr`'s own IDF futures rows cannot reach its CE/PE
+    accumulators (see `test_parse_fo_pcr_reads_a_real_udiff_bhavcopy`'s
+    docstring in `test_market_series.py`). The filter is kept anyway, as a
+    defensive guard mirroring `parse_fo_pcr`'s structure, not because this
+    test can make it fire.
+    """
     fixture_text = (FIXTURES / "fo_legacy_20240102.csv").read_text()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("fo02JAN2024bhav.csv", fixture_text)
     legacy_data = buf.getvalue()
 
-    # With FUTIDX in the fixture, NIFTY still sums only OPTIDX rows
+    # With a realistic FUTIDX/XX row in the fixture, NIFTY still sums only
+    # OPTIDX/CE and OPTIDX/PE rows -- this assertion holds with or without
+    # the INSTRUMENT filter in place; see the docstring above.
     pcr = parse_fo_pcr_legacy(legacy_data, symbol="NIFTY")
     assert pcr == Decimal("0.9231")
 
@@ -265,23 +282,34 @@ def test_parse_fo_pcr_legacy_returns_none_on_zero_call_oi() -> None:
 
 
 def test_parse_fo_pcr_for_legacy_before_seam() -> None:
-    """Before 2024-01-01, parse_fo_pcr_for uses the legacy parser."""
+    """The day immediately before the seam (2023-12-31) uses the legacy parser."""
     fixture_text = (FIXTURES / "fo_legacy_20240102.csv").read_text()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("fo02JAN2024bhav.csv", fixture_text)
     legacy_data = buf.getvalue()
 
-    # Use a date before FO_UDIFF_FROM to trigger legacy parser
-    pcr = parse_fo_pcr_for(date(2023, 12, 29), legacy_data)
+    pcr = parse_fo_pcr_for(date(2023, 12, 31), legacy_data)
     assert pcr == Decimal("0.9231")
 
 
 def test_parse_fo_pcr_for_udiff_on_seam() -> None:
-    """On and after 2024-01-01, parse_fo_pcr_for uses the UDiFF parser."""
-    # The UDiFF parser is already tested in other tests (parse_fo_pcr).
-    # This just verifies the dispatcher selects the right parser by date.
-    # The actual UDiFF parsing is tested elsewhere; here we verify the
-    # dispatcher logic by ensuring the date >= FO_UDIFF_FROM triggers UDiFF path.
-    # This will be validated in the integration test with sync_market_series.
-    pass
+    """The seam day itself (2024-01-01) uses the UDiFF parser, not the legacy one.
+
+    Fed UDiFF-shaped bytes (`TckrSymb`/`FinInstrmTp`/`OptnTp`/`OpnIntrst`),
+    which `parse_fo_pcr_legacy` cannot read at all -- it looks for
+    `SYMBOL`/`INSTRUMENT`/`OPTION_TYP`/`OPEN_INT`, none of which are present
+    here, so a dispatcher that slipped `day < FO_UDIFF_FROM` to
+    `day <= FO_UDIFF_FROM` would send this day to the legacy parser, find no
+    matching columns, accumulate call_oi=0, and return `None` instead of a
+    PCR -- failing this assertion rather than silently matching.
+    """
+    header = "TradDt,TckrSymb,FinInstrmTp,OptnTp,OpnIntrst\n"
+    body = "2024-01-01,NIFTY,IDO,CE,100000\n2024-01-01,NIFTY,IDO,PE,50000\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("BhavCopy_NSE_FO_0_0_0_20240101_F_0000.csv", header + body)
+    udiff_data = buf.getvalue()
+
+    pcr = parse_fo_pcr_for(date(2024, 1, 1), udiff_data)
+    assert pcr == Decimal("0.5000")

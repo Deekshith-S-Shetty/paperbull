@@ -37,6 +37,7 @@ from paperbull.market_data.nse.urls import (
     bhavcopy_url,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_legacy_url,
     fo_bhavcopy_url,
     index_close_url,
 )
@@ -354,6 +355,68 @@ async def test_market_series_job_writes_indices_vix_and_pcr(
     latest = await latest_points(db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY])
     assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
     assert latest[keys.INDIA_VIX].value == Decimal("12.290000")
+    assert latest[keys.PCR_NIFTY].value == Decimal("1.006200")
+
+
+@respx.mock
+async def test_market_series_job_fetches_legacy_fo_url_for_a_pre_seam_day(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """A pre-seam day dispatches to the legacy F&O URL, not the UDiFF one.
+
+    Only the legacy route is registered below. `respx`'s default
+    `assert_all_mocked=True` means a regression that reverted
+    `sync_market_series` to calling `fo_bhavcopy_url` unconditionally would
+    raise `AllMockedAssertionError` here -- loudly, not silently matching
+    some other registered route -- because the UDiFF URL is never mocked in
+    this test.
+    """
+    day = date(2023, 12, 29)
+    respx.get(index_close_url(day)).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    legacy_route = respx.get(fo_bhavcopy_legacy_url(day)).mock(
+        return_value=httpx.Response(200, content=zipped(FIX / "fo_legacy_20240102.csv"))
+    )
+
+    detail = await sync_market_series(db_session, deps, day)
+    assert "pcr=" in detail
+    assert legacy_route.call_count == 1
+
+    latest = await latest_points(db_session, [keys.PCR_NIFTY])
+    assert latest[keys.PCR_NIFTY].value == Decimal("0.923100")
+
+
+@respx.mock
+async def test_market_series_job_fetches_udiff_fo_url_on_the_seam_day(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """The seam day itself (2024-01-01) dispatches to the UDiFF F&O URL.
+
+    Only the UDiFF route is registered below -- the straddle counterpart of
+    `test_market_series_job_fetches_legacy_fo_url_for_a_pre_seam_day`. A
+    dispatcher boundary that slipped `day < FO_UDIFF_FROM` to
+    `day <= FO_UDIFF_FROM` would request the legacy URL instead, which is
+    not mocked here, and `respx` would raise rather than this test passing
+    by coincidence.
+    """
+    day = date(2024, 1, 1)
+    respx.get(index_close_url(day)).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    udiff_route = respx.get(fo_bhavcopy_url(day)).mock(
+        return_value=httpx.Response(200, content=fo_zip_bytes())
+    )
+
+    detail = await sync_market_series(db_session, deps, day)
+    assert "pcr=" in detail
+    assert udiff_route.call_count == 1
+
+    latest = await latest_points(db_session, [keys.PCR_NIFTY])
     assert latest[keys.PCR_NIFTY].value == Decimal("1.006200")
 
 

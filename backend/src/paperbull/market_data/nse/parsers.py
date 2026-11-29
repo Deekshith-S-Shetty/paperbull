@@ -358,6 +358,16 @@ def parse_fo_pcr_legacy(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None
     This function sums `OPEN_INT` over `SYMBOL == symbol` and
     `INSTRUMENT == "OPTIDX"`, split by `OPTION_TYP` `CE`/`PE`, and returns
     put/call quantized to 4 dp ROUND_HALF_UP. Returns None when call OI is 0.
+
+    **The `INSTRUMENT == "OPTIDX"` check is a documented defensive guard,
+    kept deliberately even though it has no reachable target against real
+    NSE data (T1-R2).** Every real FUTIDX/FUTSTK row carries `OPTION_TYP=XX`,
+    which the `CE`/`PE` branches below already exclude on their own --
+    the same structural reason `parse_fo_pcr`'s `IDF` futures rows never
+    reach its accumulators. Removing this filter changes no real output; it
+    stays for the same reason `parse_fo_pcr`'s parallel check does: mirroring
+    the sibling parser's shape, and standing ready if NSE ever reuses an
+    option-type code across instrument types.
     """
     text = read_zip_csv(data)
     call_oi = put_oi = Decimal(0)
