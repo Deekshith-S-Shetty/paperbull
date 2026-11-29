@@ -20,7 +20,7 @@ from paperbull.market_data.nse.parsers import (
     parse_delivery,
     parse_equity_list_with_errors,
     parse_fii_dii,
-    parse_fo_pcr,
+    parse_fo_pcr_for,
     parse_index_close,
 )
 from paperbull.market_data.nse.urls import (
@@ -29,7 +29,7 @@ from paperbull.market_data.nse.urls import (
     HOLIDAY_MASTER_URL,
     corporate_actions_url,
     delivery_url,
-    fo_bhavcopy_url,
+    fo_bhavcopy_url_for,
     index_close_url,
 )
 from paperbull.market_data.series import keys
@@ -306,12 +306,12 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
     # one fails the run.
     pcr: Decimal | None = None
     try:
-        fo_bytes = await deps.http.get_bytes(fo_bhavcopy_url(day), cache=True)
+        fo_bytes = await deps.http.get_bytes(fo_bhavcopy_url_for(day), cache=True)
     except NotPublished:
         # Derivatives file lags occasionally; indices are still worth writing.
         pcr_detail = "not_published"
     else:
-        pcr = parse_fo_pcr(fo_bytes)
+        pcr = parse_fo_pcr_for(day, fo_bytes)
         if pcr is None:
             pcr_detail = "no_pcr_in_file"
             log.warning("F&O bhavcopy for %s fetched but yielded no Nifty PCR", day)

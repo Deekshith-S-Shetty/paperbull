@@ -3,6 +3,7 @@ from datetime import date
 ARCHIVES = "https://nsearchives.nseindia.com"
 WWW = "https://www.nseindia.com"
 UDIFF_CUTOVER = date(2024, 7, 8)
+FO_UDIFF_FROM = date(2024, 1, 1)
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 
 EQUITY_LIST_URL = f"{ARCHIVES}/content/equities/EQUITY_L.csv"
@@ -43,3 +44,23 @@ def index_close_url(day: date) -> str:
 
 def fo_bhavcopy_url(day: date) -> str:
     return f"{ARCHIVES}/content/fo/BhavCopy_NSE_FO_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
+
+
+def fo_bhavcopy_legacy_url(day: date) -> str:
+    """Legacy F&O bhavcopy URL for days before the UDiFF cutover.
+
+    Format: https://nsearchives.nseindia.com/content/historical/DERIVATIVES/{YYYY}/{MON}/fo{DD}{MON}{YYYY}bhav.csv.zip
+    Example: fo02JAN2024bhav.csv.zip for 2024-01-02
+    """
+    mon = _MONTHS[day.month - 1]
+    return (
+        f"{ARCHIVES}/content/historical/DERIVATIVES/{day.year}/{mon}/"
+        f"fo{day.day:02d}{mon}{day.year}bhav.csv.zip"
+    )
+
+
+def fo_bhavcopy_url_for(day: date) -> str:
+    """F&O bhavcopy URL dispatcher: legacy before FO_UDIFF_FROM, UDiFF after."""
+    if day < FO_UDIFF_FROM:
+        return fo_bhavcopy_legacy_url(day)
+    return fo_bhavcopy_url(day)

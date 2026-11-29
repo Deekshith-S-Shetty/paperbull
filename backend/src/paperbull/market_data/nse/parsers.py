@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from paperbull.market_data.nse.urls import uses_udiff
+from paperbull.market_data.nse.urls import FO_UDIFF_FROM, uses_udiff
 
 EQUITY_SERIES = frozenset({"EQ", "BE", "BZ", "SM", "ST"})
 T2T_SERIES = frozenset({"BE", "BZ"})
@@ -329,7 +329,7 @@ def parse_fo_pcr(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
     never match a file whose columns this function reads, so a filter that
     accepts it carries a dead branch that *looks* like legacy support while
     providing none. Legacy support needs a second column mapping as well as a
-    second code -- a different function's job.
+    second code -- see `parse_fo_pcr_legacy`.
     """
     text = read_zip_csv(data)
     call_oi = put_oi = Decimal(0)
@@ -347,6 +347,41 @@ def parse_fo_pcr(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
     if call_oi == 0:
         return None
     return (put_oi / call_oi).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def parse_fo_pcr_legacy(data: bytes, *, symbol: str = "NIFTY") -> Decimal | None:
+    """Put-call ratio for `symbol`'s index options, from a legacy F&O bhavcopy.
+
+    The legacy format (pre-2024-01-01) uses different column names (`SYMBOL`,
+    `INSTRUMENT`, `OPTION_TYP`, `OPEN_INT`) and a different instrument-type
+    code (`OPTIDX` for index options, `FUTSTK` for stock futures, etc.).
+    This function sums `OPEN_INT` over `SYMBOL == symbol` and
+    `INSTRUMENT == "OPTIDX"`, split by `OPTION_TYP` `CE`/`PE`, and returns
+    put/call quantized to 4 dp ROUND_HALF_UP. Returns None when call OI is 0.
+    """
+    text = read_zip_csv(data)
+    call_oi = put_oi = Decimal(0)
+    for record in _records(text):
+        if (record.get("SYMBOL") or "").strip() != symbol:
+            continue
+        if (record.get("INSTRUMENT") or "").strip() != "OPTIDX":
+            continue
+        oi = _lenient_decimal("OPEN_INT", (record.get("OPEN_INT") or "").strip()) or Decimal(0)
+        option_type = (record.get("OPTION_TYP") or "").strip().upper()
+        if option_type == "CE":
+            call_oi += oi
+        elif option_type == "PE":
+            put_oi += oi
+    if call_oi == 0:
+        return None
+    return (put_oi / call_oi).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def parse_fo_pcr_for(day: date, data: bytes) -> Decimal | None:
+    """F&O PCR parser dispatcher: legacy before FO_UDIFF_FROM, UDiFF after."""
+    if day < FO_UDIFF_FROM:
+        return parse_fo_pcr_legacy(data)
+    return parse_fo_pcr(data)
 
 
 def parse_fii_dii(payload: object) -> list[FlowRow]:

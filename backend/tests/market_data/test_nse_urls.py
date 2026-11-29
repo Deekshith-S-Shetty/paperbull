@@ -1,9 +1,13 @@
 from datetime import date
 
 from paperbull.market_data.nse.urls import (
+    FO_UDIFF_FROM,
     bhavcopy_url,
     corporate_actions_url,
     delivery_url,
+    fo_bhavcopy_legacy_url,
+    fo_bhavcopy_url,
+    fo_bhavcopy_url_for,
     uses_udiff,
 )
 
@@ -33,4 +37,41 @@ def test_corporate_actions_url() -> None:
     assert corporate_actions_url(date(2026, 8, 1), date(2026, 9, 15)) == (
         "https://www.nseindia.com/api/corporates-corporateActions"
         "?index=equities&from_date=01-08-2026&to_date=15-09-2026"
+    )
+
+
+def test_fo_bhavcopy_legacy_url() -> None:
+    assert fo_bhavcopy_legacy_url(date(2024, 1, 2)) == (
+        "https://nsearchives.nseindia.com/content/historical/DERIVATIVES/2024/JAN/fo02JAN2024bhav.csv.zip"
+    )
+    assert fo_bhavcopy_legacy_url(date(2023, 12, 29)) == (
+        "https://nsearchives.nseindia.com/content/historical/DERIVATIVES/2023/DEC/fo29DEC2023bhav.csv.zip"
+    )
+
+
+def test_fo_bhavcopy_url_udiff() -> None:
+    assert fo_bhavcopy_url(date(2024, 1, 1)) == (
+        "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20240101_F_0000.csv.zip"
+    )
+
+
+def test_fo_udiff_from_constant() -> None:
+    assert date(2024, 1, 1) == FO_UDIFF_FROM
+
+
+def test_fo_bhavcopy_url_for_legacy_before_seam() -> None:
+    assert fo_bhavcopy_url_for(date(2023, 12, 29)) == (
+        "https://nsearchives.nseindia.com/content/historical/DERIVATIVES/2023/DEC/fo29DEC2023bhav.csv.zip"
+    )
+
+
+def test_fo_bhavcopy_url_for_udiff_on_seam() -> None:
+    assert fo_bhavcopy_url_for(date(2024, 1, 1)) == (
+        "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20240101_F_0000.csv.zip"
+    )
+
+
+def test_fo_bhavcopy_url_for_udiff_after_seam() -> None:
+    assert fo_bhavcopy_url_for(date(2024, 1, 2)) == (
+        "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20240102_F_0000.csv.zip"
     )
