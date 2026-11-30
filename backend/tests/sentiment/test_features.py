@@ -113,6 +113,34 @@ def test_fii_5d_and_dii_5d_need_all_five_days_present() -> None:
     out_missing = assemble(missing_middle, sessions)
     assert out_missing["fii_5d"][4] is None  # never a four-day sum standing in
 
+    # dii_5d is built the same way, independently of fii_5d -- pin it too,
+    # or a defect in the dii branch alone has no test that could see it.
+    dii_complete = {
+        keys.DII_NET: [
+            point(keys.DII_NET, d, v)
+            for d, v in zip(sessions, ["5", "15", "25", "35", "45"], strict=True)
+        ]
+    }
+    assert assemble(dii_complete, sessions)["dii_5d"][4] == Decimal("125")
+
+
+def test_a_non_positive_ratio_input_is_missing_not_a_crash_or_a_fabricated_value() -> None:
+    """`vix_5d` is a log ratio; VIX is economically always positive, but
+
+    `_ln_ratio`'s guard exists for exactly this case, and an untested guard
+    is not a guard anyone has actually seen fire.
+    """
+    base = date(2024, 3, 1)
+    sessions = [base.fromordinal(base.toordinal() + i) for i in range(6)]
+    series = {
+        keys.INDIA_VIX: [
+            point(keys.INDIA_VIX, d, v)
+            for d, v in zip(sessions, ["15", "15", "15", "15", "15", "0"], strict=True)
+        ]
+    }
+    out = assemble(series, sessions)
+    assert out["vix_5d"][5] is None
+
 
 def test_nifty_vs_200dma_needs_two_hundred_closes() -> None:
     base = date(2020, 1, 1)
