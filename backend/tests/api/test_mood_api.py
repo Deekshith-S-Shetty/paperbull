@@ -366,3 +366,49 @@ async def test_component_labels_come_from_the_registry(
     by_key = {c["key"]: c for c in body["score"]["components"]}
     assert by_key["vix_level"]["label"] == "India VIX level"
     assert by_key["nifty_vs_200dma"]["label"] == "Nifty 50 vs its 200-day average"
+
+
+async def test_component_values_are_served_digit_for_digit_never_through_float(
+    api: ApiHarness, db_session: AsyncSession
+) -> None:
+    """Every numeric component field arrives as the exact stored string. The
+    value is a real stored `vix_5d` (29 significant digits): a float round
+    trip would turn it into -0.06932285004133978 (catalogue B, the assertion
+    must be able to see the difference, so it compares strings)."""
+    await signup(api.client, "a@example.com")
+    detailed = ComponentScore(
+        key="vix_5d",
+        value=Decimal("-0.06932285004133977700162206416"),
+        percentile=Decimal("0.123457"),
+        adjusted=Decimal("0.876543"),
+        weight=Decimal("0.000000"),
+        contribution=None,
+        status="unweighted",
+    )
+    components = tuple(
+        detailed
+        if c.key == "vix_5d"
+        else _component(c.key, weight="0", contribution=None, status="unweighted")
+        for c in COMPONENTS
+    )
+    await upsert_days(
+        db_session,
+        [
+            _day(
+                date(2026, 1, 12),
+                score="50.00",
+                regime=Regime.NEUTRAL,
+                null_reason=None,
+                components=components,
+            )
+        ],
+        clock=CLOCK,
+    )
+    body = (await api.client.get("/api/v1/market/mood?date=2026-01-12")).json()
+    served = {c["key"]: c for c in body["score"]["components"]}["vix_5d"]
+    assert (served["value"], served["percentile"], served["adjusted"], served["weight"]) == (
+        "-0.06932285004133977700162206416",
+        "0.123457",
+        "0.876543",
+        "0.000000",
+    )
