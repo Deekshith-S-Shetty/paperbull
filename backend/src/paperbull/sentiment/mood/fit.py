@@ -221,7 +221,14 @@ def _admissible(s: int, e: int) -> bool:
     return s + HORIZON < e
 
 
-def _adjusted(pct: Decimal, sign: int) -> Decimal:
+def adjusted_percentile(pct: Decimal, sign: int) -> Decimal:
+    """The sign-adjusted percentile (Ruling R-C): `pct` as-is for `sign > 0`,
+
+    `1 - pct` otherwise. Public (not `_adjusted`) because Task 6's `compose`
+    needs this exact formula for its per-component breakdown (`adjusted` on
+    `ComponentScore`) and must not re-derive it -- the same concern T5-R2
+    raised about `compose_fold`/`composite`: a second definition drifts.
+    """
     return pct if sign > 0 else 1 - pct
 
 
@@ -256,7 +263,7 @@ def compose_fold(fold: FoldWeights, pct_at: Mapping[str, Decimal | None]) -> Com
     present_weight = sum((c.weight for c, _ in present), Decimal(0))
     if present_weight / total < COVERAGE_FLOOR:
         return Composition(None, INSUFFICIENT_COVERAGE, present_weight)
-    acc = sum((c.weight * _adjusted(p, c.sign) for c, p in present), Decimal(0))
+    acc = sum((c.weight * adjusted_percentile(p, c.sign) for c, p in present), Decimal(0))
     return Composition(acc / present_weight, None, present_weight)
 
 

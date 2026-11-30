@@ -7,6 +7,7 @@ import paperbull.market_data.candles.models
 import paperbull.market_data.corporate_actions.models
 import paperbull.market_data.instruments.models
 import paperbull.platform.jobs.models
+import paperbull.sentiment.mood.models
 import paperbull.trading.models  # noqa: F401  (register tables)
 from paperbull.config import get_settings
 from paperbull.platform.db import Base
