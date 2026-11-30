@@ -128,6 +128,12 @@ def test_a_missing_components_weight_is_redistributed_not_zero_not_half() -> Non
     assert result.score == Decimal("20.00")
     assert _by_key(result)["pcr"].status == "missing"
     assert _by_key(result)["pcr"].contribution is None
+    # Contributions renormalise over the PRESENT weight too, so they still sum
+    # to score - 50: vix = 100 * (0.6/0.6) * (0.2 - 0.5) = -30.00 = 20 - 50.
+    # Over the fold's total weight it would read 100 * 0.6 * -0.3 = -18.00,
+    # 12 points off the invariant. A fully-present fixture cannot see that,
+    # because present weight equals total weight there.
+    assert _by_key(result)["vix_level"].contribution == Decimal("-30.00")
 
 
 # --- the coverage-floor straddle (0.5 restated as a literal) ------------------
