@@ -24,6 +24,7 @@ from paperbull.market_data.jobs import (
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST
 from paperbull.platform.jobs.runner import SkipJob
+from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import apply_due_corporate_actions
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
@@ -322,6 +323,7 @@ JOBS: dict[str, MarketJob] = {
     "session_open_fills": _session_open_fills,
     "snapshot_portfolios": _snapshot_portfolios,
     "exit_date_triggers": _exit_date_triggers,
+    "market_mood_sync": market_mood_sync,
 }
 
 
@@ -408,3 +410,8 @@ def snapshot_portfolios_task() -> str:
 @celery_app.task(name="paperbull.exit_date_triggers")
 def exit_date_triggers_task() -> str:
     return _run("exit_date_triggers")
+
+
+@celery_app.task(name="paperbull.market_mood_sync")
+def market_mood_sync_task() -> str:
+    return _run("market_mood_sync")

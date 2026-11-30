@@ -15,6 +15,8 @@ from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import JobDeps
 from paperbull.market_data.nse.http import NseHttp
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus, SkipJob
@@ -316,6 +318,37 @@ def test_no_job_ingests_the_index_separately_from_the_market_series() -> None:
     assert BEAT_SCHEDULE["market-series-retry-2130"]["task"] == "paperbull.market_series_sync"
 
 
+def test_market_mood_sync_is_registered_and_scheduled_at_2315_and_2345() -> None:
+    """R-K: `market-mood-2315`, retried at 23:45 -- after `eod-ingest-2300`
+
+    (the last candle attempt of the evening), `market-series-retry-2130`
+    and `market-flows-retry-2200`, and before the IST date rolls, past
+    which `run_scheduled` would start recording tomorrow (M3b Task 7
+    brief). Compared as minutes-since-midnight read off each entry's own
+    `(hour, minute)`, the same idiom
+    `test_corporate_actions_apply_sits_between_its_ingest_and_session_open_fills`
+    uses above and for the same reason: well-defined only outside the span
+    the entries themselves cover, which this ordering assertion never is.
+    """
+    assert "market_mood_sync" in JOBS
+    assert BEAT_SCHEDULE["market-mood-2315"]["task"] == "paperbull.market_mood_sync"
+    assert BEAT_SCHEDULE["market-mood-retry-2345"]["task"] == "paperbull.market_mood_sync"
+
+    def minutes_of(entry_key: str) -> int:
+        schedule = BEAT_SCHEDULE[entry_key]["schedule"]
+        hour, minute = next(iter(schedule.hour)), next(iter(schedule.minute))
+        return hour * 60 + minute
+
+    market_series_retry = minutes_of("market-series-retry-2130")
+    market_flows_retry = minutes_of("market-flows-retry-2200")
+    eod_retry = minutes_of("eod-ingest-2300")
+    mood = minutes_of("market-mood-2315")
+    mood_retry = minutes_of("market-mood-retry-2345")
+
+    assert market_series_retry < market_flows_retry < eod_retry < mood < mood_retry
+    assert mood_retry < 24 * 60  # still the same IST trading date
+
+
 def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
     """C6: do not trust `crontab(...)`'s own arguments -- ask the schedule
 
@@ -372,6 +405,11 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
     # `crontab(minute=45, hour=8)`'s own arguments back, which is exactly
     # what would stay green under a timezone mix-up.
     next_fire("corporate-actions-apply", 8, 45)
+    # Task 7 (R-K): 23:15 and 23:45 IST -- after every candle/flow retry of
+    # the evening and before the IST date rolls, past which `run_scheduled`
+    # would start recording tomorrow.
+    next_fire("market-mood-2315", 23, 15)
+    next_fire("market-mood-retry-2345", 23, 45)
 
 
 @pytest.fixture
@@ -733,6 +771,53 @@ async def test_one_delisted_holding_does_not_hide_another_portfolios_late_close(
     assert second.detail == "snapshots=1/2 unpriceable=1"
     rows = (await db_session.scalars(select(PortfolioSnapshot))).all()
     assert [row.portfolio_id for row in rows] == [waiting.id]
+
+
+# --- market_mood_sync (M3b Task 7) --------------------------------------------
+
+
+async def test_market_mood_sync_is_skipped_on_a_calendar_holiday(
+    db_session: AsyncSession, job_deps: JobDeps
+) -> None:
+    # A weekend the scheduler fired on anyway -- `TradingCalendar.is_trading_day`
+    # falls back to `day.weekday() < 5` with no calendar rows seeded, the same
+    # fixture-less default `test_snapshot_portfolios_records_a_holiday_as_skipped_not_succeeded`
+    # relies on above. Terminal, correctly: a Saturday never becomes a
+    # trading day on a later tick.
+    with pytest.raises(SkipJob, match="not a trading day"):
+        await JOBS["market_mood_sync"](db_session, job_deps, date(2026, 10, 3))  # a Saturday
+
+
+async def test_a_missing_nifty_close_fails_the_run_and_a_later_close_recovers_it(
+    settings: Settings, db_session: AsyncSession
+) -> None:
+    """R-K: a trading day with no `index:nifty_50` close yet fails (retryable),
+
+    and the 23:45 retry recovers it once the close lands -- the same shape
+    `test_a_late_bhavcopy_fails_the_run_and_the_next_tick_recovers_the_evening`
+    pins for `snapshot_portfolios`, with a missing index close standing in
+    for a missing bhavcopy.
+    """
+    clock = FakeClock(AFTER_CLOSE)
+
+    first = await run_scheduled(
+        "market_mood_sync", JOBS["market_mood_sync"], settings=settings, clock=clock, day=DAY
+    )
+    assert first.status is JobStatus.FAILED
+    assert "no index:nifty_50 close" in first.detail
+
+    await upsert_points(
+        db_session, [SeriesPoint(keys.NIFTY_50, DAY, Decimal("20000"))], source="test", clock=clock
+    )
+    await db_session.commit()
+
+    second = await run_scheduled(
+        "market_mood_sync", JOBS["market_mood_sync"], settings=settings, clock=clock, day=DAY
+    )
+    assert second.ran is True, "FAILED must not be terminal, or the evening's retry is lost"
+    assert second.status is JobStatus.SUCCEEDED
+    assert second.detail.startswith("score=")
+    assert second.attempts == 2
 
 
 async def test_run_scheduled_records_job_for_ist_date(

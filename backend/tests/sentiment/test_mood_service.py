@@ -1,0 +1,352 @@
+"""`compute_mood` (Task 7): the one orchestration, and §9.3's own guarantee.
+
+**The fixture.** `_seed_history` writes a deterministic ~5.4-year
+(1,400-session) VIX/Nifty history: returns alternate 21-session "calm" and
+"rough" blocks (`BLOCK == fit.HORIZON`, restated as a literal below, not
+imported -- catalogue B), and `vix_level` is set directly from
+`fit.target`'s own output (high where the forward target is roughest, low
+where it is calmest) rather than from the block schedule, so the two are
+cleanly rank-anti-correlated by construction -- the same binary-variable
+trick `test_fit.py` uses, aimed at a *real* `target()` output instead of a
+hand-built table. `fit.target`/`fit.walk_forward` are called here only to
+*build* the input, never to supply an expected value this file asserts
+(that would be reading the answer back from the code under test). This
+reliably produces three admitted folds (2020-01-01, 2020-07-01, 2021-01-01)
+over sessions starting 2016-01-04 and ending 2021-05-14.
+
+**Breadth never enters these fixtures.** No instrument or candle is ever
+seeded, so `compute_breadth` finds no rows and returns `[]` in every test
+here except `test_breadth_...`, which is the one short end-to-end path the
+plan's own traps ask for -- Decimal breadth over a long fixture is slow,
+and every other test needs only the two series `assemble` reads directly.
+"""
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import SeriesPoint, load_series, upsert_points
+from paperbull.platform.clock import FakeClock
+from paperbull.sentiment.mood import history
+from paperbull.sentiment.mood.fit import HORIZON, fold_starts, target
+from paperbull.sentiment.mood.models import MarketMoodDay, MoodWeights
+from paperbull.sentiment.mood.score import Regime
+from paperbull.sentiment.mood.service import MoodRun, compute_mood
+from tests.trading.test_schema import make_instrument
+
+CLOCK = FakeClock(datetime(2026, 11, 30, 18, 0, tzinfo=UTC))
+
+#: Restated from `fit.py` (catalogue B): a change to the horizon must not
+#: be absorbed silently by this fixture's own block length.
+_BLOCK = 21
+assert _BLOCK == HORIZON
+
+
+def _weekdays(start: date, n: int) -> list[date]:
+    out: list[date] = []
+    d = start
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def _history(
+    n: int = 1400, start: date = date(2016, 1, 4)
+) -> tuple[list[date], list[Decimal], list[Decimal]]:
+    """`n` weekday sessions of closes and a VIX level cleanly rank-anti-
+
+    correlated with `fit.target(closes)`. See the module docstring.
+    """
+    sessions = _weekdays(start, n)
+    closes: list[Decimal] = [Decimal("10000")]
+    for i in range(n):
+        rough = (i // _BLOCK) % 2 == 1
+        pct_move = Decimal("0.04") if rough else Decimal("0.0015")
+        sign = 1 if i % 2 == 0 else -1
+        closes.append(closes[-1] * (1 + sign * pct_move))
+    closes = closes[1:]
+
+    tgt = target(closes)
+    defined = sorted(x for x in tgt if x is not None)
+    median = defined[len(defined) // 2]
+    vix_lo, vix_hi = Decimal("12.00"), Decimal("35.00")
+    vix = [vix_hi if (t is not None and t < median) else vix_lo for t in tgt]
+    return sessions, closes, vix
+
+
+async def _seed_history(
+    db_session: AsyncSession, sessions: list[date], closes: list[Decimal], vix: list[Decimal]
+) -> None:
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.NIFTY_50, d, c) for d, c in zip(sessions, closes, strict=True)],
+        source="test",
+        clock=CLOCK,
+    )
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.INDIA_VIX, d, v) for d, v in zip(sessions, vix, strict=True)],
+        source="test",
+        clock=CLOCK,
+    )
+
+
+def _vix_component(run_result) -> object:
+    return next(c for c in run_result.components if c.key == "vix_level")
+
+
+# --- the no-lookahead guarantee (section 9.3) ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [
+        pytest.param(60, id="mid_fold"),
+        pytest.param(0, id="at_the_fold_boundary"),
+        pytest.param(-1, id="one_session_before_the_fold"),
+    ],
+)
+async def test_truncating_at_t_matches_the_full_run(db_session: AsyncSession, offset: int) -> None:
+    """For a t near the *last* fold boundary, deleting every `market_series`
+
+    row dated after t and recomputing `compute_mood(through=t)` must yield
+    the identical row -- score, regime, `weights_version`, and the full
+    6dp breakdown, never only the rounded score (a leak that still agrees
+    at 2dp is catalogue A's "data after t that cannot move the result";
+    this fixture's post-boundary data is a *different* regime from its
+    pre-boundary data, so a leak really would move the 6dp percentile).
+    """
+    sessions, closes, vix = _history()
+    boundary = fold_starts(sessions)[-1]  # 2021-01-01, the last admitted fold
+    t = sessions[boundary + offset]
+    await _seed_history(db_session, sessions, closes, vix)
+
+    full = await compute_mood(db_session, CLOCK, through=t, write=False)
+    assert full.results and full.results[-1].trade_date == t
+
+    # Delete every row dated after t -- the truncated environment §9.3 asks for.
+    await db_session.execute(
+        text("DELETE FROM market_series WHERE trade_date > :t").bindparams(t=t)
+    )
+    truncated = await compute_mood(db_session, CLOCK, through=t, write=False)
+    assert truncated.results and truncated.results[-1].trade_date == t
+
+    a, b = full.results[-1], truncated.results[-1]
+    assert (a.score, a.regime, a.weights_version, a.null_reason) == (
+        b.score,
+        b.regime,
+        b.weights_version,
+        b.null_reason,
+    )
+    av, bv = _vix_component(a), _vix_component(b)
+    assert (av.value, av.percentile, av.adjusted, av.weight, av.contribution) == (
+        bv.value,
+        bv.percentile,
+        bv.adjusted,
+        bv.weight,
+        bv.contribution,
+    )
+
+
+# --- nightly equals history ---------------------------------------------------
+
+
+async def test_nightly_day_by_day_matches_one_history_run_across_a_fold_boundary(
+    db_session: AsyncSession,
+) -> None:
+    """`refit=False`, run one day at a time across the last fold boundary,
+
+    must leave `mood_weights` and `market_mood_daily` exactly as a single
+    `refit=True` run over the same span would. The nightly loop below
+    stands in for `market_mood_sync` itself (a thin calendar/retry wrapper
+    around this same `compute_mood` call, covered separately in
+    `tests/worker/test_worker.py`) -- the property under test belongs to
+    `compute_mood`'s two modes, not to the wrapper.
+    """
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    boundary = fold_starts(sessions)[-1]
+    span = sessions[boundary - 10 : boundary + 10]  # straddles the fold boundary
+
+    for day in span:
+        await compute_mood(db_session, CLOCK, through=day, write=True, refit=False)
+
+    nightly_weights = {
+        row.effective_from: row.components
+        for row in (await db_session.scalars(select(MoodWeights))).all()
+    }
+    nightly_days = {
+        row.trade_date: (row.score, row.regime, row.weights_version, row.null_reason)
+        for row in (await db_session.scalars(select(MarketMoodDay))).all()
+    }
+
+    # A fresh database, one `refit=True` call over the identical span.
+    await db_session.execute(text("TRUNCATE mood_weights, market_mood_daily"))
+    await compute_mood(db_session, CLOCK, through=span[-1], start=span[0], write=True, refit=True)
+
+    history_weights = {
+        row.effective_from: row.components
+        for row in (await db_session.scalars(select(MoodWeights))).all()
+    }
+    history_days = {
+        row.trade_date: (row.score, row.regime, row.weights_version, row.null_reason)
+        for row in (await db_session.scalars(select(MarketMoodDay))).all()
+    }
+
+    assert nightly_weights == history_weights
+    assert nightly_weights  # the span really does straddle a newly-written fold
+    assert nightly_days == history_days
+
+
+# --- R-C, layer three: a known-fear day ---------------------------------------
+
+
+async def test_a_known_fear_day_scores_risk_off(db_session: AsyncSession) -> None:
+    """After weights are fitted on history where VIX spikes preceded
+
+    volatility, a VIX spike far above anything in the 756-session window
+    (plus a nominal FII outflow and breadth collapse, unweighted here but
+    present so the fixture reads as the plan describes it) scores < 35 and
+    `risk_off`.
+    """
+    sessions, closes, vix = _history()
+    fear_day = sessions[-1] + timedelta(days=7)
+    while fear_day.weekday() >= 5:
+        fear_day += timedelta(days=1)
+    sessions = [*sessions, fear_day]
+    closes = [*closes, closes[-1] * Decimal("0.93")]
+    vix = [*vix, Decimal("75.00")]  # far above the fixture's historical max of 35
+    await _seed_history(db_session, sessions, closes, vix)
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.FII_NET, fear_day, Decimal("-4500.0"))],
+        source="test",
+        clock=CLOCK,
+    )
+
+    run = await compute_mood(db_session, CLOCK, through=fear_day, write=False)
+
+    assert run.results[-1].trade_date == fear_day
+    assert run.results[-1].score is not None and run.results[-1].score < Decimal(35)
+    assert run.results[-1].regime is Regime.RISK_OFF
+
+
+# --- before any fold exists ---------------------------------------------------
+
+
+async def test_before_756_observations_every_day_is_warming_up(db_session: AsyncSession) -> None:
+    sessions, closes, vix = _history(n=500)  # short of the 756-observation window
+    await _seed_history(db_session, sessions, closes, vix)
+
+    run = await compute_mood(db_session, CLOCK, through=sessions[-1], write=False)
+
+    assert run.results[-1].score is None
+    assert run.results[-1].null_reason == "warming_up"
+
+
+async def test_after_warm_up_but_before_the_first_fold_is_no_weights(
+    db_session: AsyncSession,
+) -> None:
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    day = sessions[800]  # past the 756-observation warm-up, before 2020-01-01's fold
+
+    run = await compute_mood(db_session, CLOCK, through=day, write=False)
+
+    assert run.results[-1].score is None
+    assert run.results[-1].null_reason == "no_weights"
+
+
+# --- breadth, end to end, one short fixture -----------------------------------
+
+
+async def test_breadth_is_computed_stored_and_merged_for_the_composed_range(
+    db_session: AsyncSession,
+) -> None:
+    """The one short fixture that actually exercises `compute_breadth`/
+
+    `store_breadth` through `compute_mood`, per the plan's own trap
+    ("breadth on a long fixture is slow in Decimal"). Two instruments, two
+    days, both advancing on day 2 -- `ad_fraction` is then exactly 1.0, a
+    hand-computable literal, independent of `breadth.py`'s own arithmetic.
+    """
+    day1, day2 = date(2024, 1, 2), date(2024, 1, 3)
+    a = await make_instrument(db_session, symbol="BRDA", isin="INEBRDA01010")
+    b = await make_instrument(db_session, symbol="BRDB", isin="INEBRDB01010")
+
+    from paperbull.market_data.candles.models import CandleDaily
+
+    for instrument, c1, c2 in ((a, "100.0000", "110.0000"), (b, "100.0000", "105.0000")):
+        for day, close in ((day1, c1), (day2, c2)):
+            db_session.add(
+                CandleDaily(
+                    instrument_id=instrument.id,
+                    trade_date=day,
+                    open=Decimal(close),
+                    high=Decimal(close),
+                    low=Decimal(close),
+                    close=Decimal(close),
+                    prev_close=Decimal(close),
+                    volume=1,
+                    turnover=Decimal(close),
+                    source="test",
+                )
+            )
+    await db_session.flush()
+    await upsert_points(
+        db_session,
+        [
+            SeriesPoint(keys.NIFTY_50, day1, Decimal("20000")),
+            SeriesPoint(keys.NIFTY_50, day2, Decimal("20100")),
+        ],
+        source="test",
+        clock=CLOCK,
+    )
+    await db_session.commit()
+
+    run = await compute_mood(db_session, CLOCK, through=day2, start=day2, write=True)
+
+    assert run.results[-1].trade_date == day2
+    ad_fraction = next(c for c in run.results[-1].components if c.key == "ad_fraction")
+    assert ad_fraction.value == Decimal("1.000000")  # both advanced: 2/2
+
+    stored = await load_series(db_session, [keys.BREADTH_ADV_FRAC], day2, day2)
+    assert stored[keys.BREADTH_ADV_FRAC][0].value == Decimal("1.000000")
+
+
+# --- the dry run's own guard (sabotage table's last row) ----------------------
+
+
+async def test_a_dry_run_is_refused_even_if_compute_mood_tried_to_write(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`run_history`'s `SET TRANSACTION READ ONLY` is the second line of
+
+    defence: even a `compute_mood` that ignored `write=False` outright (the
+    fake below) cannot actually write, because Postgres itself refuses the
+    insert inside a read-only transaction. This is what the sabotage
+    table's last row (removing the `READ ONLY` statement) must break.
+    """
+
+    async def fake_compute_mood(session, clock, *, through, start=None, write, refit=False):
+        await session.execute(
+            text(
+                "INSERT INTO mood_weights (effective_from, method, horizon, trained_through, "
+                "components, metrics, fitted_at) VALUES "
+                "(:d, 'x', 21, NULL, '[]'::jsonb, '{}'::jsonb, :now)"
+            ).bindparams(d=date(2099, 1, 1), now=datetime(2099, 1, 1, tzinfo=UTC))
+        )
+        return MoodRun((), ())
+
+    monkeypatch.setattr(history, "compute_mood", fake_compute_mood)
+
+    with pytest.raises(Exception, match=r"(?i)read-only"):
+        await history.run_history(
+            db_session, CLOCK, start=date(2020, 1, 1), end=date(2020, 1, 2), write=False
+        )

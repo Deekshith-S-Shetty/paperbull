@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history pcr-history global-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history pcr-history global-history mood-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
 
 DEV_STACK = docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full
 
@@ -71,6 +71,17 @@ pcr-history:
 # partial snapshot from the same source. Fetch-only unless WRITE=1.
 global-history:
 	cd backend && uv run python -m paperbull.market_data.global_history \
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
+
+# Market mood score, recomputed over history (Task 7, M3b): one fold per
+# half-year and one market_mood_daily row per session in the window. Dry
+# run by default, inside a READ ONLY transaction so a bug cannot write
+# (make the owner's O4 read-only measurement safe); WRITE=1 persists (O5).
+# Not gated on `up`: by the time this is ever run against `paperbull`, the
+# owner's containers are already the live stack, not something this
+# target should start.
+mood-history:
+	cd backend && uv run python -m paperbull.sentiment.mood.history \
 	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
 
 backend-check:

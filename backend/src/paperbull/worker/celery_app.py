@@ -182,6 +182,26 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.snapshot_portfolios",
         "schedule": crontab(minute=30, hour=23),
     },
+    # 23:15 IST (M3b Task 7, R-K) -- after "eod-ingest-2300" (the last candle
+    # attempt of the evening), "market-series-retry-2130" and
+    # "market-flows-retry-2200", so `market_mood_sync` sees the day's index
+    # close and flows if they are going to arrive at all tonight. The 23:45
+    # retry is the only other tick before midnight IST, past which
+    # `run_scheduled` would start recording tomorrow instead of today.
+    #
+    # On a trading day with no `index:nifty_50` close yet, the job raises
+    # (retryable, caught by the 23:45 tick); on a non-trading day it raises
+    # `SkipJob` (terminal). A trading day with no candles still scores, with
+    # the four breadth components marked `missing` -- `make mood-history`
+    # repairs the day afterward once candles land.
+    "market-mood-2315": {
+        "task": "paperbull.market_mood_sync",
+        "schedule": crontab(minute=15, hour=23),
+    },
+    "market-mood-retry-2345": {
+        "task": "paperbull.market_mood_sync",
+        "schedule": crontab(minute=45, hour=23),
+    },
 }
 
 
