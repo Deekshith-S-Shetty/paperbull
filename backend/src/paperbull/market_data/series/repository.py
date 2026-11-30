@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from itertools import batched
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -9,6 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.platform.clock import Clock
+
+#: asyncpg caps a statement at 32,767 bind parameters (measured; not
+#: Postgres's own 65,535-parameter wire limit, which a prior comment on
+#: this pattern -- `flow_history.py` -- named instead). Eight params per
+#: row here puts the real ceiling at 4,095 rows; `candles/ingest.py`'s own
+#: `_BATCH = 1000` leaves ample margin under either number, so that is what
+#: every chunked write in this file and `sentiment/mood/repository.py` uses.
+_BATCH = 1000
 
 
 @dataclass(frozen=True)
@@ -27,33 +36,34 @@ async def upsert_points(
     if not points:
         return 0
     now = clock.now()
-    stmt = insert(MarketSeriesPoint).values(
-        [
-            {
-                "series_key": p.series_key,
-                "trade_date": p.trade_date,
-                "value": p.value,
-                "open": p.open,
-                "high": p.high,
-                "low": p.low,
-                "source": source,
-                "updated_at": now,
-            }
-            for p in points
-        ]
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[MarketSeriesPoint.series_key, MarketSeriesPoint.trade_date],
-        set_={
-            "value": stmt.excluded.value,
-            "open": stmt.excluded.open,
-            "high": stmt.excluded.high,
-            "low": stmt.excluded.low,
-            "source": stmt.excluded.source,
-            "updated_at": stmt.excluded.updated_at,
-        },
-    )
-    await session.execute(stmt)
+    for chunk in batched(points, _BATCH):
+        stmt = insert(MarketSeriesPoint).values(
+            [
+                {
+                    "series_key": p.series_key,
+                    "trade_date": p.trade_date,
+                    "value": p.value,
+                    "open": p.open,
+                    "high": p.high,
+                    "low": p.low,
+                    "source": source,
+                    "updated_at": now,
+                }
+                for p in chunk
+            ]
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[MarketSeriesPoint.series_key, MarketSeriesPoint.trade_date],
+            set_={
+                "value": stmt.excluded.value,
+                "open": stmt.excluded.open,
+                "high": stmt.excluded.high,
+                "low": stmt.excluded.low,
+                "source": stmt.excluded.source,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await session.execute(stmt)
     await session.commit()
     return len(points)
 
@@ -70,29 +80,31 @@ async def insert_missing_points(
     if not points:
         return 0
     now = clock.now()
-    stmt = (
-        insert(MarketSeriesPoint)
-        .values(
-            [
-                {
-                    "series_key": p.series_key,
-                    "trade_date": p.trade_date,
-                    "value": p.value,
-                    "open": p.open,
-                    "high": p.high,
-                    "low": p.low,
-                    "source": source,
-                    "updated_at": now,
-                }
-                for p in points
-            ]
+    inserted = 0
+    for chunk in batched(points, _BATCH):
+        stmt = (
+            insert(MarketSeriesPoint)
+            .values(
+                [
+                    {
+                        "series_key": p.series_key,
+                        "trade_date": p.trade_date,
+                        "value": p.value,
+                        "open": p.open,
+                        "high": p.high,
+                        "low": p.low,
+                        "source": source,
+                        "updated_at": now,
+                    }
+                    for p in chunk
+                ]
+            )
+            .on_conflict_do_nothing(
+                index_elements=[MarketSeriesPoint.series_key, MarketSeriesPoint.trade_date]
+            )
+            .returning(MarketSeriesPoint.series_key)
         )
-        .on_conflict_do_nothing(
-            index_elements=[MarketSeriesPoint.series_key, MarketSeriesPoint.trade_date]
-        )
-        .returning(MarketSeriesPoint.series_key)
-    )
-    inserted = len((await session.execute(stmt)).all())
+        inserted += len((await session.execute(stmt)).all())
     await session.commit()
     return inserted
 

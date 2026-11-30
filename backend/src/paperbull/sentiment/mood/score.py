@@ -190,8 +190,11 @@ def compose(
 
     `values` and `percentiles` are each keyed by the 17 registry component
     keys, one day's worth (not a history). `weights` is the `FoldWeights` in
-    force on `trade_date` (`repository.weights_in_force`'s result,
-    reconstructed), or `None` before the walk-forward's first fold.
+    force on `trade_date` -- `service.compute_mood`'s own composed-folds
+    list, which is the *stored* fold reconstructed via
+    `repository.fold_weights_from_row` wherever one exists (RULING 13) and
+    the fresh in-memory refit only for a fold not yet stored -- or `None`
+    before the walk-forward's first fold.
     """
     if weights is None:
         warming_up = all(percentiles.get(c.key) is None for c in COMPONENTS)

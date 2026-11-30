@@ -18,6 +18,7 @@ go through `str()`. `None` stays `None` (`null` in JSON), never `"None"`.
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import select
@@ -28,6 +29,14 @@ from paperbull.platform.clock import Clock
 from paperbull.sentiment.mood.fit import HORIZON, ComponentWeight, FoldWeights
 from paperbull.sentiment.mood.models import MarketMoodDay, MoodWeights
 from paperbull.sentiment.mood.score import ComponentScore, MoodResult
+
+#: asyncpg caps a statement at 32,767 bind parameters (measured, M3b Task 7
+#: review finding 1 -- not Postgres's own 65,535-parameter wire limit). At 7
+#: params per row in either table here, that is a real ceiling at 4,681
+#: rows -- `market_mood_daily` reaches it in about eight more years of daily
+#: writes. `market_data/series/repository.py`'s own `_BATCH = 1000` (itself
+#: following `candles/ingest.py`'s convention) is reused here unchanged.
+_BATCH = 1000
 
 
 def _str(value: Decimal | None) -> str | None:
@@ -65,32 +74,33 @@ async def upsert_weights(
     if not folds:
         return 0
     now = clock.now()
-    stmt = insert(MoodWeights).values(
-        [
-            {
-                "effective_from": f.effective_from,
-                "method": f.method,
-                "horizon": HORIZON,
-                "trained_through": f.trained_through,
-                "components": [_weight_json(c) for c in f.components],
-                "metrics": {"prior_oos_ic": _str(f.prior_oos_ic)},
-                "fitted_at": now,
-            }
-            for f in folds
-        ]
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[MoodWeights.effective_from],
-        set_={
-            "method": stmt.excluded.method,
-            "horizon": stmt.excluded.horizon,
-            "trained_through": stmt.excluded.trained_through,
-            "components": stmt.excluded.components,
-            "metrics": stmt.excluded.metrics,
-            "fitted_at": stmt.excluded.fitted_at,
-        },
-    )
-    await session.execute(stmt)
+    for chunk in batched(folds, _BATCH):
+        stmt = insert(MoodWeights).values(
+            [
+                {
+                    "effective_from": f.effective_from,
+                    "method": f.method,
+                    "horizon": HORIZON,
+                    "trained_through": f.trained_through,
+                    "components": [_weight_json(c) for c in f.components],
+                    "metrics": {"prior_oos_ic": _str(f.prior_oos_ic)},
+                    "fitted_at": now,
+                }
+                for f in chunk
+            ]
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[MoodWeights.effective_from],
+            set_={
+                "method": stmt.excluded.method,
+                "horizon": stmt.excluded.horizon,
+                "trained_through": stmt.excluded.trained_through,
+                "components": stmt.excluded.components,
+                "metrics": stmt.excluded.metrics,
+                "fitted_at": stmt.excluded.fitted_at,
+            },
+        )
+        await session.execute(stmt)
     await session.commit()
     return len(folds)
 
@@ -100,34 +110,90 @@ async def upsert_days(session: AsyncSession, results: Sequence[MoodResult], *, c
     if not results:
         return 0
     now = clock.now()
-    stmt = insert(MarketMoodDay).values(
-        [
-            {
-                "trade_date": r.trade_date,
-                "score": r.score,
-                "regime": None if r.regime is None else r.regime.value,
-                "components": [_score_json(c) for c in r.components],
-                "weights_version": r.weights_version,
-                "null_reason": r.null_reason,
-                "computed_at": now,
-            }
-            for r in results
-        ]
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[MarketMoodDay.trade_date],
-        set_={
-            "score": stmt.excluded.score,
-            "regime": stmt.excluded.regime,
-            "components": stmt.excluded.components,
-            "weights_version": stmt.excluded.weights_version,
-            "null_reason": stmt.excluded.null_reason,
-            "computed_at": stmt.excluded.computed_at,
-        },
-    )
-    await session.execute(stmt)
+    for chunk in batched(results, _BATCH):
+        stmt = insert(MarketMoodDay).values(
+            [
+                {
+                    "trade_date": r.trade_date,
+                    "score": r.score,
+                    "regime": None if r.regime is None else r.regime.value,
+                    "components": [_score_json(c) for c in r.components],
+                    "weights_version": r.weights_version,
+                    "null_reason": r.null_reason,
+                    "computed_at": now,
+                }
+                for r in chunk
+            ]
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[MarketMoodDay.trade_date],
+            set_={
+                "score": stmt.excluded.score,
+                "regime": stmt.excluded.regime,
+                "components": stmt.excluded.components,
+                "weights_version": stmt.excluded.weights_version,
+                "null_reason": stmt.excluded.null_reason,
+                "computed_at": stmt.excluded.computed_at,
+            },
+        )
+        await session.execute(stmt)
     await session.commit()
     return len(results)
+
+
+def _decimal(value: str | None) -> Decimal | None:
+    return None if value is None else Decimal(value)
+
+
+def _component_weight_from_json(d: dict[str, Any]) -> ComponentWeight:
+    return ComponentWeight(
+        key=d["key"],
+        ic=_decimal(d["ic"]),
+        n=d["n"],
+        floor=_decimal(d["floor"]),
+        sign=d["sign"],
+        weight=Decimal(d["weight"]),
+        reason=d["reason"],
+    )
+
+
+def fold_weights_from_row(row: MoodWeights) -> FoldWeights:
+    """Reconstruct a `FoldWeights` from a stored `mood_weights` row -- the
+
+    inverse of `_weight_json`/`upsert_weights`'s own serialisation.
+
+    **RULING 13 (controller, M3b Task 7 fix round): a stored fold is a
+    point-in-time record.** This function is what makes `score.compose`'s
+    own docstring claim ("`weights_in_force`'s result, reconstructed") a
+    real code path, not an aspiration the review found no caller took
+    (finding 8): `compute_mood`'s nightly path (`refit=False`) scores every
+    day with the *stored* fold wherever one exists for its
+    `effective_from`, never a fresh in-memory refit that happens to carry
+    the same name -- a corrected historical input (a weekly flow gap-fill,
+    a settled global bar replacing a partial one, a PCR/flow history
+    rerun) must not silently change what an already-scored day's fold was
+    composed with.
+    """
+    return FoldWeights(
+        effective_from=row.effective_from,
+        trained_through=row.trained_through,
+        method=row.method,
+        components=tuple(_component_weight_from_json(c) for c in row.components),
+        prior_oos_ic=_decimal(row.metrics.get("prior_oos_ic")),
+    )
+
+
+async def load_stored_folds(session: AsyncSession) -> list[FoldWeights]:
+    """Every stored fold, reconstructed, ordered by `effective_from`.
+
+    `compute_mood` (RULING 13) uses this to tell which `effective_from`
+    values are new (not yet stored -- those alone get written when
+    `refit=False`) from which are already stored (those are composed with
+    as-is, and compared against a fresh in-memory refit to detect
+    staleness).
+    """
+    rows = (await session.scalars(select(MoodWeights).order_by(MoodWeights.effective_from))).all()
+    return [fold_weights_from_row(row) for row in rows]
 
 
 async def weights_in_force(session: AsyncSession, day: date) -> MoodWeights | None:

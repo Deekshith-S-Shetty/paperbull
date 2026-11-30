@@ -1,9 +1,12 @@
 """The mood history command (Task 7): `make mood-history [START=] [END=] [WRITE=1]`.
 
 A full recompute (`refit=True`) over `[start, end]`, the same `compute_mood`
-the nightly job calls -- "determinism makes both paths agree" is the
-plan's own phrase for why there is no second scoring path here to drift
-from the nightly one.
+the nightly job calls -- there is no second scoring function here to drift
+from the nightly one. `refit=True` always composes with the fresh
+in-memory refit and rewrites every fold; RULING 13's "score with the
+stored fold, report a difference rather than overwrite it" is `refit=False`'s
+own rule, which this command never uses. This is the explicit, named way
+to clear a `stale_folds` report the nightly job logged.
 
 **A dry run (no `--write`) opens its own transaction `SET TRANSACTION
 READ ONLY`** before calling `compute_mood(write=False)`. `compute_mood`

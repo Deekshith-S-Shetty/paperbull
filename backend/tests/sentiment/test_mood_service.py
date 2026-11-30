@@ -97,10 +97,6 @@ async def _seed_history(
     )
 
 
-def _vix_component(run_result) -> object:
-    return next(c for c in run_result.components if c.key == "vix_level")
-
-
 # --- the no-lookahead guarantee (section 9.3) ---------------------------------
 
 
@@ -122,9 +118,10 @@ async def test_truncating_at_t_matches_the_full_run(db_session: AsyncSession, of
     call against a database with every row dated after t deleted --
     score, regime, `weights_version`, and the full 6dp breakdown, never
     only the rounded score (a leak that still agrees at 2dp is catalogue
-    A's "data after t that cannot move the result"; this fixture's
-    post-boundary data is a different regime from its pre-boundary data,
-    so a leak really would move the 6dp percentile).
+    A's "data after t that cannot move the result"; `_history` keeps
+    alternating its calm/rough blocks well past every t tested here, so a
+    leak really would pull in more of that alternation and move the 6dp
+    percentile, not settle on an unchanged value by coincidence).
 
     **Comparing against a *wide* run, not another single-day one, is what
     makes "the latest fold regardless of t" detectable at all.** A
@@ -144,11 +141,29 @@ async def test_truncating_at_t_matches_the_full_run(db_session: AsyncSession, of
     differ -- exactly catalogue B's "an ordering assertion cannot see a
     scale". Comparing `fold_in_force(...).components` (every
     `ComponentWeight` field, for every one of the 17) closes that gap.
+
+    **All 17 day-level components are compared whole, not just VIX's**
+    (Task 7 review, finding 5), and `fii_1d`/`sp500_1d` are seeded too --
+    ordinary `market_series` rows -- so two of the sixteen components this
+    test previously left at a blanket `insufficient_history` actually
+    carry a value and a percentile to compare.
     """
     sessions, closes, vix = _history()
     boundary = fold_starts(sessions)[-2]  # 2020-07-01, strictly before the last fold
     t = sessions[boundary + offset]
     await _seed_history(db_session, sessions, closes, vix)
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.FII_NET, d, Decimal("-120.5")) for d in sessions],
+        source="test",
+        clock=CLOCK,
+    )
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.SP500, d, Decimal("4500.00") + i) for i, d in enumerate(sessions)],
+        source="test",
+        clock=CLOCK,
+    )
 
     wide = await compute_mood(
         db_session, CLOCK, through=sessions[-1], start=sessions[0], write=False
@@ -171,17 +186,44 @@ async def test_truncating_at_t_matches_the_full_run(db_session: AsyncSession, of
         truncated.weights_version,
         truncated.null_reason,
     )
-    a, b = _vix_component(full), _vix_component(truncated)
-    assert (a.value, a.percentile, a.adjusted, a.weight, a.contribution) == (
-        b.value,
-        b.percentile,
-        b.adjusted,
-        b.weight,
-        b.contribution,
-    )
+    assert full.components == truncated.components  # all 17, whole
     assert full_fold is not None and truncated_fold is not None
     assert full_fold.effective_from == truncated_fold.effective_from
     assert full_fold.components == truncated_fold.components
+
+
+async def test_a_past_through_never_writes_a_fold_dated_after_it(
+    db_session: AsyncSession,
+) -> None:
+    """Task 7 review, finding 5: nothing pinned that a past `through`
+
+    (history's own `END=`) cannot store a fold dated after it. The
+    sabotage that removed `load_series`'s own upper bound (M4, the
+    review's own mutation) fired nowhere in this file -- every downstream
+    computation here is already causal by construction (percentiles.py,
+    fit.py), so the *day-level* comparisons above cannot see it either.
+    This asserts the property directly: run a `write=True` call with
+    `through` short of the fixture's own end, and confirm nothing with a
+    later `effective_from` is ever written.
+    """
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    boundary = fold_starts(sessions)[-2]
+    past_through = sessions[boundary + 5]  # strictly before the last fold
+
+    run = await compute_mood(
+        db_session,
+        CLOCK,
+        through=past_through,
+        start=sessions[0],
+        write=True,
+        refit=True,
+    )
+
+    assert run.folds
+    assert all(f.effective_from <= past_through for f in run.folds)
+    stored = (await db_session.scalars(select(MoodWeights))).all()
+    assert stored and all(row.effective_from <= past_through for row in stored)
 
 
 # --- nightly equals history ---------------------------------------------------
@@ -198,6 +240,17 @@ async def test_nightly_day_by_day_matches_one_history_run_across_a_fold_boundary
     around this same `compute_mood` call, covered separately in
     `tests/worker/test_worker.py`) -- the property under test belongs to
     `compute_mood`'s two modes, not to the wrapper.
+
+    **Every stored field is compared, not only `components`** (Task 7
+    review, finding 3): `metrics` (`prior_oos_ic`) and `trained_through`
+    too, for `mood_weights`, and the day's own `components` breakdown too,
+    for `market_mood_daily`. The first draft compared neither, so a
+    nightly that wrote a new fold's `prior_oos_ic` as `None` -- T5-R1's own
+    named risk, and exactly the reviewer's mutation M5 -- passed unseen
+    (data this test's fixture never changes between the two runs is a
+    second, independent gap: see
+    `test_a_stale_stored_fold_is_scored_as_stored_and_reported` for the
+    one case that actually needs two different nights' data to differ).
     """
     sessions, closes, vix = _history()
     await _seed_history(db_session, sessions, closes, vix)
@@ -208,11 +261,17 @@ async def test_nightly_day_by_day_matches_one_history_run_across_a_fold_boundary
         await compute_mood(db_session, CLOCK, through=day, write=True, refit=False)
 
     nightly_weights = {
-        row.effective_from: row.components
+        row.effective_from: (row.components, row.metrics, row.trained_through)
         for row in (await db_session.scalars(select(MoodWeights))).all()
     }
     nightly_days = {
-        row.trade_date: (row.score, row.regime, row.weights_version, row.null_reason)
+        row.trade_date: (
+            row.score,
+            row.regime,
+            row.weights_version,
+            row.null_reason,
+            row.components,
+        )
         for row in (await db_session.scalars(select(MarketMoodDay))).all()
     }
 
@@ -221,17 +280,90 @@ async def test_nightly_day_by_day_matches_one_history_run_across_a_fold_boundary
     await compute_mood(db_session, CLOCK, through=span[-1], start=span[0], write=True, refit=True)
 
     history_weights = {
-        row.effective_from: row.components
+        row.effective_from: (row.components, row.metrics, row.trained_through)
         for row in (await db_session.scalars(select(MoodWeights))).all()
     }
     history_days = {
-        row.trade_date: (row.score, row.regime, row.weights_version, row.null_reason)
+        row.trade_date: (
+            row.score,
+            row.regime,
+            row.weights_version,
+            row.null_reason,
+            row.components,
+        )
         for row in (await db_session.scalars(select(MarketMoodDay))).all()
     }
 
     assert nightly_weights == history_weights
-    assert nightly_weights  # the span really does straddle a newly-written fold
+    assert len(nightly_weights) >= 2  # at least the fold at the boundary and its predecessor
+    # Every fold but the very first ever admitted has a predecessor, so its
+    # `prior_oos_ic` is a real number -- `None` here is the reviewer's own
+    # mutation M5 (the nightly writing a new fold with `prior_oos_ic=None`).
+    by_effective_from = sorted(nightly_weights.items())
+    assert all(metrics["prior_oos_ic"] is not None for _, (_, metrics, _) in by_effective_from[1:])
     assert nightly_days == history_days
+
+
+# --- RULING 13: a stored fold is a point-in-time record ----------------------
+
+
+async def test_a_stale_stored_fold_is_scored_as_stored_and_reported(
+    db_session: AsyncSession,
+) -> None:
+    """Correcting VIX history after a fold is stored (a stand-in for a
+
+    weekly flow gap-fill, a settled global bar replacing a partial one, or
+    a PCR/flow-history rerun) must not silently change what an
+    already-scored day's fold was composed with. The next nightly scores
+    with the *stored* fold and reports the divergence; it does not fail
+    and it does not overwrite (Task 7 review, finding 2; controller's
+    RULING 13).
+    """
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    boundary = fold_starts(sessions)[-1]  # 2021-01-01's fold
+    d0, d1 = sessions[boundary], sessions[boundary + 1]
+
+    first = await compute_mood(db_session, CLOCK, through=d0, write=True, refit=False)
+    assert first.stale_folds == ()
+    stored_before = await db_session.get(MoodWeights, d0)
+    assert stored_before is not None
+    vix_before = next(c for c in stored_before.components if c["key"] == "vix_level")
+    # Not a literal read back from the code under test (test-discipline):
+    # only the two fields this test's own corruption is designed to flip
+    # are asserted as values; the full dict is kept to confirm, later,
+    # that storage did not change at all.
+    assert vix_before["weight"] == "1.000000" and vix_before["reason"] == "weighted"
+
+    # Correct VIX history for every session before the fold -- degenerate
+    # on purpose (a constant), so a fresh refit's own `ic` becomes
+    # undefined and its `weight`/`sign` for this exact same fold flip from
+    # (1.000000, -1) to (0.000000, 0): a real, unambiguous change, not
+    # noise in the sixth decimal (verified against `fit.py` directly
+    # while building this fixture, never asserted here as a literal read
+    # back from the code under test).
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.INDIA_VIX, d, Decimal("12.00")) for d in sessions[:boundary]],
+        source="test",
+        clock=CLOCK,
+    )
+
+    second = await compute_mood(db_session, CLOCK, through=d1, write=True, refit=False)
+
+    assert d0 in second.stale_folds
+    # Scored with the *stored* fold -- vix_level is still weighted 1.0 and
+    # "scored", never the fresh refit's "unweighted".
+    vix_on_d1 = next(c for c in second.results[-1].components if c.key == "vix_level")
+    assert vix_on_d1.weight == Decimal("1.000000")
+    assert vix_on_d1.status == "scored"
+    # And the stored row itself is untouched -- RULING 13 reports, never
+    # overwrites.
+    stored_after = await db_session.get(MoodWeights, d0)
+    assert stored_after is not None
+    db_session.expire(stored_after)
+    stored_after = await db_session.get(MoodWeights, d0)
+    assert next(c for c in stored_after.components if c["key"] == "vix_level") == vix_before
 
 
 # --- R-C, layer three: a known-fear day ---------------------------------------
@@ -294,6 +426,30 @@ async def test_after_warm_up_but_before_the_first_fold_is_no_weights(
 
 
 # --- breadth, end to end, one short fixture -----------------------------------
+
+
+async def test_a_trading_day_with_no_candles_lists_breadth_as_missing_inputs(
+    db_session: AsyncSession,
+) -> None:
+    """The plan's own property, untested until this fix round (Task 7
+
+    review, finding 4): a trading day with no candles scores without the
+    four breadth components, which the job detail reports as
+    `missing_inputs` -- never `ComponentScore.status == "missing"`, which
+    reads `"unweighted"` whenever a component's weight is 0 regardless of
+    whether its value exists, and today that is every breadth component.
+    No instrument or candle is ever seeded in `_history`'s own fixture, so
+    every day here already is "a trading day with no candles" -- this test
+    is the one that actually asserts it.
+    """
+    sessions, closes, vix = _history(n=800)
+    await _seed_history(db_session, sessions, closes, vix)
+    day = sessions[-1]
+
+    run = await compute_mood(db_session, CLOCK, through=day, write=True)
+
+    missing_inputs = {c.key for c in run.results[-1].components if c.value is None}
+    assert {"ad_fraction", "above_50dma", "above_200dma", "nh_nl"} <= missing_inputs
 
 
 async def test_breadth_is_computed_stored_and_merged_for_the_composed_range(

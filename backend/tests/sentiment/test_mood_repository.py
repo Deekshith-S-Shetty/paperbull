@@ -4,7 +4,7 @@ refusals (migration `0021`). Needs a real Postgres (`db_session`), unlike
 `test_score.py`'s pure composition tests.
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -200,6 +200,23 @@ async def test_mood_on_or_before_skips_gaps(db_session: AsyncSession) -> None:
     assert gap is not None and gap.trade_date == date(2026, 1, 5)
     later = await mood_on_or_before(db_session, date(2026, 1, 8))
     assert later is not None and later.trade_date == date(2026, 1, 8)
+
+
+async def test_upsert_days_chunks_past_the_bind_parameter_limit(db_session: AsyncSession) -> None:
+    """Task 7 review, finding 1 (CRITICAL): `upsert_days` builds 7 bind
+
+    parameters per row, so one unchunked statement breaks at 4,681 rows --
+    `market_mood_daily` would reach that in about eight more years of daily
+    writes, and a `make mood-history WRITE=1` over a long enough `START=`
+    window hits it directly. This writes past the measured ceiling (4,700).
+    """
+    base = date(2000, 1, 1)
+    n = 4700
+    results = [_result(base + timedelta(days=i), None, None, "warming_up") for i in range(n)]
+    written = await upsert_days(db_session, results, clock=CLOCK)
+    assert written == n
+    count = await db_session.scalar(select(func.count()).select_from(MarketMoodDay))
+    assert count == n
 
 
 # --- the database's own refusals ------------------------------------------------

@@ -192,8 +192,12 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     # On a trading day with no `index:nifty_50` close yet, the job raises
     # (retryable, caught by the 23:45 tick); on a non-trading day it raises
     # `SkipJob` (terminal). A trading day with no candles still scores, with
-    # the four breadth components marked `missing` -- `make mood-history`
-    # repairs the day afterward once candles land.
+    # the four breadth components appearing in the job detail's own
+    # `missing_inputs=` list (not necessarily `ComponentScore.status ==
+    # "missing"`, which reads "unweighted" whenever a component's weight is
+    # 0 regardless of whether its value exists -- today that is every
+    # breadth component, VIX being the only one ever weighted) -- `make
+    # mood-history` repairs the day afterward once candles land.
     "market-mood-2315": {
         "task": "paperbull.market_mood_sync",
         "schedule": crontab(minute=15, hour=23),

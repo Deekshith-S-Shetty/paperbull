@@ -1,16 +1,19 @@
 import io
 import json
 import zipfile
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.nse.parsers import parse_fii_dii, parse_fo_pcr, parse_index_close
 from paperbull.market_data.series import keys
+from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import (
     SeriesPoint,
+    insert_missing_points,
     latest_points,
     load_series,
     upsert_points,
@@ -133,6 +136,59 @@ async def test_upsert_is_idempotent_and_updates(db_session: AsyncSession) -> Non
     stored = await load_series(db_session, [keys.NIFTY_50], date(2026, 9, 1), date(2026, 9, 30))
     assert len(stored[keys.NIFTY_50]) == 1
     assert stored[keys.NIFTY_50][0].value == Decimal("23360.000000")
+
+
+async def test_upsert_points_chunks_past_the_bind_parameter_limit(
+    db_session: AsyncSession,
+) -> None:
+    """Task 7 review, finding 1 (CRITICAL): asyncpg refuses a statement with
+
+    more than 32,767 bind parameters. At 8 params per row, one unchunked
+    `insert(...).values([...])` over all of `compute_breadth`'s output for
+    ten years (about 9,900 rows) raised `InterfaceError` and `O5` never
+    wrote anything. 4,096 rows (32,768 params) is the measured breaking
+    point; this writes past it (4,200, well into the second chunk at
+    `_BATCH = 1000`) and confirms every row lands, not just that no
+    exception escapes.
+    """
+    base = date(2000, 1, 1)
+    n = 4200
+    points = [
+        SeriesPoint(keys.INDIA_VIX, base + timedelta(days=i), Decimal("12.3400")) for i in range(n)
+    ]
+    written = await upsert_points(db_session, points, source="test", clock=CLOCK)
+    assert written == n
+    count = await db_session.scalar(
+        select(func.count())
+        .select_from(MarketSeriesPoint)
+        .where(MarketSeriesPoint.series_key == keys.INDIA_VIX)
+    )
+    assert count == n
+
+
+async def test_insert_missing_points_chunks_past_the_bind_parameter_limit(
+    db_session: AsyncSession,
+) -> None:
+    """The insert-only half of the same fix (Task 7 review, finding 1):
+
+    `insert_missing_points` is what `flow_history.py`/`pcr_history.py`
+    pre-chunk at their own call sites, but nothing stopped a caller that
+    does not from hitting the same 32,767-parameter ceiling. This calls it
+    unchunked from the test's side, past the 4,095-row breaking point.
+    """
+    base = date(2010, 1, 1)
+    n = 4200
+    points = [
+        SeriesPoint(keys.PCR_NIFTY, base + timedelta(days=i), Decimal("0.95")) for i in range(n)
+    ]
+    inserted = await insert_missing_points(db_session, points, source="test", clock=CLOCK)
+    assert inserted == n
+    count = await db_session.scalar(
+        select(func.count())
+        .select_from(MarketSeriesPoint)
+        .where(MarketSeriesPoint.series_key == keys.PCR_NIFTY)
+    )
+    assert count == n
 
 
 async def test_latest_points_returns_the_newest_row_per_key(db_session: AsyncSession) -> None:

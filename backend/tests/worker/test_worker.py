@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
+from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
@@ -779,13 +780,22 @@ async def test_one_delisted_holding_does_not_hide_another_portfolios_late_close(
 async def test_market_mood_sync_is_skipped_on_a_calendar_holiday(
     db_session: AsyncSession, job_deps: JobDeps
 ) -> None:
-    # A weekend the scheduler fired on anyway -- `TradingCalendar.is_trading_day`
-    # falls back to `day.weekday() < 5` with no calendar rows seeded, the same
-    # fixture-less default `test_snapshot_portfolios_records_a_holiday_as_skipped_not_succeeded`
-    # relies on above. Terminal, correctly: a Saturday never becomes a
-    # trading day on a later tick.
+    """A weekday NSE holiday, not a Saturday (Task 7 review, finding 6):
+
+    a Saturday already fails `day.weekday() < 5`, with no calendar row at
+    all, so a sabotage that replaced the real calendar gate with that
+    same weekday check passed this test unchanged. Republic Day 2026-01-26
+    is a real NSE holiday that falls on a Monday -- only an explicit
+    `market_calendar` row, read through `load_calendar`, can tell it apart
+    from an ordinary trading day.
+    """
+    holiday = date(2026, 1, 26)
+    assert holiday.weekday() < 5, "must be a weekday, or the old sabotage would pass again"
+    db_session.add(CalendarRow(day=holiday, is_trading=False, session_note="Republic Day"))
+    await db_session.commit()
+
     with pytest.raises(SkipJob, match="not a trading day"):
-        await JOBS["market_mood_sync"](db_session, job_deps, date(2026, 10, 3))  # a Saturday
+        await JOBS["market_mood_sync"](db_session, job_deps, holiday)
 
 
 async def test_a_missing_nifty_close_fails_the_run_and_a_later_close_recovers_it(
@@ -818,6 +828,13 @@ async def test_a_missing_nifty_close_fails_the_run_and_a_later_close_recovers_it
     assert second.status is JobStatus.SUCCEEDED
     assert second.detail.startswith("score=")
     assert second.attempts == 2
+    # Finding 4: no candle was ever seeded for DAY, so the four breadth
+    # components belong in `missing_inputs` -- the plan's own property,
+    # reported by *value*, not by `ComponentScore.status` (which reads
+    # "unweighted" for every one of them regardless, since none is ever
+    # weighted in this short-history fixture).
+    for key in ("ad_fraction", "above_50dma", "above_200dma", "nh_nl"):
+        assert key in second.detail
 
 
 async def test_run_scheduled_records_job_for_ist_date(
