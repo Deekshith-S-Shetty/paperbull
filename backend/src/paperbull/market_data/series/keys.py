@@ -25,6 +25,11 @@ USDINR = "global:usdinr"
 BRENT = "global:brent"
 UST10Y = "global:ust10y"
 
+BREADTH_ADV_FRAC = "breadth:adv_frac"
+BREADTH_ABOVE_50 = "breadth:above_50dma"
+BREADTH_ABOVE_200 = "breadth:above_200dma"
+BREADTH_NH_NL = "breadth:nh_nl"
+
 # Index names exactly as they appear in ind_close_all_DDMMYYYY.csv.
 TRACKED_INDICES: dict[str, str] = {
     "Nifty 50": NIFTY_50,
