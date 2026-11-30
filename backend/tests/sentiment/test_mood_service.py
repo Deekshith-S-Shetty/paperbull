@@ -32,7 +32,7 @@ from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import SeriesPoint, load_series, upsert_points
 from paperbull.platform.clock import FakeClock
 from paperbull.sentiment.mood import history
-from paperbull.sentiment.mood.fit import HORIZON, fold_starts, target
+from paperbull.sentiment.mood.fit import HORIZON, fold_in_force, fold_starts, target
 from paperbull.sentiment.mood.models import MarketMoodDay, MoodWeights
 from paperbull.sentiment.mood.score import Regime
 from paperbull.sentiment.mood.service import MoodRun, compute_mood
@@ -113,45 +113,75 @@ def _vix_component(run_result) -> object:
     ],
 )
 async def test_truncating_at_t_matches_the_full_run(db_session: AsyncSession, offset: int) -> None:
-    """For a t near the *last* fold boundary, deleting every `market_series`
+    """For a t at or near the *second-to-last* fold boundary -- strictly
 
-    row dated after t and recomputing `compute_mood(through=t)` must yield
-    the identical row -- score, regime, `weights_version`, and the full
-    6dp breakdown, never only the rounded score (a leak that still agrees
-    at 2dp is catalogue A's "data after t that cannot move the result";
-    this fixture's post-boundary data is a *different* regime from its
-    pre-boundary data, so a leak really would move the 6dp percentile).
+    before the fixture's last admitted fold (2021-01-01) -- the row
+    `compute_mood` gives t must agree whether t's row comes out of one
+    *wide* run spanning the whole fixture (whose own `folds` list also
+    holds that later fold) or out of a fresh `compute_mood(through=t)`
+    call against a database with every row dated after t deleted --
+    score, regime, `weights_version`, and the full 6dp breakdown, never
+    only the rounded score (a leak that still agrees at 2dp is catalogue
+    A's "data after t that cannot move the result"; this fixture's
+    post-boundary data is a different regime from its pre-boundary data,
+    so a leak really would move the 6dp percentile).
+
+    **Comparing against a *wide* run, not another single-day one, is what
+    makes "the latest fold regardless of t" detectable at all.** A
+    single-day `compute_mood(through=t)` call's own last fold is always
+    the correct one for day t by construction (nothing in its own `folds`
+    list is ever effective after t), so two single-day calls can never
+    witness a day wrongly picking up a fold that will not exist until
+    later -- only a wide run, whose `folds` list genuinely holds a fold
+    effective *after* t, can.
+
+    **The fold itself is compared whole, not read off one day's `weight`.**
+    With a single dominant component, `weight` renormalises to 1.000000
+    regardless of the raw `ic` behind it, so a leak that only changes a
+    fold's training-set size (e.g. an embargo that admits a few extra
+    labels whose own target reads past the fold's effective date) can
+    leave every *day-level* field identical while `ic`/`n` themselves
+    differ -- exactly catalogue B's "an ordering assertion cannot see a
+    scale". Comparing `fold_in_force(...).components` (every
+    `ComponentWeight` field, for every one of the 17) closes that gap.
     """
     sessions, closes, vix = _history()
-    boundary = fold_starts(sessions)[-1]  # 2021-01-01, the last admitted fold
+    boundary = fold_starts(sessions)[-2]  # 2020-07-01, strictly before the last fold
     t = sessions[boundary + offset]
     await _seed_history(db_session, sessions, closes, vix)
 
-    full = await compute_mood(db_session, CLOCK, through=t, write=False)
-    assert full.results and full.results[-1].trade_date == t
+    wide = await compute_mood(
+        db_session, CLOCK, through=sessions[-1], start=sessions[0], write=False
+    )
+    full = next(r for r in wide.results if r.trade_date == t)
+    full_fold = fold_in_force(wide.folds, t)
 
     # Delete every row dated after t -- the truncated environment §9.3 asks for.
     await db_session.execute(
         text("DELETE FROM market_series WHERE trade_date > :t").bindparams(t=t)
     )
-    truncated = await compute_mood(db_session, CLOCK, through=t, write=False)
-    assert truncated.results and truncated.results[-1].trade_date == t
+    truncated_run = await compute_mood(db_session, CLOCK, through=t, write=False)
+    assert truncated_run.results and truncated_run.results[-1].trade_date == t
+    truncated = truncated_run.results[-1]
+    truncated_fold = fold_in_force(truncated_run.folds, t)
 
-    a, b = full.results[-1], truncated.results[-1]
-    assert (a.score, a.regime, a.weights_version, a.null_reason) == (
-        b.score,
-        b.regime,
-        b.weights_version,
-        b.null_reason,
+    assert (full.score, full.regime, full.weights_version, full.null_reason) == (
+        truncated.score,
+        truncated.regime,
+        truncated.weights_version,
+        truncated.null_reason,
     )
-    av, bv = _vix_component(a), _vix_component(b)
-    assert (av.value, av.percentile, av.adjusted, av.weight, av.contribution) == (
-        bv.value,
-        bv.percentile,
-        bv.adjusted,
-        bv.weight,
-        bv.contribution,
+    a, b = _vix_component(full), _vix_component(truncated)
+    assert (a.value, a.percentile, a.adjusted, a.weight, a.contribution) == (
+        b.value,
+        b.percentile,
+        b.adjusted,
+        b.weight,
+        b.contribution,
     )
+    assert full_fold is not None and truncated_fold is not None
+    assert full_fold.effective_from == truncated_fold.effective_from
+    assert full_fold.components == truncated_fold.components
 
 
 # --- nightly equals history ---------------------------------------------------
