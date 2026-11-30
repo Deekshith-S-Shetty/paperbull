@@ -741,11 +741,22 @@
             },
             "title": "Points",
             "type": "array"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MoodScoreOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "as_of",
-          "points"
+          "points",
+          "score"
         ],
         "title": "MarketMoodOut",
         "type": "object"
@@ -793,6 +804,87 @@
         "title": "MinuteCandleOut",
         "type": "object"
       },
+      "MoodComponentOut": {
+        "properties": {
+          "adjusted": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adjusted"
+          },
+          "contribution": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contribution"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "percentile": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Percentile"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "weight": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Weight",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "value",
+          "percentile",
+          "adjusted",
+          "weight",
+          "contribution",
+          "status"
+        ],
+        "title": "MoodComponentOut",
+        "type": "object"
+      },
       "MoodPointOut": {
         "properties": {
           "change_pct": {
@@ -834,6 +926,98 @@
           "trade_date"
         ],
         "title": "MoodPointOut",
+        "type": "object"
+      },
+      "MoodScoreOut": {
+        "properties": {
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/MoodComponentOut"
+            },
+            "title": "Components",
+            "type": "array"
+          },
+          "null_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Null Reason"
+          },
+          "regime": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Regime"
+          },
+          "regime_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Regime Label"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "top": {
+            "items": {
+              "$ref": "#/components/schemas/MoodComponentOut"
+            },
+            "title": "Top",
+            "type": "array"
+          },
+          "trade_date": {
+            "format": "date",
+            "title": "Trade Date",
+            "type": "string"
+          },
+          "weights_version": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weights Version"
+          }
+        },
+        "required": [
+          "trade_date",
+          "score",
+          "regime",
+          "regime_label",
+          "null_reason",
+          "weights_version",
+          "top",
+          "components"
+        ],
+        "title": "MoodScoreOut",
         "type": "object"
       },
       "OrderIn": {
@@ -1928,7 +2112,27 @@
     },
     "/api/v1/market/mood": {
       "get": {
+        "description": "With no `date`, \"as of today\" (IST), exactly as the old route did.\n\nWith `date`, the point-in-time read: the tile's series window is\n`[date - 365d, date]` (never a day after it), and the score is the\n`market_mood_daily` row with the greatest `trade_date <= date`\n(`mood_on_or_before`, Task 6) -- the latest row *on or before* it,\nnever a later one. A `date` past every stored row is not an error: it\nserves the latest row that exists, and that row's own `trade_date`\n(always present, never omitted) is what lets a caller notice the\nscore is from an earlier day than the one it asked for.",
         "operationId": "get_mood_api_v1_market_mood_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1939,11 +2143,21 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Get Mood",
         "tags": [
-          "live"
+          "sentiment"
         ]
       }
     },

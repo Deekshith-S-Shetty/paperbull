@@ -181,7 +181,19 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Mood */
+        /**
+         * Get Mood
+         * @description With no `date`, "as of today" (IST), exactly as the old route did.
+         *
+         *     With `date`, the point-in-time read: the tile's series window is
+         *     `[date - 365d, date]` (never a day after it), and the score is the
+         *     `market_mood_daily` row with the greatest `trade_date <= date`
+         *     (`mood_on_or_before`, Task 6) -- the latest row *on or before* it,
+         *     never a later one. A `date` past every stored row is not an error: it
+         *     serves the latest row that exists, and that row's own `trade_date`
+         *     (always present, never omitted) is what lets a caller notice the
+         *     score is from an earlier day than the one it asked for.
+         */
         get: operations["get_mood_api_v1_market_mood_get"];
         put?: never;
         post?: never;
@@ -745,6 +757,7 @@ export interface components {
             as_of: string | null;
             /** Points */
             points: components["schemas"]["MoodPointOut"][];
+            score: components["schemas"]["MoodScoreOut"] | null;
         };
         /** MinuteCandleOut */
         MinuteCandleOut: {
@@ -764,6 +777,25 @@ export interface components {
             /** Volume */
             volume: number;
         };
+        /** MoodComponentOut */
+        MoodComponentOut: {
+            /** Adjusted */
+            adjusted: string | null;
+            /** Contribution */
+            contribution: string | null;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Percentile */
+            percentile: string | null;
+            /** Status */
+            status: string;
+            /** Value */
+            value: string | null;
+            /** Weight */
+            weight: string;
+        };
         /** MoodPointOut */
         MoodPointOut: {
             /** Change Pct */
@@ -779,6 +811,28 @@ export interface components {
             trade_date: string;
             /** Value */
             value: string;
+        };
+        /** MoodScoreOut */
+        MoodScoreOut: {
+            /** Components */
+            components: components["schemas"]["MoodComponentOut"][];
+            /** Null Reason */
+            null_reason: string | null;
+            /** Regime */
+            regime: string | null;
+            /** Regime Label */
+            regime_label: string | null;
+            /** Score */
+            score: string | null;
+            /** Top */
+            top: components["schemas"]["MoodComponentOut"][];
+            /**
+             * Trade Date
+             * Format: date
+             */
+            trade_date: string;
+            /** Weights Version */
+            weights_version: string | null;
         };
         /** OrderIn */
         OrderIn: {
@@ -1296,7 +1350,9 @@ export interface operations {
     };
     get_mood_api_v1_market_mood_get: {
         parameters: {
-            query?: never;
+            query?: {
+                date?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1310,6 +1366,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MarketMoodOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

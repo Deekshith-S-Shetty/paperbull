@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
@@ -11,8 +11,6 @@ from paperbull.market_data.errors import InstrumentNotFound, InvalidRequest
 from paperbull.market_data.instruments.service import InstrumentsService
 from paperbull.market_data.last_known import last_known_quotes
 from paperbull.market_data.live.store import FeedStatus, Quote
-from paperbull.market_data.series import keys
-from paperbull.market_data.series.repository import load_series
 from paperbull.platform.clock import IST, Clock
 
 router = APIRouter(tags=["live"])
@@ -21,18 +19,6 @@ MAX_QUOTE_IDS = 100
 # client never has to guess whether "1257.5" and "1257.5000" are the same price.
 # The tick frames on the WebSocket quantize with this too.
 PRICE_QUANTUM = Decimal("0.0001")
-
-MOOD_LABELS: dict[str, str] = {
-    keys.NIFTY_50: "Nifty 50",
-    keys.NIFTY_BANK: "Nifty Bank",
-    keys.INDIA_VIX: "India VIX",
-    keys.PCR_NIFTY: "Nifty put-call ratio",
-    keys.FII_NET: "FII net (₹ cr)",
-    keys.DII_NET: "DII net (₹ cr)",
-    keys.SP500: "S&P 500",
-    keys.USDINR: "USD/INR",
-    keys.BRENT: "Brent crude",
-}
 
 
 class QuoteOut(BaseModel):
@@ -61,19 +47,6 @@ class FeedOut(BaseModel):
 class QuotesOut(BaseModel):
     quotes: list[QuoteOut]
     feed: FeedOut
-
-
-class MoodPointOut(BaseModel):
-    key: str
-    label: str
-    value: Decimal
-    change_pct: Decimal | None
-    trade_date: date
-
-
-class MarketMoodOut(BaseModel):
-    as_of: date | None
-    points: list[MoodPointOut]
 
 
 def _quote_out(quote: Quote) -> QuoteOut:
@@ -190,31 +163,3 @@ async def get_feed(
     store: TickStoreDep, settings: AppSettings, clock: ClockDep, _: Authed
 ) -> FeedOut:
     return feed_out(await store.status(), settings, clock)
-
-
-@router.get("/market/mood")
-async def get_mood(db: DbSession, clock: ClockDep, _: Authed) -> MarketMoodOut:
-    today = clock.now().astimezone(IST).date()
-    series = await load_series(db, list(MOOD_LABELS), today - timedelta(days=365), today)
-    points: list[MoodPointOut] = []
-    for key, label in MOOD_LABELS.items():
-        rows = series.get(key, [])
-        if not rows:
-            continue
-        last = rows[-1]
-        previous = rows[-2] if len(rows) > 1 else None
-        change = None
-        if previous is not None and previous.value != 0:
-            change = ((last.value - previous.value) / previous.value * 100).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
-        points.append(
-            MoodPointOut(
-                key=key,
-                label=label,
-                value=last.value,
-                change_pct=change,
-                trade_date=last.trade_date,
-            )
-        )
-    return MarketMoodOut(as_of=max((p.trade_date for p in points), default=None), points=points)

@@ -7,8 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.live.store import FeedStatus, Quote, TickStore
-from paperbull.market_data.series import keys
-from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.platform.clock import IST
 from tests.api.conftest import ApiHarness, signup
 
@@ -212,59 +210,6 @@ async def test_feed_reports_stale_when_the_streamer_stops_writing(
     body = (await api.client.get("/api/v1/market/feed")).json()
     assert body["state"] == "stale" and body["delayed"] is True
     assert body["detail"] == "no update for 200s"
-
-
-async def test_market_mood_returns_latest_points_with_change(
-    api: ApiHarness, db_session: AsyncSession
-) -> None:
-    await signup(api.client, "a@example.com")
-    await upsert_points(
-        db_session,
-        [
-            SeriesPoint(keys.NIFTY_50, date(2026, 9, 10), Decimal("23253.30")),
-            SeriesPoint(keys.NIFTY_50, date(2026, 9, 11), Decimal("23358.90")),
-            SeriesPoint(keys.INDIA_VIX, date(2026, 9, 11), Decimal("12.29")),
-        ],
-        source="nse",
-        clock=api.clock,
-    )
-    body = (await api.client.get("/api/v1/market/mood")).json()
-    points = {p["key"]: p for p in body["points"]}
-    assert body["as_of"] == "2026-09-11"
-    assert points[keys.NIFTY_50]["change_pct"] == "0.45"
-    assert points[keys.INDIA_VIX]["change_pct"] is None
-    assert points[keys.NIFTY_50]["label"] == "Nifty 50"
-
-
-async def test_a_negative_market_flow_is_served_with_its_sign(
-    api: ApiHarness, db_session: AsyncSession
-) -> None:
-    """The Market Mood tile reads the same `market_series` table the Nifty 50
-
-    benchmark does, and a net FII *outflow* is a legitimately negative
-    figure in it -- so the follow-up review's F1 guard against a
-    non-positive *index level* must be scoped to index levels and nowhere
-    near this. A blanket positivity rule on the table would blank the two
-    flow rows on every selling day, which would be a worse defect than the
-    one it fixed. Asserted on the served figure, including the change
-    percentage computed off a negative previous day.
-    """
-    await signup(api.client, "a@example.com")
-    await upsert_points(
-        db_session,
-        [
-            SeriesPoint(keys.FII_NET, date(2026, 9, 10), Decimal("-1000.00")),
-            SeriesPoint(keys.FII_NET, date(2026, 9, 11), Decimal("-1468.58")),
-            SeriesPoint(keys.DII_NET, date(2026, 9, 11), Decimal("1019.69")),
-        ],
-        source="nse",
-        clock=api.clock,
-    )
-    body = (await api.client.get("/api/v1/market/mood")).json()
-    points = {p["key"]: p for p in body["points"]}
-    assert Decimal(points[keys.FII_NET]["value"]) == Decimal("-1468.58")
-    assert Decimal(points[keys.DII_NET]["value"]) == Decimal("1019.69")
-    assert points[keys.FII_NET]["change_pct"] == "46.86"
 
 
 async def test_minute_candles_are_served_and_capped(

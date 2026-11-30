@@ -232,8 +232,9 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
 
     Refusing it **here** rather than only at the read does two things a read
     guard cannot. It protects every consumer of the series, the Dashboard's
-    Market Mood tile (`live_routes.get_mood`) included, which would otherwise
-    show "Nifty 50: 0" and a -100% day. And because `upsert_points`
+    Market Mood tile (`sentiment.routes.get_mood`, moved there in M3b Task 8)
+    included, which would otherwise show "Nifty 50: 0" and a -100% day. And
+    because `upsert_points`
     overwrites on `(series_key, trade_date)` with no notion of a good row it
     should not replace, it stops a re-run over a corrupt body *replacing* a
     correct level already stored -- spec §3.5's "good data is never
