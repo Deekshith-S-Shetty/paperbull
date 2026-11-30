@@ -81,14 +81,16 @@ backend-check:
 # A union cannot express "every package carries its weight": `research` is 9% of
 # the three, so at today's figures (research 98.72%, trading 98.17%, market_data
 # 92.43%, union 94.94%) it could regress to ~42% and the union would still report
-# a passing 90%. The three `coverage report` calls read the data file the pytest
-# run above has already written, so they add assertions and no test time.
+# a passing 90%. The `coverage report` calls read the data file the pytest run
+# above has already written, so they add assertions and no test time.
 # `research` is held to the same 90 as its neighbours: a gate that relaxes to
-# admit each new package measures nothing.
+# admit each new package measures nothing. `sentiment` (M3b Ruling R-J) joins the
+# loop the same way, added rather than given its own lower bar.
 coverage-domain:
 	cd backend && uv run pytest --cov=paperbull.market_data --cov=paperbull.trading \
-	  --cov=paperbull.research --cov-report=term-missing --cov-fail-under=90
-	@cd backend && for pkg in market_data trading research; do \
+	  --cov=paperbull.research --cov=paperbull.sentiment --cov-report=term-missing \
+	  --cov-fail-under=90
+	@cd backend && for pkg in market_data trading research sentiment; do \
 	  printf '%-12s ' "$$pkg"; \
 	  uv run coverage report --fail-under=90 --format=total --precision=2 \
 	    --include="src/paperbull/$$pkg/*" || exit 1; \
