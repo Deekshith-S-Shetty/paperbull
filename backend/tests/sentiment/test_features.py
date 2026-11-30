@@ -229,6 +229,68 @@ def test_global_five_session_change_uses_the_usable_bar_per_session() -> None:
     assert out_yield["ust10y_5d"][5] == Decimal("0.50")
 
 
+def test_weekend_dated_usdinr_bar_does_not_count_until_its_roll_forward_closes() -> None:
+    """Review Finding 1: the other global-alignment fixtures either use a
+
+    US-hours ticker (no weekend-roll-forward branch at all) or give
+    `USDINR`/`BRENT` only weekday-dated bars (deliberately, to isolate the
+    5-session lag from the roll-forward rule) -- so nothing in this suite
+    previously called through `assemble()` with a real weekend-dated
+    `INR=X`/`BZ=F` row. That left a specific regression invisible: hand-
+    rolling the US-hours reduction ("usable bar's date < t") for `USDINR`
+    too, which drops the weekend-roll-forward logic specifically, passed
+    every other test in this file.
+
+    The shape mirrors real `global:usdinr` data (module docstring of
+    `market_data/global_history.py`): a Friday bar (2026-01-09, 100), then a
+    Sunday-dated bar for the week ahead (2026-01-11, 106) that is still
+    in-progress and closes only at the following Monday 17:00 New York.
+
+    - For the **Monday** session (2026-01-12), that Sunday bar's close
+      instant (2026-01-13, ~02:30-03:30 IST) is *after* 09:15 IST on
+      2026-01-12 -- not yet closed, so it must not be used. The correct
+      `usdinr_5d` is built from the Friday bar (100) and the anchor 5
+      sessions back (2026-01-02, 90): `ln(100/90)`. The naive `trade_date <
+      t` reduction would instead accept the Sunday bar (2026-01-11 < 2026-
+      01-12) and produce `ln(106/90)` -- a different, specific, wrong
+      number.
+    - For the **Tuesday** session (2026-01-13), the Sunday bar (and the
+      Monday bar dated 2026-01-12 itself) have *by then* closed, so
+      `usdinr_5d` correctly picks up the Monday bar (110) as the newer one:
+      `ln(110/90)`. This is the "must not count until Tuesday" half of the
+      property -- a fixture that only checked Monday could not distinguish
+      "excluded forever" from "excluded today, included tomorrow".
+
+    No separate US-holiday case is added: `GLOBAL_BAR_CLOSE` gives the three
+    US-hours tickers no roll-forward branch and no holiday-specific
+    handling at all (`weekend_rolls_forward=False`) -- a holiday is simply a
+    date with no stored bar, handled by the same "skip to the next row
+    that exists" logic as any other gap, not a separate code path this
+    scan could get wrong differently.
+    """
+    sessions = [
+        date(2026, 1, 5),  # Mon
+        date(2026, 1, 6),  # Tue
+        date(2026, 1, 7),  # Wed
+        date(2026, 1, 8),  # Thu
+        date(2026, 1, 9),  # Fri
+        date(2026, 1, 12),  # Mon -- the session under test
+        date(2026, 1, 13),  # Tue -- the Sunday bar closes by now
+    ]
+    series = {
+        keys.USDINR: [
+            point(keys.USDINR, date(2026, 1, 2), "90"),  # anchor, 5 sessions before Mon 1/12
+            point(keys.USDINR, date(2026, 1, 9), "100"),  # Friday
+            point(keys.USDINR, date(2026, 1, 11), "106"),  # Sunday -- still in progress on 1/12
+            point(keys.USDINR, date(2026, 1, 12), "110"),  # Monday's own bar
+        ]
+    }
+    out = assemble(series, sessions)
+
+    assert out["usdinr_5d"][5] == (Decimal("100") / Decimal("90")).ln()
+    assert out["usdinr_5d"][6] == (Decimal("110") / Decimal("90")).ln()
+
+
 def test_global_tickers_and_bar_close_table_agree() -> None:
     """`_GLOBAL_TICKER_BY_KEY` is built from `keys.GLOBAL_TICKERS`; this
 

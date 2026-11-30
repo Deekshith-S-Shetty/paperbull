@@ -44,7 +44,7 @@ from paperbull.platform.clock import IST
 #: once (there, by Task 2) rather than duplicated here where it could drift.
 _GLOBAL_TICKER_BY_KEY: dict[str, str] = {v: k for k, v in keys.GLOBAL_TICKERS.items()}
 
-_BarBuilder = Callable[[Sequence[MarketSeriesPoint], Sequence["int | None"]], list[Decimal | None]]
+_BarBuilder = Callable[[Sequence[MarketSeriesPoint], Sequence[int | None]], list[Decimal | None]]
 
 _CUTOFF_HOUR = 9
 _CUTOFF_MINUTE = 15
