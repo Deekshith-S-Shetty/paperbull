@@ -354,7 +354,12 @@ async def test_the_fiftieth_back_close_is_decisive_for_the_fifty_day_mean(
 async def test_the_199_200_eligibility_straddle_for_the_200_dma(db_session: AsyncSession) -> None:
     short = await make_instrument(db_session, symbol="SHORT199")
     full = await make_instrument(db_session, symbol="FULL200")
-    await flat_run(db_session, short.id, 0, 199, close="100")
+    # Both names have a candle on the measured day (day 199): `short` runs
+    # days 1..199 (199 candles), `full` days 0..199 (200). An earlier draft
+    # started `short` at day 0, so its last candle was day 198 and it was
+    # absent from day 199 under any window -- a 200 -> 199 mutation could
+    # not fire (catalogue A, the fixture could not produce the input).
+    await flat_run(db_session, short.id, 1, 199, close="100")
     await flat_run(db_session, full.id, 0, 200, close="100")
     await db_session.commit()
 
@@ -363,6 +368,22 @@ async def test_the_199_200_eligibility_straddle_for_the_200_dma(db_session: Asyn
     assert len(days) == 1
     # Only `full` (200 candles) is eligible; `short` (199) is not.
     assert days[0].eligible_200 == 1
+
+
+async def test_a_close_exactly_on_its_moving_average_is_not_above_it(
+    db_session: AsyncSession,
+) -> None:
+    """ "Above the DMA" is strict. A flat stock sits exactly on both of its
+    averages, so it is eligible for both and above neither. Without this, a
+    `>` -> `>=` slip on either comparison would count every flat name as
+    above."""
+    flat = await make_instrument(db_session, symbol="FLAT")
+    await flat_run(db_session, flat.id, 0, 200, close="100")
+    await db_session.commit()
+
+    (only,) = await compute_breadth(db_session, day(199), day(199))
+    assert (only.eligible_50, only.above_50) == (1, 0)
+    assert (only.eligible_200, only.above_200) == (1, 0)
 
 
 # ---------------------------------------------------------------------------
