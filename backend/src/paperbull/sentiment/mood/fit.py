@@ -29,18 +29,27 @@ used by the fit and by the out-of-sample metric alike.
 
 **Weights.** Per component, per fold: IC = Spearman(raw percentile, target)
 over the admissible labels, n = their count. sign = sign(IC), learned. The
-weight is |IC| if |IC| > 2/sqrt(n/21), else 0 -- a ~95% significance floor
-with the 21-fold overlap of consecutive labels deflating n to n/21. Do not
-"correct" it to n: overlapping labels are not independent. Weights are
+weight is |IC| if |IC| > 2/sqrt(n/21), else 0: a floor that deflates n for
+the 21-session overlap of consecutive labels only. Do not "correct" it to n:
+overlapping labels are not independent. **It is not a 95% test for a
+persistent input.** Volatility clusters beyond 21 sessions, and a rolling
+percentile of a slow series (VIX, the DMAs, breadth) stays autocorrelated
+for months, so the true deflation is larger. Measured on the 2024 fold (VIX
+rank vs target rank, Bartlett inflation), it is ~47 rather than 21, which puts
+a true 95% floor near 0.44 against this floor's 0.29. **Cost:** the floor is
+lenient by about 1.5x in |IC| for persistent inputs. A component newly
+admitted near its floor is weak evidence. The constant is R-A's convention
+and is kept. Weights are
 normalised to sum to 1 over the components that clear the floor. **There is
 no equal-weight fallback**: if nothing clears, every weight is 0, and the
 composite (and so the score, Task 6) is NULL. Sixteen components of noise at
 |IC| ~0.1 would otherwise together outweigh VIX at 0.6 (R-A).
 
-**Folds** take effect on the first session of each calendar year *in the
-data*, never on 1 January as a date, over an expanding window from the first
-labelled session (§5.4). A component needs `MIN_TRAIN` labels to be
-considered at all.
+**Folds** take effect every six months, on the first session on or after
+1 January and 1 July *in the data*, never on those dates as calendar dates
+(controller's RULING 12: §5.4's "expanding training window, 6-month test
+windows"). The window expands from the first labelled session. A component
+needs `MIN_TRAIN` labels to be considered at all.
 
 **Arithmetic.** Everything is `Decimal`, including the Spearman correlation
 (average ranks are multiples of 1/2, so the sums are exact and only the final
@@ -73,10 +82,14 @@ COVERAGE_FLOOR = Decimal("0.5")
 WEIGHTED = "weighted"
 BELOW_NOISE_FLOOR = "below_noise_floor"
 INSUFFICIENT_HISTORY = "insufficient_history"
+#: The composition's two null reasons (Task 6 stores them as `null_reason`).
+ALL_UNWEIGHTED = "all_unweighted"
+INSUFFICIENT_COVERAGE = "insufficient_coverage"
 
 _SCALE = Decimal("0.000001")
 _ZERO = Decimal("0").quantize(_SCALE)
 _FLOOR_Z = Decimal(2)
+_JULY = 7
 _COMPONENT_KEYS = frozenset(c.key for c in COMPONENTS)
 
 
@@ -138,14 +151,19 @@ def target(closes: Sequence[Decimal]) -> list[Decimal | None]:
 
 
 def fold_starts(sessions: Sequence[date]) -> list[int]:
-    """The index of the first session of each calendar year.
+    """The index of the first session of each half-year (January, July).
 
-    A year is detected where the session's year differs from the previous
-    session's, so a 1 January holiday moves the fold to the first session.
-    Index 0 is never a fold start: a fold effective on the first session of
-    the data has no label before it by construction.
+    A half-year starts where the session's (year, half) differs from the
+    previous session's, so a 1 January or 1 July holiday moves the fold to
+    the first session after it. Index 0 is never a fold start: a fold
+    effective on the first session of the data has no label before it by
+    construction.
     """
-    return [i for i in range(1, len(sessions)) if sessions[i].year != sessions[i - 1].year]
+    return [i for i in range(1, len(sessions)) if _half(sessions[i]) != _half(sessions[i - 1])]
+
+
+def _half(day: date) -> tuple[int, int]:
+    return day.year, 0 if day.month < _JULY else 1
 
 
 def _average_ranks(values: Sequence[Decimal]) -> list[Decimal]:
@@ -207,27 +225,44 @@ def _adjusted(pct: Decimal, sign: int) -> Decimal:
     return pct if sign > 0 else 1 - pct
 
 
-def composite(fold: FoldWeights, pct_at: Mapping[str, Decimal | None]) -> Decimal | None:
-    """The fold's weighted mean of adjusted percentiles on one day, in [0, 1].
+@dataclass(frozen=True)
+class Composition:
+    """One day's composition under one fold: the one definition.
 
-    Renormalised over the weighted components present on that day. `None`
-    when the fold weights nothing (no equal-weight fallback) or when the
-    present components carry less than `COVERAGE_FLOOR` of its total weight.
-    Unquantized: Task 6 scales and quantizes it.
+    `value` is the renormalised weighted mean of adjusted percentiles, in
+    [0, 1] and unquantized, or `None` with `null_reason` set. `present_weight`
+    is the summed weight of the weighted components present on the day: the
+    denominator of `value`, and of Task 6's contributions. It is 0 when the
+    fold weights nothing.
+    """
+
+    value: Decimal | None
+    null_reason: str | None
+    present_weight: Decimal
+
+
+def compose_fold(fold: FoldWeights, pct_at: Mapping[str, Decimal | None]) -> Composition:
+    """Compose one day. Task 6's `compose` calls this; it never re-derives it.
+
+    NULL with `all_unweighted` when the fold weights nothing (there is no
+    equal-weight fallback), or with `insufficient_coverage` when the present
+    components carry less than `COVERAGE_FLOOR` of the fold's total weight.
     """
     weighted = [c for c in fold.components if c.weight > 0]
     if not weighted:
-        return None
+        return Composition(None, ALL_UNWEIGHTED, _ZERO)
     total = sum((c.weight for c in weighted), Decimal(0))
-    present = [(c, pct_at.get(c.key)) for c in weighted]
-    present_weight = sum((c.weight for c, p in present if p is not None), Decimal(0))
+    present = [(c, p) for c in weighted if (p := pct_at.get(c.key)) is not None]
+    present_weight = sum((c.weight for c, _ in present), Decimal(0))
     if present_weight / total < COVERAGE_FLOOR:
-        return None
-    acc = sum(
-        (c.weight * _adjusted(p, c.sign) for c, p in present if p is not None),
-        Decimal(0),
-    )
-    return acc / present_weight
+        return Composition(None, INSUFFICIENT_COVERAGE, present_weight)
+    acc = sum((c.weight * _adjusted(p, c.sign) for c, p in present), Decimal(0))
+    return Composition(acc / present_weight, None, present_weight)
+
+
+def composite(fold: FoldWeights, pct_at: Mapping[str, Decimal | None]) -> Decimal | None:
+    """`compose_fold(...).value`: the composite alone, `None` when NULL."""
+    return compose_fold(fold, pct_at).value
 
 
 def _fit_component(
@@ -354,7 +389,7 @@ def walk_forward(
     tgt: Sequence[Decimal | None],
     sessions: Sequence[date],
 ) -> list[FoldWeights]:
-    """One fold per year start at which some component has `MIN_TRAIN` labels.
+    """One fold per half-year start at which some component has `MIN_TRAIN` labels.
 
     Training windows only grow, so the folds dropped are a prefix. Each
     emitted fold's `prior_oos_ic` scores the fold emitted before it.

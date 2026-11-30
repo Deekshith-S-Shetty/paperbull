@@ -30,7 +30,9 @@ from hypothesis import strategies as st
 from paperbull.sentiment.mood.components import COMPONENTS
 from paperbull.sentiment.mood.fit import (
     ComponentWeight,
+    Composition,
     FoldWeights,
+    compose_fold,
     composite,
     fit_fold,
     fold_in_force,
@@ -155,6 +157,14 @@ def test_spearman_with_a_tie_on_one_side_only() -> None:
     xs = [Decimal(v) for v in (1, 2, 2, 3)]
     ys = [Decimal(v) for v in (1, 3, 2, 4)]
     assert spearman(xs, ys) == Decimal("0.948683")
+
+
+def test_spearman_rounds_half_up() -> None:
+    # A balanced 2x2 table, P=129, Q=127 (n=512): phi = 2/256 = 0.0078125
+    # exactly, a tie at the sixth place. ROUND_HALF_UP gives 0.007813;
+    # Python's default ROUND_HALF_EVEN would give 0.007812.
+    rows = _table(129, 127)
+    assert spearman([x for x, _ in rows], [y for _, y in rows]) == Decimal("0.007813")
 
 
 def test_spearman_is_rank_based_and_undefined_when_constant() -> None:
@@ -431,46 +441,60 @@ def test_the_window_expands_so_early_labels_still_vote() -> None:
 # --- folds --------------------------------------------------------------------
 
 
-def test_fold_starts_follow_the_sessions_not_the_calendar() -> None:
+def test_fold_starts_are_half_yearly_and_follow_the_sessions_not_the_calendar() -> None:
     sessions = [
         date(2021, 12, 30),
         date(2021, 12, 31),
         date(2022, 1, 3),  # 1 and 2 January are not sessions
         date(2022, 1, 4),
+        date(2022, 6, 30),
+        date(2022, 7, 4),  # 1 July (a Friday) is a holiday here
+        date(2022, 7, 5),
+        date(2022, 12, 30),
         date(2023, 1, 2),
-        date(2023, 1, 3),
     ]
-    assert fold_starts(sessions) == [2, 4]
-    assert fold_starts([date(2022, 3, 1), date(2022, 3, 2)]) == []
+    assert fold_starts(sessions) == [2, 5, 8]
+    assert fold_starts([date(2022, 3, 1), date(2022, 6, 30)]) == []
+    assert fold_starts([date(2022, 8, 1), date(2022, 12, 30)]) == []
 
 
 def _oos_fixture() -> tuple[dict[str, list[Decimal | None]], list[Decimal | None], list[date]]:
-    """Calendar days 2017-01-01 .. 2019-01-31 as sessions: fold starts at
+    """Calendar days from 2017-01-01 as sessions, 600 of them. Fold starts:
 
-    index 365 (2018-01-01) and 730 (2019-01-01).
-      s   0..343  344 labels, x against y   (P=0,   Q=172)
-      s 344..364   21 labels, x with y      (11 calm/high, 10 rough/low)
-      s 365..708  344 labels, P=43, Q=129   (x vs y phi = -0.5)
-      s 709..729   21 labels, x with y      (11 calm/high, 10 rough/low)
-      s 730..       unlabelled
+    181 (2017-07-01, 160 labels: dropped), 365 (2018-01-01), 546 (2018-07-01).
+      s   0..343  344 labels, x against y (P=0, Q=172), in blocks
+      s 344..364   21 decoys before the 2018-01 period: x with y
+      s 365..524  160 labels of the 2018-01 period, paired SESSION BY SESSION:
+                  j = s - 365. The 2018-01 fold learns sign -1, so its
+                  composite is c = 1 - x. c is high on even j and low on odd
+                  j, and y follows c except where j % 8 is 0 or 1 (40 flips).
+      s 525..545   21 embargoed decoys (s + 21 >= 546): x with y
+      s 546..      unlabelled
+    Because c alternates every session, pairing c at s with x or y one
+    session away flips nearly every pair.
     """
     with_y = [(X_HI, Y_CALM) if i % 2 == 0 else (X_LO, Y_ROUGH) for i in range(21)]
-    rows = _table(0, 172) + with_y + _table(43, 129) + with_y
-    sessions = _days(761, date(2017, 1, 1))
+    period: list[tuple[Decimal, Decimal]] = []
+    for j in range(160):
+        c_high = j % 2 == 0
+        calm = c_high != (j % 8 in (0, 1))
+        period.append((X_LO if c_high else X_HI, Y_CALM if calm else Y_ROUGH))
+    rows = _table(0, 172) + with_y + period + with_y
+    sessions = _days(600, date(2017, 1, 1))
     pct = {"vix_level": _pad([x for x, _ in rows], len(sessions))}
     return pct, _pad([y for _, y in rows], len(sessions)), sessions
 
 
-def test_walk_forward_emits_a_fold_per_year_with_its_prior_oos_ic() -> None:
+def test_walk_forward_emits_a_fold_per_half_year_with_its_prior_oos_ic() -> None:
     pct, tgt, sessions = _oos_fixture()
     folds = walk_forward(pct, tgt, sessions)
-    assert [f.effective_from for f in folds] == [date(2018, 1, 1), date(2019, 1, 1)]
-    # trained_through is the latest admissible label: s = 365-22 = 343 and 708.
-    assert [f.trained_through for f in folds] == [date(2017, 12, 10), date(2018, 12, 10)]
+    assert [f.effective_from for f in folds] == [date(2018, 1, 1), date(2018, 7, 1)]
+    # trained_through is the latest admissible label: s = 365-22 = 343 and 546-22 = 524.
+    assert [f.trained_through for f in folds] == [date(2017, 12, 10), date(2018, 6, 9)]
     assert {f.method for f in folds} == {"ic_negvol21_v1"}
     assert [c.key for c in folds[0].components] == [c.key for c in COMPONENTS]
     first, second = _weights(folds[0])["vix_level"], _weights(folds[1])["vix_level"]
-    # 2018: 344 labels, all against: IC -1, floor 2*sqrt(21/344) = 0.494152.
+    # 2018-01: 344 labels, all against: IC -1, floor 2*sqrt(21/344) = 0.494152.
     assert first == ComponentWeight(
         "vix_level",
         Decimal("-1.000000"),
@@ -480,37 +504,43 @@ def test_walk_forward_emits_a_fold_per_year_with_its_prior_oos_ic() -> None:
         Decimal("1.000000"),
         "weighted",
     )
-    # 2019: s 0..708, 709 labels. Counts: (hi, calm) 0+11+43 = 54,
-    # (lo, rough) 0+10+43 = 53, (hi, rough) = (lo, calm) = 172+129 = 301.
-    # Margins 355/354 each: phi = (54*53 - 301^2)/(355*354) = -87739/125670
-    # = -0.698170. floor 2*sqrt(21/709) = 0.344204.
+    # 2018-07: s 0..524, 525 labels. In x terms the period is (x lo, calm) 60,
+    # (x lo, rough) 20, (x hi, rough) 60, (x hi, calm) 20. Totals:
+    # (hi, calm) a = 20+11 = 31, (lo, rough) d = 20+10 = 30,
+    # (hi, rough) b = 60+172 = 232, (lo, calm) c = 60+172 = 232.
+    # Margins 263/262 each: phi = (31*30 - 232^2)/(263*262) = -52894/68906
+    # = -0.767625. floor 2*sqrt(21/525) = 0.400000.
     assert second == ComponentWeight(
         "vix_level",
-        Decimal("-0.698170"),
-        709,
-        Decimal("0.344204"),
+        Decimal("-0.767625"),
+        525,
+        Decimal("0.400000"),
         -1,
         Decimal("1.000000"),
         "weighted",
     )
-    # The 2018 fold scored out of sample on s = 365..708 (its own period, and
-    # complete before 730). Its composite is 1 - x (sign -1), and against y
-    # that is P=129, Q=43: phi = 86/172 = 0.500000. Labels 344..364 (before
-    # the period) and 709..729 (embargoed) both have 1 - x against y and
-    # would pull it down if admitted. Ignoring the sign would give -0.5.
+    # The 2018-01 fold scored out of sample on s = 365..524 (its own period,
+    # complete before 546). Composite c = 1 - x against y: (c hi, calm) 60,
+    # (c lo, rough) 60, (c hi, rough) 20, (c lo, calm) 20, so
+    # phi = 40/80 = 0.500000. The decoys at 344..364 (before the period) and
+    # 525..545 (embargoed) have c against y and would pull it down if
+    # admitted. Ignoring the sign gives -0.5. Pairing c at s with tomorrow's
+    # percentile, or y at s with yesterday's, flips the alternating pairs to
+    # about -0.5.
     assert folds[0].prior_oos_ic is None
     assert folds[1].prior_oos_ic == Decimal("0.500000")
 
 
 def test_walk_forward_drops_folds_with_too_little_history() -> None:
-    # Sessions from 2017-07-01: the 2018 fold (index 184) has 163 labels,
-    # under 252, and is dropped. The 2019 fold (index 549) has 528.
+    # Sessions from 2017-07-01: the 2018-01 fold (index 184) has 163 labels,
+    # under 252, and is dropped. The 2018-07 fold (index 365) has 344, and
+    # the 2019-01 fold (index 549) has 528.
     sessions = _days(600, date(2017, 7, 1))
     rows = [(X_HI, Y_CALM) if s % 2 else (X_LO, Y_ROUGH) for s in range(600)]
     pct = {"vix_level": [x for x, _ in rows]}
     folds = walk_forward(pct, [y for _, y in rows], sessions)
-    assert [f.effective_from for f in folds] == [date(2019, 1, 1)]
-    assert _weights(folds[0])["vix_level"].n == 528
+    assert [f.effective_from for f in folds] == [date(2018, 7, 1), date(2019, 1, 1)]
+    assert [_weights(f)["vix_level"].n for f in folds] == [344, 528]
     assert folds[0].prior_oos_ic is None
 
 
@@ -523,7 +553,7 @@ def test_an_all_unweighted_previous_fold_has_no_oos_ic() -> None:
             replace(c, weight=Decimal(0), reason="below_noise_floor") for c in folds[0].components
         ),
     )
-    again = fit_fold(pct, tgt, 730, sessions, previous=empty)
+    again = fit_fold(pct, tgt, 546, sessions, previous=empty)
     assert again.prior_oos_ic is None
 
 
@@ -572,6 +602,32 @@ def test_the_composite_renormalises_over_present_weight_and_has_a_coverage_floor
     assert composite(half, {"vix_level": Decimal("0.8")}) == Decimal("0.8")
 
 
+def test_compose_fold_names_all_unweighted_and_reports_no_present_weight() -> None:
+    fold = _fold(date(2022, 1, 3), {})
+    assert compose_fold(fold, {"vix_level": Decimal("0.8")}) == Composition(
+        None, "all_unweighted", Decimal(0)
+    )
+
+
+def test_compose_fold_names_insufficient_coverage_with_its_present_weight() -> None:
+    thin = _fold(date(2022, 1, 3), {"vix_level": ("0.49", 1), "pcr": ("0.51", 1)})
+    assert compose_fold(thin, {"vix_level": Decimal("0.8"), "pcr": None}) == Composition(
+        None, "insufficient_coverage", Decimal("0.49")
+    )
+
+
+def test_compose_fold_returns_the_value_with_its_denominator() -> None:
+    # vix 0.6 (sign -1) at 0.8 and pcr 0.4 at 0.3 present; dii_1d 0.2 missing.
+    # present weight 1.0 of 1.2 (0.83 >= 0.5).
+    # value = (0.6*0.2 + 0.4*0.3) / 1.0 = 0.24.
+    fold = _fold(
+        date(2022, 1, 3), {"vix_level": ("0.6", -1), "pcr": ("0.4", 1), "dii_1d": ("0.2", 1)}
+    )
+    out = compose_fold(fold, {"vix_level": Decimal("0.8"), "pcr": Decimal("0.3")})
+    assert out == Composition(Decimal("0.24"), None, Decimal("1.0"))
+    assert composite(fold, {"vix_level": Decimal("0.8"), "pcr": Decimal("0.3")}) == out.value
+
+
 # --- shapes -------------------------------------------------------------------
 
 
@@ -597,7 +653,7 @@ def test_the_floor_needs_a_label_and_the_previous_fold_must_precede_e() -> None:
     pct, tgt, sessions = _oos_fixture()
     folds = walk_forward(pct, tgt, sessions)
     with pytest.raises(ValueError):
-        fit_fold(pct, tgt, 365, sessions, previous=folds[1])  # 2019 is not before 2018
+        fit_fold(pct, tgt, 365, sessions, previous=folds[1])  # 2018-07 is not before 2018-01
     stray = replace(folds[0], effective_from=date(2016, 6, 1))  # not a session
     with pytest.raises(ValueError):
-        fit_fold(pct, tgt, 730, sessions, previous=stray)
+        fit_fold(pct, tgt, 546, sessions, previous=stray)
