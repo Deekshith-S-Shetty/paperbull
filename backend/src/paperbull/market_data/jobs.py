@@ -218,6 +218,24 @@ async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: dat
 async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) -> str:
     """NSE's own index close file, plus the Nifty put-call ratio, into `market_series`.
 
+    **An unpublished file on a trading day fails (retryable); it never skips**
+    (M3b fix wave, RULING 14). `SkipJob` is terminal, so a run that fires
+    before NSE publishes -- the beat replays every missed entry the moment
+    the owner's machine wakes, and a 09:10 wake-up runs this job for "today"
+    hours before the evening file exists -- used to record `skipped` and
+    turn the 19:00 and 21:30 ticks into no-ops. Measured on 2026-12-02: no
+    `index:nifty_50`/`india_vix` row for the day, and `market_mood_sync`
+    failed three times with nothing that could ever supply the close. The
+    calendar decides which case this is, the same gate `eod_ingest` and
+    `delivery_backfill` use: a weekend or holiday is still `SkipJob` (no
+    file will ever come), a trading day raises so `run_job` records
+    `failed` and an evening tick can claim it again. The calendar is only
+    consulted on `NotPublished`, so a file NSE did publish is written
+    whatever the calendar says. `market_series_backfill_day` keeps the old
+    `NotPublished` -> `SkipJob` conversion (`missing_is_skip=True`), because
+    a ten-year backfill cannot assume the calendar is seeded that far back
+    -- the same split `eod_ingest`/`backfill_day` make through `_ingest`.
+
     **A non-positive index level is refused here rather than written.**
     `parse_index_close` accepts any syntactically valid `Decimal`, zero and
     negatives included, and this job applied no bar validation at all -- so a
@@ -273,10 +291,20 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
     therefore leaves yesterday's levels intact and today's absent, which is
     the honest outcome; `rejected=N` on the run is what surfaces it.
     """
+    return await _sync_market_series(session, deps, day, missing_is_skip=False)
+
+
+async def _sync_market_series(
+    session: AsyncSession, deps: JobDeps, day: date, *, missing_is_skip: bool
+) -> str:
     try:
         text = (await deps.http.get_bytes(index_close_url(day), cache=True)).decode("utf-8-sig")
     except NotPublished:
-        raise SkipJob(f"no index close file for {day}") from None
+        if missing_is_skip or not (await load_calendar(session)).is_trading_day(day):
+            raise SkipJob(f"no index close file for {day}") from None
+        raise RuntimeError(
+            f"no index close file published for {day} yet (a trading day; retryable)"
+        ) from None
 
     points: list[SeriesPoint] = []
     rejected = 0
@@ -336,20 +364,38 @@ async def market_series_backfill_day(session: AsyncSession, deps: JobDeps, day: 
     window cannot assume the holiday calendar is seeded that far back, so the
     cheap `day.weekday() >= 5` check -- not the calendar -- is what skips a
     weekend without an HTTP call. A weekday holiday still costs one request,
-    caught by `sync_market_series`'s own `NotPublished` -> `SkipJob`
-    handling, exactly the allowance `backfill_day` makes for a weekday
-    bhavcopy that never gets published.
+    turned into `SkipJob` by `missing_is_skip=True` -- exactly the
+    allowance `backfill_day` makes for a weekday bhavcopy that never gets
+    published.
 
-    `sync_market_series` itself is untouched -- Celery Beat's evening job
-    keeps calling it directly, on trading evenings where this guard would be
-    a no-op anyway.
+    The scheduled `sync_market_series` no longer makes that conversion on a
+    trading day (RULING 14): it fails retryably instead, so a morning run
+    cannot claim the day. The backfill keeps it, because without a seeded
+    calendar every unpublished weekday holiday would otherwise land as
+    `failed`.
     """
     if day.weekday() >= 5:
         raise SkipJob(f"{day} is a weekend")
-    return await sync_market_series(session, deps, day)
+    return await _sync_market_series(session, deps, day, missing_is_skip=True)
 
 
 async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """NSE's FII/DII net flows into `market_series`, dated by the payload.
+
+    **A payload older than a trading `day` fails (retryable) after writing
+    what it has** (RULING 14 -- `sync_market_series`'s defect in a
+    different shape). NSE's endpoint serves only the latest posted day, so
+    a run before the evening post gets *yesterday's* figures, and recording
+    that as `succeeded` claimed the day. Measured on 2026-12-02: the 09:10
+    wake-up run stored `as_of=2026-12-01` under trading date 2026-12-02,
+    the 19:45 and 22:00 ticks were no-ops, and 2026-12-02's flows were
+    never fetched (only Saturday's `flow-gap-fill-weekly` could recover
+    them). The rows are still written first -- `upsert_points` commits on
+    its own, and yesterday's figures are real, which also refills yesterday
+    if its own runs failed -- and then the run raises so a later tick
+    fetches again. On a weekend or holiday the latest payload *is* the
+    answer (no post is coming), so that still succeeds.
+    """
     payload = await deps.http.get_json(FII_DII_URL)
     rows = parse_fii_dii(payload)
     if not rows:
@@ -358,6 +404,11 @@ async def sync_market_flows(session: AsyncSession, deps: JobDeps, day: date) -> 
     points = [SeriesPoint(mapping[r.category], r.day, r.net_value) for r in rows]
     await upsert_points(session, points, source="nse", clock=deps.clock)
     detail = " ".join(f"{r.category}={r.net_value}" for r in sorted(rows, key=lambda r: r.category))
+    as_of = min(r.day for r in rows)
+    if as_of < day and (await load_calendar(session)).is_trading_day(day):
+        raise RuntimeError(
+            f"fii/dii for {day} not posted yet ({detail} as_of={as_of} written; retryable)"
+        )
     return f"{detail} as_of={rows[0].day}"
 
 

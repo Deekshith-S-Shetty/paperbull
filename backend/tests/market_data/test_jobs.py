@@ -10,7 +10,7 @@ import httpx
 import pytest
 import respx
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
@@ -50,7 +50,7 @@ from paperbull.market_data.series.repository import (
 )
 from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
-from paperbull.platform.jobs.runner import SkipJob
+from paperbull.platform.jobs.runner import JobStatus, SkipJob, run_job
 
 BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
@@ -443,12 +443,93 @@ async def test_market_series_job_fetches_udiff_fo_url_on_the_seam_day(
 
 
 @respx.mock
-async def test_market_series_job_skips_when_nse_has_not_published(
+async def test_market_series_job_fails_retryably_when_a_trading_day_is_not_published(
     db_session: AsyncSession, deps: JobDeps
 ) -> None:
+    """RULING 14: 2026-09-11 is a Friday with no calendar row, so a trading
+
+    day -- an unpublished file there is "not yet", never "never". `SkipJob`
+    would be terminal and the evening ticks would be no-ops (measured on
+    2026-12-02). A plain exception is what `run_job` records as `failed`.
+    """
     respx.get(index_close_url(date(2026, 9, 11))).mock(return_value=httpx.Response(404))
-    with pytest.raises(SkipJob):
+    with pytest.raises(RuntimeError, match="no index close file published for 2026-09-11 yet"):
         await sync_market_series(db_session, deps, date(2026, 9, 11))
+
+
+@respx.mock
+async def test_market_series_job_still_skips_an_unpublished_weekend(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    respx.get(index_close_url(date(2026, 9, 12))).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob, match="no index close file for 2026-09-12"):
+        await sync_market_series(db_session, deps, date(2026, 9, 12))  # Saturday
+
+
+@respx.mock
+async def test_market_series_job_still_skips_an_unpublished_weekday_holiday(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """A weekday the calendar marks closed: only the `market_calendar` row can
+
+    tell it from a trading Friday, so a gate reduced to `weekday() < 5`
+    fails this test, where the Saturday case above would still pass.
+    """
+    holiday = date(2026, 9, 11)  # a Friday, made a holiday by the row below
+    db_session.add(CalendarRow(day=holiday, is_trading=False, session_note="test holiday"))
+    await db_session.commit()
+    respx.get(index_close_url(holiday)).mock(return_value=httpx.Response(404))
+    with pytest.raises(SkipJob, match="no index close file for 2026-09-11"):
+        await sync_market_series(db_session, deps, holiday)
+
+
+@respx.mock
+async def test_a_morning_market_series_run_does_not_claim_the_day_from_the_evening_one(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession], deps: JobDeps
+) -> None:
+    """H1, end to end through `run_job`: the 09:10 wake-up run finds no file
+
+    and records `failed`; the 19:00 run then claims the same trading date
+    again, fetches the published file and stores the day's levels. Under
+    the old `SkipJob` the second run returned `ran=False` and nothing was
+    ever stored for the day.
+    """
+    day = date(2026, 9, 11)
+    clock = FakeClock(datetime(2026, 9, 11, 3, 40, tzinfo=UTC))  # 09:10 IST
+    route = respx.get(index_close_url(day))
+    route.mock(return_value=httpx.Response(404))
+    respx.get(fo_bhavcopy_url(day)).mock(return_value=httpx.Response(200, content=fo_zip_bytes()))
+
+    morning = await run_job(
+        db_sessionmaker,
+        clock,
+        "market_series_sync",
+        day,
+        lambda session: sync_market_series(session, deps, day),
+    )
+    assert morning.status is JobStatus.FAILED
+    assert (await load_series(db_session, [keys.NIFTY_50], day, day)).get(keys.NIFTY_50, []) == []
+
+    route.mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
+        )
+    )
+    clock.set(datetime(2026, 9, 11, 13, 30, tzinfo=UTC))  # 19:00 IST
+    evening = await run_job(
+        db_sessionmaker,
+        clock,
+        "market_series_sync",
+        day,
+        lambda session: sync_market_series(session, deps, day),
+    )
+
+    assert evening.ran is True, "a morning miss must not claim the day"
+    assert evening.status is JobStatus.SUCCEEDED
+    assert evening.attempts == 2
+    stored = await load_series(db_session, [keys.NIFTY_50, keys.INDIA_VIX], day, day)
+    assert [p.value for p in stored[keys.NIFTY_50]] == [Decimal("23358.900000")]
+    assert [p.value for p in stored[keys.INDIA_VIX]] == [Decimal("12.290000")]
 
 
 @respx.mock
@@ -493,6 +574,68 @@ async def test_market_series_backfill_day_delegates_to_sync_market_series_on_a_w
     assert "indices=" in detail
     latest = await latest_points(db_session, [keys.NIFTY_50])
     assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+
+
+@respx.mock
+async def test_a_flows_payload_older_than_a_trading_day_writes_it_and_fails_retryably(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """RULING 14 for flows: the fixture is posted for Friday 2026-09-18. Run
+
+    for Monday 2026-09-21 (a trading day), it is yesterday's post -- the
+    09:10 wake-up shape measured on 2026-12-02. The rows are real and are
+    kept, but the run must not succeed, or the 19:45 tick is a no-op and
+    Monday's own flows are never fetched.
+    """
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    with pytest.raises(RuntimeError, match="fii/dii for 2026-09-21 not posted yet"):
+        await sync_market_flows(db_session, deps, date(2026, 9, 21))
+    latest = await latest_points(db_session, [keys.FII_NET])
+    assert latest[keys.FII_NET].trade_date == date(2026, 9, 18)
+    assert latest[keys.FII_NET].value == Decimal("-1468.580000")
+
+
+@respx.mock
+async def test_a_flows_payload_for_the_day_itself_succeeds(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """The straddle partner of the test above: the same payload run for its
+
+    own trading date (Friday 2026-09-18) succeeds, so the staleness check
+    is `as_of < day`, not `<=`.
+    """
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    detail = await sync_market_flows(db_session, deps, date(2026, 9, 18))
+    assert detail == "dii=1019.69 fii=-1468.58 as_of=2026-09-18"
+
+
+@respx.mock
+async def test_a_flows_payload_older_than_a_weekday_holiday_still_succeeds(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """On a holiday no post is coming, so the latest one is the answer. A
+
+    weekday holiday (calendar row) rather than a Saturday, so a gate reduced
+    to `weekday() < 5` fails here.
+    """
+    holiday = date(2026, 9, 21)  # a Monday, made a holiday by the row below
+    db_session.add(CalendarRow(day=holiday, is_trading=False, session_note="test holiday"))
+    await db_session.commit()
+    respx.get(FII_DII_URL).mock(
+        return_value=httpx.Response(
+            200, json=json.loads((FIXTURES / "fiidii_20260918.json").read_text())
+        )
+    )
+    detail = await sync_market_flows(db_session, deps, holiday)
+    assert detail.endswith("as_of=2026-09-18")
 
 
 @respx.mock
