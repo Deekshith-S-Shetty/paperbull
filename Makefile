@@ -73,16 +73,20 @@ global-history:
 	cd backend && uv run python -m paperbull.market_data.global_history \
 	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
 
-# Market mood score, recomputed over history (Task 7, M3b): one fold per
-# half-year and one market_mood_daily row per session in the window. Dry
-# run by default, inside a READ ONLY transaction so a bug cannot write
-# (make the owner's O4 read-only measurement safe); WRITE=1 persists (O5).
+# Market mood score, recomputed over history (Task 7, M3b). Dry run by
+# default, inside a READ ONLY transaction so a bug cannot write; WRITE=1
+# persists. Without START it is a full run: every half-year fold is refit
+# and rewritten and every session rescored (REFIT=1 says so explicitly and
+# refuses a START). With START it is a windowed repair: [START, END] is
+# rescored with the *stored* folds, and no stored fold is rewritten
+# (RULING 16) -- rewriting a fold must rescore every day it governs.
 # Not gated on `up`: by the time this is ever run against `paperbull`, the
 # owner's containers are already the live stack, not something this
 # target should start.
 mood-history:
 	cd backend && uv run python -m paperbull.sentiment.mood.history \
-	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write)
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) $(if $(WRITE),--write) \
+	  $(if $(REFIT),--refit)
 
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \

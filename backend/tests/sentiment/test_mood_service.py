@@ -536,3 +536,118 @@ async def test_a_dry_run_is_refused_even_if_compute_mood_tried_to_write(
         await history.run_history(
             db_session, CLOCK, start=date(2020, 1, 1), end=date(2020, 1, 2), write=False
         )
+
+
+# --- RULING 16: a windowed repair never rewrites a fold ----------------------
+
+
+async def _stored_state(
+    db_session: AsyncSession,
+) -> tuple[dict[date, tuple[object, ...]], dict[date, tuple[object, ...]]]:
+    db_session.expire_all()
+    weights = {
+        row.effective_from: (row.components, row.metrics, row.trained_through)
+        for row in (await db_session.scalars(select(MoodWeights))).all()
+    }
+    days = {
+        row.trade_date: (row.score, row.regime, row.weights_version, row.null_reason)
+        for row in (await db_session.scalars(select(MarketMoodDay))).all()
+    }
+    return weights, days
+
+
+async def _stored_then_stale(db_session: AsyncSession) -> list[date]:
+    """Store three folds and the eleven sessions around the 2021-01-01 fold,
+
+    then make every stored fold stale: VIX before that fold becomes a
+    constant, so a fresh refit of any of the three weights nothing.
+    """
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    boundary = fold_starts(sessions)[-1]
+    span = sessions[boundary - 5 : boundary + 6]
+    await compute_mood(db_session, CLOCK, through=span[-1], start=span[0], write=True, refit=True)
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.INDIA_VIX, d, Decimal("12.00")) for d in sessions[:boundary]],
+        source="test",
+        clock=CLOCK,
+    )
+    return span
+
+
+async def test_a_windowed_repair_rescores_only_its_window_with_the_stored_folds(
+    db_session: AsyncSession,
+) -> None:
+    """M2: `make mood-history START=... WRITE=1` used to refit, rewriting
+
+    every fold while rescoring only `[START, END]`, so the days before START
+    kept scores from folds the record no longer held. Now the folds and the
+    days before START are untouched, the window is scored with the stored
+    folds (VIX weighted 1, so a score, not the fresh refit's
+    `all_unweighted`), and the staleness is reported.
+    """
+    span = await _stored_then_stale(db_session)
+    weights_before, days_before = await _stored_state(db_session)
+    assert len(weights_before) == 3 and len(days_before) == 11
+
+    run = await history.run_history(db_session, CLOCK, start=span[8], end=span[-1], write=True)
+
+    assert date(2021, 1, 1) in run.stale_folds
+    weights_after, days_after = await _stored_state(db_session)
+    assert weights_after == weights_before
+    assert {d: days_after[d] for d in span[:8]} == {d: days_before[d] for d in span[:8]}
+    for day in span[8:]:
+        score, _, version, null_reason = days_after[day]
+        assert (version, null_reason) == (date(2021, 1, 1), None)
+        assert score is not None
+
+
+async def test_a_full_run_rewrites_the_stale_folds_and_rescores_every_day(
+    db_session: AsyncSession,
+) -> None:
+    """The other half of RULING 16: with no START the run refits, rewrites
+
+    every fold, and rescores every session -- including the days before the
+    span, which now read the rewritten folds' `all_unweighted`.
+    """
+    span = await _stored_then_stale(db_session)
+    weights_before, _ = await _stored_state(db_session)
+
+    run = await history.run_history(db_session, CLOCK, start=None, end=span[-1], write=True)
+
+    assert run.stale_folds == ()
+    weights_after, days_after = await _stored_state(db_session)
+    assert set(weights_after) == set(weights_before)
+    assert all(weights_after[k] != weights_before[k] for k in weights_before)
+    # Every session from 2016-01-04 through span[-1]: 2021-01-01 is the
+    # 1,305th weekday (index 1304) and span[-1] is five sessions later.
+    assert len(days_after) == 1310
+    for day in (span[0], span[-1]):
+        assert days_after[day] == (
+            None,
+            None,
+            date(2021, 1, 1) if day >= date(2021, 1, 1) else date(2020, 7, 1),
+            "all_unweighted",
+        )
+
+
+async def test_a_refit_refuses_a_start_and_writes_nothing(db_session: AsyncSession) -> None:
+    span = await _stored_then_stale(db_session)
+    before = await _stored_state(db_session)
+
+    with pytest.raises(history.RefitNeedsFullRun):
+        await history.run_history(
+            db_session, CLOCK, start=span[8], end=span[-1], write=True, refit=True
+        )
+
+    assert await _stored_state(db_session) == before
+
+
+def test_the_command_line_refuses_refit_with_a_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "sys.argv", ["history", "--refit", "--start", "2026-11-20", "--end", "2026-12-01"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        history.main()
+    assert exc.value.code == 2
