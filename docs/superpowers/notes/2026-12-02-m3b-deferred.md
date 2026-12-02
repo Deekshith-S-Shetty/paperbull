@@ -137,11 +137,14 @@ is admitted.
 
 ### The noise floor is lenient for a persistent input — no blocker, re-measure as history grows (T5-R8)
 
-The floor `2/√(n/21)` deflates `n` for label overlap only; it is not a true
-95% significance test for an input that is itself autocorrelated day to
-day. Measured on the 2024 fold: VIX's effective `n` (Bartlett-inflated) is
-about 47, not the 486 raw sessions the floor's own formula divides by — a
-true 95% floor would sit near 0.44 against this floor's measured 0.29.
+The floor `2/√(n/21)` divides the label count by 21 to account for label
+overlap only; it is not a true 95% significance test for an input that is
+itself autocorrelated day to day. Measured on the 2024 fold (`n=978`,
+VIX rank vs target rank, Bartlett inflation): the effective block length
+is about 47 sessions, not the 21 the floor's own formula assumes — so a
+true 95% floor would divide by 47 instead, giving about 0.44 against this
+floor's actual, measured 0.29 (`2/√(978/21) = 0.293`, `2/√(978/47) ≈
+0.438`).
 **Cost:** for a persistent input (VIX, either DMA trend, breadth), the
 floor is lenient by roughly 1.5× in `|IC|`. A component newly admitted near
 its floor is therefore weaker evidence than "cleared a 95% test" would
