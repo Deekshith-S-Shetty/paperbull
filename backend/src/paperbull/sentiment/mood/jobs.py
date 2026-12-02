@@ -10,17 +10,51 @@ retries use).
 
 **Why a missing close fails rather than skips.** `SkipJob` is terminal; a
 calendar holiday really will never get a close. A trading day with no
-`index:nifty_50` row yet is the ordinary case the 23:45 retry exists for --
-a late index-close file -- and a plain exception is what `run_job` retries,
-the same idiom `eod_ingest`/`delivery_backfill` already use for the
-identical shape.
+`index:nifty_50` row yet is a late index-close file, and a plain exception
+is what `run_job` retries, the same idiom `eod_ingest`/`delivery_backfill`
+already use for the identical shape. The 23:45 retry can only help if
+`market_series_sync` itself has not given up on the day: before RULING 14
+a morning run of that job recorded a terminal `skipped` and no close could
+ever arrive (measured, 2026-12-02). It now fails retryably too.
+
+**Missing candles fail too (L4, fix wave).** On a trading day with no
+`candles_daily` row for `day` yet, the job raises before computing
+anything. When the machine wakes after 23:15 the beat fires every missed
+entry at once, and this job could otherwise run alongside `eod_ingest` and
+succeed without breadth -- terminal, so `day`'s breadth would never be
+stored. Failing leaves the day to the 23:45 tick or the next night's
+catch-up.
+
+**The nightly catches up (RULING 15, fix wave).** A night the machine
+slept through used to leave no row at all: `run_scheduled` keys on
+"today", and `compute_mood(start=None)` composed only `through`. Measured:
+2026-12-01 was never run and never scored, though every input existed.
+Now the job composes every `index:nifty_50` session after the last stored
+`market_mood_daily` row, up to `day`, in one `compute_mood(start=...,
+refit=False)` call -- the stored folds (RULING 13), and breadth stored
+for every one of those days. It is bounded at `CATCH_UP_LIMIT` sessions:
+a longer gap scores the most recent ones and says so in the detail
+(`catch_up_truncated=`), and `make mood-history START=...` is the tool for
+the rest. Only gaps after the last stored row are found; a hole *inside*
+stored history is the history command's job too.
+
+**A day with no Nifty close is not a session (RULING 14's second half).**
+The spine is `index:nifty_50`'s trade dates, so a trading day whose close
+never arrives silently stretches every later window that spans it
+(`vix_5d`, `fii_5d`, the 50/200-session DMAs) by one real session; they
+read a value, not NULL. That cost is accepted and documented, not fixed,
+because the score today is the VIX level percentile alone, which a
+missing day does not move. What is not accepted is silence: a calendar
+trading day after the last stored row with no Nifty close is listed in
+the detail as `spine_gaps=[...]`.
 
 **`market_mood_sync` always calls `compute_mood(write=True)`**, even on the
 day that turns out to have no close: that write only ever adds a fold not
-yet stored or a breadth row for `day`, and `compute_mood`'s own composition
-range (`start=None` -> `through` alone) means no `market_mood_daily` row
-gets written unless `day` actually scored. The failure check below reads
-that absence directly off `MoodRun.results`, never off a second query.
+yet stored, breadth rows, and `market_mood_daily` rows for earlier
+sessions it caught up -- each a correct figure for a real day. No row is
+written for `day` unless `day` actually scored. The failure check below
+reads that absence directly off `MoodRun.results`, never off a second
+query.
 
 **A NULL score from `insufficient_coverage` fails rather than succeeds**
 (Task 7 review, finding 7). `all_unweighted`, `warming_up` and `no_weights`
@@ -64,15 +98,25 @@ own cost (Task 7 review, finding 7):**
   if it were current; owned by Task 4, not this job.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.calendar.repository import load_calendar
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.jobs import JobDeps
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.platform.jobs.runner import SkipJob
 from paperbull.sentiment.mood.fit import INSUFFICIENT_COVERAGE
+from paperbull.sentiment.mood.models import MarketMoodDay
 from paperbull.sentiment.mood.service import compute_mood
+
+#: The most sessions one nightly run composes (RULING 15). A month of
+#: sessions covers any ordinary run of missed nights; a longer gap is the
+#: history command's job, and saying so beats a nightly that runs for minutes.
+CATCH_UP_LIMIT = 30
 
 
 async def market_mood_sync(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -80,7 +124,31 @@ async def market_mood_sync(session: AsyncSession, deps: JobDeps, day: date) -> s
     if not calendar.is_trading_day(day):
         raise SkipJob(f"{day} is not a trading day")
 
-    run = await compute_mood(session, deps.clock, through=day, write=True)
+    candles = await session.scalar(
+        select(func.count()).select_from(CandleDaily).where(CandleDaily.trade_date == day)
+    )
+    if not candles:
+        raise RuntimeError(f"no candles ingested for {day} yet; retrying so breadth is stored")
+
+    last_stored = await session.scalar(
+        select(func.max(MarketMoodDay.trade_date)).where(MarketMoodDay.trade_date < day)
+    )
+    after = last_stored if last_stored is not None else date.min
+    pending = list(
+        await session.scalars(
+            select(MarketSeriesPoint.trade_date)
+            .where(
+                MarketSeriesPoint.series_key == keys.NIFTY_50,
+                MarketSeriesPoint.trade_date > after,
+                MarketSeriesPoint.trade_date <= day,
+            )
+            .order_by(MarketSeriesPoint.trade_date)
+        )
+    )
+    composed = pending[-CATCH_UP_LIMIT:]
+    start = composed[0] if composed else day
+
+    run = await compute_mood(session, deps.clock, through=day, start=start, write=True)
     if not run.results or run.results[-1].trade_date != day:
         raise RuntimeError(f"no index:nifty_50 close for {day} yet")
 
@@ -104,6 +172,21 @@ async def market_mood_sync(session: AsyncSession, deps: JobDeps, day: date) -> s
         f"score={result.score} regime={regime} weights={result.weights_version} "
         f"missing_inputs={missing_inputs}"
     )
+    caught_up = [r.trade_date.isoformat() for r in run.results[:-1]]
+    if caught_up:
+        detail += f" caught_up={caught_up}"
+    if len(pending) > CATCH_UP_LIMIT:
+        detail += (
+            f" catch_up_truncated={len(pending)} sessions missing, scored the most recent "
+            f"{CATCH_UP_LIMIT}; run `make mood-history START={pending[0].isoformat()} "
+            f"END={composed[0] - timedelta(days=1)} WRITE=1` for the rest"
+        )
+    closes = set(pending)
+    gap_from = (last_stored + timedelta(days=1)) if last_stored is not None else start
+    candidates = (gap_from + timedelta(days=i) for i in range((day - gap_from).days))
+    gaps = [d.isoformat() for d in candidates if calendar.is_trading_day(d) and d not in closes]
+    if gaps:
+        detail += f" spine_gaps={gaps}"
     if run.stale_folds:
         detail += f" stale_folds={list(run.stale_folds)}"
     return detail

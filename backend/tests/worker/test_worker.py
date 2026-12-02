@@ -809,6 +809,10 @@ async def test_a_missing_nifty_close_fails_the_run_and_a_later_close_recovers_it
     for a missing bhavcopy.
     """
     clock = FakeClock(AFTER_CLOSE)
+    # Candles are in (L4's gate passes), so the close is the only thing missing.
+    instrument = await make_instrument(db_session, symbol="MOODW", isin="INEMOODW0101")
+    await put_candle(db_session, instrument.id, DAY, "100")
+    await db_session.commit()
 
     first = await run_scheduled(
         "market_mood_sync", JOBS["market_mood_sync"], settings=settings, clock=clock, day=DAY
@@ -828,11 +832,12 @@ async def test_a_missing_nifty_close_fails_the_run_and_a_later_close_recovers_it
     assert second.status is JobStatus.SUCCEEDED
     assert second.detail.startswith("score=")
     assert second.attempts == 2
-    # Finding 4: no candle was ever seeded for DAY, so the four breadth
-    # components belong in `missing_inputs` -- the plan's own property,
-    # reported by *value*, not by `ComponentScore.status` (which reads
-    # "unweighted" for every one of them regardless, since none is ever
-    # weighted in this short-history fixture).
+    # Finding 4: one instrument with one candle and no history has no
+    # previous close, no 50/200-session window and no 252-session high/low,
+    # so the four breadth components belong in `missing_inputs` -- the
+    # plan's own property, reported by *value*, not by
+    # `ComponentScore.status` (which reads "unweighted" for every one of
+    # them regardless, since none is ever weighted in this short fixture).
     for key in ("ad_fraction", "above_50dma", "above_200dma", "nh_nl"):
         assert key in second.detail
 
