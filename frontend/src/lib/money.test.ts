@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DASH, formatMoney, formatPct, formatPrice, formatQty, formatSignedMoney } from "./money";
+import { DASH, formatMoney, formatPct, formatPrice, formatQty, formatSignedMoney, formatSignedScore } from "./money";
 
 describe("formatMoney", () => {
   it("renders a decimal string as rupees with two places", () => {
@@ -97,5 +97,23 @@ describe("formatPct", () => {
     // figure away from what the server said it was.
     expect(formatPct("0.0510")).toEqual({ text: "+0.0510%", direction: "up" });
     expect(formatPct("-0.0049")).toEqual({ text: "−0.0049%", direction: "down" });
+  });
+});
+
+describe("formatSignedScore", () => {
+  it("signs a score point with no suffix, unlike formatPct", () => {
+    // `MoodComponentOut.contribution` is a score point ("-8.20"), not a
+    // percentage -- no "%" belongs on it, which is the one difference from
+    // `formatPct` sharing the same sign logic.
+    expect(formatSignedScore("-8.20")).toEqual({ text: "−8.20", direction: "down" });
+    expect(formatSignedScore("4.10")).toEqual({ text: "+4.10", direction: "up" });
+  });
+
+  it("treats zero as flat with no sign", () => {
+    expect(formatSignedScore("0.00")).toEqual({ text: "0.00", direction: "flat" });
+  });
+
+  it("renders a missing contribution as a flat dash", () => {
+    expect(formatSignedScore(null)).toEqual({ text: DASH, direction: "flat" });
   });
 });

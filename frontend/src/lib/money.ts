@@ -43,15 +43,28 @@ export function formatSignedMoney(value: string | null): Signed {
   return { text: `${direction === "down" ? MINUS : "+"}${magnitude}`, direction };
 }
 
-export function formatPct(value: string | null): Signed {
+// Shared by `formatPct` (a "%" suffix) and the Market Mood card's signed
+// contributions (no suffix -- the server sends plain score points, e.g.
+// "-8.20", not a percentage). The server already quantized the figure to its
+// published scale, so the digits are taken as sent rather than pushed back
+// through `toFixed(2)` -- a second rounding of an already-rounded figure can
+// only move it away from what the server said. Only the sign glyph is
+// replaced: stripping a leading "-" or "+" off a string is not arithmetic.
+function formatSigned(value: string | null, suffix: string): Signed {
   if (value === null) return { text: DASH, direction: "flat" };
   const direction = sign(value);
-  // The server already quantized this to its published scale, so the digits
-  // are taken as sent rather than pushed back through `toFixed(2)` -- a second
-  // rounding of an already-rounded figure can only move it away from what the
-  // server said. Only the sign is replaced: stripping a leading "-" or "+" off
-  // a string is not arithmetic.
-  const magnitude = `${value.replace(/^[-+]/, "")}%`;
+  const magnitude = `${value.replace(/^[-+]/, "")}${suffix}`;
   if (direction === "flat") return { text: magnitude, direction };
   return { text: `${direction === "down" ? MINUS : "+"}${magnitude}`, direction };
+}
+
+export function formatPct(value: string | null): Signed {
+  return formatSigned(value, "%");
+}
+
+// The Market Mood card's per-component contribution ("-8.20" / "+4.10"):
+// same sign convention as `formatPct`, but the server's figure is a score
+// point, not a percentage, so no "%" is appended.
+export function formatSignedScore(value: string | null): Signed {
+  return formatSigned(value, "");
 }

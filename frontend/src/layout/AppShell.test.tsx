@@ -31,7 +31,7 @@ const noFeed = () => ({
   status: 200,
   body: { state: "off", source: "", mode: null, since: null, detail: "", market_open: null, delayed: true, upstox_token_expires_on: null, upstox_token_days_left: null },
 });
-const noMood = () => ({ status: 200, body: { as_of: null, points: [] } });
+const noMood = () => ({ status: 200, body: { as_of: null, points: [], score: null } });
 
 const portfolio = {
   id: 1,
