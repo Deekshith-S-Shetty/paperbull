@@ -11,6 +11,7 @@ calendar table is empty, so every weekday is a trading day.
 
 from collections.abc import AsyncIterator
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,12 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.jobs import JobDeps
 from paperbull.market_data.nse.http import NseHttp
+from paperbull.market_data.series import keys
+from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.sentiment.mood.fit import fold_starts
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.sentiment.mood.models import MarketMoodDay, MoodWeights
@@ -147,25 +151,35 @@ async def test_a_gap_longer_than_thirty_sessions_scores_the_most_recent_thirty_a
 async def test_a_trading_day_with_no_nifty_close_is_reported_as_a_spine_gap(
     db_session: AsyncSession, deps: JobDeps
 ) -> None:
-    """RULING 14's second half: the missing day is not a session, so it is
+    """RULING 14's second half: a trading day with no Nifty close is not a
 
-    neither scored nor silently passed over -- it is named in the detail.
+    session, so it is neither scored nor silently passed over -- it is named
+    in the detail. d is Friday 2020-12-25; Monday 12-28 is made a calendar
+    holiday and Tuesday 12-29 a trading day, both with their closes deleted;
+    t is Wednesday 12-30. Only Tuesday is a gap: the weekend and the holiday
+    are not, which only the calendar (not `weekday() < 5`) can tell.
     """
     sessions, closes, vix = _history()
     await _seed_history(db_session, sessions, closes, vix)
-    d_idx = 1300
-    d, gap, t = sessions[d_idx], sessions[d_idx + 2], sessions[d_idx + 3]
+    d, holiday, gap, t = sessions[1299:1303]
+    assert (d, holiday, gap, t) == (
+        date(2020, 12, 25),
+        date(2020, 12, 28),
+        date(2020, 12, 29),
+        date(2020, 12, 30),
+    )
     await compute_mood(db_session, CLOCK, through=d, write=True)
+    db_session.add(CalendarRow(day=holiday, is_trading=False, session_note="test holiday"))
     await db_session.execute(
-        text("DELETE FROM market_series WHERE trade_date = :g").bindparams(g=gap)
+        text("DELETE FROM market_series WHERE trade_date IN (:h, :g)").bindparams(h=holiday, g=gap)
     )
     await db_session.commit()
     await _candle_on(db_session, t)
 
     detail = await market_mood_sync(db_session, deps, t)
 
-    assert f"spine_gaps=['{gap.isoformat()}']" in detail
-    assert sorted(await _stored_days(db_session)) == [d, sessions[d_idx + 1], t]
+    assert detail.endswith("spine_gaps=['2020-12-29']")
+    assert sorted(await _stored_days(db_session)) == [d, t]
 
 
 async def test_no_candles_for_the_day_fails_before_scoring_anything(
@@ -174,11 +188,55 @@ async def test_no_candles_for_the_day_fails_before_scoring_anything(
     """L4: a trading day whose candles are not ingested yet fails
 
     (retryable) rather than succeeding without breadth, and writes no row.
+    The previous session *does* have candles, so the gate must look at t
+    itself, not "any candles up to t".
     """
     sessions, closes, vix = _history()
     await _seed_history(db_session, sessions, closes, vix)
     t = sessions[-1]
+    await _candle_on(db_session, sessions[-2])
 
     with pytest.raises(RuntimeError, match=f"no candles ingested for {t.isoformat()} yet"):
         await market_mood_sync(db_session, deps, t)
     assert await _stored_days(db_session) == {}
+
+
+async def test_the_catch_up_scores_with_the_stored_fold_and_reports_a_stale_one(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """RULING 15 uses RULING 13's `refit=False`: VIX history is corrected
+
+    after the 2021-01-01 fold is stored (degenerate on purpose, so a fresh
+    refit weights nothing), and the catch-up must still score with the
+    stored fold, report it stale, and leave it as stored.
+    """
+    sessions, closes, vix = _history()
+    await _seed_history(db_session, sessions, closes, vix)
+    boundary = fold_starts(sessions)[-1]
+    d, t = sessions[boundary], sessions[boundary + 3]
+    await compute_mood(db_session, CLOCK, through=d, write=True)
+    stored_before = await db_session.get(MoodWeights, date(2021, 1, 1))
+    assert stored_before is not None
+    components_before = stored_before.components
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.INDIA_VIX, s, Decimal("12.00")) for s in sessions[:boundary]],
+        source="test",
+        clock=CLOCK,
+    )
+    await _candle_on(db_session, t)
+
+    detail = await market_mood_sync(db_session, deps, t)
+
+    # The correction reaches back past every fold, so all three are stale.
+    assert detail.endswith(
+        "stale_folds=[datetime.date(2020, 1, 1), datetime.date(2020, 7, 1), "
+        "datetime.date(2021, 1, 1)]"
+    )
+    db_session.expire_all()
+    stored_after = await db_session.get(MoodWeights, date(2021, 1, 1))
+    assert stored_after is not None and stored_after.components == components_before
+    t_row = await db_session.get(MarketMoodDay, t)
+    assert t_row is not None
+    vix_on_t = next(c for c in t_row.components if c["key"] == "vix_level")
+    assert (vix_on_t["weight"], vix_on_t["status"]) == ("1.000000", "scored")
