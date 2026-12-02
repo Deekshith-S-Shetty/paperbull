@@ -41,7 +41,7 @@ The full list, with the gate commands that *are* safe, is in [references/constra
 
 ## State at a glance
 
-Verified 2026-11-25. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
+Verified 2026-12-02. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
 
 | milestone | state |
 |---|---|
@@ -49,10 +49,10 @@ Verified 2026-11-25. **Re-derive rather than trust this table** — `git log --o
 | M1 Market data (M1a, M1b) | merged |
 | M2 Paper trading (M2a–M2e) | merged |
 | **M3a** Strategy interface, point-in-time data, costed backtester | **merged** |
-| **M3b** Market Mood Score | **decided 2026-11-25**; waits on the owner's 10-year backfill and on Trendlyne's terms — see phases.md |
 | **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`) |
-| M3c follow-on: model portfolios + Arena leaderboard | not started; **next buildable** (needs only M3c) |
-| M3d Recommendations | not started; needs M3b *and* M3c |
+| **M3b** Market Mood Score | **complete on branch `m3b-market-mood`**, pending the owner's merge — 10 tasks done, migration `0021` applied, real data backfilled, nightly job live. Headline finding: every fold from 2022 weights VIX alone. See phases.md |
+| M3c follow-on: model portfolios + Arena leaderboard | not started; **next buildable** (needs only M3c) — also the likely owner of `mom_regime`'s small remaining blocker now that M3b is done |
+| M3d Recommendations | not started; **unblocked** — M3b and M3c are both done, pending M3b's merge |
 | M4 ML models · M5 Sentiment · M6 AI explanations | not started |
 
 Two things an incoming session gets wrong if nobody says them:

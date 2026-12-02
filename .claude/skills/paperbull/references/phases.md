@@ -1,6 +1,6 @@
 # Phases: what is built, what is next, what is blocked
 
-Verified 2026-11-25. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
+Verified 2026-12-02. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
 
 Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **ruling log** and usually a **deferred note** in `docs/superpowers/notes/`. Read the ruling log before touching a milestone's code — it is the only record of why the code departs from its own plan.
 
@@ -35,15 +35,73 @@ Plus two standalone fixes merged after M3a, both found by measuring data rather 
 | sub-milestone | scope | depends on |
 |---|---|---|
 | **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
-| **M3b** ⏳ | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, the two missing computed components, regime labels, the mood tile | M3a for the backtest; **blocked on data** |
+| **M3b** ✅ (own branch) | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, breadth plus the PCR/global history backfills, the walk-forward fit, regime labels, the Dashboard mood card | M3a for the backtest; data gap closed by the owner's backfills |
 | **M3c** ✅ | §5.7's published-strategy entrants, champion rule | M3a |
-| **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) |
+| **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) — **both done; M3d is now unblocked**, pending M3b's merge |
 
 ---
 
-## M3b: decided 2026-11-25, and unblocked once the owner's backfill finishes
+## M3b: complete on its branch (`m3b-market-mood`), pending the owner's merge
 
-**Read `docs/superpowers/notes/2026-11-25-m3b-preflight-decisions.md` first.** The owner has decided:
+Ten tasks, all implemented and reviewed. Migration `0021` is **applied** to
+`paperbull` (owner-gated, O1), the real-data backfills (O2 PCR, O3 global)
+and the mood history (O4 dry run, O5 write) have **run**, and the nightly
+`market_mood_sync`/`market-mood-retry-2345` beat entries are **live** —
+the worker and beat containers mount `./backend`, so branch code has been
+running in production since the schedule entry was committed. **Only the
+owner's merge to `main` remains.** `mom_regime` (§5.7), the one M3c entrant
+deferred on M3b not existing, **is now unblocked** — see
+`docs/superpowers/notes/2026-12-02-m3b-deferred.md` for the accessor it
+still needs before it can be built safely.
+
+| task | state |
+|---|---|
+| 1 legacy F&O PCR parser | complete, reviewed |
+| 2 PCR + global history backfills | complete, reviewed |
+| 3 breadth | complete, reviewed |
+| 4 component registry + percentile engine | complete, reviewed |
+| 5 walk-forward fit | complete, reviewed |
+| 6 score, regime labels, migration 0021 | complete, reviewed |
+| 7 nightly job + `make mood-history` | complete, reviewed |
+| 8 `GET /market/mood` score block | complete, reviewed |
+| 9 Dashboard mood card | complete, reviewed |
+| 10 docs, ruling log, deferred note, gate | **complete** |
+
+**The ruling log is committed and complete:**
+`docs/superpowers/notes/2026-11-30-m3b-rulings.md` covers **36 rulings** —
+13 globally-numbered, 21 task-prefixed (`T<k>-R<n>`) across Tasks 4–9, plus
+the owner's own two decisions (the fit target, and when the migration could
+be applied). It was started mid-milestone, the same reason and the same
+pattern as M3c's, and Task 10 enumerated the ledger against the committed
+file independently and found no gap. The deferred note is
+`docs/superpowers/notes/2026-12-02-m3b-deferred.md`.
+
+**The headline finding, because it changes how every score on the
+Dashboard should be read:** every fitted fold from 2022-01-03 onward
+weights **India VIX alone** — no other of the 17 components has ever
+cleared the fit's noise floor, with or without the full PCR and
+global-cue history loaded. The score is, in effect, a three-year VIX
+percentile, inverted, and its half-year out-of-sample IC ranges **-0.38 to
++0.60, 4 of 9 regular folds negative**. The fit refits every half-year and
+can admit another component once it clears the floor on a longer history;
+today it has not. Full measurement in the ruling log and the README's
+"Market Mood Score (M3b)" section.
+
+**Data gap, closed.** §6.2 needs every component over rolling 3-year
+percentiles; before M3b, `market_series` held roughly 0.13 years of
+FII/DII and no PCR before 2024. **The owner's 2026-11-25 decisions below
+closed it**: Trendlyne backfills FII/DII, a legacy-format parser backfills
+PCR before 2024, and M3b's own Task 2 added the missing global-cues
+backfill the pre-flight below had not yet found. All three ran (O2, O3,
+plus the Trendlyne `flow-history` backfill from an earlier standalone fix):
+`pcr:nifty` and `global:*` now cover 2016-11 onward, the same depth as the
+index series.
+
+> **Historical below.** The rest of this section is the state M3b started
+> from, kept for the record of what the pre-flight found and what the
+> owner decided. Read the ruling log for what the tasks then did with it.
+
+**Read `docs/superpowers/notes/2026-11-25-m3b-preflight-decisions.md` first.** The owner decided:
 
 - **FII/DII:** keep the daily NSE ingest, which already runs. Backfill history from **Trendlyne's dated "Cash Provisional" pages**, measured to match our NSE ingest to within ₹0.05 Cr on 17 days, back to at least 2016. This waits on the owner confirming Trendlyne's terms of use.
 - **PCR:** add a legacy-format parser for the years before 2024.
@@ -150,7 +208,7 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 ### Out of scope for M3c, each with a named blocker
 
 - **`quality50`** — needs fundamentals (ROE, debt/equity, EPS growth variability). None exist in the codebase, and §10 lists "Upstox fundamentals API coverage" as an unresolved implementation-time verification. It is the first entrant that needs them.
-- **`mom_regime`** — is `nifty200_mom30` "scaled to cash in Risk-off mood", so it needs §6.2. Blocked behind M3b. **Do not stub a mood value to unblock it**; a fabricated regime label would flow into a published CAGR.
+- **`mom_regime`** — is `nifty200_mom30` "scaled to cash in Risk-off mood", so it needs §6.2. **M3b is now complete on its own branch, so this blocker is gone** — `market_mood_daily` exists and is scored from 2022-01-03. What is left is smaller: a `PointInTimeData.mood()` accessor with its own behavioural point-in-time test (the AST lookahead fence cannot see an accessor that delegates). See `docs/superpowers/notes/2026-12-02-m3b-deferred.md`. **Do not stub a mood value to unblock it early**; a fabricated regime label would flow into a published CAGR.
 - **`ml_swing`, `ml_positional`, `factor_longterm`** — M4.
 - **Entrant model portfolios (§4.6) and the Arena leaderboard** — deliberately split into a follow-on plan. They write through the **live trading engine** and add API plus frontend surface, where everything in M3c is read-only research. `PortfolioKind.MODEL` exists at `trading/enums.py` and still has no writer.
 
@@ -160,21 +218,22 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 
 In dependency order:
 
-1. **The model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves.
-2. **M3b**, once its data question is decided by the owner.
-3. **M3d**, which needs both.
-4. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface.
-5. **M5** Sentiment, **M6** AI explanations.
+1. **The model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves. Also the natural owner of `mom_regime`'s new, smaller blocker (the `PointInTimeData.mood()` accessor) now that M3b is done.
+2. **M3b is complete on its branch, pending the owner's merge.** No further data question remains.
+3. **M3d**, which needs both — and both are now done, so M3d is unblocked pending M3b's merge.
+4. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface. Also owns sector mood (§5.2) and `factor_longterm` (§6.2 usage 4), both deferred from M3b.
+5. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
 
-**The ten-year backfill has run.** The owner ran `make backfill` and it finished on 2026-11-25. Depth measured on 2026-11-29 (re-measure rather than trust these):
+**The ten-year backfill has run.** The owner ran `make backfill` and it finished on 2026-11-25. M3b then closed the two remaining gaps (`make pcr-history WRITE=1`, `make global-history WRITE=1`, both run 2026-11-30). Depth measured 2026-12-01 (re-measure rather than trust these):
 
 | series | from | note |
 |---|---|---|
-| `candles_daily` | 2016-11-25 | 2,470 trading days. **Two days failed:** 2020-07-13 (`FormatDrift`, every row unusable) and 2022-08-08 (`UnicodeDecodeError`). Both are unrepaired. |
+| `candles_daily` | 2016-11-25 | 2,470 trading days. **Two days failed:** 2020-07-13 (`FormatDrift`, every row unusable) and 2022-08-08 (`UnicodeDecodeError`). Both are unrepaired; M3b's breadth has no row for either day (owner in the M3b deferred note). |
 | `index:*`, `india_vix` | 2016-11-25 | ten years |
 | `flow:fii_net`, `flow:dii_net` | 2016-11-28 | from Trendlyne (`make flow-history`), NSE nightly since 2026-10-01, plus the weekly gap-fill |
-| `pcr:nifty` | **2024-01-01** | the UDiFF format only. The legacy parser for the years before is M3b scope. |
-| `global:*` | **2026-10-02** | **about two months.** `make backfill` has no global-cues path, so M3b must add one or rule them out. |
+| `pcr:nifty` | 2016-11-25 | `nse_legacy` to 2023-12-29 (M3b's legacy F&O parser, `make pcr-history`), `nse` UDiFF from 2024-01-01 — ten years, closed by M3b |
+| `global:*` | 2016-11-01 | S&P 500, Nasdaq, USD/INR, Brent, US 10Y — ten years, closed by M3b's `make global-history` (the nightly sync's in-progress-bar defect was fixed at the same time) |
+| `market_mood_daily` | 2022-01-03 (scored) | 2,472 rows written back to 2016-11-25 (`warming_up`/`no_weights`/`all_unweighted` before 2022-01-03); M3b, `make mood-history` |
 
 ```sql
 SELECT series_key, count(*), min(trade_date), max(trade_date) FROM market_series GROUP BY 1 ORDER BY 1;

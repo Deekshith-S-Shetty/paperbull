@@ -59,11 +59,12 @@ nothing to stop first.
 make check     # ruff, mypy --strict, pytest (+coverage), typecheck, vitest, playwright
 ```
 
-`make coverage-domain` holds the three domain packages -- `market_data`,
-`trading` and `research` -- to a 90% floor **each**, asserted separately rather
-than as one figure over their union. A small package cannot move a combined
-percentage far enough to trip it, so a union gate would let a new package
-regress by more than half while still reporting green.
+`make coverage-domain` holds the domain packages -- `market_data`, `trading`,
+`research` and `sentiment` (added M3b) -- to a 90% floor **each**, asserted
+separately rather than as one figure over their union. A small package cannot
+move a combined percentage far enough to trip it, so a union gate would let a
+new package regress by more than half while still reporting green. A new
+package gets its own floor rather than lowering the gate to admit it.
 
 ## Market data (M1a)
 
@@ -719,3 +720,77 @@ otherwise look exactly like one that never ran.
 The decisions this milestone took against its own plan and against the spec
 are in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; what it left undone
 is in `docs/superpowers/notes/2026-11-24-m3c-deferred.md`.
+
+## Market Mood Score (M3b)
+
+**§6.2's Market Mood Score: every component as a rolling 3-year percentile,
+combined with weights fitted walk-forward, not hand-picked.** It is a single
+0-100 figure (0 = fear, 100 = greed) stored per trading day in
+`market_mood_daily` with its own component breakdown, computed nightly at
+**23:15 IST** (retried 23:45), and shown on the Dashboard as a score, a
+regime badge and the three largest contributing components.
+
+**What the score is fitted against, and why.** The weights are fit
+walk-forward (expanding window, half-year folds, an embargo equal to the
+21-session label horizon) against each component's Spearman correlation
+with a target -- and that target is the owner's decision, not a reading of
+§6.2, which never names one. It is **negated forward 21-session realised
+volatility of the Nifty 50**, not forward return. Measured on real data, a
+forward-*return* target made a VIX spike read as *greed*, because high-fear
+periods were followed by higher returns, and no component cleared the
+fit's noise floor at all. So the score measures **turbulence ahead**, not
+"is now a good time to buy" -- §6.2's own usage 4 keeps "fear as a buying
+opportunity" as a separately tested hypothesis (deferred to M4,
+`factor_longterm`), rather than baking it into the fit target. A regime
+label follows from the stored, rounded score: `< 35` Risk-off, `35-65`
+Neutral, `> 65` Risk-on.
+
+**The headline finding.** Every fitted fold from 2022-01-03 onward weights
+**India VIX alone** -- no other component, including PCR, either flow sum,
+any of the five global cues, or any of the four breadth series, has ever
+cleared the fit's noise floor. **The score is, in effect, a three-year VIX
+percentile, inverted.** Its half-year out-of-sample IC is noisy: **-0.38 to
++0.60, with 4 of 9 regular folds negative.** This is reported as a fact
+about the data to date, not patched by lowering the floor by hand: the fit
+**refits every half-year and can admit another component automatically**
+once its own correlation with the target clears the floor on a longer
+history -- which is already closer than it was (PCR and the five global
+cues now carry the same ten years of history as VIX). See
+`docs/superpowers/notes/2026-11-30-m3b-rulings.md` and
+`docs/superpowers/notes/2026-12-02-m3b-deferred.md` for the full measurement
+and what is deferred because of it.
+
+**The 17 components and where each comes from:**
+
+| component | source |
+|---|---|
+| VIX level, VIX 5-day change | `market_series` (`india_vix`, NSE) |
+| FII/DII net flow, 1-day and 5-day sums | `market_series` (`flow:fii_net`/`flow:dii_net`; Trendlyne history + NSE nightly) |
+| Advance/decline fraction, % above 50-DMA, % above 200-DMA, new-highs-minus-lows | `market_data/breadth.py`, computed from `candles_daily` and stored into `market_series` under `breadth:*` |
+| Nifty PCR | `market_series` (`pcr:nifty`; NSE legacy F&O archive before 2024-01-01, UDiFF from it) |
+| Nifty 50 vs its 200-DMA | `market_series` (`index:nifty_50`) |
+| S&P 500, Nasdaq, USD/INR, Brent, US 10Y (1-day or 5-day change) | `market_series` (`global:*`; yfinance, aligned to the last bar that closed before 09:15 IST) |
+
+Macro news sentiment and the event calendar are deliberately **not**
+components (M5 and M3d respectively); sector mood is deferred to M4. All
+three are recorded with their blocker in the deferred note above.
+
+**Commands, each fetch-only unless `WRITE=1`:**
+
+```bash
+make flow-history   [START=... END=...] [WRITE=1]  # FII/DII from Trendlyne, insert-only
+make pcr-history    [START=... END=...] [WRITE=1]  # Nifty PCR from NSE's legacy F&O archive, insert-only
+make global-history [START=... END=...] [WRITE=1]  # S&P 500/Nasdaq/USD-INR/Brent/US 10Y from yfinance, upserts
+make mood-history   [START=... END=...] [WRITE=1]  # recompute market_mood_daily and the weight folds over history
+```
+
+`make mood-history` with no `WRITE=1` is a dry run inside a read-only
+transaction -- safe to run against `paperbull` at any time to see the
+current fold table without writing anything. The first scored date is
+**2022-01-03**: a fold at 2021-07-01 exists but weights nothing (VIX misses
+its floor by 0.000092 that half-year), and three-year percentiles need to
+warm up before that.
+
+The decisions this milestone took against its own plan and the spec are in
+`docs/superpowers/notes/2026-11-30-m3b-rulings.md`; what it left undone is in
+`docs/superpowers/notes/2026-12-02-m3b-deferred.md`.

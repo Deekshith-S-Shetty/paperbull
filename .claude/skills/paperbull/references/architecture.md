@@ -1,6 +1,6 @@
 # Architecture: where things live
 
-Verified 2026-11-22. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async · Alembic · PostgreSQL + TimescaleDB · Redis · Celery + Beat (IST crontabs) · pytest + Hypothesis + testcontainers · ruff · `mypy --strict`. Frontend: React 19 · Vite · TS strict · TanStack Query 5 · Tailwind 4 · lightweight-charts · Vitest + RTL · Playwright.
+Verified 2026-12-02. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async · Alembic · PostgreSQL + TimescaleDB · Redis · Celery + Beat (IST crontabs) · pytest + Hypothesis + testcontainers · ruff · `mypy --strict`. Frontend: React 19 · Vite · TS strict · TanStack Query 5 · Tailwind 4 · lightweight-charts · Vitest + RTL · Playwright.
 
 ---
 
@@ -14,6 +14,7 @@ Verified 2026-11-22. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 | `market_data/` | Everything about prices and reference data. Sub-packages below. |
 | `trading/` | **The live paper-trading engine.** Locked, transactional, user-facing. |
 | `research/` | **Backtesting and strategies.** Read-only, batch, allowed to be slow. |
+| `sentiment/` | **The Market Mood Score** (M3b). Consumes `market_data`, never the reverse. Sub-package below. |
 | `worker/` | Celery tasks and the Beat schedule (IST crontabs). |
 
 ### `market_data/`
@@ -26,6 +27,9 @@ Verified 2026-11-22. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 | `instruments/` | `Instrument`, symbol-change history. |
 | `series/` | `market_series` — index levels, India VIX, FII/DII flows, PCR, global cues. `keys.py` holds the canonical series keys. `repository.py` has `upsert_points` (an authoritative source, which overwrites) and `insert_missing_points` (a gap-filler, which never overwrites). |
 | `flow_history.py` | FII/DII history from Trendlyne's dated pages, insert-only with `source="trendlyne"`. It is both the one-off backfill (`make flow-history [START=… END=…] [WRITE=1]`) and the weekly gap-fill job `flow_gap_fill` (Saturday 10:30 IST), which refuses to write if Trendlyne and NSE stop agreeing. |
+| `breadth.py` (M3b) | Market breadth for the mood score (Ruling R-H): advance/decline fraction, % above the 50-/200-DMA, new-highs-minus-lows. Computes from `candles_daily` and writes into `market_series` under `breadth:*` keys (`source="computed"`; a recompute is authoritative). Compares **PIT-normalised** closes (`y_d = close_d / C(d)`, `C(d)` the product of split/bonus `price_factor`s with `ex_date <= d`), never the raw `prev_close` column, because 264 of 268 split/bonus ex-dates carry an unadjusted `prev_close` that would score every split as a decline. |
+| `pcr_history.py` (M3b) | One-off backfill for `pcr:nifty` before 2024-01-01 (`FO_UDIFF_FROM`), reading NSE's legacy F&O archive through Task 1's `parse_fo_pcr_legacy`/`fo_bhavcopy_legacy_url`. Insert-only (`insert_missing_points`, Ruling R-N) — never replaces a row the nightly UDiFF job wrote. `make pcr-history [START=… END=…] [WRITE=1]`. |
+| `global_history.py` (M3b) | One-off backfill for `global:*` (S&P 500, Nasdaq, USD/INR, Brent, US 10Y) from `yfinance`, back to 2016-11. Upserts (Ruling R-O) — a settled bar replaces the nightly sync's partial snapshot from the same source, which also fixes the in-progress-bar defect the backfill found in that nightly job. Owns the per-ticker close-instant table (`bar_closed_before`) that `sentiment/mood/features.py` aligns every global cue against. `make global-history [START=… END=…] [WRITE=1]`. |
 | `nse/` | NSE adapters: `urls.py`, `http.py`, `parsers.py`. |
 | `upstox/`, `yf/`, `sources/`, `live/` | Broker and fallback adapters, the source router, the live streamer and `ReplaySource`. |
 | `backfill.py` | `run_backfill` — the per-day historical driver. |
@@ -51,6 +55,23 @@ Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchm
 | `champion.py` | §5.7's champion rule as pure functions over `BacktestResult`s: `Entrant`, `Champion`, `choose_champion`, `BENCHMARK_CODES`. Takes results, never strategies. |
 
 **Why `research/` is a separate package from `trading/`:** `trading/` is the live engine — locked, transactional, user-facing. Research is read-only and batch. Keeping them apart is also what lets `costs.py` *import* the engine's charge rules **without the engine ever importing research**. That one-way edge is load-bearing; do not invert it.
+
+### `sentiment/` — the Market Mood Score, added by M3b
+
+| module | responsibility |
+|---|---|
+| `mood/components.py` | The **closed** registry of 17 components (Ruling R-G): `key`, `label` pairs in a fixed `COMPONENTS` tuple, asserted whole in tests (a count would miss a dropped or substituted key). Macro news sentiment (M5) and sector mood (M4) are deliberately not in it — adding an 18th is a new method, a full refit, never an append. |
+| `mood/features.py` | The sessions spine (`index:nifty_50`'s trade dates) and `assemble()`, which builds every component's per-session value or `None`. Owns the global-cue alignment call (`bar_closed_before`, from `market_data/global_history.py` — one definition, never re-derived). |
+| `mood/percentiles.py` | `rolling_percentiles` — the causal, mid-rank percentile over the last 756 *non-missing* observations (Ruling R-B), never a future point. |
+| `mood/fit.py` | The walk-forward fit (Ruling R-A, as amended): `walk_forward`, `fit_fold`, `FoldWeights`, `compose_fold`/`composite`, `COVERAGE_FLOOR`, `adjusted_percentile`. **The single composition core** — `score.py` imports from here rather than re-deriving the renormalised weighted mean or the sign flip. Target is negated forward-21-session realised volatility of `index:nifty_50`, fit on half-year folds (expanding window, embargo = label horizon). |
+| `mood/score.py` | `compose`, `Regime`, `regime_of` — quantizes the composite to 2dp `ROUND_HALF_UP` *then* labels the regime (`< 35` risk_off, `35–65` neutral, `> 65` risk_on; Ruling R-M), and computes each component's signed contribution. |
+| `mood/models.py`, `mood/repository.py` | ORM and storage for `mood_weights`/`market_mood_daily` (migration `0021`). `upsert_weights`/`upsert_days` take an injected `Clock`, chunk writes at 1,000 rows, and serialise every `Decimal` to a JSON string, never a float. |
+| `mood/service.py` | `compute_mood` — the one orchestration both the nightly job and the history command call. Loads series through a bound `through`, computes breadth only over the window being written, refits every fold fresh in memory, composes, and writes. A **stored fold is a point-in-time record** (RULING 13): the nightly path (`refit=False`) scores with whatever is already stored and reports a disagreeing fresh refit as `stale_folds` rather than silently overwriting it; only an explicit refit (`refit=True`, the history command) rewrites a fold. |
+| `mood/jobs.py` | `market_mood_sync`, the nightly job (R-K: 23:15 IST, retried 23:45). |
+| `mood/history.py` | `make mood-history [START=…] [END=…] [WRITE=1]` — a full recompute over a window; dry run (no `WRITE`) opens its own `SET TRANSACTION READ ONLY`. |
+| `routes.py` | `GET /market/mood` (moved here from `market_data/live_routes.py`, Ruling R-J, so `market_data` never imports `sentiment`). Same tile shape as before, plus a required-nullable `score` block. |
+
+**Why `sentiment` is its own package:** §2.2 assigns the market mood score to it by name. It consumes `market_data` (series, breadth) and is in turn consumed by `api/`; nothing in `market_data` or `trading` imports it. `coverage-domain` added it as a fourth package at the same 90% floor rather than lowering the gate to admit it.
 
 ---
 
