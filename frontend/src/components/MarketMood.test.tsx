@@ -199,6 +199,23 @@ describe("MarketMood", () => {
     }
   });
 
+  it("renders a reason the client does not know yet as a visible sentence, never blank", async () => {
+    // A null_reason added on the server after this build must still explain
+    // the missing score, naming the code, rather than leaving an empty card.
+    mockFetch({
+      "GET /api/v1/market/mood": () => ({
+        status: 200,
+        body: {
+          as_of: "2026-09-11",
+          points: [],
+          score: scoreBody({ score: null, regime: null, regime_label: null, null_reason: "some_future_code_v2", top: [] }),
+        },
+      }),
+    });
+    renderWithProviders(<MarketMood />);
+    expect(await screen.findByText(/unavailable \(some_future_code_v2\)/i)).toBeInTheDocument();
+  });
+
   it("renders the tiles and a not-computed-yet line when score is null (nothing computed yet)", async () => {
     mockFetch({
       "GET /api/v1/market/mood": () => ({
