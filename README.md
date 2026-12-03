@@ -781,8 +781,14 @@ three are recorded with their blocker in the deferred note above.
 make flow-history   [START=... END=...] [WRITE=1]  # FII/DII from Trendlyne, insert-only
 make pcr-history    [START=... END=...] [WRITE=1]  # Nifty PCR from NSE's legacy F&O archive, insert-only
 make global-history [START=... END=...] [WRITE=1]  # S&P 500/Nasdaq/USD-INR/Brent/US 10Y from yfinance, upserts
-make mood-history   [START=... END=...] [WRITE=1]  # recompute market_mood_daily and the weight folds over history
+make mood-history   [START=... END=...] [WRITE=1] [REFIT=1]  # recompute market_mood_daily (and, with no START, the weight folds)
 ```
+
+With no `START`, `make mood-history WRITE=1` refits every weight fold and
+rescores every day. With a `START` it rescores from that day using the
+**stored** folds and never rewrites one, so earlier days keep matching the
+weights they were scored with (RULING 16). `REFIT=1` refuses a `START`.
+A missed night needs nothing: the next nightly run catches up to 30 sessions.
 
 `make mood-history` with no `WRITE=1` is a dry run inside a read-only
 transaction -- safe to run against `paperbull` at any time to see the

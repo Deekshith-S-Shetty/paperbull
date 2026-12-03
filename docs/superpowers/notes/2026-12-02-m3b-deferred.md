@@ -271,7 +271,10 @@ or chain the evening jobs.
   with no `index:nifty_50` close yet**, and this is ordinary, expected
   behaviour on a day the EOD index-close file is late — not residue. It
   shows up in `job_runs` as `failed` with `attempts` incrementing across
-  the 23:15/23:45 pair, and `make mood-history` repairs the day afterward.
+  the 23:15/23:45 pair. If no tick succeeds that night, the next night's run
+  catches the day up (RULING 15); a gap over 30 sessions needs
+  `make mood-history START=… WRITE=1`, which scores with the stored folds
+  (RULING 16).
 - **No API or frontend surface is new to a reader of this note beyond the
   Dashboard mood card** (`GET /market/mood`'s existing tile shape is
   unchanged; it gained a `score` block). M3d is the first consumer of the
