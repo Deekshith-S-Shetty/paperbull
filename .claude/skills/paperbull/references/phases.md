@@ -20,6 +20,7 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M2e** Corporate actions | `2026-10-30-m2e-corporate-actions.md` | `2026-10-30-m2e-rulings.md`, `2026-11-01-m2e-deferred.md` |
 | **M3a** Strategy interface, point-in-time data, costed backtester | `2026-11-03-m3a-strategy-backtester.md` | `2026-11-14-m3a-rulings.md`, `2026-11-14-m3a-deferred.md` |
 | **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md` |
+| **M3b** Market Mood Score (merged 2026-12-03) | `2026-11-29-m3b-market-mood.md` | `2026-11-30-m3b-rulings.md`, `2026-12-02-m3b-deferred.md`, `2026-11-25-m3b-preflight-decisions.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
 
@@ -35,13 +36,13 @@ Plus two standalone fixes merged after M3a, both found by measuring data rather 
 | sub-milestone | scope | depends on |
 |---|---|---|
 | **M3a** ✅ | `Strategy` interface, `PointInTimeData`, survivorship-free universe, cost model, `vectorbt` backtester, `nifty50_bh` benchmark | — |
-| **M3b** ✅ (own branch) | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, breadth plus the PCR/global history backfills, the walk-forward fit, regime labels, the Dashboard mood card | M3a for the backtest; data gap closed by the owner's backfills |
+| **M3b** ✅ (merged 2026-12-03) | Market Mood Score: `market_mood_daily`, rolling 3-year percentiles, breadth plus the PCR/global history backfills, the walk-forward fit, regime labels, the Dashboard mood card | M3a for the backtest; data gap closed by the owner's backfills |
 | **M3c** ✅ | §5.7's published-strategy entrants, champion rule | M3a |
-| **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) — **both done; M3d is now unblocked**, pending M3b's merge |
+| **M3d** ⬜ | Nightly/rebalance recommendation generation, the immutable recommendation record, Recommendations page, track record | **M3b** (its threshold is *"0.55 normal; 0.60 when market mood is risk-off"*) **and M3c** (it recommends from the champion) — **both merged; M3d is unblocked** |
 
 ---
 
-## M3b: complete on its branch (`m3b-market-mood`), pending the owner's merge
+## M3b: merged to `main` on 2026-12-03 (fast-forward to `ba3e50c`)
 
 Ten tasks, all implemented and reviewed. Migration `0021` is **applied** to
 `paperbull` (owner-gated, O1), the real-data backfills (O2 PCR, O3 global)
@@ -219,10 +220,9 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 In dependency order:
 
 1. **The model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves. Also the natural owner of `mom_regime`'s new, smaller blocker (the `PointInTimeData.mood()` accessor) now that M3b is done.
-2. **M3b is complete on its branch, pending the owner's merge.** No further data question remains.
-3. **M3d**, which needs both — and both are now done, so M3d is unblocked pending M3b's merge.
-4. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface. Also owns sector mood (§5.2) and `factor_longterm` (§6.2 usage 4), both deferred from M3b.
-5. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
+2. **M3d**, which needs M3b and M3c. Both are merged, so it is unblocked.
+3. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface. Also owns sector mood (§5.2) and `factor_longterm` (§6.2 usage 4), both deferred from M3b.
+4. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
 
 **The ten-year backfill has run.** The owner ran `make backfill` and it finished on 2026-11-25. M3b then closed the two remaining gaps (`make pcr-history WRITE=1`, `make global-history WRITE=1`, both run 2026-11-30). Depth measured 2026-12-01 (re-measure rather than trust these):
 
