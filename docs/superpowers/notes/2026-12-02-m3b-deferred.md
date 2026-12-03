@@ -29,9 +29,11 @@ supports, not a bug to fix by lowering the floor by hand.
 
 **The out-of-sample record is noisy.** Over the eleven half-year folds
 measured (`mood_weights`, `effective_from` 2021-07-01 to 2026-07-01), the
-`prior_oos_ic` for the ten that have one ranges from **−0.38 to +0.60, and
-4 of the 9 regular folds are negative** (T5-R9's embargo excludes the very
-first weighted fold's own prior). A score built on one component whose own
+`prior_oos_ic` for the **nine** that have one ranges from **−0.38 to +0.60,
+and 4 of the 9 are negative**. The 2021-07-01 fold has no predecessor, and the
+2022-01-03 fold has none because its predecessor (2021-07-01) weights
+nothing, so there was no score to evaluate. The embargo is not the reason
+(corrected after the whole-branch review). A score built on one component whose own
 walk-forward record flips sign close to half the time should not be read
 as a validated signal; it is the best the data can currently support, and
 the fit **is designed to admit other components automatically** as more
@@ -224,6 +226,39 @@ only so a future reader of job logs or `job_runs` who finds a
 live, currently-trusted figure.** Owner: none; historical record.
 
 ---
+
+## Residue from the whole-branch review
+
+### A past day's breadth can change when a corporate action is linked late — owner: whoever next touches `link_instruments`
+
+Breadth adjusts prices with split and bonus factors as of each day. When a
+corporate action is linked to its instrument *after* that day was computed,
+recomputing breadth gives a slightly different value. Measured: 2026-11-30's
+advance fraction is stored as 0.545314 and recomputes to 0.545104, and the
+TECHM 1:1 bonus (ex-date 2026-11-30) is stored with no instrument link. The
+score is unaffected today (breadth carries no weight). The stored value is
+what the nightly saw, which is the point-in-time record. **Fix when it
+matters:** link actions before the nightly runs, or recompute breadth for a
+window after a late link.
+
+### All missed beat jobs fire at once when the machine wakes — owner: whoever operates the worker
+
+After sleep, Celery Beat replays every missed entry at the same moment (seen
+on 2026-11-26, 12-01 and 12-02). With two workers, the mood job can run
+beside its own inputs. RULING 14 (an unpublished file fails retryably) and
+RULING 15 (the mood job fails retryably until the day's candles exist, and
+catches up missed sessions) close the harmful cases. The herd itself
+remains. **Fix if it bites:** disable catch-up of missed schedules in beat,
+or chain the evening jobs.
+
+### Small things left as they are
+
+- "Top contributors" and "fold in force" each have a second, test-only
+  definition; they can drift from the production one.
+- Component values are stored unquantized (e.g. 30 digits for `sp500_1d`).
+  This is harmless and served as stored.
+- 19 weekend-dated global rows from the old nightly sync remain. No feature
+  ever selects them (`bar_closed_before`).
 
 ## Not deferred, but worth stating
 

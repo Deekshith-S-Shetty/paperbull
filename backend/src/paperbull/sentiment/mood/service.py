@@ -5,20 +5,19 @@ breadth over the range it composes, assembles features, fits whichever
 half-year folds the data now supports, composes every requested day, and
 upserts when `write` says to.
 
-**`through` is the one boundary.** `load_series` reads `[_EPOCH, through]`,
-`compute_breadth` is called with `end=through`, and `fit.walk_forward` only
-ever sees `spine()`'s sessions, which cannot run past `through` because
-`load_series` itself cannot return a row dated after it. Nothing in this
-module reads a wall clock or a later row by any other path, which is what
-makes §9.3's guarantee ("truncating the data at t must give the same score
-at t") a property of the *bounds*, not of what happens to be deleted in a
-test -- `compute_mood(through=t)` against the full database and against one
-with every row dated after t removed read identically, because both read
-through the same `through=t` filters. Every fold this function ever writes
-also carries `effective_from <= through` for the same reason: `in_memory`
-below is `walk_forward` over `spine()`'s own sessions, which cannot name an
-index past `through`
-(`test_a_past_through_never_writes_a_fold_dated_after_it`, Task 7 fix round).
+**`through` bounds what is read, and it is not the only guard.**
+`load_series` reads `[_EPOCH, through]`, `compute_breadth` is called with
+`end=through`, and nothing here reads a wall clock. That bound is what keeps
+a past `through` (a windowed history run) from ever *writing* a fold dated
+after it (`test_a_past_through_never_writes_a_fold_dated_after_it`).
+
+§9.3's no-look-ahead guarantee for a *score* rests on more than this bound.
+The whole-branch review removed it and every truncation test stayed green,
+because the downstream code is causal on its own: `rolling_percentiles` ranks
+only the window ending at t, `fit.walk_forward` embargoes labels
+(`s + 21 < e`), the fold in force is the latest `effective_from <= t`, and
+global cues count only bars that closed before 09:15 IST on t. Each of those
+has its own test. The bound is a second line, not the first.
 
 **A stored fold is a point-in-time record (RULING 13, controller, Task 7
 fix round).** `walk_forward` still refits every half-year fold from
