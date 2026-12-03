@@ -251,6 +251,18 @@ catches up missed sessions) close the harmful cases. The herd itself
 remains. **Fix if it bites:** disable catch-up of missed schedules in beat,
 or chain the evening jobs.
 
+### NSE's FII/DII endpoint can refuse requests (403) — owner: whoever operates the nightly jobs
+
+On 2026-12-03 `market_flows_sync` got `NseBlocked` (403) on both evening
+ticks and on a manual retry. The endpoint serves only the latest day, so a
+blocked evening loses that day from NSE for good. It was recovered within
+the hour with `make flow-history WRITE=1 START=2026-11-28 END=2026-12-03`:
+it inserted 12-03 from Trendlyne (FII −1,096.1, DII +18.0), and the 3
+overlap days agreed with NSE within 0.05. The weekly Saturday gap-fill would
+have recovered it anyway. **Fix if it recurs:** NSE's API usually wants a
+session cookie from a prior homepage visit; check whether `NseHttp` primes
+one.
+
 ### Small things left as they are
 
 - "Top contributors" and "fold in force" each have a second, test-only
