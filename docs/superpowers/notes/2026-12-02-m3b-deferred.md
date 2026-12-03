@@ -259,6 +259,14 @@ or chain the evening jobs.
   This is harmless and served as stored.
 - 19 weekend-dated global rows from the old nightly sync remain. No feature
   ever selects them (`bar_closed_before`).
+- The flows job's "not posted yet" check is `as_of < day`. A *manual* re-run
+  for a past day, made after the next evening's post, would record that day
+  as succeeded while storing the next day's figures (correctly dated as the
+  next day). Scheduled runs cannot hit this. The repair for such a day is
+  `make flow-history WRITE=1 START=… END=…`.
+- The candle gate checks only the day being run, not each session the
+  catch-up fills. A caught-up session with a close but no candles is
+  unlikely, and breadth carries no weight today.
 
 ## Not deferred, but worth stating
 
