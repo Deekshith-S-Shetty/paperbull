@@ -183,10 +183,13 @@ def _fold_signature(fold: FoldWeights) -> dict[str, tuple[Decimal, int]]:
 
     fold": `ic`/`n`/`floor` may move by a hair as history grows without
     the fold's actual *weighting* changing at all, and that is not staleness
-    worth reporting every night. Only a `weight` or `sign` that actually
-    differs is.
+    worth reporting every night. Only a `weight` that differs, or the `sign`
+    of a component that carries weight, is. A zero-weight component's sign
+    is the sign of an IC that can sit within a hair of zero (stored ICs go
+    as low as 0.000562), and it changes nothing the score reads, so it is
+    recorded as 0 here and a flip of it is never reported (review L2).
     """
-    return {c.key: (c.weight, c.sign) for c in fold.components}
+    return {c.key: (c.weight, c.sign if c.weight > 0 else 0) for c in fold.components}
 
 
 async def compute_mood(

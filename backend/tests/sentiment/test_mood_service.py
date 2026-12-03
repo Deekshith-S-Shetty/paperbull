@@ -651,3 +651,46 @@ def test_the_command_line_refuses_refit_with_a_start(monkeypatch: pytest.MonkeyP
     with pytest.raises(SystemExit) as exc:
         history.main()
     assert exc.value.code == 2
+
+
+def test_a_zero_weight_components_sign_flip_is_not_staleness() -> None:
+    """Review L2. Stored ICs for unweighted components sit as close to zero as
+    0.000562, so a refit can flip their sign with nothing the score reads
+    changing. Only a weight change, or a flip on a weighted component, is
+    stale."""
+    from datetime import date as _date
+
+    from paperbull.sentiment.mood.fit import ComponentWeight, FoldWeights
+    from paperbull.sentiment.mood.service import _fold_signature
+
+    def fold(vix_sign: int, pcr_sign: int, vix_weight: str = "1.000000") -> FoldWeights:
+        return FoldWeights(
+            effective_from=_date(2026, 7, 1),
+            trained_through=_date(2026, 5, 29),
+            method="spearman_ic_v1",
+            components=(
+                ComponentWeight(
+                    "vix_level",
+                    Decimal("-0.59"),
+                    1591,
+                    Decimal("0.23"),
+                    vix_sign,
+                    Decimal(vix_weight),
+                    "weighted",
+                ),
+                ComponentWeight(
+                    "pcr",
+                    Decimal("0.000562"),
+                    1591,
+                    Decimal("0.23"),
+                    pcr_sign,
+                    Decimal("0.000000"),
+                    "below_noise_floor",
+                ),
+            ),
+            prior_oos_ic=None,
+        )
+
+    assert _fold_signature(fold(-1, 1)) == _fold_signature(fold(-1, -1))
+    assert _fold_signature(fold(-1, 1)) != _fold_signature(fold(1, 1))
+    assert _fold_signature(fold(-1, 1)) != _fold_signature(fold(-1, 1, vix_weight="0.900000"))
