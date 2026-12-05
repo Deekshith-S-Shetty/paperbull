@@ -4,6 +4,7 @@ from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     false,
     text,
 )
@@ -74,3 +76,41 @@ class InstrumentSymbolChange(Base):
     old_symbol: Mapped[str] = mapped_column(String(32))
     new_symbol: Mapped[str] = mapped_column(String(32))
     changed_on: Mapped[date] = mapped_column(Date)
+
+
+class InstrumentSuccession(Base):
+    """One listing continued by another (alembic `0022`, whose docstring says why).
+
+    `instrument_successions` is read through `successions.successor_of` and
+    `successions.chain_members`, never directly from `research` or `trading`
+    (spec §2.2). `price_factor` is the reciprocal `corporate_actions` uses.
+    """
+
+    __tablename__ = "instrument_successions"
+    __table_args__ = (
+        UniqueConstraint("successor_id", name="uq_instrument_successions_successor"),
+        CheckConstraint("rule IN ('auto', 'manual')", name="ck_instrument_successions_rule"),
+        CheckConstraint(
+            "status IN ('active', 'needs_factor')", name="ck_instrument_successions_status"
+        ),
+        CheckConstraint(
+            "predecessor_id <> successor_id", name="ck_instrument_successions_distinct"
+        ),
+        CheckConstraint(
+            "price_factor IS NULL OR price_factor > 0",
+            name="ck_instrument_successions_price_factor_positive",
+        ),
+    )
+
+    predecessor_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    successor_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("instruments.id", ondelete="CASCADE")
+    )
+    effective_date: Mapped[date] = mapped_column(Date)
+    rule: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(16))
+    price_factor: Mapped[Decimal | None] = mapped_column(Numeric(20, 10), nullable=True)
+    evidence: Mapped[str] = mapped_column(Text)
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

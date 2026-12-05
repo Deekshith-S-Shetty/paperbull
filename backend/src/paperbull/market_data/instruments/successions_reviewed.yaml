@@ -1,0 +1,368 @@
+# Reviewed ISIN successions: the only route for a cross-prefix pair and for a
+# factor the rule cannot take from a linked corporate action (S-A, S-B in
+# docs/superpowers/plans/2026-12-05-isin-successions.md).
+#
+# Each entry names both ISINs, the effective date (the successor's first bar),
+# the factor (`qty / factor`, the reciprocal corporate_actions uses; null when
+# no factor applies at the switch) and the evidence. **Every factor here is
+# taken from an NSE corporate-action record, never from a price ratio.** The
+# ratio is quoted only where it explains why a switch with no factor jumps.
+#
+# Sources, fetched 2026-12-05 (one request each):
+#   MF  = https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026
+#   SME = https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026
+#   EQ  = NSE's equities feed, already stored in corporate_actions
+# The feed PaperBull ingests nightly is index=equities only, which is why
+# none of the MF or SME records below are in corporate_actions.
+#
+# Drafted by Task 1 of the ISIN-successions milestone from those records; the
+# owner's read of the O2 dry run is the review. Not here, because no record
+# pins a factor (residue, Task 1 report): JSLL INE0J5801011 -> INE0J5801029
+# (2025-06-12) and GICL INE947T01014 -> INE947T01022 (2025-10-15).
+#
+# `make successions` prints any pair still needing review as a paste-ready
+# block marked UNREVIEWED; the validator refuses that marker.
+
+successions:
+
+  # --- cross-prefix ETF pairs (the rule's prefix clause rejects them) ---
+  - symbol: BANKBEES
+    predecessor_isin: INF732E01078
+    successor_isin: INF204KB15I9
+    effective_date: 2019-12-20
+    factor: null
+    evidence: "fund-house transfer INF732E -> INF204KB (Nippon India). continuous at the switch: the unit split went ex on the predecessor's last session, so no factor applies at the switch (that in-series split is itself absent from corporate_actions; see the Task 1 report). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BANKBEES INF732E01078 ex 2019-12-19: \"Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-\""
+  - symbol: GOLDBEES
+    predecessor_isin: INF732E01102
+    successor_isin: INF204KB17I5
+    effective_date: 2019-12-20
+    factor: null
+    evidence: "fund-house transfer INF732E -> INF204KB (Nippon India). continuous at the switch: the unit split went ex on the predecessor's last session, so no factor applies at the switch (that in-series split is itself absent from corporate_actions; see the Task 1 report). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> GOLDBEES INF732E01102 ex 2019-12-19: \"Face Value Split (Sub-Division) - From Rs 100/- To Rs 1/-\""
+  - symbol: HNGSNGBEES
+    predecessor_isin: INF732E01227
+    successor_isin: INF204KB19I1
+    effective_date: 2019-12-20
+    factor: null
+    evidence: "fund-house transfer INF732E -> INF204KB (Nippon India). continuous at the switch: the unit split went ex on the predecessor's last session, so no factor applies at the switch (that in-series split is itself absent from corporate_actions; see the Task 1 report). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HNGSNGBEES INF732E01227 ex 2019-12-19: \"Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-\""
+  - symbol: NIFTYBEES
+    predecessor_isin: INF732E01011
+    successor_isin: INF204KB14I2
+    effective_date: 2019-12-20
+    factor: null
+    evidence: "fund-house transfer INF732E -> INF204KB (Nippon India). continuous at the switch: the unit split went ex on the predecessor's last session, so no factor applies at the switch (that in-series split is itself absent from corporate_actions; see the Task 1 report). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> NIFTYBEES INF732E01011 ex 2019-12-19: \"Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-\""
+  - symbol: PSUBNKBEES
+    predecessor_isin: INF732E01110
+    successor_isin: INF204KB16I7
+    effective_date: 2019-12-20
+    factor: null
+    evidence: "fund-house transfer INF732E -> INF204KB (Nippon India). continuous at the switch: the unit split went ex on the predecessor's last session, so no factor applies at the switch (that in-series split is itself absent from corporate_actions; see the Task 1 report). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> PSUBNKBEES INF732E01110 ex 2019-12-19: \"Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-\""
+  - symbol: BSLGOLDETF
+    predecessor_isin: INF209K01HT2
+    successor_isin: INF209KB18D3
+    effective_date: 2021-11-26
+    factor: null
+    evidence: "ISIN re-issued INF209K01 -> INF209KB1 (Aditya Birla Sun Life). continuous at the switch: the split went ex on the predecessor's last session (2021-11-25), so no factor applies at the switch. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BSLGOLDETF INF209K01HT2 ex 2021-11-25: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 0.10/- Per Share\""
+  - symbol: BSLNIFTY
+    predecessor_isin: INF209K01IR4
+    successor_isin: INF209KB19D1
+    effective_date: 2021-11-26
+    factor: null
+    evidence: "ISIN re-issued INF209K01 -> INF209KB1 (Aditya Birla Sun Life). continuous at the switch: the split went ex on the predecessor's last session (2021-11-25), so no factor applies at the switch; the switch open 21.60 against a 19.58 close is the market's (the session closed at 18.95). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BSLNIFTY INF209K01IR4 ex 2021-11-25: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: LOWVOLIETF
+    predecessor_isin: INF109KB10T8
+    successor_isin: INF109KC19U5
+    effective_date: 2024-03-01
+    factor: "0.1"
+    evidence: "ISIN re-issued INF109KB1 -> INF109KC1 (ICICI Prudential); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> LOWVOLIETF INF109KB10T8 ex 2024-03-01: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: NV20IETF
+    predecessor_isin: INF109KB1WY5
+    successor_isin: INF109KC11V0
+    effective_date: 2024-03-01
+    factor: "0.1"
+    evidence: "ISIN re-issued INF109KB1 -> INF109KC1 (ICICI Prudential); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> NV20IETF INF109KB1WY5 ex 2024-03-01: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: MIDSELIETF
+    predecessor_isin: INF109KB1XT3
+    successor_isin: INF109KC10W0
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "ISIN re-issued INF109KB1 -> INF109KC1 (ICICI Prudential); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> MIDSELIETF INF109KB1XT3 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: NIF100IETF
+    predecessor_isin: INF109KA1962
+    successor_isin: INF109KC16V9
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "ISIN re-issued INF109KA1 -> INF109KC1 (ICICI Prudential); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> NIF100IETF INF109KA1962 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: BANKNIFTY1
+    predecessor_isin: INF174K01F59
+    successor_isin: INF174KA1ZB7
+    effective_date: 2026-02-27
+    factor: "0.1"
+    evidence: "ISIN re-issued INF174K01 -> INF174KA1 (Kotak); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BANKNIFTY1 INF174K01F59 ex 2026-02-27: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: NV20
+    predecessor_isin: INF174K01Z71
+    successor_isin: INF174KA1ZE1
+    effective_date: 2026-02-27
+    factor: "0.1"
+    evidence: "ISIN re-issued INF174K01 -> INF174KA1 (Kotak); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> NV20 INF174K01Z71 ex 2026-02-27: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: LICMFGOLD
+    predecessor_isin: INF397L01554
+    successor_isin: INF767K01SM1
+    effective_date: 2026-03-06
+    factor: "0.01"
+    evidence: "fund-house change INF397L -> INF767K; unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> LICMFGOLD INF397L01554 ex 2026-03-06: \"Face Value Split (Sub-Division) - From Rs 100/- Per Share To Re 1/- Per Share\""
+  - symbol: IVZINGOLD
+    predecessor_isin: INF205K01361
+    successor_isin: INF205KA1BP1
+    effective_date: 2026-04-30
+    factor: "0.01"
+    evidence: "ISIN re-issued INF205K01 -> INF205KA1 (Invesco); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> IVZINGOLD INF205K01361 ex 2026-04-30: \"Face Value Split (Sub-Division) - From Rs 100/- Per Share To Re 1/- Per Share\""
+  - symbol: PSUBANK
+    predecessor_isin: INF373I01023
+    successor_isin: INF174KA1A86
+    effective_date: 2026-07-10
+    factor: "0.1"
+    evidence: "fund-house transfer INF373I -> INF174K (Kotak); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> PSUBANK INF373I01023 ex 2026-07-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: IVZINNIFTY
+    predecessor_isin: INF205K01DA9
+    successor_isin: INF205KA1CC7
+    effective_date: 2026-07-31
+    factor: "0.1"
+    evidence: "ISIN re-issued INF205K01 -> INF205KA1 (Invesco); unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> IVZINNIFTY INF205K01DA9 ex 2026-07-31: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+
+  # --- same-prefix ETF unit splits with no factor in corporate_actions ---
+  - symbol: ABSLNN50ET
+    predecessor_isin: INF209KB1B87
+    successor_isin: INF209KB16D7
+    effective_date: 2021-11-26
+    factor: null
+    evidence: "continuous at the switch: the split went ex on the predecessor's last session (2021-11-25), so no factor applies at the switch; the switch open 52.00 against a 44.48 close is the market's (the session closed at 43.26). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> ABSLNN50ET INF209KB1B87 ex 2021-11-25: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: HDFCMOMENT
+    predecessor_isin: INF179KC1DM4
+    successor_isin: INF179KC1HV6
+    effective_date: 2023-10-20
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCMOMENT INF179KC1DM4 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 190.61/- Per Share To Rs 19.061/- Per Share\""
+  - symbol: HDFCNEXT50
+    predecessor_isin: INF179KC1DA9
+    successor_isin: INF179KC1HS2
+    effective_date: 2023-10-20
+    factor: "0.0999808695"
+    evidence: "unit split ex on the switch day; the factor is the record's literal new/old face value (41.81 / 418.18, as parse_subject computes it). The record prints the new face value at 2 dp where its siblings print 3, so the split is probably exactly 1:10 (0.1); ruling T1-R6. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNEXT50 INF179KC1DA9 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 418.18/- Per Share To Rs 41.81/- Per Share\""
+  - symbol: HDFCNIF100
+    predecessor_isin: INF179KC1DB7
+    successor_isin: INF179KC1HR4
+    effective_date: 2023-10-20
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNIF100 INF179KC1DB7 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 177.27/- Per Share To Rs 17.727/- Per Share\""
+  - symbol: HDFCLOWVOL
+    predecessor_isin: INF179KC1DN2
+    successor_isin: INF179KC1HU8
+    effective_date: 2023-10-20
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCLOWVOL INF179KC1DN2 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 126.18/- Per Share To Rs 12.618/- Per Share\""
+  - symbol: HDFCMID150
+    predecessor_isin: INF179KC1FA4
+    successor_isin: INF179KC1HT0
+    effective_date: 2023-10-20
+    factor: "0.0999568780"
+    evidence: "unit split ex on the switch day; the factor is the record's literal new/old face value (11.59 / 115.95, as parse_subject computes it). The record prints the new face value at 2 dp where its siblings print 3, so the split is probably exactly 1:10 (0.1); ruling T1-R6. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCMID150 INF179KC1FA4 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 115.95/- Per Share To Rs 11.59/- Per Share\""
+  - symbol: HDFCPVTBAN
+    predecessor_isin: INF179KC1DW3
+    successor_isin: INF179KC1HZ7
+    effective_date: 2024-02-02
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCPVTBAN INF179KC1DW3 ex 2024-02-02: \"Face Value Split (Sub-Division) - From Rs 216.75/- Per Share To Rs 21.675/- Per Share\""
+  - symbol: HDFCNIFIT
+    predecessor_isin: INF179KC1DX1
+    successor_isin: INF179KC1IA8
+    effective_date: 2024-02-02
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNIFIT INF179KC1DX1 ex 2024-02-02: \"Face Value Split (Sub-Division) - From Rs 299.92/- Per Share To Rs 29.992/- Per Share\""
+  - symbol: HDFCSENSEX
+    predecessor_isin: INF179KC1973
+    successor_isin: INF179KC1HX2
+    effective_date: 2024-02-02
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCSENSEX INF179KC1973 ex 2024-02-02: \"Face Value Split (Sub-Division) - From Rs 250.361/- Per Share To Rs 25.0361/- Per Share\""
+  - symbol: HDFCNIFBAN
+    predecessor_isin: INF179KC1AN8
+    successor_isin: INF179KC1HY0
+    effective_date: 2024-02-02
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNIFBAN INF179KC1AN8 ex 2024-02-02: \"Face Value Split (Sub-Division) - From Rs 223.31/- Per Share To Rs 22.331/- Per Share\""
+  - symbol: AUTOIETF
+    predecessor_isin: INF109KC1Y49
+    successor_isin: INF109KC10V2
+    effective_date: 2024-03-01
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> AUTOIETF INF109KC1Y49 ex 2024-03-01: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: PVTBANIETF
+    predecessor_isin: INF109KC1E35
+    successor_isin: INF109KC18U7
+    effective_date: 2024-03-01
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> PVTBANIETF INF109KC1E35 ex 2024-03-01: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: QUAL30IETF
+    predecessor_isin: INF109KC15T5
+    successor_isin: INF109KC18V5
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> QUAL30IETF INF109KC15T5 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: ALPL30IETF
+    predecessor_isin: INF109KC1N59
+    successor_isin: INF109KC17V7
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> ALPL30IETF INF109KC1N59 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: MIDCAPIETF
+    predecessor_isin: INF109KC1G82
+    successor_isin: INF109KC11W8
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> MIDCAPIETF INF109KC1G82 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: FMCGIETF
+    predecessor_isin: INF109KC1R48
+    successor_isin: INF109KC19V3
+    effective_date: 2024-05-10
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> FMCGIETF INF109KC1R48 ex 2024-05-10: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: GROWWSLVR
+    predecessor_isin: INF666M01LA1
+    successor_isin: INF666M01OF4
+    effective_date: 2026-02-06
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> GROWWSLVR INF666M01LA1 ex 2026-02-06: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: GROWWGOLD
+    predecessor_isin: INF666M01IW1
+    successor_isin: INF666M01OE7
+    effective_date: 2026-02-06
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> GROWWGOLD INF666M01IW1 ex 2026-02-06: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: QNIFTY
+    predecessor_isin: INF082J01028
+    successor_isin: INF082J01499
+    effective_date: 2026-02-13
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> QNIFTY INF082J01028 ex 2026-02-13: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: CONS
+    predecessor_isin: INF174KA1JE5
+    successor_isin: INF174KA1ZF8
+    effective_date: 2026-02-27
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> CONS INF174KA1JE5 ex 2026-02-27: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: MIDCAP
+    predecessor_isin: INF174KA1IB3
+    successor_isin: INF174KA1ZC5
+    effective_date: 2026-02-27
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> MIDCAP INF174KA1IB3 ex 2026-02-27: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: SILVER1
+    predecessor_isin: INF174KA1KU9
+    successor_isin: INF174KA1ZD3
+    effective_date: 2026-02-27
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> SILVER1 INF174KA1KU9 ex 2026-02-27: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share\""
+  - symbol: MIDQ50ADD
+    predecessor_isin: INF740KA1QL0
+    successor_isin: INF740KA1ZF3
+    effective_date: 2026-07-03
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> MIDQ50ADD INF740KA1QL0 ex 2026-07-03: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: HEALTHADD
+    predecessor_isin: INF740KA1UF4
+    successor_isin: INF740KA1ZG1
+    effective_date: 2026-07-03
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HEALTHADD INF740KA1UF4 ex 2026-07-03: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: SILVERADD
+    predecessor_isin: INF740KA1RE3
+    successor_isin: INF740KA1ZQ0
+    effective_date: 2026-08-28
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> SILVERADD INF740KA1RE3 ex 2026-08-28: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+  - symbol: GOLDADD
+    predecessor_isin: INF740KA1SW3
+    successor_isin: INF740KA1ZP2
+    effective_date: 2026-08-28
+    factor: "0.1"
+    evidence: "unit split ex on the switch day. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> GOLDADD INF740KA1SW3 ex 2026-08-28: \"Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit\""
+
+  # --- same-prefix equities with no covering action on the switch day ---
+  - symbol: APOLSINHOT
+    predecessor_isin: INE451F01016
+    successor_isin: INE451F01024
+    effective_date: 2018-10-15
+    factor: null
+    evidence: "stored as corporate_actions #15235 (factor 0.5), linked to the predecessor: the split went ex on its last session, so no factor applies at the switch; the switch open 740.00 against a 668.15 close is the market's. Record: https://www.nseindia.com/api/corporates-corporateActions?index=equities -> APOLSINHOT INE451F01016 ex 2018-10-12: \"Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 5/- Per Share\""
+  - symbol: PTL
+    predecessor_isin: INE034D01031
+    successor_isin: INE034D01049
+    effective_date: 2021-12-24
+    factor: null
+    evidence: "stored as corporate_actions #22077 (factor 0.5), linked to the predecessor: the split went ex on its last session, so no factor applies at the switch; the switch open 36.75 against a 33.00 close is the market's. Record: https://www.nseindia.com/api/corporates-corporateActions?index=equities -> PTL INE034D01031 ex 2021-12-23: \"Face Value Split (Sub-Division) - From Rs 2/- Per Share To Re 1/- Per Share\""
+  - symbol: LATTEYS
+    predecessor_isin: INE262Z01015
+    successor_isin: INE262Z01023
+    effective_date: 2023-02-10
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> LATTEYS (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2023-02-10: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: CLOUD
+    predecessor_isin: INE0JOO01013
+    successor_isin: INE0JOO01021
+    effective_date: 2023-05-12
+    factor: "0.25"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 5 (0.5) and bonus 1:1 (0.5), same ex-date: 0.25. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> CLOUD (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2023-05-12: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 5/- PER SHARE\"; \"BONUS 1:1\""
+  - symbol: ISHAN
+    predecessor_isin: INE0LCW01017
+    successor_isin: INE0LCW01025
+    effective_date: 2024-01-25
+    factor: "0.0333333333"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 1 (0.1) and bonus 2:1 (1/3), same ex-date: 1/30, at 10 dp ROUND_HALF_UP. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> ISHAN (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2024-01-25: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RE 1/- PER SHARE\"; \"BONUS 2:1\""
+  - symbol: CELLECOR
+    predecessor_isin: INE0OMO01017
+    successor_isin: INE0OMO01025
+    effective_date: 2024-08-09
+    factor: "0.1"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 1: 0.1. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> CELLECOR (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2024-08-09: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RE 1/- PER SHARE\""
+  - symbol: KCK
+    predecessor_isin: INE0J1E01019
+    successor_isin: INE0J1E01027
+    effective_date: 2024-10-30
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> KCK (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2024-10-30: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: ENSER
+    predecessor_isin: INE0R9I01013
+    successor_isin: INE0R9I01021
+    effective_date: 2025-02-07
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> ENSER (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2025-02-07: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: COOLCAPS
+    predecessor_isin: INE0HS001010
+    successor_isin: INE0HS001028
+    effective_date: 2025-07-04
+    factor: "0.1"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2 (0.2) and bonus 1:1 (0.5), same ex-date: 0.1. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> COOLCAPS (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2025-07-04: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\"; \"BONUS 1:1\""
+  - symbol: MOS
+    predecessor_isin: INE0N7S01010
+    successor_isin: INE0N7S01028
+    effective_date: 2025-08-08
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> MOS (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2025-08-08: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: DHARIWAL
+    predecessor_isin: INE0YRN01017
+    successor_isin: INE0YRN01025
+    effective_date: 2026-02-06
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> DHARIWAL (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2026-02-06: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: PSRAJ
+    predecessor_isin: INE0XUS01012
+    successor_isin: INE0XUS01020
+    effective_date: 2026-07-24
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> PSRAJ (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2026-07-24: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS10/- PER SHARE TO RS 2/- PER SHARE\""
+  - symbol: ORIANA
+    predecessor_isin: INE0OUT01019
+    successor_isin: INE0OUT01027
+    effective_date: 2026-09-18
+    factor: "0.2"
+    evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> ORIANA (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2026-09-18: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
