@@ -274,6 +274,7 @@ async def _ca(
     ex_date: date,
     kind: str = "split",
     instrument_id: int | None = None,
+    applied_at: datetime | None = None,
 ) -> int:
     row = CorporateAction(
         isin=isin,
@@ -284,6 +285,7 @@ async def _ca(
         subject="Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 5/- Per Share",
         created_at=CLOCK.now(),
         instrument_id=instrument_id,
+        applied_at=applied_at,
     )
     db.add(row)
     await db.flush()
@@ -349,9 +351,12 @@ async def test_a_dead_linked_action_is_repointed_to_the_live_member(
     """NESTLEIND shape: already (exactly) linked to the predecessor, which an
 
     accepted succession makes permanently stale -- it never trades again.
-    Re-pointed to the live member; `applied_at` is never touched.
+    Re-pointed to the live member; `applied_at`, already set (the real
+    §3.4 case: the split was applied before the switch was even known),
+    is never touched either way.
     """
     old, new = await _chain(db_session)
+    applied_at = datetime(2025, 1, 9, 3, 0, tzinfo=UTC)
     action_id = await _ca(
         db_session,
         isin=OLD_ISIN,
@@ -359,13 +364,14 @@ async def test_a_dead_linked_action_is_repointed_to_the_live_member(
         ex_date=D[16],
         kind="bonus",
         instrument_id=old,
+        applied_at=applied_at,
     )
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
     assert report.relinked == 1
     action = await db_session.get(CorporateAction, action_id)
     assert action is not None
     assert action.instrument_id == new
-    assert action.applied_at is None
+    assert action.applied_at == applied_at
 
 
 async def test_pass_1_exact_match_to_a_live_instrument_is_never_repointed(
