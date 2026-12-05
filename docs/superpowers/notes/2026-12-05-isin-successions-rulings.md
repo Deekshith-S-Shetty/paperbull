@@ -118,3 +118,87 @@ prove what `link_instruments` will do once Task 5 stores this chain.
   corporate-action applier drops any portfolio whose whole position was
   bought on or after the action's ex-date (`_opened_after_the_ex_date`), so
   HDFCBANK's 2019 split, once re-linked, can never scale a 2026 holding.
+
+## Task 2 — fix round (opus review, I-1 through I-4, M-1 through M-4)
+
+- **T2-R5. Pass 2's candidate rule widens to S-C's own union** (I-1): unlinked,
+  linked to an accepted predecessor, or linked to an instrument outside every
+  chain that has no bar on the session before `ex_date` **and** shares the
+  chain's 9-character `INE` issuer prefix. Without the third arm, a split
+  exactly linked to an older, not-yet-chained listing of the *same* issuer
+  (SUMEETINDS's real shape: #31514, linked to 4051, outside the accepted
+  4667→2190 chain) was scaled **zero** times — `scan` already counted it as
+  covering the switch via raw ISIN/symbol matching, so the stored factor was
+  cleared, and nothing then carried the real factor into the chain. The
+  issuer-prefix requirement is what keeps a dead, symbol-reusing, *unrelated*
+  company out (the plan's own trap, M-1, now witnessed: dropping that one
+  guard relinks `test_a_reused_symbol_outside_the_accepted_table_is_never_relinked`'s
+  fixture wrongly). **Cost if wrong:** either a real covered switch stays
+  unscaled (too narrow), or a reused symbol gets re-pointed across companies
+  (too wide, the worse direction). Real-data check: all four of the review's
+  extra actions (#31514, #32301, #22901, #26637) are now relinked correctly,
+  and the fifth (#24493) correctly stays put (no qualifying session).
+- **T2-R6. Every test that exercises pass 2 through the real
+  `link_instruments` now sets `successions_live=True` explicitly** (required
+  by M-4's gate, below). Without it, pass 2 never runs and an assertion like
+  `relinked == 0` would pass for the wrong reason — the gate, not the logic
+  under test. Fourteen tests were updated this way, caught once already by
+  the controller's own check (1 failing test after an earlier, unflagged
+  interruption of this fix) before this report closed. **Cost if wrong:** a
+  green suite that proves nothing about pass 2's own rules, only that the
+  flag is off.
+- **T2-R7 (deferred, M-2).** An action filed under an unknown ISIN, with
+  `ex_date` inside a *reviewed* entry's no-trade gap (RULING 3), stays
+  unlinked: the session immediately before `ex_date` has no chain member
+  trading on it by construction. `scan` still counts it as covering the
+  switch. No real instance today (every R3 entry's covering action is
+  already linked some other way). **Owner:** whoever next extends pass 2;
+  the fix likely needs the succession's own `(old.last, new.first]` window,
+  not a bar-on-previous-session test, and that touches `scan`'s coverage
+  semantics, not only the linker. **Cost if wrong:** the same zero-scaling
+  defect as T2-R5, for the reviewed-gap shape specifically — latent until
+  such an action exists.
+- **M-4 (controller ruling, applied).** Pass 2 is now gated by
+  `successions_live` too, the same setting R8 put on detection. Before this,
+  once `instrument_successions` held rows (after `WRITE=1`, any time before
+  Task 5's own re-link step), every `sync_instruments`/`eod_ingest`/
+  `backfill_day` tick would re-link regardless of the flag — R8's "both
+  writes stay off" held only until the table was populated, not until the
+  flag was explicitly turned on. Pass 1's exact-ISIN links are unaffected.
+  Tested both states. **Cost if wrong:** none today (table is still empty),
+  but would have reopened R8's protection the moment `WRITE=1` ran, ahead of
+  Task 5's own planned re-link step.
+- **I-2 (fixed), the order inside `eod_ingest`.** Detection now runs *after*
+  `ingest_day`, not before: a switch whose successor's first bar is today's
+  can only be seen once today's candle exists. Before this fix, the evening
+  tick's detection saw exactly what the morning's `sync_instruments` already
+  saw, undercutting the plan's "the migration runs again after `eod_ingest`"
+  (Task 4) by a full tick. **Cost if wrong:** a same-day switch is invisible
+  until the next morning, one tick later than S-E intends — minor on its own,
+  but compounds with Task 4's migration timing.
+- **I-4 (fixed), the session-calendar query.** Loaded once per
+  `link_instruments`/`plan_link` call and bisected, replacing one
+  `MAX(trade_date)` scan per distinct `ex_date` (1,306 of them on real data).
+  Measured: `make successions` (which includes the `plan_link` preview) went
+  from 184–238 s to 13.3 s. **Cost if wrong (i.e., if this regressed):** the
+  08:00 `sync_instruments` tick must finish before the 08:45 corporate-action
+  sweep, and a multi-minute `link_instruments` call eats into that margin;
+  a `backfill_day` run over N days would cost N × the old per-call price.
+- **M-3 (fixed), two corrected docstrings.** `link_instruments` previously
+  claimed pass 2 "never" reconsiders a row pass 1 just linked exactly —
+  false whenever that link landed on a predecessor. `_accepted_chains`
+  previously claimed an existing link to a predecessor id is "necessarily
+  stale" — false for a predecessor's own pre-switch actions, which are
+  correctly linked there and pass 2 leaves as a no-op. Both corrected in
+  place; no behaviour changed.
+- **A gap found, not fixed: the aliveness guard's own witness.** Removing
+  only the "dead" check in T2-R5's third arm (leaving the issuer-prefix
+  check) fired no test. No fixture builds a *live*, same-issuer-prefix,
+  non-chain instrument — the shape that guard alone defends against. Not
+  engineered around; recorded for whoever next touches this arm.
+
+**Real-data measurement, 2026-12-06 (read-only, `make successions` and a
+scratchpad `plan_link` probe, both rolled back):** auto 406 (404 active, 2
+`needs_factor`), manual 44, review 16; **re-link preview 1,838** (0 exact,
+3,434 still unlinked, 45 post-go-live) — the review's measured 1,834 plus
+the four T2-R5 adds. `instrument_successions`: still 0 rows.
