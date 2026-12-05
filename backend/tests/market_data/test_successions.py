@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments import successions as sx
 from paperbull.market_data.instruments.models import (
     Instrument,
@@ -908,6 +909,50 @@ async def test_the_dry_run_plans_the_clear_without_writing(
         ("clear", old, new)
     ]
     assert (await _row(db_session, old)).price_factor == Decimal("0.2")
+
+
+# --- Task 2: the linker interacts with RULING 1, never doubling the factor ---
+
+
+async def test_the_linker_does_not_double_count_a_cleared_reviewed_factor(
+    db_session: AsyncSession,
+) -> None:
+    """RULING 1 (Task 1) meets Task 2's linker.
+
+    `store`'s own coverage check (through `scan` -> `action_matches_chain`)
+    clears a reviewed factor once a covering action exists, **whether or not
+    that action has been physically linked yet**: `scan` reads the action's
+    raw `isin`/`symbol`, never `corporate_actions.instrument_id`. Task 2's
+    linker then catches the same action up for its own reason (Task 4's
+    applier finds a split only by `instrument_id`), using the identical
+    predicate -- never a second match. Confirms the order is harmless either
+    way: nothing is cleared twice, and the physical link does not retrigger
+    a clear.
+    """
+    old, _new = await _base_pair(db_session, first_open=Decimal("20"))
+    await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (await _row(db_session, old)).price_factor == Decimal("0.2")
+
+    # Filed under a third ISIN, unlinked -- exactly the real HDFCBANK shape.
+    action_id = await _action(db_session, isin=THIRD, symbol="ACME", ex_date=JAN[9])
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None and action.instrument_id is None
+
+    cleared = await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (cleared.cleared, cleared.changed) == (1, 0)
+    row = await _row(db_session, old)
+    assert (row.status, row.price_factor) == ("active", None)
+
+    link_report = await CorporateActionsService(db_session, CLOCK).link_instruments()
+    assert link_report.relinked == 1
+    db_session.expire_all()
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None and action.instrument_id == old
+
+    # A third `store`, now against a physically linked action, changes nothing.
+    again = await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (again.cleared, again.changed, again.skipped) == (0, 0, 1)
+    assert (await _row(db_session, old)).price_factor is None
 
 
 # --- fix round: RULING 3, reviewed gaps and consolidations -------------------

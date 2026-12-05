@@ -16,6 +16,7 @@ from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.corporate_actions.service import CorporateActionsService, LinkReport
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.jobs import (
     JobDeps,
@@ -179,7 +180,7 @@ async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
         "created=3 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
-        "skipped_malformed=0 linked_actions=0"
+        "skipped_malformed=0 successions=0 linked_actions=0 relinked=0 still_unlinked=0"
     )
 
 
@@ -198,8 +199,37 @@ async def test_sync_instruments_skips_malformed_rows(
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
         "created=2 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
-        "skipped_malformed=1 linked_actions=0"
+        "skipped_malformed=1 successions=0 linked_actions=0 relinked=0 still_unlinked=0"
     )
+
+
+@respx.mock
+async def test_sync_instruments_detects_successions_before_relinking(
+    db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2, S-C: a succession *this* run accepts must be relinkable on *this* run.
+
+    Detection runs before `link_instruments`, never after -- the order the
+    plan's Properties pin with "a recorded-call fake".
+    """
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    calls: list[str] = []
+
+    async def fake_detect(session: AsyncSession, *, clock: object) -> int:
+        calls.append("detect")
+        return 0
+
+    async def fake_link(self: CorporateActionsService) -> LinkReport:
+        calls.append("link")
+        return LinkReport(exact=0, relinked=0, still_unlinked=0)
+
+    monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
+    monkeypatch.setattr(CorporateActionsService, "link_instruments", fake_link)
+
+    await sync_instruments(db_session, deps, DAY)
+    assert calls == ["detect", "link"]
 
 
 @respx.mock
@@ -265,9 +295,38 @@ async def test_eod_ingest_writes_candles_with_delivery(
     )
     detail = await eod_ingest(db_session, deps, DAY)
     assert detail == (
-        "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4 source=nse_bhavcopy"
+        "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4 source=nse_bhavcopy "
+        "relinked=0 successions=0"
     )
     assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
+
+
+@respx.mock
+async def test_eod_ingest_detects_successions_before_relinking(
+    db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2, S-C: the same order as `sync_instruments`, for the same reason."""
+    respx.get(bhavcopy_url(DAY)).mock(
+        return_value=httpx.Response(
+            200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
+        )
+    )
+    respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
+    calls: list[str] = []
+
+    async def fake_detect(session: AsyncSession, *, clock: object) -> int:
+        calls.append("detect")
+        return 0
+
+    async def fake_link(self: CorporateActionsService) -> LinkReport:
+        calls.append("link")
+        return LinkReport(exact=0, relinked=0, still_unlinked=0)
+
+    monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
+    monkeypatch.setattr(CorporateActionsService, "link_instruments", fake_link)
+
+    await eod_ingest(db_session, deps, DAY)
+    assert calls == ["detect", "link"]
 
 
 @respx.mock
@@ -278,7 +337,9 @@ async def test_eod_ingest_without_delivery_file(db_session: AsyncSession, deps: 
         )
     )
     respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
-    assert (await eod_ingest(db_session, deps, DAY)).endswith("delivery_rows=0 source=nse_bhavcopy")
+    assert (await eod_ingest(db_session, deps, DAY)).endswith(
+        "delivery_rows=0 source=nse_bhavcopy relinked=0 successions=0"
+    )
 
 
 @respx.mock

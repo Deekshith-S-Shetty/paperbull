@@ -15,6 +15,7 @@ from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.global_history import bar_closed_before
 from paperbull.market_data.instruments.service import InstrumentsService
+from paperbull.market_data.instruments.successions import detect_successions
 from paperbull.market_data.nse.http import NotPublished, NseHttp
 from paperbull.market_data.nse.parsers import (
     DeliveryRow,
@@ -113,13 +114,19 @@ async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> s
             f"(skipped_malformed={len(malformed)})"
         )
     result = await InstrumentsService(session, deps.clock).sync_equity_master(listings, day)
+    # Detection before re-linking, deliberately (Task 2, S-C): a succession
+    # accepted by *this* run is immediately available to the re-link pass
+    # below, on the same tick, rather than waiting for tomorrow's.
+    detected = await detect_successions(session, clock=deps.clock)
     linked = await CorporateActionsService(session, deps.clock).link_instruments()
     return (
         f"created={result.created} updated={result.updated} "
         f"symbol_changes={result.symbol_changes} "
         f"removed_from_master={result.removed_from_master} "
         f"unsuspended={result.unsuspended} "
-        f"skipped_malformed={len(malformed)} linked_actions={linked}"
+        f"skipped_malformed={len(malformed)} successions={detected} "
+        f"linked_actions={linked.exact} relinked={linked.relinked} "
+        f"still_unlinked={linked.still_unlinked}"
     )
 
 
@@ -151,15 +158,23 @@ async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is
         parse_delivery(raw.decode("utf-8-sig")) if raw is not None else {}
     )
     result = await ingest_day(session, deps.clock, day, parsed, delivery, EOD_SOURCE)
-    await CorporateActionsService(session, deps.clock).link_instruments()
-    return f"{result.summary()} delivery_rows={len(delivery)} source={source_name}"
+    linked = await CorporateActionsService(session, deps.clock).link_instruments()
+    return (
+        f"{result.summary()} delivery_rows={len(delivery)} source={source_name} "
+        f"relinked={linked.relinked}"
+    )
 
 
 async def eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
     calendar = await load_calendar(session)
     if not calendar.is_trading_day(day):
         raise SkipJob(f"{day} is not a trading day")
-    return await _ingest(session, deps, day, missing_is_skip=False)
+    # Detection before re-linking (Task 2, S-C): see `sync_instruments`'s
+    # comment. `backfill_day` shares `_ingest`'s re-link call but not this
+    # detection call -- the plan wires only these two jobs to `detect_successions`.
+    detected = await detect_successions(session, clock=deps.clock)
+    detail = await _ingest(session, deps, day, missing_is_skip=False)
+    return f"{detail} successions={detected}"
 
 
 async def backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:

@@ -108,7 +108,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from sqlalchemy import func, select, text, update
@@ -128,6 +128,12 @@ from paperbull.market_data.instruments.models import (
 from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
+
+if TYPE_CHECKING:
+    # Imported lazily at call time in `_plan_link`, never at module scope:
+    # `corporate_actions.service` imports `action_matches_chain` from *this*
+    # module, so a top-level import here would be a cycle.
+    from paperbull.market_data.corporate_actions.service import LinkReport
 
 log = logging.getLogger("paperbull.market_data.successions")
 
@@ -1324,6 +1330,10 @@ class RunReport:
     scan: SuccessionScan
     stored: StoreReport | None
     plan: list[StoreChange] | None = None
+    #: Task 2's linker, previewed read-only. Only on a dry run (`write=False`):
+    #: `make successions WRITE=1` stores successions, and never itself
+    #: re-links corporate actions -- that stays the nightly job's job.
+    link: LinkReport | None = None
 
 
 async def _table_exists(session: AsyncSession) -> bool:
@@ -1334,23 +1344,33 @@ async def _table_exists(session: AsyncSession) -> bool:
     )
 
 
+async def _plan_link(session: AsyncSession) -> LinkReport:
+    """Lazy import: see the `TYPE_CHECKING` note above for why."""
+    from paperbull.market_data.corporate_actions.service import plan_link
+
+    return await plan_link(session)
+
+
 async def run_successions(
     session: AsyncSession, *, clock: Clock, write: bool, reviewed_path: Path = REVIEWED_PATH
 ) -> RunReport:
     """`make successions [WRITE=1]`. A dry run sets its transaction READ ONLY first.
 
     So a scan that wrote anyway is refused by Postgres, not merely skipped by
-    this process. Once `0022` exists the dry run also plans the store. The
-    transaction is rolled back unless `write`.
+    this process. Once `0022` exists the dry run also plans the store, and
+    previews Task 2's corporate-action linker (`link: LinkReport`) -- a
+    read-only preview, never the real `link_instruments`, which writes and
+    would be refused by the same READ ONLY transaction. The transaction is
+    rolled back unless `write`.
     """
     if not write:
         await session.execute(text("SET TRANSACTION READ ONLY"))
     try:
         found = await scan(session, load_reviewed(reviewed_path))
         stored = await store(session, found, clock=clock) if write else None
-        plan = (
-            None if write or not await _table_exists(session) else await plan_store(session, found)
-        )
+        table_exists = not write and await _table_exists(session)
+        plan = await plan_store(session, found) if table_exists else None
+        link = await _plan_link(session) if table_exists else None
     except BaseException:
         await session.rollback()
         raise
@@ -1358,7 +1378,7 @@ async def run_successions(
         await session.commit()
     else:
         await session.rollback()
-    return RunReport(found, stored, plan)
+    return RunReport(found, stored, plan, link)
 
 
 def _yaml_entry(
@@ -1416,6 +1436,21 @@ def render(report: RunReport) -> list[str]:
             for c in report.plan
             if c.kind != "insert"
         )
+    if report.link is not None:
+        link = report.link
+        lines.append(
+            f"would re-link corporate actions: exact {link.exact}, relinked {link.relinked}, "
+            f"still unlinked {link.still_unlinked}"
+        )
+        if link.post_go_live:
+            lines.append(
+                f"-- post-go-live relinks (ex_date >= 2026-09-30): {len(link.post_go_live)}"
+            )
+            lines.extend(
+                f"   {r.kind} {r.symbol} {r.isin} ex {r.ex_date} "
+                f"{r.old_instrument_id} -> {r.new_instrument_id}"
+                for r in link.post_go_live
+            )
     for title, items in (
         ("conflicts", found.conflicts),
         ("rejected reviewed", found.rejected_reviewed),
