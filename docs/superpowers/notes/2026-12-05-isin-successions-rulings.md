@@ -100,3 +100,21 @@ split (`corporate_actions` id 17156, ex-date 2019-09-19) is filed under
 `plan_link` correctly does nothing with it today — pass 2 only acts on an
 *accepted* chain, never a fresh symbol match. The fixture tests already
 prove what `link_instruments` will do once Task 5 stores this chain.
+
+## Task 2 — the linker follows successions (controller addition)
+
+- **R8 (controller). The nightly succession writes stay off until Task 5's
+  reviewed first write.** Task 2 wired `detect_successions` into
+  `sync_instruments` and `eod_ingest`. The live worker runs from the working
+  tree, so the next 08:00 sync would have written `instrument_successions`,
+  and through it re-pointed corporate actions in `paperbull`, ahead of the
+  milestone's own dry run and before Tasks 2–4 were reviewed. A
+  `successions_live` setting (`PAPERBULL_SUCCESSIONS_LIVE`, default off)
+  gates detection. With the table empty, the linker's second pass finds no
+  chain, so both writes stay off. The default is pinned by a test, and
+  flipping it fails five. **Cost if wrong:** none. The setting is turned on
+  as Task 5's last step.
+- **Re-linking a historical action cannot touch a current holding.** The
+  corporate-action applier drops any portfolio whose whole position was
+  bought on or after the action's ex-date (`_opened_after_the_ex_date`), so
+  HDFCBANK's 2019 split, once re-linked, can never scale a 2026 holding.
