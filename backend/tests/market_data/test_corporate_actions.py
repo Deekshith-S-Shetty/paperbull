@@ -673,3 +673,53 @@ async def test_link_instruments_runs_pass_2_when_successions_live_is_on(
     assert (report.exact, report.relinked) == (0, 1)
     action = await db_session.get(CorporateAction, action_id)
     assert action is not None and action.instrument_id == old
+
+
+async def test_an_action_on_a_dead_listing_of_the_same_issuer_moves_into_the_chain(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R-1, the SUMEETINDS shape (action #31514 on real data). The
+    split is linked to an *older* listing of the same issuer that stopped
+    trading before the ex-date and is not a chain member. Without the third
+    candidate arm it stays there, and the switch it covers is scaled zero
+    times (RULING 1 has already cleared the reviewed factor)."""
+    _live(monkeypatch)
+    _old, new = await _chain(db_session)
+    dead_sibling = await _inst(db_session, "INE040A01018", "HDFCBANK")  # same issuer, no bars
+    action_id = await _ca(
+        db_session,
+        isin="INE040A01018",
+        symbol="HDFCBANK",
+        ex_date=D[16],
+        instrument_id=dead_sibling,
+    )
+    report = await CorporateActionsService(db_session, CLOCK).link_instruments()
+    assert report.relinked == 1
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None
+    assert action.instrument_id == new
+
+
+async def test_an_action_on_a_live_listing_of_the_same_issuer_stays_put(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R-3, the aliveness guard. The same shape, but the sibling
+    listing traded on the session before the ex-date, so the action is
+    correctly where it is (a second live line of the same issuer) and must
+    not be pulled into the chain."""
+    _live(monkeypatch)
+    _old, _new = await _chain(db_session)
+    live_sibling = await _inst(db_session, "INE040A01018", "HDFCBANK")
+    await _bar(db_session, live_sibling, D[15])
+    action_id = await _ca(
+        db_session,
+        isin="INE040A01018",
+        symbol="HDFCBANK",
+        ex_date=D[16],
+        instrument_id=live_sibling,
+    )
+    report = await CorporateActionsService(db_session, CLOCK).link_instruments()
+    assert report.relinked == 0
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None
+    assert action.instrument_id == live_sibling

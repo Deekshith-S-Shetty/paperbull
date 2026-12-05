@@ -1031,3 +1031,31 @@ def test_succession_detection_defaults_to_off(monkeypatch: pytest.MonkeyPatch) -
     reloads Task 2's wiring, must not start writing successions by accident."""
     monkeypatch.delenv("PAPERBULL_SUCCESSIONS_LIVE", raising=False)
     assert Settings().successions_live is False
+
+
+@respx.mock
+async def test_backfill_day_never_detects_successions(
+    db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R-4 (T2-R2). A ten-year backfill replays history day by day;
+    detecting successions on each replayed day would store chains against a
+    half-built price history. Detection belongs to the live jobs only, even
+    with `successions_live` on."""
+    day = date(2019, 1, 1)
+    respx.get(bhavcopy_url(day)).mock(
+        return_value=httpx.Response(200, content=zipped(FIX / "legacy_20190101.csv"))
+    )
+    respx.get(delivery_url(day)).mock(return_value=httpx.Response(404))
+    calls: list[str] = []
+
+    async def fake_detect(session: AsyncSession, *, clock: object) -> int:
+        calls.append("detect")
+        return 0
+
+    monkeypatch.setattr(
+        "paperbull.market_data.jobs.get_settings", lambda: Settings(successions_live=True)
+    )
+    monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
+
+    await backfill_day(db_session, deps, day)
+    assert calls == []
