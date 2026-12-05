@@ -257,6 +257,28 @@ remaining weights quietly wrong rather than wrong and visible. This is the
 fifth guard site, alongside `trading/validation.py:87`, `trading/fills.py:138`,
 `trading/watchlist.py:33` and `market_data/instruments/service.py:233`.
 
+**7. A position is named by its company's listing on `end` (S-D).** When NSE
+moves a company to a new ISIN, the old `instrument_id` stops printing bars
+and the company trades on under a new one. Keyed by the id a strategy
+emitted, a held position would then have no bar to sell on, ever: every
+removal declines `NO_FILL_BAR` and the holding is carried at its pre-switch
+close for the rest of the run. Measured before this ruling, on 2018-2026
+runs, such frozen holdings were 58.6 % of `nifty200_mom30`'s final equity and
+75.3 % of `clenow_momentum`'s.
+
+So `_rebalance` maps every emitted id to its chain's head **as of `end`**
+(`chains.canonical_ids`), and positions, orders, fills and declines all carry
+that head. Its one price read (`_bar`) is then the company's whole stitched
+path, at the single `as_of` this module already reads at, and a re-selection
+of the successor after a switch is a resize of the same position, not a
+second one. **A fill or a decline is therefore reported under the head's id,
+not the id the strategy emitted.** This uses a fact known only at `end`, which
+is legitimate for the same reason the price path's `as_of` is: it is the
+simulation's own bookkeeping, inside the window it was asked about, and it
+never reaches a strategy, which sees only its own `PointInTimeData`. A
+strategy that names two listings of one company on one day is refused, the
+way an index is: the two would collide on one position.
+
 ----------------------------------------------------------------------------
 Where `vectorbt` is, and where it cannot be
 ----------------------------------------------------------------------------
@@ -323,9 +345,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.candles.queries import Candle, average_daily_traded
+from paperbull.market_data.candles.queries import Candle
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass
+from paperbull.research.chains import average_turnover, canonical_ids, chain_at
 from paperbull.research.costs import slipped_price, trade_cost
 from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, to_float
 from paperbull.research.pit import PointInTimeData, Since
@@ -1050,6 +1073,7 @@ class _Simulation:
         # The one `as_of` the simulation's own prices are read at.
         self._prices = PointInTimeData(session, self._days[-1])
         self._since = Since(self._days[0])
+        self._listings: dict[int, tuple[int, ...]] = {}
         self._bars: dict[int, dict[date, Candle]] = {}
         self._instruments: dict[int, Instrument | None] = {}
         self._adtv: dict[tuple[int, date], Decimal | None] = {}
@@ -1185,11 +1209,23 @@ class _Simulation:
         """
         data = PointInTimeData(self._session, day)
         targets = await self._strategy.select(data.as_of, data)
-        wanted: dict[int, TargetPosition] = {}
         for target in targets:
             _check_exit_shape(target)
             await self._refuse_if_index(target.instrument_id)
-            wanted[target.instrument_id] = target
+        heads = await canonical_ids(
+            self._session, {target.instrument_id for target in targets}, end=self._days[-1]
+        )
+        wanted: dict[int, TargetPosition] = {}
+        named: dict[int, int] = {}
+        for target in targets:
+            # Ruling 7: a position is named by its chain's head as of `end`.
+            head = heads[target.instrument_id]
+            if named.setdefault(head, target.instrument_id) != target.instrument_id:
+                raise ValueError(
+                    f"instruments {named[head]} and {target.instrument_id} are listings of "
+                    f"one company (both continue as {head}): a strategy must name it once"
+                )
+            wanted[head] = target
 
         orders: dict[int, _Order] = {}
         for instrument_id in positions:
@@ -1544,6 +1580,11 @@ class _Simulation:
         so every bar of every instrument shares one adjustment basis however
         late in the walk it is first asked for. The module docstring says what
         a per-date read would cost instead.
+
+        `instrument_id` is a chain head as of `end` (Ruling 7), so this one
+        read is the company's whole stitched path, predecessors included.
+        **Never resolve a chain member per date here**: a per-date lookup is a
+        per-date `as_of`, which is the stitched-path defect above.
         """
         if instrument_id not in self._bars:
             candles = await self._prices.candles_since(instrument_id, self._since)
@@ -1588,11 +1629,21 @@ class _Simulation:
         `candles_daily.turnover`, which `apply_price_factors` never touches --
         rupee turnover is invariant across a split, unlike the volume the
         factor divides.
+
+        Over every listing of the position's chain (Ruling 7), so a buy days
+        after an ISIN change slips on the company's twenty sessions, not on
+        the successor's first few. The members are read at `end`, but the
+        bars are fenced at `day`, and a later listing has none before its
+        switch, so the figure is the one `day` itself would give.
         """
         key = (instrument_id, day)
         if key not in self._adtv:
-            traded = await average_daily_traded(self._session, instrument_id, day)
-            self._adtv[key] = traded.turnover if traded is not None else None
+            if instrument_id not in self._listings:
+                chain = await chain_at(self._session, instrument_id, self._days[-1])
+                self._listings[instrument_id] = tuple(link.instrument_id for link in chain)
+            self._adtv[key] = await average_turnover(
+                self._session, self._listings[instrument_id], day
+            )
         return self._adtv[key]
 
     # ---------------------------------------------------------- the curves --

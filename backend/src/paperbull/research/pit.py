@@ -135,22 +135,37 @@ master's `listing_date` disagreed with the bhavcopy record. Dropping observed
 history to satisfy a 26%-NULL metadata column is a worse failure than the one
 it would prevent, and it is not a lookahead failure at all: a candle dated
 before its instrument's listing date is in the past, not the future.
+
+**Listings and companies (S-D).** An `instrument_id` is a listing, not a
+company: a face-value split usually gives the company a new ISIN, and so a new
+`instruments` row whose history starts on the switch day. Read alone, the new
+listing has no 12-month history for a year, and the old one stops dead. So
+`candles` and `candles_since` read a **chain**: the bars of every predecessor
+whose succession is effective by `as_of`, then the instrument's own, adjusted
+by the factors of every member (`_price_factors`). A succession that takes
+effect after `as_of` is invisible, the same fence as an `ex_date`: on the day
+before a switch the old listing reads exactly as it did before this milestone,
+and the new one reads empty. `research/chains.py` holds the chain logic. Its
+fence sits outside this file, where the AST test below cannot read it, and is
+covered behaviourally (`chain_at`'s docstring names the test).
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import NewType
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.candles.queries import Candle, apply_price_factors
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
+from paperbull.market_data.instruments.successions import ChainLink
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
 from paperbull.platform.clock import IST
+from paperbull.research.chains import chain_at, listing_at, stitch_windows
 from paperbull.research.index_universe import index_universe_at
 from paperbull.research.universe import UniverseMember, universe_at
 
@@ -214,6 +229,25 @@ def _bars(lookback: int) -> int:
     return lookback
 
 
+def _stitched(chain: Sequence[ChainLink], instrument_id: int) -> ColumnElement[bool]:
+    """The rows a stitched read of `instrument_id` takes: each listing in its window.
+
+    `stitch_windows` says which listings and which dates. For an instrument in
+    no chain this is `instrument_id == :id` and nothing else. **It carries no
+    upper bound on purpose**: each caller states `<= self._as_of` in its own
+    `select`, where `test_every_time_series_query_is_fenced_at_as_of` reads it.
+    """
+    windows = []
+    for member, start, before in stitch_windows(chain, instrument_id):
+        terms = [CandleDaily.instrument_id == member]
+        if start is not None:
+            terms.append(CandleDaily.trade_date >= start)
+        if before is not None:
+            terms.append(CandleDaily.trade_date < before)
+        windows.append(and_(*terms))
+    return or_(*windows)
+
+
 class PointInTimeData:
     """Every answer comes from data at or before `as_of`. See the module docstring.
 
@@ -244,19 +278,25 @@ class PointInTimeData:
         bars: a newly listed instrument is reported honestly, the way
         `average_daily_traded` reports the days it actually found, and a
         strategy that needs a full window can check `len`.
+
+        **Across an ISIN change this is one company's history** (S-D): the
+        bars of every predecessor effective by `as_of`, then the instrument's
+        own, and `lookback` counts bars across all of them. See "Listings and
+        companies" in the module docstring.
         """
+        chain = await chain_at(self._session, instrument_id, self._as_of)
         rows = (
             await self._session.scalars(
                 select(CandleDaily)
                 .where(
-                    CandleDaily.instrument_id == instrument_id,
+                    _stitched(chain, instrument_id),
                     CandleDaily.trade_date <= self._as_of,
                 )
                 .order_by(CandleDaily.trade_date.desc())
                 .limit(_bars(lookback))
             )
         ).all()
-        return await self._adjusted(instrument_id, reversed(rows))
+        return await self._adjusted(chain, reversed(rows))
 
     async def candles_since(self, instrument_id: int, since: Since) -> list[Candle]:
         """Every daily candle from `since` to `as_of` inclusive, chronological,
@@ -279,21 +319,26 @@ class PointInTimeData:
         bar count. That is also why it does not supersede `candles` -- a
         strategy's 20-day SMA needs 20 *bars*, which a date range cannot name
         without a trading calendar.
+
+        Stitched across an ISIN change exactly as `candles` is.
         """
+        chain = await chain_at(self._session, instrument_id, self._as_of)
         rows = (
             await self._session.scalars(
                 select(CandleDaily)
                 .where(
-                    CandleDaily.instrument_id == instrument_id,
+                    _stitched(chain, instrument_id),
                     CandleDaily.trade_date >= since,
                     CandleDaily.trade_date <= self._as_of,
                 )
                 .order_by(CandleDaily.trade_date)
             )
         ).all()
-        return await self._adjusted(instrument_id, rows)
+        return await self._adjusted(chain, rows)
 
-    async def _adjusted(self, instrument_id: int, rows: Iterable[CandleDaily]) -> list[Candle]:
+    async def _adjusted(
+        self, chain: Sequence[ChainLink], rows: Iterable[CandleDaily]
+    ) -> list[Candle]:
         """Chronological `CandleDaily` rows as adjusted `Candle`s.
 
         Shared by both candle reads so there is one adjustment path, not two
@@ -308,7 +353,7 @@ class PointInTimeData:
         ]
         if not candles:
             return []
-        return apply_price_factors(candles, await self._price_factors(instrument_id))
+        return apply_price_factors(candles, await self._price_factors(chain))
 
     async def universe(self) -> list[UniverseMember]:
         """The survivorship-free tradeable universe on `as_of` (Task 2)."""
@@ -344,6 +389,22 @@ class PointInTimeData:
             lookback_days=lookback_days,
             min_sessions=min_sessions,
         )
+
+    async def listing(self, isin: str) -> int | None:
+        """The instrument that trades, on `as_of`, as the company `isin` names today.
+
+        For an entrant that names what it trades by a fixed ISIN
+        (`dual_momentum`'s ETFs): before an ISIN change, the old listing;
+        after it, the new one. `None` when no instrument carries `isin`. A
+        caller still checks the answer against `universe()`, as before.
+
+        Like `universe()`, this issues no `select` of its own, so the AST fence
+        cannot see it. It delegates to `chains.listing_at`, whose docstring
+        says why reading a later succession to resolve a name is identity and
+        not lookahead. The behavioural cover is
+        `test_the_listing_is_the_one_trading_at_as_of`.
+        """
+        return await listing_at(self._session, isin, self._as_of)
 
     async def index_series(self, series_key: str, lookback: int) -> list[SeriesPoint]:
         """The most recent `lookback` points of `series_key` at or before `as_of`.
@@ -382,8 +443,8 @@ class PointInTimeData:
             for row in reversed(rows)
         ]
 
-    async def _price_factors(self, instrument_id: int) -> list[tuple[date, Decimal]]:
-        """Split and bonus factors that had gone ex by `as_of`, oldest first.
+    async def _price_factors(self, chain: Sequence[ChainLink]) -> list[tuple[date, Decimal]]:
+        """Split, bonus and succession factors in force by `as_of`, oldest first.
 
         The `ex_date <= self._as_of` fence is the point-in-time half of the
         adjustment and the one most likely to be dropped as redundant. It is
@@ -393,10 +454,27 @@ class PointInTimeData:
         future factor trivially is. Without this fence, every backtest price
         would be restated by every corporate action that had not happened
         yet.
+
+        **Every member of the chain contributes, not only the instrument
+        asked about.** A split at an ISIN change is filed under either
+        listing (MCX's is linked to the old one, a later dividend to the new
+        one), and it scales the whole history before its ex-date wherever it
+        is filed. A reviewed succession factor (S-B) is a split dated the
+        switch: `price_factor` at `effective_date`. It is non-NULL only when
+        no linked action covers the switch (Task 1's RULING 1), so the two
+        never scale one switch twice. `chain_at` admits only links effective
+        by `as_of`, so a succession factor obeys the same fence as an ex-date.
         """
         service = CorporateActionsService(self._session, _AsOfClock(self._as_of))
-        return [
+        factors = [
             (ex_date, factor)
-            for ex_date, factor in await service.price_factors(instrument_id)
+            for link in chain
+            for ex_date, factor in await service.price_factors(link.instrument_id)
             if ex_date <= self._as_of
         ]
+        factors.extend(
+            (link.effective_date, link.price_factor)
+            for link in chain
+            if link.effective_date is not None and link.price_factor is not None
+        )
+        return sorted(factors)

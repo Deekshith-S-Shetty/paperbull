@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.universe import UniverseMember, universe_at
+from tests.research.test_chains import make_succession
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -203,3 +204,66 @@ async def test_the_symbol_resolves_to_the_middle_window_across_two_renames(
     # would fail too.
     assert symbol_on(await universe_at(db_session, date(2026, 10, 5))) == "EXCO"
     assert symbol_on(await universe_at(db_session, date(2026, 10, 25))) == "ZEDCO"
+
+
+# --------------------------------------------- ISIN successions (S-D) --
+
+
+async def test_a_superseded_listing_leaves_when_its_successor_takes_effect(
+    db_session: AsyncSession,
+) -> None:
+    """One company, one member, from the succession's `effective_date`.
+
+    Before it, the universe is what it always was: the old listing, and the
+    new one too (its `listing_date` is NULL, as `ensure_from_bhavcopy` leaves
+    it). From it, the old listing is gone and the new one stays. A listing
+    that simply stopped trading, with no successor (a true delisting), is
+    never dropped: that is the survivorship rule above, untouched.
+    """
+    old = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1011")
+    new = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1029")
+    delisted = await make_instrument(db_session, symbol="DEADCO", isin="INEDEADC1011")
+    switch = date(2026, 9, 21)
+    await make_succession(db_session, old, new, switch)
+    await db_session.commit()
+
+    before = {m.instrument_id for m in await universe_at(db_session, date(2026, 9, 18))}
+    after = {m.instrument_id for m in await universe_at(db_session, switch)}
+    assert before == {old.id, new.id, delisted.id}
+    assert after == {new.id, delisted.id}
+
+
+async def test_a_needs_factor_succession_supersedes_nothing(db_session: AsyncSession) -> None:
+    """S-B: an unresolved jump is not a link, so both listings stay."""
+    old = await make_instrument(db_session, symbol="NFCO", isin="INENFCOO1011")
+    new = await make_instrument(db_session, symbol="NFCO", isin="INENFCOO1029")
+    await make_succession(db_session, old, new, date(2026, 9, 21), status="needs_factor")
+    await db_session.commit()
+
+    after = {m.instrument_id for m in await universe_at(db_session, date(2026, 10, 1))}
+    assert after == {old.id, new.id}
+
+
+async def test_a_symbol_change_and_an_isin_change_together_are_one_member(
+    db_session: AsyncSession,
+) -> None:
+    """The trap in `_historical_symbols`: the company renamed itself OLDNAME ->
+    NEWNAME on 2026-10-05, after it had moved to a new ISIN on 2026-09-21. On
+    2026-10-01 the new listing still reports its historical symbol, OLDNAME,
+    which is also the old listing's symbol. The supersession is matched by
+    the succession row, not by symbol, so there is one OLDNAME, not two."""
+    old = await make_instrument(db_session, symbol="OLDNAME", isin="INERENAM1011")
+    new = await make_instrument(db_session, symbol="NEWNAME", isin="INERENAM1029")
+    db_session.add(
+        InstrumentSymbolChange(
+            instrument_id=new.id,
+            old_symbol="OLDNAME",
+            new_symbol="NEWNAME",
+            changed_on=date(2026, 10, 5),
+        )
+    )
+    await make_succession(db_session, old, new, date(2026, 9, 21))
+    await db_session.commit()
+
+    members = await universe_at(db_session, date(2026, 10, 1))
+    assert [(m.instrument_id, m.symbol) for m in members] == [(new.id, "OLDNAME")]

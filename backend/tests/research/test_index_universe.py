@@ -8,6 +8,7 @@ from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.index_universe import index_universe_at
 from paperbull.research.universe import UniverseMember
+from tests.research.test_chains import make_succession
 from tests.research.test_universe import make_instrument
 
 
@@ -414,3 +415,47 @@ async def test_a_date_before_any_candle_gives_an_empty_universe(db_session: Asyn
     await db_session.commit()
 
     assert await index_universe_at(db_session, as_of, size=5) == []
+
+
+# --------------------------------------------- ISIN successions (S-D) --
+
+
+async def test_a_successor_ranks_on_its_whole_chain_in_the_window(
+    db_session: AsyncSession,
+) -> None:
+    """Five sessions after its ISIN change, NEWCO has 5 of its own sessions
+    and 15 of its predecessor's in the 20-session window.
+
+    Read alone it would fall below `min_sessions = 15` and drop out of every
+    turnover-ranked replica for three weeks after every split. As one chain
+    it has 20 sessions, at a mean of (15 x 100 + 5 x 200) / 20 = **125**: it
+    ranks between HIGH (130) and LOW (120). A mean of the two listings' means,
+    (100 + 200) / 2 = 150, would put it first; the predecessor's own 100 would
+    put it last. The predecessor itself is not a second name.
+
+    The window is the market's: OLDCO's five bars before it (days 0-4 of 25)
+    must not count, or NEWCO's mean would be (20 x 100 + 1000) / 25 = 120 and
+    tie LOW.
+    """
+    days = [date(2026, 3, 2) + timedelta(days=offset) for offset in range(25)]
+    as_of = days[-1]
+    high = await make_instrument(db_session, symbol="HIGH", isin="INEHIGH01011")
+    low = await make_instrument(db_session, symbol="LOW", isin="INELOWW01011")
+    old = await make_instrument(db_session, symbol="NEWCO", isin="INENEWC01011")
+    new = await make_instrument(db_session, symbol="NEWCO", isin="INENEWC01029")
+    for day in days:
+        await _make_candle(db_session, high.id, day, 130)
+        await _make_candle(db_session, low.id, day, 120)
+    for day in days[:20]:
+        await _make_candle(db_session, old.id, day, 100)
+    for day in days[20:]:
+        await _make_candle(db_session, new.id, day, 200)
+    await make_succession(db_session, old, new, days[20])
+    await db_session.commit()
+
+    ranked = await index_universe_at(db_session, as_of, size=4, lookback_days=20, min_sessions=15)
+    assert [m.instrument_id for m in ranked] == [high.id, new.id, low.id]
+
+    # The floor still bites the chain as a whole: 20 sessions clear 15 and not 21.
+    floor = await index_universe_at(db_session, as_of, size=4, lookback_days=20, min_sessions=21)
+    assert floor == []

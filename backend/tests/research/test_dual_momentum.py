@@ -28,7 +28,8 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.instruments.models import Instrument, InstrumentSuccession
+from paperbull.market_data.instruments.successions import REVIEWED_PATH, load_reviewed
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.backtest import BacktestRun, DeclineReason, FillReason, run_simulation
@@ -728,3 +729,95 @@ async def test_the_entrant_rotates_through_all_three_etfs_and_closes_trades(
     assert run.result.trades == 2
     assert run.result.turnover > 0.0  # what the champion rule reads
     assert run.result.cost_drag > 0.0  # real charges were paid
+
+
+# ------------------------------------------- ISIN successions (S-D) --
+
+
+OLD_NIFTYBEES_ISIN = "INF732E01011"  # the fund before its 2019-12-20 transfer
+FUND_SWITCH = date(2019, 12, 20)
+
+
+def test_the_reviewed_file_carries_the_niftybees_transfer() -> None:
+    """The fixture below stands in for this reviewed entry, so pin that it is
+    there, as written: the old and new ISINs, the date, and no factor (the
+    unit split went ex the day before, on the old listing)."""
+    entries = [
+        entry
+        for entry in load_reviewed(REVIEWED_PATH)
+        if entry.predecessor_isin == OLD_NIFTYBEES_ISIN
+    ]
+    assert [(e.successor_isin, e.effective_date, e.factor) for e in entries] == [
+        (NIFTYBEES_ISIN, FUND_SWITCH, None)
+    ]
+
+
+async def test_niftybees_trades_before_2019_12_20_through_the_reviewed_succession(
+    db_session: AsyncSession,
+) -> None:
+    """Before this milestone, NIFTYBEES was looked up by today's ISIN, which
+    has no bar before 2019-12-20: the Nifty leg was ineligible and every month
+    before 2020 was cash.
+
+    Through the succession, the leg trades the old listing until the switch
+    and the new one after it, and the backtester holds **one position**
+    across the change: one entry in November 2019, under the chain head's id,
+    no removal and no decline. Prices are flat at ₹100 and the index rises,
+    so the Nifty leg wins every month with midcap and gold absent.
+    """
+    days = weekdays(date(2018, 11, 1), 320)
+    assert FUND_SWITCH in days and days[-1] > date(2020, 1, 1)
+    for i, day in enumerate(days):
+        db_session.add(
+            MarketSeriesPoint(
+                series_key=NIFTY,
+                trade_date=day,
+                value=Decimal(10000 + 10 * i),
+                source="test",
+                updated_at=NOW,
+            )
+        )
+    old = await make_etf(db_session, symbol="NIFTYBEES", isin=OLD_NIFTYBEES_ISIN)
+    new = await make_etf(db_session, symbol="NIFTYBEES", isin=NIFTYBEES_ISIN)
+    for day in days:
+        db_session.add(
+            CandleDaily(
+                instrument_id=old if day < FUND_SWITCH else new,
+                trade_date=day,
+                open=Decimal(100),
+                high=Decimal(100),
+                low=Decimal(100),
+                close=Decimal(100),
+                prev_close=Decimal(100),
+                volume=int(TURNOVER_PER_DAY / 100),
+                turnover=TURNOVER_PER_DAY,
+                source="test",
+            )
+        )
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=old,
+            successor_id=new,
+            effective_date=FUND_SWITCH,
+            rule="manual",
+            status="active",
+            price_factor=None,
+            evidence="fixture: the reviewed NIFTYBEES transfer",
+            detected_at=NOW,
+        )
+    )
+    await db_session.commit()
+
+    before = await ENTRANT.winner(PointInTimeData(db_session, date(2019, 12, 2)))
+    after = await ENTRANT.winner(PointInTimeData(db_session, date(2020, 1, 1)))
+    assert before is not None and (before.leg, before.instrument_id) == ("nifty_50", old)
+    assert after is not None and (after.leg, after.instrument_id) == ("nifty_50", new)
+
+    run = await run_simulation(
+        db_session, DUAL_MOMENTUM, start=date(2019, 11, 1), end=days[-1], rates=RATES
+    )
+    assert run.declines == ()
+    assert {fill.instrument_id for fill in run.fills} == {new}
+    assert (run.fills[0].trade_date, run.fills[0].reason) == (date(2019, 11, 4), FillReason.ENTRY)
+    assert FillReason.REMOVAL not in {fill.reason for fill in run.fills}
+    assert [f.reason for f in run.fills].count(FillReason.ENTRY) == 1

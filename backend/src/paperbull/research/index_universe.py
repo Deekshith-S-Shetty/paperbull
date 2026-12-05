@@ -54,6 +54,16 @@ counted as zero.
 engine (`trading/quoting.py`, `trading/sweeps.py`, `trading/triggers.py`)
 and the backtester's slippage, where "the last twenty prints" is the
 right question. The windowed aggregate lives here, private to this module.
+
+**A chain of listings is one name (S-D).** `universe_at` already lists a
+company once, under the listing that trades on `as_of`. Its turnover and its
+session count are summed over every listing of its chain in the window, so a
+successor five sessions after its ISIN change, with fifteen of its
+predecessor's sessions in a twenty-session window, has twenty sessions and
+ranks on all twenty. Read alone, it would fall below `min_sessions` for three
+weeks after every split, and drop out of every replica that ranks by
+turnover. Rupee turnover is invariant across a split, so no factor applies.
+The tie-break is the head's `instrument_id`, the member `universe_at` lists.
 """
 
 from dataclasses import dataclass
@@ -64,6 +74,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.research.chains import chains_at
 from paperbull.research.universe import UniverseMember, universe_at
 
 _TURNOVER_SCALE = Decimal("0.01")
@@ -110,15 +121,20 @@ async def index_universe_at(
     if not members or window_start is None:
         return []
     traded = await _windowed_turnover(session, window_start, as_of)
+    chains = await chains_at(session, as_of)
     ranked: list[_Ranked] = []
     # Iterate `universe_at`'s members, not the aggregate's rows, so the sort
     # below is the only thing that orders the result -- the tie-break test
     # controls this input order directly (Ruling 8).
     for member in members:
-        found = traded.get(member.instrument_id)
-        if found is None or found[1] < min_sessions:
+        listings = chains.get(member.instrument_id, (member.instrument_id,))
+        found = [traded[listing] for listing in listings if listing in traded]
+        sessions = sum(count for _total, count in found)
+        if sessions == 0 or sessions < min_sessions:
             continue
-        ranked.append(_Ranked(member, found[0]))
+        total = sum((total for total, _count in found), Decimal(0))
+        mean = (total / sessions).quantize(_TURNOVER_SCALE, rounding=ROUND_HALF_UP)
+        ranked.append(_Ranked(member, mean))
     # Tie-break on instrument_id so the ordering is total and a fixture with
     # equal turnover does not depend on the database's row order.
     ranked.sort(key=lambda r: (-r.turnover, r.member.instrument_id))
@@ -151,7 +167,10 @@ async def _market_window_start(
 async def _windowed_turnover(
     session: AsyncSession, window_start: date, as_of: date
 ) -> dict[int, tuple[Decimal, int]]:
-    """Per instrument, `(mean turnover, candles)` over `[window_start, as_of]`.
+    """Per instrument, `(total turnover, candles)` over `[window_start, as_of]`.
+
+    A total, not a mean, so the listings of one chain can be summed before
+    the mean is taken (see the module docstring).
 
     **One grouped query for the whole market, not one per member.** The
     universe can hold thousands of names and this runs at every rebalance;
@@ -160,14 +179,10 @@ async def _windowed_turnover(
     or one not yet listed -- is read here and never ranked.
     """
     rows = await session.execute(
-        select(CandleDaily.instrument_id, func.avg(CandleDaily.turnover), func.count())
+        select(CandleDaily.instrument_id, func.sum(CandleDaily.turnover), func.count())
         .where(CandleDaily.trade_date >= window_start, CandleDaily.trade_date <= as_of)
         .group_by(CandleDaily.instrument_id)
     )
     return {
-        instrument_id: (
-            Decimal(mean or 0).quantize(_TURNOVER_SCALE, rounding=ROUND_HALF_UP),
-            int(count),
-        )
-        for instrument_id, mean, count in rows
+        instrument_id: (Decimal(total or 0), int(count)) for instrument_id, total, count in rows
     }

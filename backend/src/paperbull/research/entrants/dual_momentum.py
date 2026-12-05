@@ -32,12 +32,26 @@ so each leg trades an ETF:
 | `midcap_150` | `index:nifty_midcap_150` series | MID150BEES | INF204KB1V68 |
 | `gold` | GOLDBEES's own candles | GOLDBEES | INF204KB17I5 |
 
-**Proxies are resolved by ISIN through `data.universe()`, never by
-`instrument_id` and never by symbol.** `universe()` is point-in-time and lists
-every non-index instrument as a `UniverseMember` carrying its ISIN. An
-identity column is not stable across databases. A symbol can be renamed, and
-the universe reports a renamed instrument under its *historical* symbol. An
-ISIN is the stable public identifier.
+**Proxies are resolved by ISIN through `data.listing()`, then checked against
+`data.universe()`; never by `instrument_id` and never by symbol.** An identity
+column is not stable across databases. A symbol can be renamed, and the
+universe reports a renamed instrument under its *historical* symbol. An ISIN
+is the stable public identifier, **of a listing, not of a fund**: all three
+ETFs moved from `INF732E...` to `INF204KB...` on 2019-12-20, when the fund
+house changed. The ISINs below are today's. `data.listing(isin)` follows the
+reviewed succession back to the listing that traded on `as_of`, so before
+2019-12-20 the leg trades `INF732E01011` and its history is the old listing's
+(S-D). Read by today's ISIN alone, that history was empty, and the entrant sat
+in cash for every month before 2020 (pre-flight 3 of the ISIN-successions
+plan).
+
+**The old listings' in-series unit splits are not in `corporate_actions`.**
+NIFTYBEES split 10:1 and GOLDBEES 100:1 on 2019-12-19, the old listings' last
+session, and NSE files ETF actions under `index=mf`, which is not ingested
+(ISIN-successions Task 1 report). Their candles therefore fall 90 % and 99 %
+on that day, unadjusted, and a position held through it is marked down by the
+same. Until those actions are ingested, a figure for this entrant that spans
+2019-12-19 is wrong by the size of any holding on that day.
 
 **Signal and execution use different series on purpose, and the rule is
 uniform.** Each leg is scored from the most direct price series of its
@@ -267,13 +281,13 @@ class DualMomentum:
 
     async def winner(self, data: PointInTimeData) -> Pick | None:
         """The leg to hold from `data.as_of`'s close, or `None` for cash."""
-        proxies = {member.isin: member.instrument_id for member in await data.universe()}
+        listed = {member.instrument_id for member in await data.universe()}
         returns: dict[str, Decimal | None] = {}
         instruments: dict[str, int] = {}
         for leg in self.legs:
-            instrument_id = proxies.get(leg.proxy_isin)
+            instrument_id = await data.listing(leg.proxy_isin)
             returns[leg.name] = None
-            if instrument_id is None:
+            if instrument_id is None or instrument_id not in listed:
                 continue  # not listed as of `as_of`: never scored, never traded
             instruments[leg.name] = instrument_id
             returns[leg.name] = await self._twelve_month_return(leg, instrument_id, data)

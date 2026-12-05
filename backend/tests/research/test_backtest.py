@@ -59,6 +59,7 @@ from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPositi
 from paperbull.trading.charges import ChargeRates
 from paperbull.trading.enums import OrderSide, TriggerReason
 from paperbull.trading.models import ExitPlan
+from tests.research.test_chains import make_succession
 
 # **Restated as literals, deliberately, and this is not duplication for its
 # own sake.** This file's header promises every expected figure is derived by
@@ -3211,3 +3212,105 @@ def test_score_curve_refuses_a_non_positive_value(
         score_curve(curve)
     assert offender in str(raised.value)
     assert str(on) in str(raised.value)
+
+
+# ------------------------------------------- ISIN successions (Ruling 7) --
+
+
+SPLIT_DAYS = weekdays(date(2026, 1, 5), 30)  # 2026-01-05 .. 2026-02-13
+SPLIT_SWITCH = SPLIT_DAYS[12]  # 2026-01-21, a Wednesday: weeks straddle it
+
+
+async def _split_listing(
+    db_session: AsyncSession, instrument: Instrument, days: Sequence[date]
+) -> None:
+    """`500 + 5i` before the switch, `100 + i` from it: a 1:5 split at the switch."""
+    for i, day in enumerate(SPLIT_DAYS):
+        if day in days:
+            await make_candle(
+                db_session, instrument.id, day, close=str(500 + 5 * i if i < 12 else 100 + i)
+            )
+
+
+async def test_a_position_held_through_an_isin_change_is_never_stranded(
+    db_session: AsyncSession,
+) -> None:
+    """A strategy holds OLD until the switch and re-selects NEW after it.
+
+    Keyed by the emitted id, OLD would have no bar after 2026-01-20: its
+    removal declines `NO_FILL_BAR` every week and the holding is carried at
+    its last close for ever, while NEW is bought a second time. Keyed by the
+    chain head as of `end` (Ruling 7), it is **one position**: one entry, then
+    weekly resizes, no removal and no decline.
+
+    **The control is the same company with no ISIN change**: SAME carries
+    every bar and the same 1:5 split on one listing, and a strategy that
+    holds it throughout. The two runs must agree fill for fill (date, side,
+    quantity, price, charge, reason) and on every equity point. Slippage
+    reads the chain's 20-day turnover, so it agrees too.
+    """
+    old = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1011")
+    new = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1029")
+    same = await make_instrument(db_session, symbol="SAMECO", isin="INESAMEC1011")
+    await _split_listing(db_session, old, SPLIT_DAYS[:12])
+    await _split_listing(db_session, new, SPLIT_DAYS[12:])
+    await _split_listing(db_session, same, SPLIT_DAYS)
+    for listing in (old, same):
+        db_session.add(
+            CorporateAction(
+                instrument_id=listing.id,
+                isin=listing.isin,
+                symbol=listing.symbol,
+                ex_date=SPLIT_SWITCH,
+                kind=ActionKind.SPLIT.value,
+                price_factor=Decimal("0.2"),
+                subject="Face Value Split (Sub-Division) - From Rs 10/- To Rs 2/-",
+                created_at=NOW,
+            )
+        )
+    await make_succession(db_session, old, new, SPLIT_SWITCH)
+    await db_session.commit()
+
+    def chain_pick(_index: int, day: date) -> list[TargetPosition]:
+        listing = old.id if day < SPLIT_SWITCH else new.id
+        return [TargetPosition(instrument_id=listing, weight=Decimal("0.5"))]
+
+    chained = Entrant(chain_pick, rebalance=RebalanceSchedule.WEEKLY)
+    control = Entrant(hold(same.id, "0.5"), rebalance=RebalanceSchedule.WEEKLY)
+    start, end = SPLIT_DAYS[0], SPLIT_DAYS[-1]
+    run = await run_simulation(db_session, chained, start=start, end=end, rates=RATES)
+    reference = await run_simulation(db_session, control, start=start, end=end, rates=RATES)
+
+    assert any(day >= SPLIT_SWITCH for day in chained.calls)
+    assert {fill.instrument_id for fill in run.fills} == {new.id}
+    assert run.declines == ()
+    assert [fill.reason for fill in run.fills].count(FillReason.ENTRY) == 1
+    assert FillReason.REMOVAL not in {fill.reason for fill in run.fills}
+    assert len(run.fills) >= 3, "the fixture must resize across the switch to mean anything"
+    assert [(f.trade_date, f.side, f.qty, f.price, f.charge, f.reason) for f in run.fills] == [
+        (f.trade_date, f.side, f.qty, f.price, f.charge, f.reason) for f in reference.fills
+    ]
+    assert run.equity_curve == reference.equity_curve
+    assert run.result == reference.result
+
+
+async def test_two_listings_of_one_company_in_one_selection_are_refused(
+    db_session: AsyncSession,
+) -> None:
+    """They would collide on one position, so naming both is a bug in the
+    entrant, refused loudly like an index rather than merged silently."""
+    old = await make_instrument(db_session, symbol="TWICECO", isin="INETWICE1011")
+    new = await make_instrument(db_session, symbol="TWICECO", isin="INETWICE1029")
+    await _split_listing(db_session, old, SPLIT_DAYS[:12])
+    await _split_listing(db_session, new, SPLIT_DAYS[12:])
+    await make_succession(db_session, old, new, SPLIT_SWITCH, factor="0.2")
+    await db_session.commit()
+
+    both = Entrant(
+        lambda _index, _day: [
+            TargetPosition(instrument_id=old.id, weight=Decimal("0.2")),
+            TargetPosition(instrument_id=new.id, weight=Decimal("0.2")),
+        ]
+    )
+    with pytest.raises(ValueError, match="listings of one company"):
+        await run_simulation(db_session, both, start=SPLIT_DAYS[0], end=SPLIT_DAYS[-1], rates=RATES)

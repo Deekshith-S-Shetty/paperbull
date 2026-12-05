@@ -51,6 +51,13 @@ than merely unlikely, via two decisions:
   entrant reads an index as a return series, never as a position). Dropping a
   row nobody asked for is not the same act as refusing an instruction that
   cannot be carried out.
+- **A superseded listing is dropped; a delisted one never is.** When NSE
+  moves a company to a new ISIN, the old listing never trades again and the
+  company trades on as the new one (`instrument_successions`, S-D). From the
+  succession's `effective_date` the old listing is not a member: the company
+  is, once, under its successor. That is a supersession, not a delisting, so
+  the first bullet's rule is untouched. A listing whose successor is not yet
+  effective on `as_of`, or whose succession is `needs_factor`, stays.
 """
 
 from collections.abc import Sequence
@@ -62,6 +69,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.sessions import AssetClass
+from paperbull.research.chains import superseded
 
 
 @dataclass(frozen=True)
@@ -100,8 +108,14 @@ async def universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember
     individual prices. A phantom name inflates an `1/N` denominator or a
     percentile rank with no price lookup ever happening, and a bound living
     downstream in `PointInTimeData` cannot see that.
+
+    **A listing superseded by `as_of` is excluded** (see the module
+    docstring): one company, one member. The supersession is matched by
+    `instrument_successions`, never by symbol, so a company whose symbol and
+    ISIN both changed at once is still one member and not two.
     """
-    instruments = (
+    gone = await superseded(session, as_of)
+    rows = (
         await session.scalars(
             select(Instrument).where(
                 Instrument.asset_class != AssetClass.NSE_INDEX,
@@ -109,6 +123,7 @@ async def universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember
             )
         )
     ).all()
+    instruments = [row for row in rows if row.id not in gone]
     if not instruments:
         return []
 

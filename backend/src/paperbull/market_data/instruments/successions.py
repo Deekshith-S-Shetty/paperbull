@@ -1322,6 +1322,41 @@ async def chain_members(session: AsyncSession, instrument_id: int) -> list[Chain
         current = successor
 
 
+@dataclass(frozen=True)
+class ActiveSuccession:
+    """One `active` row of `instrument_successions`, as research reads it."""
+
+    predecessor_id: int
+    successor_id: int
+    effective_date: date
+    price_factor: Decimal | None
+
+
+async def active_successions(session: AsyncSession) -> list[ActiveSuccession]:
+    """Every `active` succession, in one query, for research's bulk reads (S-J).
+
+    `chain_members` walks one chain with a query per link, which is right for
+    one instrument and wrong for `universe_at`, which needs every chain on
+    every rebalance. The table is small (about 450 rows), so research loads it
+    whole and walks it in memory. Like `chain_members`, it sees `active` rows
+    only, so a `needs_factor` succession is never a link (S-B), and it is not
+    fenced by date: `research/chains.py` applies `as_of`.
+    """
+    return [
+        ActiveSuccession(pred, succ, effective, factor)
+        for pred, succ, effective, factor in (
+            await session.execute(
+                select(
+                    InstrumentSuccession.predecessor_id,
+                    InstrumentSuccession.successor_id,
+                    InstrumentSuccession.effective_date,
+                    InstrumentSuccession.price_factor,
+                ).where(InstrumentSuccession.status == ACTIVE)
+            )
+        ).tuples()
+    ]
+
+
 # --- the command -------------------------------------------------------------
 
 

@@ -24,7 +24,7 @@ from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
-from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.instruments.models import Instrument, InstrumentSuccession
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
@@ -593,6 +593,42 @@ async def test_the_index_universe_is_the_one_at_as_of(db_session: AsyncSession) 
     assert [m.symbol for m in members] == ["AAA", "BBB"]
 
 
+async def test_the_listing_is_the_one_trading_at_as_of(db_session: AsyncSession) -> None:
+    """`listing()` delegates to `chains.listing_at` and issues no `select`, so
+    the AST fence below cannot see it. This is the behavioural guard on the
+    hand-off, the third after `universe()` and `index_universe()`.
+
+    **The row that makes passing-by-luck impossible is the succession dated
+    2026-10-02**: one day after `as_of`, before today. Named by the new ISIN,
+    the company traded as the old listing on `as_of`; a `date.today()`
+    substitution, or `as_of + 1`, answers with the new one.
+    """
+    old = await make_instrument(db_session, symbol="ETFCO", isin="INFETFC01011")
+    new = await make_instrument(db_session, symbol="ETFCO", isin="INFETFC02029")
+    switch = date(2026, 10, 2)
+    await make_candle(db_session, old.id, AS_OF, close="100")
+    await make_candle(db_session, new.id, switch, close="100")
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=old.id,
+            successor_id=new.id,
+            effective_date=switch,
+            rule="manual",
+            status="active",
+            price_factor=None,
+            evidence="fixture",
+            detected_at=datetime(2026, 11, 1, tzinfo=UTC),
+        )
+    )
+    await db_session.commit()
+    assert AS_OF < switch < datetime.now(UTC).astimezone(IST).date()
+
+    assert await PointInTimeData(db_session, AS_OF).listing(new.isin) == old.id
+    assert await PointInTimeData(db_session, switch).listing(new.isin) == new.id
+    assert await PointInTimeData(db_session, switch).listing(old.isin) == new.id
+    assert await PointInTimeData(db_session, AS_OF).listing("INFNOSUCH011") is None
+
+
 async def test_the_index_series_stops_at_as_of(db_session: AsyncSession) -> None:
     """`market_series` has its own `trade_date` bound and its own off-by-one.
 
@@ -848,6 +884,14 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
       without its own behavioural test would be covered by **nothing**, and
       this test's silence would not say so. It passing is not evidence about
       any delegating method.
+
+      **A third and a fourth delegation now exist (ISIN successions, Task 3),
+      each with its own behavioural test.** `listing()` delegates to
+      `chains.listing_at`: `test_the_listing_is_the_one_trading_at_as_of`.
+      And `candles`/`candles_since` take their *chain* from `chains.chain_at`
+      before the fenced `select` this walk does see: the fence on the chain
+      is covered by `test_chains.py`'s
+      `test_truncating_every_row_after_as_of_changes_no_read`, not here.
     """
     tree = ast.parse(Path(inspect.getfile(pit_module)).read_text())
     unfenced: list[str] = []
