@@ -202,3 +202,81 @@ scratchpad `plan_link` probe, both rolled back):** auto 406 (404 active, 2
 `needs_factor`), manual 44, review 16; **re-link preview 1,838** (0 exact,
 3,434 still unlinked, 45 post-go-live) — the review's measured 1,834 plus
 the four T2-R5 adds. `instrument_successions`: still 0 rows.
+
+## Task 3 — research reads chains
+
+Commit `f73c567`. `research/chains.py` reads `instrument_successions` fenced
+at `as_of`; `pit.py` stitches candles across a chain; `universe_at` drops a
+superseded listing; `index_universe_at` ranks a chain as one name; the
+backtester names positions by the chain head as of `end`; `dual_momentum`
+resolves its ETFs to the listing trading on `as_of`.
+
+- **T3-R1. Research reads the table through a new bulk loader,
+  `successions.active_successions`, not only `successor_of`/`chain_members`**
+  (S-J named those two). `chain_members` costs a query per link, and
+  `universe_at` needs every chain on every rebalance. The loader lives in
+  `market_data` and applies the same `status = 'active'` filter, so S-J's
+  "through a market_data service function" still holds. *Cost if wrong:* a
+  third read path that could drift from `chain_members`; sabotage 3 (admit
+  `needs_factor` in the loader) fires two tests.
+- **T3-R2. What a chain read returns.** `chain_at(id, as_of)` is every link
+  effective by `as_of`; an instrument whose own succession is later is a
+  chain of one. `candles(id)` reads the chain's members *up to and including
+  `id`*, never past it, but takes factors from *every* visible member,
+  including later ones. *Cost if wrong:* `candles(predecessor)` after its
+  switch reads only the predecessor's bars; nothing in research asks for a
+  superseded id, since `universe_at` drops it and the backtester maps it to
+  the head.
+- **T3-R3. Each member is read inside its own window** (`[effective_date,
+  next effective_date)`). Successions never overlap by construction, so this
+  guard cannot fire on clean data: sabotage x7 (drop the bounds) fires no test,
+  for that structural reason. Kept so one bar per date is a property of the
+  read, not only of the data.
+- **T3-R4. A strategy naming two listings of one company on one day is
+  refused (`ValueError`), not merged.** They would collide on one position.
+  *Cost if wrong:* an entrant that selects every universe member would crash
+  before a switch, when the new listing (NULL `listing_date`) is already in
+  the universe beside the old. No shipped entrant does: the turnover-ranked
+  ones need sessions in the window, and `dual_momentum` emits one name.
+- **T3-R5. `dual_momentum` resolves its legs with a new
+  `PointInTimeData.listing(isin)`**, which follows the *unfenced* chain to the
+  member trading on `as_of`. Reading a later succession to know which old
+  listing a name meant is identity, like a symbol, never a price: the answer
+  is always a listing that had started trading by `as_of`. The universe check
+  stays. Existing accessor signatures are unchanged.
+  `test_the_listing_is_the_one_trading_at_as_of` is its behavioural cover.
+- **T3-R6. `index_universe_at` takes the mean in Python (`sum / count`,
+  quantized half-up to paise) instead of Postgres `avg`**, so a chain's
+  listings can be summed first. Every existing test passes unchanged.
+- **T3-R7. The backtester's slippage ADTV reads the chain's last 20 bars**
+  (`chains.average_turnover`). **Unwitnessed:** sabotage x10 (the head's own
+  bars only) fires no test, because the never-stranded fixture trades
+  ₹1,000 cr a day, so the impact term (about 5e-6) rounds away at the paise,
+  and after the switch the head's own bars carry the same constant turnover
+  (catalogue A). *Cost if wrong:* a buy days after a switch pays base
+  slippage instead of base plus impact.
+
+**Findings for the controller (measurements, 2026-12-06, read-only).**
+
+- **F1 (blocker for any `dual_momentum` figure spanning 2019-12-19).** The
+  NIFTYBEES 10:1 and GOLDBEES 100:1 unit splits went ex on the old listings
+  on 2019-12-19 and are not in `corporate_actions` (`index=mf` is not
+  ingested; Task 1 report). Now that the legs trade the old listings, a
+  holding through that day is marked down 90-99 %. 2018-01-01 -> 2026-12-04:
+  **CAGR -0.2220, max DD 0.9719** (before this task: 0.1335 / 0.3197, with
+  pre-2020 cash). With the two actions overlaid hypothetically (factors 0.1
+  and 0.01, from the NSE records the reviewed file cites): **0.1510 /
+  0.3198**. Frozen value is 0 in all three, so the frozen-value gate cannot
+  see this. Ingesting those two ETF actions is the fix.
+- **F2. Pre-flight 3's frozen share was measured at the raw last close.**
+  The simulation marks a frozen holding at its *adjusted* close, as its own
+  equity curve does. Reproduced on HEAD `9dd4750`, `nifty200_mom30`
+  2018-01-01 -> 2026-12-04: `dead.py`'s raw-close figure is **59.02 %**; the
+  same nine names at the book's own mark are **18.42 %** (MCX alone is
+  ₹538,461 raw against ₹107,692 adjusted). Both are contamination; the
+  smaller one is what the book carried.
+- **F3. `clenow_momentum` 2018-2026 does not meet frozen <= 1 %: 2.67 %**, all
+  JSLHISAR (`INE455T01018`, last bar 2023-03-08), which has no successor
+  listing and, by my reading, was amalgamated into JSL (a different issuer).
+  That is a merger, which §4.5 freezes and this milestone does not model
+  (S-I's class). Task 5's gate needs a ruling on how merged names count.
