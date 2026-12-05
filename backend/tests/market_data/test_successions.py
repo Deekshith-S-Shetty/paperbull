@@ -69,9 +69,14 @@ async def _bars(
     *,
     close: Decimal = Decimal("100"),
     first_open: Decimal | None = None,
+    first_prev: Decimal | None = None,
 ) -> None:
+    """Flat bars at `close`. NSE's `prev_close` is the previous bar's close; on
+    the first bar it is `first_prev` (a successor's is its predecessor's last
+    close, as in 420 of 420 real switches), else `close`."""
     for i, day in enumerate(days):
         opening = first_open if (i == 0 and first_open is not None) else close
+        prev = first_prev if (i == 0 and first_prev is not None) else close
         db.add(
             CandleDaily(
                 instrument_id=instrument_id,
@@ -80,7 +85,7 @@ async def _bars(
                 high=max(opening, close),
                 low=min(opening, close),
                 close=close,
-                prev_close=close,
+                prev_close=prev,
                 volume=1000,
                 turnover=Decimal("100000.00"),
                 source="test",
@@ -126,14 +131,22 @@ async def _base_pair(
     new_symbol: str = "ACME",
     new_days: list[date] | None = None,
     new_asset_class: str = "nse_equity",
+    old_asset_class: str = "nse_equity",
     first_open: Decimal | None = None,
+    first_prev: Decimal = Decimal("100"),
+    market: list[date] | None = None,
 ) -> tuple[int, int]:
-    """ACME `OLD` trades 6-8 Jan; its successor 9-10 Jan. Accepted as drawn."""
-    await _market(db, [JAN[6], JAN[7], JAN[8], JAN[9], JAN[10]])
-    old = await _instrument(db, OLD, "ACME")
+    """ACME `OLD` trades 6-8 Jan at 100; its successor 9-10 Jan. Accepted as drawn.
+
+    The successor opens and closes at `first_open` (100 if not given), and
+    its first `prev_close` is `first_prev`: the old close, unless NSE adjusted it.
+    """
+    await _market(db, market or [JAN[6], JAN[7], JAN[8], JAN[9], JAN[10]])
+    old = await _instrument(db, OLD, "ACME", asset_class=old_asset_class)
     await _bars(db, old, [JAN[6], JAN[7], JAN[8]])
     new = await _instrument(db, new_isin, new_symbol, asset_class=new_asset_class)
-    await _bars(db, new, new_days or [JAN[9], JAN[10]], first_open=first_open)
+    level = first_open if first_open is not None else Decimal("100")
+    await _bars(db, new, new_days or [JAN[9], JAN[10]], close=level, first_prev=first_prev)
     return old, new
 
 
@@ -166,9 +179,11 @@ async def test_an_adjacent_pair_with_the_same_symbol_and_prefix_is_accepted(
         ("symbol", {"new_symbol": "ACMEX"}),
         ("adjacency", {"new_days": [JAN[10]]}),
         ("prefix", {"new_isin": "INE002B01011"}),
+        ("prefix", {"new_isin": "INE001A07012"}),  # same issuer, another security type
         ("asset_class", {"new_asset_class": "nse_index"}),
+        ("asset_class", {"old_asset_class": "nse_index"}),
     ],
-    ids=["symbol", "adjacency", "prefix", "asset_class"],
+    ids=["symbol", "adjacency", "prefix", "security-type", "asset_class", "old-asset_class"],
 )
 async def test_each_auto_clause_alone_sends_the_pair_to_review(
     db_session: AsyncSession, clause: str, variant: dict[str, object]
@@ -553,7 +568,14 @@ def test_the_committed_reviewed_file_is_well_formed() -> None:
     assert entries, "the committed file holds the reviewed pairs"
     for entry in entries:
         assert "nseindia.com" in entry.evidence, entry
-        assert entry.factor is None or Decimal(0) < entry.factor <= Decimal(1)
+        assert (
+            entry.factor is None
+            or Decimal(0) < entry.factor <= Decimal(1)
+            or (
+                entry.consolidation_record is not None
+                and "nseindia.com" in entry.consolidation_record
+            )
+        )
 
 
 # --- store: insert-only, idempotent ------------------------------------------
@@ -624,9 +646,9 @@ async def _stored_chain(db: AsyncSession) -> tuple[int, int, int]:
     a = await _instrument(db, OLD, "ACME")
     await _bars(db, a, [JAN[6], JAN[7]])
     b = await _instrument(db, NEW, "ACME")
-    await _bars(db, b, [JAN[8], JAN[9]], first_open=Decimal("20"))
+    await _bars(db, b, [JAN[8], JAN[9]], close=Decimal("20"), first_prev=Decimal("100"))
     c = await _instrument(db, THIRD, "ACME")
-    await _bars(db, c, [JAN[10], JAN[13]])
+    await _bars(db, c, [JAN[10], JAN[13]], close=Decimal("20"))
     reviewed = [_reviewed(successor=NEW, effective=JAN[8], factor=Decimal("0.2"))]
     await sx.store(db, await sx.scan(db, reviewed), clock=CLOCK)
     return a, b, c
@@ -781,3 +803,264 @@ async def test_the_dry_run_report_carries_a_paste_ready_unreviewed_block(
     pasted = _write(tmp_path, "successions:\n" + block.split("successions:\n", 1)[1])
     with pytest.raises(sx.ReviewedFileError, match=r"UNREVIEWED"):
         sx.load_reviewed(pasted)
+
+
+# --- fix round: RULING 1, store reconciles to the scan -----------------------
+
+
+async def _row(db: AsyncSession, predecessor: int) -> InstrumentSuccession:
+    db.expire_all()
+    row = await db.get(InstrumentSuccession, predecessor)
+    assert row is not None
+    return row
+
+
+async def test_a_stored_factor_is_cleared_when_an_action_comes_to_cover_the_switch(
+    db_session: AsyncSession,
+) -> None:
+    """The reviewer's probe: the double application, a 100x error for a 0.1 split.
+
+    The file supplies 0.2 while no action exists. Later the split is ingested
+    and linked. Research and the engine would apply the action *and* the
+    stored factor, so `store` must clear the stored one.
+    """
+    old, _ = await _base_pair(db_session, first_open=Decimal("20"))
+    await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (await _row(db_session, old)).price_factor == Decimal("0.2")
+
+    await _action(db_session, isin=OLD, symbol="ACME", ex_date=JAN[9], instrument_id=old)
+    report = await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (report.cleared, report.inserted, report.promoted, report.changed) == (1, 0, 0, 0)
+    row = await _row(db_session, old)
+    assert (row.status, row.price_factor) == ("active", None)
+    again = await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    assert (again.cleared, again.changed, again.skipped) == (0, 0, 1)
+
+
+async def test_a_manual_row_loses_its_factor_once_an_action_covers_the_switch(
+    db_session: AsyncSession,
+) -> None:
+    # The manual row survives an auto re-detection -- but not with a factor
+    # the switch's own action now carries.
+    old, new = await _base_pair(db_session, first_open=Decimal("20"))
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=old,
+            successor_id=new,
+            effective_date=JAN[9],
+            rule="manual",
+            status="active",
+            price_factor=Decimal("0.2"),
+            evidence="owner's ruling",
+            detected_at=CLOCK.now(),
+        )
+    )
+    await _action(db_session, isin=OLD, symbol="ACME", ex_date=JAN[9], instrument_id=old)
+    report = await sx.store(db_session, await sx.scan(db_session), clock=CLOCK)
+    assert report.cleared == 1
+    row = await _row(db_session, old)
+    assert (row.rule, row.status, row.price_factor) == ("manual", "active", None)
+    assert row.evidence.startswith("owner's ruling; reconciled")
+
+
+async def test_a_stored_factor_the_scan_no_longer_produces_is_swept(
+    db_session: AsyncSession,
+) -> None:
+    # A cross-prefix pair stored from the file; its entry is then removed, so
+    # the scan no longer produces it. A covering action must still clear it.
+    old, new = await _base_pair(db_session, new_isin="INE002B01011", first_open=Decimal("20"))
+    reviewed = [_reviewed(successor="INE002B01011")]
+    await sx.store(db_session, await sx.scan(db_session, reviewed), clock=CLOCK)
+    await _action(db_session, isin=OLD, symbol="ACME", ex_date=JAN[9], instrument_id=old)
+    found = await sx.scan(db_session)
+    assert found.manual == [] and found.auto == []
+    report = await sx.store(db_session, found, clock=CLOCK)
+    assert report.cleared == 1
+    row = await _row(db_session, old)
+    assert (row.successor_id, row.price_factor) == (new, None)
+
+
+async def test_a_changed_reviewed_factor_converges(db_session: AsyncSession) -> None:
+    old, _ = await _base_pair(db_session, first_open=Decimal("20"))
+    await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    fixed = [_reviewed(factor=Decimal("0.25"))]
+    report = await sx.store(db_session, await sx.scan(db_session, fixed), clock=CLOCK)
+    assert (report.changed, report.inserted) == (1, 0)
+    assert (await _row(db_session, old)).price_factor == Decimal("0.25")
+    again = await sx.store(db_session, await sx.scan(db_session, fixed), clock=CLOCK)
+    assert (again.changed, again.skipped) == (0, 1)
+
+
+async def test_the_dry_run_plans_the_clear_without_writing(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    old, new = await _base_pair(db_session, first_open=Decimal("20"))
+    await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
+    await _action(db_session, isin=OLD, symbol="ACME", ex_date=JAN[9], instrument_id=old)
+    await db_session.commit()
+    path = _write(
+        tmp_path,
+        _ENTRY.format(factor='"0.2"', evidence='"NSE record"'),
+    )
+    report = await sx.run_successions(db_session, clock=CLOCK, write=False, reviewed_path=path)
+    assert report.plan is not None
+    assert [(c.kind, c.predecessor_id, c.successor_id) for c in report.plan] == [
+        ("clear", old, new)
+    ]
+    assert (await _row(db_session, old)).price_factor == Decimal("0.2")
+
+
+# --- fix round: RULING 3, reviewed gaps and consolidations -------------------
+
+GAP_SESSIONS = [date(2025, 1, d) for d in (6, 7, 8, 9, 10, 13, 14, 15, 16, 17)]
+
+
+def _gap(entry: sx.ReviewedSuccession, reason: str | None) -> sx.ReviewedSuccession:
+    return sx.ReviewedSuccession(
+        predecessor_isin=entry.predecessor_isin,
+        successor_isin=entry.successor_isin,
+        effective_date=entry.effective_date,
+        factor=entry.factor,
+        evidence=entry.evidence,
+        gap_reason=reason,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "accepted"), [(date(2025, 1, 14), True), (date(2025, 1, 15), False)]
+)
+async def test_a_reviewed_gap_may_span_at_most_five_sessions(
+    db_session: AsyncSession, first: date, accepted: bool
+) -> None:
+    await _market(db_session, GAP_SESSIONS)
+    old = await _instrument(db_session, OLD, "ACME")
+    await _bars(db_session, old, [date(2025, 1, 6)])
+    new = await _instrument(db_session, NEW, "ACME")
+    await _bars(db_session, new, [first, date(2025, 1, 17)], first_prev=Decimal("100"))
+    # 6 Jan -> 14 Jan: 7, 8, 9, 10, 13 = 5 sessions. 6 Jan -> 15 Jan: 6.
+    entry = _gap(_reviewed(effective=first, factor=None), "no trade on the ex-date")
+    if accepted:
+        found = await sx.scan(db_session, [entry])
+        assert [(s.predecessor_id, s.successor_id, s.rule) for s in found.manual] == [
+            (old, new, "manual")
+        ]
+    else:
+        with pytest.raises(sx.ReviewedFileError, match=r"6 sessions between"):
+            await sx.scan(db_session, [entry])
+
+
+async def test_a_reviewed_gap_needs_a_reason(db_session: AsyncSession) -> None:
+    await _base_pair(db_session, new_days=[JAN[10]])
+    entry = _reviewed(effective=JAN[10], factor=None)
+    with pytest.raises(sx.ReviewedFileError, match=r"needs gap_reason"):
+        await sx.scan(db_session, [entry])
+    found = await sx.scan(db_session, [_gap(entry, "SME to main board: no trade on 9 Jan")])
+    assert len(found.manual) == 1
+    assert "gap: SME to main board" in found.manual[0].evidence
+
+
+async def test_an_action_ex_inside_a_reviewed_gap_covers_the_switch(
+    db_session: AsyncSession,
+) -> None:
+    # DRCSYSTEMS: the split went ex on 9 Jan, a session neither ISIN traded.
+    old, _ = await _base_pair(db_session, new_days=[JAN[10]], first_open=Decimal("20"))
+    await _action(db_session, isin=OLD, symbol="ACME", ex_date=JAN[9], instrument_id=old)
+    with_factor = _gap(_reviewed(effective=JAN[10]), "ex-date 9 Jan, no trade")
+    found = await sx.scan(db_session, [with_factor])
+    assert [(s.status, s.price_factor) for s in found.manual] == [("active", None)]
+    assert len(found.conflicts) == 1
+
+
+def test_a_consolidation_factor_needs_its_record(tmp_path: Path) -> None:
+    body = _ENTRY.format(factor='"10"', evidence='"NSE record"')
+    with pytest.raises(sx.ReviewedFileError, match=r"must be > 0 and <= 1"):
+        sx.load_reviewed(_write(tmp_path, body))
+    cited = body + '    consolidation_record: "NSE: Consolidation From Re 1 To Rs 10"\n'
+    [entry] = sx.load_reviewed(_write(tmp_path, cited))
+    assert entry.factor == Decimal("10")
+    below = _ENTRY.format(factor='"0.5"', evidence='"x"') + '    consolidation_record: "y"\n'
+    with pytest.raises(sx.ReviewedFileError, match=r"only for a factor above 1"):
+        sx.load_reviewed(_write(tmp_path, below))
+
+
+async def test_a_reviewed_consolidation_is_stored_with_its_factor(
+    db_session: AsyncSession,
+) -> None:
+    old, _ = await _base_pair(db_session, first_open=Decimal("1000"))
+    entry = sx.ReviewedSuccession(
+        predecessor_isin=OLD,
+        successor_isin=NEW,
+        effective_date=JAN[9],
+        factor=Decimal("10"),
+        evidence="NSE record",
+        consolidation_record="Consolidation From Re 1 To Rs 10",
+    )
+    await sx.store(db_session, await sx.scan(db_session, [entry]), clock=CLOCK)
+    row = await _row(db_session, old)
+    assert (row.status, row.price_factor) == ("active", Decimal("10"))
+
+
+# --- fix round: RULING 4, the factor sanity check ----------------------------
+
+
+async def test_a_typed_factor_that_disagrees_with_the_switch_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    # The switch is 100 -> 20 (0.2). "0.02" is the typo the check exists for.
+    await _base_pair(db_session, first_open=Decimal("20"))
+    with pytest.raises(sx.ReviewedFileError, match=r"disagrees with factor 0.02"):
+        await sx.scan(db_session, [_reviewed(factor=Decimal("0.02"))])
+
+
+@pytest.mark.parametrize(
+    ("first_open", "ok"),
+    [
+        (Decimal("15"), True),  # 0.15 / 0.2 = 0.75, the low edge
+        (Decimal("14.9"), False),
+        (Decimal("26.66"), True),  # 0.2666 / 0.2 = 1.333
+        (Decimal("26.7"), False),
+    ],
+)
+async def test_the_sanity_band_edges(
+    db_session: AsyncSession, first_open: Decimal, ok: bool
+) -> None:
+    await _base_pair(db_session, first_open=first_open)
+    if ok:
+        assert len((await sx.scan(db_session, [_reviewed()])).auto) == 1
+    else:
+        with pytest.raises(sx.ReviewedFileError, match=r"disagrees"):
+            await sx.scan(db_session, [_reviewed()])
+
+
+async def test_nse_prev_close_that_states_another_factor_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    # NSE carried prev_close 10 against a last close of 100: it says 0.1.
+    await _base_pair(db_session, first_open=Decimal("20"), first_prev=Decimal("10"))
+    with pytest.raises(sx.ReviewedFileError, match=r"prev_close 10.0000 states factor 0.1000"):
+        await sx.scan(db_session, [_reviewed()])
+
+
+# --- fix round: RULING 7, fund-house re-issues are listed ---------------------
+
+
+async def test_a_fund_house_reissue_is_listed_and_its_crossed_sibling_is_not(
+    db_session: AsyncSession,
+) -> None:
+    await _market(db_session, [JAN[6], JAN[7], JAN[8], JAN[9], JAN[10]])
+    a1 = await _instrument(db_session, "INF109KB10T8", "OLDNIFTY")
+    await _bars(db_session, a1, [JAN[7], JAN[8]], close=Decimal("100"))
+    a2 = await _instrument(db_session, "INF109KB1WY5", "OLDBANK")
+    await _bars(db_session, a2, [JAN[7], JAN[8]], close=Decimal("50"))
+    b1 = await _instrument(db_session, "INF109KC19U5", "NIFTYETF")
+    await _bars(db_session, b1, [JAN[9], JAN[10]], close=Decimal("101"), first_prev=Decimal("100"))
+    b2 = await _instrument(db_session, "INF109KC11V0", "BANKETF")
+    await _bars(db_session, b2, [JAN[9], JAN[10]], close=Decimal("49"), first_prev=Decimal("50"))
+    found = await sx.scan(db_session)
+    assert found.auto == []
+    assert sorted(
+        (c.predecessor_id, c.successor_id, c.failed, c.prev_continuous) for c in found.review
+    ) == [
+        (a1, b1, ("symbol", "prefix"), True),
+        (a2, b2, ("symbol", "prefix"), True),
+    ]

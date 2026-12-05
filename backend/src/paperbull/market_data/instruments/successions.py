@@ -1,12 +1,12 @@
 """ISIN successions: when one listing is continued by another.
 
 NSE usually issues a new ISIN when a face-value split takes effect, sometimes on
-a bonus, a fund-house transfer or an ETF unit split. `instruments` is keyed by
-ISIN, so `ensure_from_bhavcopy` creates a second instrument and one company's
-history is cut in two. This module decides which pairs are one listing
-continued, and records them in `instrument_successions` (alembic `0022`). It
-never rewrites an ISIN or merges `instruments` rows: history keyed by each id
-must survive.
+a bonus, a consolidation, a fund-house transfer or an ETF unit split.
+`instruments` is keyed by ISIN, so `ensure_from_bhavcopy` creates a second
+instrument and one company's history is cut in two. This module decides which
+pairs are one listing continued, and records them in `instrument_successions`
+(alembic `0022`). It never rewrites an ISIN or merges `instruments` rows:
+history keyed by each id must survive.
 
 **The rule (S-A). Price is never the acceptance rule**, because a crash, a
 demerger and a split all look alike. A pair (old, new) is accepted
@@ -23,25 +23,45 @@ automatically (`rule = 'auto'`) only when every clause holds:
   scheme, so the symbol clause is what keeps two ETFs of one AMC apart;
 - ``asset_class``: both are `nse_equity`. An index is not tradeable.
 
-A pair that fails exactly one clause is a review *candidate*: printed by the
-dry run with the clause named, never stored. Two accepted pairs that share an
-end are ``ambiguous`` and go to review too. A pair failing two or more clauses
-(a reused symbol after a gap, by an unrelated issuer) is not offered at all.
-Candidates whose ends a stored-to-be succession already accounts for (the
-A -> C of a chain A -> B -> C) are not offered either.
+**What the dry run lists for review (never stored):**
+
+- a pair that fails exactly one clause, with the clause named;
+- two accepted pairs sharing an end, as ``ambiguous``;
+- a fund-house re-issue: two `INF` ETFs of one fund house (same 7-character
+  `INF` code), adjacent, failing both ``symbol`` and ``prefix``, **listed only
+  when NSE's own `prev_close` on the successor's first bar equals the
+  predecessor's last close**. That is the bhavcopy stating continuity, and it
+  is what separates a re-issued ETF from its sibling re-issued the same day.
+
+Every candidate carries the `prev_close` signal. **Not listed:** any other pair
+failing two or more clauses (a reused symbol after a gap, by an unrelated
+issuer), and a candidate whose ends a stored-to-be succession already accounts
+for (the A -> C of a chain A -> B -> C). So the review list is not "every
+candidate": a true succession failing two clauses outside the fund-house shape
+is invisible (RULING 7 of the Task 1 fix round).
 
 **Manual pairs** (`rule = 'manual'`) come only from the committed reviewed file,
-`successions_reviewed.yaml`, beside this module. Its validator requires both
-ISINs to exist as `nse_equity`, adjacency to hold, `effective_date` to be the
-successor's first bar, and a factor that is absent or in (0, 1].
+`successions_reviewed.yaml`, beside this module. Its validator requires:
+
+- both ISINs to exist as `nse_equity`, with bars;
+- `effective_date` to be the successor's first bar;
+- adjacency, **or** a gap of at most `MAX_REVIEWED_GAP` sessions in which
+  neither ISIN traded, with a `gap_reason` (typically a no-trade ex-date);
+- a factor that is null or in (0, 1], **or** above 1 (a consolidation) with a
+  `consolidation_record` citing the record;
+- **a sanity check** (`_sanity`): the successor's first close over the
+  predecessor's last close must lie within [`SANITY_LOW`, `SANITY_HIGH`] of the
+  factor the entry implies, and where NSE's `prev_close` states an adjustment
+  it must agree within `PREV_TOLERANCE`. It refuses a `"0.01"` typed for
+  `"0.1"`. The auto rule never uses it.
 
 **The factor (S-B).** A switch whose first open is outside 0.9-1.1 times the
 last close (inclusive band) needs a factor:
 
-- *covered*: a split or bonus with a factor, `ex_date` on the switch day,
-  linked to either listing or linkable by Task 2's rule (`action_matches_chain`:
-  the HDFCBANK shape, or a feed ISIN that is plainly wrong). The succession
-  stores `price_factor NULL`:
+- *covered*: a split or bonus with a factor, with `ex_date` after the
+  predecessor's last bar and on or before the successor's first (for an
+  adjacent pair, the switch day), linked to either listing or linkable by Task
+  2's rule (`action_matches_chain`). The succession stores `price_factor NULL`:
   the action is the factor, and it must not be applied twice (S-F);
 - *uncovered*: stored `status = 'needs_factor'`, neither stitched by research
   nor applied by the engine, until the reviewed file gives a factor. The dry
@@ -51,10 +71,14 @@ last close (inclusive band) needs a factor:
 
 A reviewed factor on a covered switch is refused and reported as a conflict.
 
-**Store** is insert-only (`ON CONFLICT DO NOTHING`), so a second run inserts
-nothing and a `manual` row survives any auto re-detection. Its one update is
-the promotion of a `needs_factor` row to `active` when a reviewed entry
-arrives. A pair accepted by the rule keeps `rule = 'auto'` even when its
+**Store** inserts with `ON CONFLICT DO NOTHING`, so a `manual` row survives an
+auto re-detection. For a row that already exists it **reconciles** to what the
+scan says (RULING 1): it promotes `needs_factor` to `active`, takes a changed
+reviewed factor, and **clears a stored factor once a corporate action covers
+the switch** -- the stand-in is redundant once the record it stood in for is
+linked, and keeping both would scale the switch twice. A sweep does the same
+for stored rows the scan did not produce. Re-running `store` converges to a
+fresh scan. A pair accepted by the rule keeps `rule = 'auto'` even when its
 factor came from review: `rule` says how the *pair* was accepted, and
 `evidence` says where the factor came from.
 
@@ -63,8 +87,12 @@ factor came from review: `rule` says how the *pair* was accepted, and
 
 `python -m paperbull.market_data.instruments.successions [--write]`, or
 `make successions [WRITE=1]`. **The dry run is the default, inside `SET
-TRANSACTION READ ONLY`**, and it does not read `instrument_successions` at
-all, so it runs before `0022` is applied.
+TRANSACTION READ ONLY`.** Before `0022` is applied it reads no stored
+succession; once the table exists it also prints what `store` would do.
+
+**`candles_daily` is read three ways only** (the 2026-12-05 incident): the
+per-instrument first/last bar aggregate, the equity session dates, and
+primary-key point lookups. Never a literal list of keys.
 """
 
 from __future__ import annotations
@@ -73,11 +101,11 @@ import argparse
 import asyncio
 import json
 import logging
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
@@ -119,6 +147,21 @@ NEEDS_FACTOR = "needs_factor"
 BAND_LOW = Decimal("0.9")
 BAND_HIGH = Decimal("1.1")
 
+#: RULING 3: the longest no-trade gap a reviewed entry may span, in sessions.
+MAX_REVIEWED_GAP = 5
+
+#: RULING 4: a reviewed entry's first-close / last-close, divided by the factor
+#: it implies, must lie in [SANITY_LOW, SANITY_HIGH]. Measured 2026-12-05 over
+#: every reviewed entry: 0.949 (GROWWSLVR) to 1.200 (PTL, a +20 % first
+#: session). 1.20 is the widest single-session circuit band, so [0.75, 4/3]
+#: leaves a margin over it and still refuses any 2x or 10x error.
+SANITY_LOW = Decimal("0.75")
+SANITY_HIGH = Decimal(4) / 3
+#: Where NSE's `prev_close` differs from the old close, NSE has stated the
+#: adjustment itself (DRCSYSTEMS 38.15 = 381.30 / 10). It must agree with the
+#: implied factor to rounding.
+PREV_TOLERANCE = Decimal("0.01")
+
 #: The column is NUMERIC(20,10).
 FACTOR_PLACES = 10
 
@@ -145,10 +188,12 @@ STANDARD_FACTORS: tuple[tuple[str, Decimal], ...] = (
     ("1:3 bonus", Decimal(3) / 4),
     ("1:4 bonus", Decimal(4) / 5),
     ("3:2 bonus", Decimal(2) / 5),
+    ("10:1 consolidation", Decimal(10)),
+    ("100:1 consolidation", Decimal(100)),
 )
 
 _REQUIRED = ("predecessor_isin", "successor_isin", "effective_date", "factor", "evidence")
-_OPTIONAL = ("symbol",)
+_OPTIONAL = ("symbol", "gap_reason", "consolidation_record")
 
 
 class ReviewedFileError(ValueError):
@@ -167,6 +212,8 @@ class ReviewedSuccession:
     factor: Decimal | None
     evidence: str
     symbol: str | None = None
+    gap_reason: str | None = None
+    consolidation_record: str | None = None
 
 
 @dataclass(frozen=True)
@@ -184,6 +231,7 @@ class Succession:
     price_factor: Decimal | None
     evidence: str
     ratio: Decimal | None
+    covered_by: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -210,6 +258,8 @@ class Candidate:
     first_bar: date
     failed: tuple[str, ...]
     ratio: Decimal | None
+    prev_continuous: bool | None = None
+    gap_sessions: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,6 +277,19 @@ class StoreReport:
     inserted: int
     promoted: int
     skipped: int
+    cleared: int = 0
+    changed: int = 0
+
+
+@dataclass(frozen=True)
+class StoreChange:
+    """One row `store` would write: `insert`, `promote`, `clear` or `change`."""
+
+    kind: str
+    predecessor_id: int
+    successor_id: int
+    before: str
+    after: str
 
 
 @dataclass(frozen=True)
@@ -246,7 +309,9 @@ class ChainLink:
 # --- the reviewed file -------------------------------------------------------
 
 
-def _factor(value: object, where: str, problems: list[str]) -> Decimal | None:
+def _factor(
+    value: object, where: str, problems: list[str], *, consolidation: bool
+) -> Decimal | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -260,8 +325,11 @@ def _factor(value: object, where: str, problems: list[str]) -> Decimal | None:
     except InvalidOperation:
         problems.append(f"{where}: factor {value!r} is not a decimal")
         return None
-    if not factor.is_finite() or not (Decimal(0) < factor <= Decimal(1)):
-        problems.append(f"{where}: factor {value} must be > 0 and <= 1")
+    if not factor.is_finite() or factor <= 0 or (factor > 1 and not consolidation):
+        problems.append(
+            f"{where}: factor {value} must be > 0 and <= 1 "
+            "(a consolidation above 1 needs a consolidation_record)"
+        )
         return None
     exponent = factor.as_tuple().exponent
     if isinstance(exponent, int) and -exponent > FACTOR_PLACES:
@@ -283,11 +351,25 @@ def _as_date(value: object, where: str, problems: list[str]) -> date | None:
         return None
 
 
+def _optional_text(raw: dict[str, Any], key: str, where: str, problems: list[str]) -> str | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        problems.append(f"{where}: {key} must be non-empty text")
+        return None
+    if UNREVIEWED in value:
+        problems.append(f"{where}: {key} still carries the {UNREVIEWED} placeholder")
+        return None
+    return value.strip()
+
+
 def parse_reviewed(body: str) -> list[ReviewedSuccession]:
     """Parse and statically validate the reviewed file's text.
 
-    Checks that need the database (ISINs exist, adjacency, the effective
-    date) run in `scan`, because they are facts about the data, not the file.
+    Checks that need the database (ISINs exist, adjacency or a cited gap, the
+    effective date, the sanity check) run in `scan`, because they are facts
+    about the data, not the file.
     """
     doc = yaml.safe_load(body) or {}
     if not isinstance(doc, dict) or not isinstance(doc.get("successions"), list):
@@ -324,9 +406,14 @@ def parse_reviewed(body: str) -> list[ReviewedSuccession]:
         seen_pred.add(pred)
         seen_succ.add(succ)
         before = len(problems)
-        factor = _factor(raw["factor"], where, problems)
+        gap_reason = _optional_text(raw, "gap_reason", where, problems)
+        record = _optional_text(raw, "consolidation_record", where, problems)
+        factor = _factor(raw["factor"], where, problems, consolidation=record is not None)
         effective = _as_date(raw["effective_date"], where, problems)
         if len(problems) > before or effective is None:
+            continue
+        if record is not None and (factor is None or factor <= 1):
+            problems.append(f"{where}: consolidation_record is only for a factor above 1")
             continue
         symbol = raw.get("symbol")
         entries.append(
@@ -337,6 +424,8 @@ def parse_reviewed(body: str) -> list[ReviewedSuccession]:
                 factor=factor,
                 evidence=evidence.strip(),
                 symbol=None if symbol is None else str(symbol),
+                gap_reason=gap_reason,
+                consolidation_record=record,
             )
         )
     if problems:
@@ -375,6 +464,95 @@ class _Action:
     factor: Decimal
 
 
+@dataclass(frozen=True)
+class _Switch:
+    """The two bars either side of a switch."""
+
+    old_close: Decimal
+    new_open: Decimal
+    new_close: Decimal
+    new_prev: Decimal
+
+    @property
+    def ratio(self) -> Decimal | None:
+        return self.new_open / self.old_close if self.old_close > 0 else None
+
+    @property
+    def prev_continuous(self) -> bool:
+        return self.new_prev == self.old_close
+
+
+class _Bars:
+    """Primary-key point lookups on `candles_daily`, cached.
+
+    **One lookup per bar, deliberately.** A first version sent every key as
+    one row-value `IN ((id, day), ...)` list; against the real hypertable (918
+    pairs) its backend was OOM-killed and Postgres restarted every session on
+    the owner's live stack (2026-12-05). A point lookup on the primary key
+    cannot plan into a chunk-wide scan.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+        self._cache: dict[tuple[int, date], tuple[Decimal, Decimal, Decimal] | None] = {}
+
+    async def bar(self, instrument_id: int, day: date) -> tuple[Decimal, Decimal, Decimal] | None:
+        key = (instrument_id, day)
+        if key not in self._cache:
+            row = (
+                await self._session.execute(
+                    select(CandleDaily.open, CandleDaily.close, CandleDaily.prev_close).where(
+                        CandleDaily.instrument_id == instrument_id,
+                        CandleDaily.trade_date == day,
+                    )
+                )
+            ).first()
+            self._cache[key] = None if row is None else (row[0], row[1], row[2])
+        return self._cache[key]
+
+    async def switch(self, old: _Listing, new: _Listing) -> _Switch | None:
+        last = await self.bar(old.id, old.last)
+        first = await self.bar(new.id, new.first)
+        if last is None or first is None:
+            return None
+        return _Switch(old_close=last[1], new_open=first[0], new_close=first[1], new_prev=first[2])
+
+
+def action_matches_chain(
+    isin: str, symbol: str, member_isins: Iterable[str], member_symbols: Iterable[str]
+) -> bool:
+    """S-C's match of a corporate action to a chain: exact ISIN, symbol, or issuer prefix.
+
+    **Task 2's linker must use this same predicate.** `scan` decides a switch
+    is covered (no factor stored) by it; a linker that matched more loosely
+    would link an action this scan did not count, and a reviewed factor would
+    then scale the switch a second time (S-F). `store`'s reconciliation clears
+    such a factor on its next run, but only once the action is in the table.
+
+    - The symbol alone suffices: NSE's feed sometimes files a split under a
+      placeholder (`IN0000000000`, KSHITIJPOL 2022) or another issuer's ISIN
+      (PREMIERPOL 2024). The chain is built only from accepted successions,
+      so a symbol reused by an unrelated company after a gap is never a member.
+    - The 9-character prefix alone suffices only for an issuer ISIN (`INE`).
+      A mutual-fund prefix (`INF`) names the fund house, shared by every ETF
+      it runs -- ICICI split several on the same day -- so it never suffices.
+    """
+    isins = set(member_isins)
+    if isin in isins or symbol in set(member_symbols):
+        return True
+    return isin.startswith("INE") and isin[:9] in {m[:9] for m in isins if m.startswith("INE")}
+
+
+def _matching(
+    actions: Iterable[_Action], ids: set[int], isins: set[str], symbols: frozenset[str]
+) -> tuple[_Action, ...]:
+    return tuple(
+        a
+        for a in actions
+        if a.instrument_id in ids or action_matches_chain(a.isin, a.symbol, isins, symbols)
+    )
+
+
 @dataclass
 class _Facts:
     listings: dict[int, _Listing]
@@ -391,41 +569,27 @@ class _Facts:
     def adjacent(self, old: _Listing, new: _Listing) -> bool:
         return self.next_session(old.last) == new.first
 
-    def covering(self, old: _Listing, new: _Listing) -> _Action | None:
-        """A split/bonus on the switch day that is, or Task 2's rule will be, linked to the pair."""
-        ids = {old.id, new.id}
-        isins = {old.isin, new.isin}
-        symbols = self.symbols[old.id] | self.symbols[new.id]
-        for action in self.actions.get(new.first, ()):
-            if action.instrument_id in ids or action_matches_chain(
-                action.isin, action.symbol, isins, symbols
-            ):
-                return action
-        return None
+    def sessions_between(self, old: _Listing, new: _Listing) -> int:
+        """Sessions strictly after the old's last bar and before the new's first."""
+        return max(0, bisect_left(self.sessions, new.first) - bisect_right(self.sessions, old.last))
 
+    def covering(self, old: _Listing, new: _Listing) -> tuple[_Action, ...]:
+        """Splits/bonuses ex after the old's last bar, up to the new's first, on this chain.
 
-def action_matches_chain(
-    isin: str, symbol: str, member_isins: Iterable[str], member_symbols: Iterable[str]
-) -> bool:
-    """S-C's match of a corporate action to a chain: exact ISIN, symbol, or issuer prefix.
-
-    **Task 2's linker must use this same predicate.** `scan` decides a switch
-    is covered (no factor stored) by it; a linker that matched more loosely
-    would link an action this scan did not count, and a reviewed factor would
-    then scale the switch a second time (S-F).
-
-    - The symbol alone suffices: NSE's feed sometimes files a split under a
-      placeholder (`IN0000000000`, KSHITIJPOL 2022) or another issuer's ISIN
-      (PREMIERPOL 2024). The chain is built only from accepted successions,
-      so a symbol reused by an unrelated company after a gap is never a member.
-    - The 9-character prefix alone suffices only for an issuer ISIN (`INE`).
-      A mutual-fund prefix (`INF`) names the fund house, shared by every ETF
-      it runs -- ICICI split several on the same day -- so it never suffices.
-    """
-    isins = set(member_isins)
-    if isin in isins or symbol in set(member_symbols):
-        return True
-    return isin.startswith("INE") and isin[:9] in {m[:9] for m in isins if m.startswith("INE")}
+        For an adjacent pair that is the switch day (and any holiday before
+        it). For a reviewed gap it is the gap: an ex-date no one traded on.
+        """
+        found: list[_Action] = []
+        day = old.last + timedelta(days=1)
+        while day <= new.first:
+            found.extend(self.actions.get(day, ()))
+            day += timedelta(days=1)
+        return _matching(
+            found,
+            {old.id, new.id},
+            {old.isin, new.isin},
+            self.symbols[old.id] | self.symbols[new.id],
+        )
 
 
 async def _load_facts(session: AsyncSession) -> _Facts:
@@ -506,46 +670,15 @@ async def _load_facts(session: AsyncSession) -> _Facts:
     )
 
 
-async def _ratios(
-    session: AsyncSession, pairs: Iterable[tuple[_Listing, _Listing]]
-) -> dict[tuple[int, int], Decimal]:
-    """`new.open(first) / old.close(last)` for each pair.
-
-    **One primary-key lookup per bar, deliberately.** The first version sent
-    every key as one row-value `IN ((id, day), ...)` list. Against the real
-    `candles_daily` hypertable (918 pairs) that statement's backend was
-    OOM-killed, and Postgres restarted every session on the owner's live
-    stack (2026-12-05, Task 1 report). A point lookup on the primary key is
-    a few hundred microseconds and cannot plan into a chunk-wide scan.
-    """
-    bars: dict[tuple[int, date], tuple[Decimal, Decimal]] = {}
-
-    async def bar(instrument_id: int, day: date) -> tuple[Decimal, Decimal] | None:
-        if (instrument_id, day) not in bars:
-            row = (
-                await session.execute(
-                    select(CandleDaily.open, CandleDaily.close).where(
-                        CandleDaily.instrument_id == instrument_id,
-                        CandleDaily.trade_date == day,
-                    )
-                )
-            ).first()
-            if row is None:
-                return None
-            bars[(instrument_id, day)] = (row[0], row[1])
-        return bars[(instrument_id, day)]
-
-    out: dict[tuple[int, int], Decimal] = {}
-    for o, n in pairs:
-        last = await bar(o.id, o.last)
-        first = await bar(n.id, n.first)
-        if last is not None and first is not None and last[1] > 0:
-            out[(o.id, n.id)] = first[0] / last[1]
-    return out
-
-
 def _is_jump(ratio: Decimal | None) -> bool:
     return ratio is not None and not (BAND_LOW <= ratio <= BAND_HIGH)
+
+
+def _product(actions: Iterable[_Action]) -> Decimal:
+    out = Decimal(1)
+    for action in actions:
+        out *= action.factor
+    return out
 
 
 def _snap(ratio: Decimal) -> tuple[Decimal, str]:
@@ -555,6 +688,28 @@ def _snap(ratio: Decimal) -> tuple[Decimal, str]:
 
 def _show(ratio: Decimal | None) -> str:
     return "n/a" if ratio is None else str(ratio.quantize(Decimal("0.0001"), ROUND_HALF_UP))
+
+
+def _sanity(where: str, switch: _Switch, expected: Decimal) -> str | None:
+    """RULING 4: does the switch agree with the factor a reviewed entry implies?"""
+    if switch.old_close <= 0:
+        return f"{where}: the predecessor's last close is not positive"
+    closes = switch.new_close / switch.old_close
+    fit = closes / expected
+    if not (SANITY_LOW <= fit <= SANITY_HIGH):
+        return (
+            f"{where}: the switch disagrees with factor {expected.normalize()}: first close "
+            f"{switch.new_close} / last close {switch.old_close} = {_show(closes)}, which is "
+            f"{_show(fit)} x the factor (allowed {SANITY_LOW} to {_show(SANITY_HIGH)})"
+        )
+    if not switch.prev_continuous:
+        stated = switch.new_prev / switch.old_close
+        if abs(stated / expected - 1) > PREV_TOLERANCE:
+            return (
+                f"{where}: NSE's prev_close {switch.new_prev} states factor {_show(stated)} "
+                f"against the last close {switch.old_close}, not {expected.normalize()}"
+            )
+    return None
 
 
 # --- the scan ----------------------------------------------------------------
@@ -573,11 +728,18 @@ def _failed(facts: _Facts, old: _Listing, new: _Listing) -> tuple[str, ...]:
     return tuple(failed)
 
 
+def _fund_house(listing: _Listing) -> str | None:
+    return listing.isin[:7] if listing.isin.startswith("INF") else None
+
+
 def _candidate_pairs(facts: _Facts) -> set[tuple[int, int]]:
-    """Ordered pairs sharing a symbol or an issuer prefix, the old ending first."""
+    """Ordered pairs sharing a symbol, an issuer prefix or a fund house, the old ending first."""
     groups: dict[tuple[str, str], set[int]] = defaultdict(set)
     for iid, listing in facts.listings.items():
         groups[("prefix", listing.prefix)].add(iid)
+        house = _fund_house(listing)
+        if house is not None:
+            groups[("house", house)].add(iid)
         for symbol in facts.symbols[iid]:
             groups[("symbol", symbol)].add(iid)
     pairs: set[tuple[int, int]] = set()
@@ -589,8 +751,15 @@ def _candidate_pairs(facts: _Facts) -> set[tuple[int, int]]:
     return pairs
 
 
-def _resolve_reviewed(
-    facts: _Facts, reviewed: Sequence[ReviewedSuccession]
+def _is_fund_house_reissue(
+    facts: _Facts, old: _Listing, new: _Listing, failed: tuple[str, ...]
+) -> bool:
+    house = _fund_house(old)
+    return failed == (SYMBOL, PREFIX) and house is not None and house == _fund_house(new)
+
+
+async def _resolve_reviewed(
+    facts: _Facts, bars: _Bars, reviewed: Sequence[ReviewedSuccession]
 ) -> tuple[dict[tuple[int, int], ReviewedSuccession], list[str]]:
     resolved: dict[tuple[int, int], ReviewedSuccession] = {}
     problems: list[str] = []
@@ -617,16 +786,33 @@ def _resolve_reviewed(
                 f"first bar {new.first}"
             )
             continue
-        if not facts.adjacent(old, new):
+        gap = facts.sessions_between(old, new)
+        if new.first <= old.last or gap > MAX_REVIEWED_GAP or (gap and entry.gap_reason is None):
             problems.append(
                 f"{where}: not adjacent: {old.isin} last bar {old.last}, next session "
-                f"{facts.next_session(old.last)}, {new.isin} first bar {new.first}"
+                f"{facts.next_session(old.last)}, {new.isin} first bar {new.first} "
+                f"({gap} sessions between; a reviewed gap needs gap_reason and at most "
+                f"{MAX_REVIEWED_GAP})"
             )
             continue
         if entry.symbol is not None and entry.symbol not in (old.symbol, new.symbol):
             problems.append(
                 f"{where}: symbol {entry.symbol} is neither {old.symbol} nor {new.symbol}"
             )
+            continue
+        switch = await bars.switch(old, new)
+        if switch is None:
+            problems.append(f"{where}: the switch's bars cannot be read")
+            continue
+        covering = facts.covering(old, new)
+        expected = (
+            _product(covering)
+            if covering
+            else (entry.factor if entry.factor is not None else Decimal(1))
+        )
+        insane = _sanity(where, switch, expected)
+        if insane is not None:
+            problems.append(insane)
             continue
         resolved[(old.id, new.id)] = entry
     return resolved, problems
@@ -649,18 +835,24 @@ async def scan(
     in `rejected_reviewed` instead of letting one stop detection.
     """
     facts = await _load_facts(session)
-    resolved, problems = _resolve_reviewed(facts, reviewed)
+    bars = _Bars(session)
+    resolved, problems = await _resolve_reviewed(facts, bars, reviewed)
     if problems and strict:
         raise ReviewedFileError(problems)
 
+    listings = facts.listings
     accepted: list[tuple[int, int]] = []
     single: dict[tuple[int, int], tuple[str, ...]] = {}
+    houses: dict[tuple[int, int], tuple[str, ...]] = {}
     for o, n in _candidate_pairs(facts):
-        failed = _failed(facts, facts.listings[o], facts.listings[n])
+        old, new = listings[o], listings[n]
+        failed = _failed(facts, old, new)
         if not failed:
             accepted.append((o, n))
         elif len(failed) == 1:
             single[(o, n)] = failed
+        elif _is_fund_house_reissue(facts, old, new, failed):
+            houses[(o, n)] = failed
     preds: dict[int, int] = defaultdict(int)
     succs: dict[int, int] = defaultdict(int)
     for o, n in accepted:
@@ -679,54 +871,55 @@ async def scan(
     for o, n in auto_pairs:
         if o in manual_preds or n in manual_succs:
             conflicts.append(
-                f"reviewed entry overrides auto pair {facts.listings[o].isin} -> "
-                f"{facts.listings[n].isin}"
+                f"reviewed entry overrides auto pair {listings[o].isin} -> {listings[n].isin}"
             )
         else:
             kept_auto.append((o, n))
 
     consumed_preds = {o for o, _ in kept_auto} | manual_preds
     consumed_succs = {n for _, n in kept_auto} | manual_succs
-    review_pairs = [
-        pair for pair in single if pair[0] not in consumed_preds and pair[1] not in consumed_succs
-    ]
 
-    listings = facts.listings
-    ratios = await _ratios(
-        session,
-        [(listings[o], listings[n]) for o, n in kept_auto + manual_pairs + review_pairs],
-    )
+    def free(pair: tuple[int, int]) -> bool:
+        return pair[0] not in consumed_preds and pair[1] not in consumed_succs
+
+    review_pairs = [pair for pair in single if free(pair)]
+    house_pairs = [pair for pair in houses if free(pair)]
 
     result = SuccessionScan(conflicts=conflicts, rejected_reviewed=problems)
     for pairs, rule in ((kept_auto, AUTO), (manual_pairs, MANUAL)):
         for o, n in sorted(pairs, key=lambda p: (listings[p[1]].first, listings[p[0]].symbol)):
             old, new = listings[o], listings[n]
-            ratio = ratios.get((o, n))
+            switch = await bars.switch(old, new)
+            ratio = switch.ratio if switch is not None else None
             entry = resolved.get((o, n))
-            covering = facts.covering(old, new) if _is_jump(ratio) or entry else None
+            covering = facts.covering(old, new)
             evidence = (
                 _auto_evidence(old, new, ratio)
                 if rule == AUTO
                 else f"manual (reviewed): {entry.evidence if entry else ''}"
             )
+            if entry is not None and rule == MANUAL:
+                if entry.gap_reason:
+                    evidence += f"; gap: {entry.gap_reason}"
+                if entry.consolidation_record:
+                    evidence += f"; consolidation record: {entry.consolidation_record}"
             factor: Decimal | None = None
             status = ACTIVE
-            if covering is not None and _is_jump(ratio):
-                evidence += (
-                    f"; covered by {covering.kind} #{covering.id} ({covering.isin}) ex "
-                    f"{new.first} factor {covering.factor.normalize()}"
+            if covering:
+                evidence += "; covered by " + ", ".join(
+                    f"{a.kind} #{a.id} ({a.isin}) factor {a.factor.normalize()}" for a in covering
                 )
             if entry is not None:
                 if rule == AUTO:
                     evidence += f"; reviewed: {entry.evidence}"
-                if entry.factor is not None and covering is not None:
+                if entry.factor is not None and covering:
                     conflicts.append(
                         f"{old.isin} -> {new.isin}: reviewed factor {entry.factor} refused: "
-                        f"{covering.kind} #{covering.id} already covers the switch (S-F)"
+                        f"{covering[0].kind} #{covering[0].id} already covers the switch (S-F)"
                     )
                 else:
                     factor = entry.factor
-            elif _is_jump(ratio) and covering is None:
+            elif _is_jump(ratio) and not covering:
                 status = NEEDS_FACTOR
                 evidence += "; uncovered jump: needs a reviewed factor"
             succession = Succession(
@@ -741,6 +934,7 @@ async def scan(
                 price_factor=factor,
                 evidence=evidence,
                 ratio=ratio,
+                covered_by=tuple(a.id for a in covering),
             )
             (result.auto if rule == AUTO else result.manual).append(succession)
             if status == NEEDS_FACTOR and ratio is not None:
@@ -753,8 +947,17 @@ async def scan(
                         label,
                     )
                 )
-    for o, n in sorted(review_pairs, key=lambda p: (listings[p[1]].first, p)):
+    candidates: list[tuple[tuple[int, int], tuple[str, ...]]] = [
+        (pair, single[pair]) for pair in review_pairs
+    ]
+    for pair in house_pairs:
+        candidates.append((pair, houses[pair]))
+    for (o, n), failed in sorted(candidates, key=lambda c: (listings[c[0][1]].first, c[0])):
         old, new = listings[o], listings[n]
+        switch = await bars.switch(old, new)
+        continuous = switch.prev_continuous if switch is not None else None
+        if failed == (SYMBOL, PREFIX) and not continuous:
+            continue  # a fund-house sibling, not a re-issue: NSE's prev_close says so
         result.review.append(
             Candidate(
                 predecessor_id=o,
@@ -765,26 +968,197 @@ async def scan(
                 successor_symbol=new.symbol,
                 last_bar=old.last,
                 first_bar=new.first,
-                failed=single[(o, n)],
-                ratio=ratios.get((o, n)),
+                failed=failed,
+                ratio=switch.ratio if switch is not None else None,
+                prev_continuous=continuous,
+                gap_sessions=facts.sessions_between(old, new),
             )
         )
     return result
 
 
-# --- store -------------------------------------------------------------------
+# --- store: insert, then reconcile -------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Stored:
+    successor_id: int
+    rule: str
+    status: str
+    price_factor: Decimal | None
+    evidence: str
+
+
+def _state(status: str, factor: Decimal | None) -> str:
+    return f"{status} factor {factor.normalize() if factor is not None else 'null'}"
+
+
+def _decide(row: _Stored, s: Succession) -> tuple[str, str, Decimal | None] | None:
+    """What reconciling `row` to the scan's `s` writes: (kind, status, factor), or nothing.
+
+    - A different pairing for the same predecessor is left alone (skipped).
+    - A `manual` row survives an `auto` re-detection, **except** that a factor
+      it holds is cleared once a corporate action covers the switch.
+    - Otherwise the row converges to the scan: `promote` from `needs_factor`,
+      `clear` a factor an action now covers, or `change`.
+    """
+    if row.successor_id != s.successor_id:
+        return None
+    if row.rule == MANUAL and s.rule == AUTO:
+        if row.price_factor is not None and s.covered_by:
+            return ("clear", ACTIVE, None)
+        return None
+    if row.status == s.status and row.price_factor == s.price_factor:
+        return None
+    if row.status == NEEDS_FACTOR and s.status == ACTIVE:
+        return ("promote", s.status, s.price_factor)
+    if row.price_factor is not None and s.price_factor is None and s.covered_by:
+        return ("clear", s.status, None)
+    return ("change", s.status, s.price_factor)
+
+
+async def _stale_factors(
+    session: AsyncSession, scanned: set[int]
+) -> list[tuple[int, int, Decimal, str, tuple[int, ...]]]:
+    """Stored rows the scan did not produce whose factor an action now covers.
+
+    The sweep behind RULING 1's convergence: a `manual` row whose file entry
+    was removed is not in the scan, yet a covering action must still clear it.
+    Small queries only: a stored row, its two instruments, one max(trade_date)
+    on one instrument, and actions bounded by `ex_date`.
+    """
+    out: list[tuple[int, int, Decimal, str, tuple[int, ...]]] = []
+    rows = (
+        await session.execute(
+            select(
+                InstrumentSuccession.predecessor_id,
+                InstrumentSuccession.successor_id,
+                InstrumentSuccession.price_factor,
+                InstrumentSuccession.evidence,
+                InstrumentSuccession.effective_date,
+            ).where(InstrumentSuccession.price_factor.is_not(None))
+        )
+    ).tuples()
+    for pred, succ, factor, evidence, effective in list(rows):
+        if pred in scanned or factor is None:
+            continue
+        ends = (
+            await session.execute(
+                select(Instrument.id, Instrument.isin, Instrument.symbol).where(
+                    Instrument.id.in_([pred, succ])
+                )
+            )
+        ).tuples()
+        isins: set[str] = set()
+        symbols: set[str] = set()
+        for _, isin, symbol in ends:
+            isins.add(isin)
+            symbols.add(symbol)
+        for old_symbol, new_symbol in (
+            await session.execute(
+                select(InstrumentSymbolChange.old_symbol, InstrumentSymbolChange.new_symbol).where(
+                    InstrumentSymbolChange.instrument_id.in_([pred, succ])
+                )
+            )
+        ).tuples():
+            symbols.update((old_symbol, new_symbol))
+        last = await session.scalar(
+            select(func.max(CandleDaily.trade_date)).where(CandleDaily.instrument_id == pred)
+        )
+        if last is None:
+            continue
+        actions = [
+            _Action(aid, linked, isin, symbol, kind, f)
+            for aid, linked, isin, symbol, kind, f in (
+                await session.execute(
+                    select(
+                        CorporateAction.id,
+                        CorporateAction.instrument_id,
+                        CorporateAction.isin,
+                        CorporateAction.symbol,
+                        CorporateAction.kind,
+                        CorporateAction.price_factor,
+                    ).where(
+                        CorporateAction.ex_date > last,
+                        CorporateAction.ex_date <= effective,
+                        CorporateAction.kind.in_([ActionKind.SPLIT.value, ActionKind.BONUS.value]),
+                        CorporateAction.price_factor.is_not(None),
+                    )
+                )
+            ).tuples()
+            if f is not None
+        ]
+        covering = _matching(actions, {pred, succ}, isins, frozenset(symbols))
+        if covering:
+            out.append((pred, succ, factor, evidence, tuple(a.id for a in covering)))
+    return out
+
+
+async def _existing(session: AsyncSession) -> dict[int, _Stored]:
+    return {
+        pred: _Stored(succ, rule, status, factor, evidence)
+        for pred, succ, rule, status, factor, evidence in (
+            await session.execute(
+                select(
+                    InstrumentSuccession.predecessor_id,
+                    InstrumentSuccession.successor_id,
+                    InstrumentSuccession.rule,
+                    InstrumentSuccession.status,
+                    InstrumentSuccession.price_factor,
+                    InstrumentSuccession.evidence,
+                )
+            )
+        ).tuples()
+    }
+
+
+async def plan_store(session: AsyncSession, found: SuccessionScan) -> list[StoreChange]:
+    """What `store` would write, read-only. The dry run prints it once `0022` exists."""
+    existing = await _existing(session)
+    taken = {row.successor_id for row in existing.values()}
+    changes: list[StoreChange] = []
+    for s in [*found.auto, *found.manual]:
+        row = existing.get(s.predecessor_id)
+        after = _state(s.status, s.price_factor)
+        if row is None:
+            if s.successor_id not in taken:
+                changes.append(StoreChange("insert", s.predecessor_id, s.successor_id, "-", after))
+            continue
+        decided = _decide(row, s)
+        if decided is not None:
+            kind, status, factor = decided
+            changes.append(
+                StoreChange(
+                    kind,
+                    s.predecessor_id,
+                    s.successor_id,
+                    _state(row.status, row.price_factor),
+                    _state(status, factor),
+                )
+            )
+    scanned = {s.predecessor_id for s in [*found.auto, *found.manual]}
+    for pred, succ, factor, _, ids in await _stale_factors(session, scanned):
+        changes.append(
+            StoreChange(
+                "clear", pred, succ, _state(ACTIVE, factor), f"active factor null (#{ids[0]})"
+            )
+        )
+    return changes
 
 
 async def store(session: AsyncSession, found: SuccessionScan, *, clock: Clock) -> StoreReport:
-    """Insert-only. Flushes; the caller commits.
+    """Insert, then reconcile (RULING 1). Flushes; the caller commits.
 
-    `INSERT ... ON CONFLICT DO NOTHING` is the gate, so an existing row -- a
-    `manual` one above all -- is never overwritten by a re-detection. The one
-    update promotes a `needs_factor` row to `active` once a reviewed entry
-    gives the same pair a factor (or rules it needs none).
+    `INSERT ... ON CONFLICT DO NOTHING` is the insert gate, so a `manual` row
+    is never overwritten by an auto re-detection. A row that already exists is
+    reconciled to the scan by `_decide`, and `_stale_factors` sweeps stored
+    rows the scan did not produce. **A stored factor whose switch a corporate
+    action now covers is cleared**, so a switch is never scaled twice.
+    Re-running converges to a fresh scan.
     """
     now = clock.now()
-    inserted = promoted = skipped = 0
+    note = f"reconciled {now.date().isoformat()}"
+    counts = {"insert": 0, "promote": 0, "clear": 0, "change": 0, "skip": 0}
     for s in [*found.auto, *found.manual]:
         stmt = (
             insert(InstrumentSuccession)
@@ -801,33 +1175,69 @@ async def store(session: AsyncSession, found: SuccessionScan, *, clock: Clock) -
             .on_conflict_do_nothing()
         )
         if cast("CursorResult[Any]", await session.execute(stmt)).rowcount:
-            inserted += 1
+            counts["insert"] += 1
             continue
-        if s.status == ACTIVE:
-            promote = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    update(InstrumentSuccession)
-                    .where(
-                        InstrumentSuccession.predecessor_id == s.predecessor_id,
-                        InstrumentSuccession.successor_id == s.successor_id,
-                        InstrumentSuccession.status == NEEDS_FACTOR,
-                    )
-                    .values(status=ACTIVE, price_factor=s.price_factor, evidence=s.evidence)
-                ),
+        row = (
+            await session.execute(
+                select(
+                    InstrumentSuccession.successor_id,
+                    InstrumentSuccession.rule,
+                    InstrumentSuccession.status,
+                    InstrumentSuccession.price_factor,
+                    InstrumentSuccession.evidence,
+                ).where(InstrumentSuccession.predecessor_id == s.predecessor_id)
             )
-            if promote.rowcount:
-                promoted += 1
-                continue
-        skipped += 1
+        ).first()
+        decided = None if row is None else _decide(_Stored(*row), s)
+        if row is None or decided is None:
+            counts["skip"] += 1
+            continue
+        kind, status, factor = decided
+        stored = _Stored(*row)
+        evidence = (
+            stored.evidence if stored.rule == MANUAL and s.rule == AUTO else s.evidence
+        ) + f"; {note}: was {_state(stored.status, stored.price_factor)}"
+        await session.execute(
+            update(InstrumentSuccession)
+            .where(InstrumentSuccession.predecessor_id == s.predecessor_id)
+            .values(status=status, price_factor=factor, evidence=evidence)
+        )
+        if kind == "clear":
+            log.warning(
+                "succession %s -> %s: stored factor %s cleared, an action now covers it",
+                s.predecessor_isin,
+                s.successor_isin,
+                stored.price_factor,
+            )
+        counts[kind] += 1
+    scanned = {s.predecessor_id for s in [*found.auto, *found.manual]}
+    for pred, _, factor, evidence, ids in await _stale_factors(session, scanned):
+        await session.execute(
+            update(InstrumentSuccession)
+            .where(InstrumentSuccession.predecessor_id == pred)
+            .values(
+                status=ACTIVE,
+                price_factor=None,
+                evidence=f"{evidence}; {note}: factor {factor.normalize()} cleared, "
+                f"action #{ids[0]} now covers the switch",
+            )
+        )
+        log.warning("succession from %s: stored factor %s cleared (#%s)", pred, factor, ids[0])
+        counts["clear"] += 1
     await session.flush()
-    return StoreReport(inserted, promoted, skipped)
+    return StoreReport(
+        inserted=counts["insert"],
+        promoted=counts["promote"],
+        skipped=counts["skip"],
+        cleared=counts["clear"],
+        changed=counts["change"],
+    )
 
 
 async def detect_successions(
     session: AsyncSession, *, clock: Clock, reviewed_path: Path = REVIEWED_PATH
 ) -> int:
-    """The nightly hook (Task 2 wires it): detect, then store. Returns rows inserted or promoted.
+    """The nightly hook (Task 2 wires it): detect, then store. Returns rows written.
 
     Lenient: a reviewed entry the data does not yet support (its successor's
     ISIN has not appeared) is logged and skipped.
@@ -838,7 +1248,7 @@ async def detect_successions(
     for conflict in found.conflicts:
         log.warning("succession conflict: %s", conflict)
     report = await store(session, found, clock=clock)
-    return report.inserted + report.promoted
+    return report.inserted + report.promoted + report.cleared + report.changed
 
 
 # --- the service functions research and trading call (S-J) -------------------
@@ -913,6 +1323,15 @@ async def chain_members(session: AsyncSession, instrument_id: int) -> list[Chain
 class RunReport:
     scan: SuccessionScan
     stored: StoreReport | None
+    plan: list[StoreChange] | None = None
+
+
+async def _table_exists(session: AsyncSession) -> bool:
+    return bool(
+        await session.scalar(
+            text("SELECT to_regclass('public.instrument_successions') IS NOT NULL")
+        )
+    )
 
 
 async def run_successions(
@@ -921,14 +1340,17 @@ async def run_successions(
     """`make successions [WRITE=1]`. A dry run sets its transaction READ ONLY first.
 
     So a scan that wrote anyway is refused by Postgres, not merely skipped by
-    this process. The dry run reads no stored succession, so it runs before
-    `0022` is applied. The transaction is rolled back unless `write`.
+    this process. Once `0022` exists the dry run also plans the store. The
+    transaction is rolled back unless `write`.
     """
     if not write:
         await session.execute(text("SET TRANSACTION READ ONLY"))
     try:
         found = await scan(session, load_reviewed(reviewed_path))
         stored = await store(session, found, clock=clock) if write else None
+        plan = (
+            None if write or not await _table_exists(session) else await plan_store(session, found)
+        )
     except BaseException:
         await session.rollback()
         raise
@@ -936,13 +1358,20 @@ async def run_successions(
         await session.commit()
     else:
         await session.rollback()
-    return RunReport(found, stored)
+    return RunReport(found, stored, plan)
 
 
 def _yaml_entry(
-    symbol: str, pred: str, succ: str, effective: date, factor: Decimal | None, note: str
+    symbol: str,
+    pred: str,
+    succ: str,
+    effective: date,
+    factor: Decimal | None,
+    note: str,
+    *,
+    gap: int = 0,
 ) -> list[str]:
-    return [
+    lines = [
         f"  - symbol: {symbol}",
         f"    predecessor_isin: {pred}",
         f"    successor_isin: {succ}",
@@ -950,6 +1379,13 @@ def _yaml_entry(
         f"    factor: {json.dumps(str(factor)) if factor is not None else 'null'}",
         f"    evidence: {json.dumps(f'{UNREVIEWED}: {note}; cite the NSE record that pins this')}",
     ]
+    if gap:
+        lines.append(f'    gap_reason: "{UNREVIEWED}: {gap} sessions with no trade; why?"')
+    return lines
+
+
+def _prev(flag: bool | None) -> str:
+    return {True: "prev ok", False: "prev differs", None: "prev n/a"}[flag]
 
 
 def render(report: RunReport) -> list[str]:
@@ -964,7 +1400,21 @@ def render(report: RunReport) -> list[str]:
     if report.stored is not None:
         done = report.stored
         lines.append(
-            f"stored: inserted {done.inserted}, promoted {done.promoted}, skipped {done.skipped}"
+            f"stored: inserted {done.inserted}, promoted {done.promoted}, cleared "
+            f"{done.cleared}, changed {done.changed}, skipped {done.skipped}"
+        )
+    if report.plan is not None:
+        kinds: dict[str, int] = defaultdict(int)
+        for change in report.plan:
+            kinds[change.kind] += 1
+        lines.append(
+            "store would: "
+            + ", ".join(f"{k} {kinds[k]}" for k in ("insert", "promote", "clear", "change"))
+        )
+        lines.extend(
+            f"   {c.kind} {c.predecessor_id} -> {c.successor_id}: {c.before} => {c.after}"
+            for c in report.plan
+            if c.kind != "insert"
         )
     for title, items in (
         ("conflicts", found.conflicts),
@@ -984,7 +1434,8 @@ def render(report: RunReport) -> list[str]:
         lines.append(
             f"   {c.predecessor_symbol}/{c.successor_symbol} {c.predecessor_isin} -> "
             f"{c.successor_isin} last {c.last_bar} first {c.first_bar} "
-            f"failed {','.join(c.failed)} ratio {_show(c.ratio)}"
+            f"failed {','.join(c.failed)} ratio {_show(c.ratio)} {_prev(c.prev_continuous)}"
+            + (f" gap {c.gap_sessions}" if c.gap_sessions else "")
         )
     lines.append(f"-- paste-ready YAML ({UNREVIEWED}: the validator refuses it until reviewed)")
     lines.append("successions:")
@@ -999,7 +1450,10 @@ def render(report: RunReport) -> list[str]:
             f"ratio {_show(p.raw_ratio)} suggests {p.label}",
         )
     for c in found.review:
-        if c.failed in ((SYMBOL,), (PREFIX,)):
+        pasteable = c.failed in ((SYMBOL,), (PREFIX,), (SYMBOL, PREFIX)) or (
+            c.failed == (ADJACENCY,) and c.gap_sessions <= MAX_REVIEWED_GAP
+        )
+        if pasteable:
             proposed = _snap(c.ratio)[0] if _is_jump(c.ratio) and c.ratio is not None else None
             lines += _yaml_entry(
                 c.successor_symbol,
@@ -1007,7 +1461,8 @@ def render(report: RunReport) -> list[str]:
                 c.successor_isin,
                 c.first_bar,
                 proposed,
-                f"failed {c.failed[0]}; ratio {_show(c.ratio)}",
+                f"failed {','.join(c.failed)}; ratio {_show(c.ratio)}; {_prev(c.prev_continuous)}",
+                gap=c.gap_sessions,
             )
     return lines
 
@@ -1031,7 +1486,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Detect ISIN successions and store them. Dry run by default, inside a "
-            "READ ONLY transaction. Insert-only: never overwrites a stored row."
+            "READ ONLY transaction. Inserts new rows and reconciles existing ones."
         )
     )
     parser.add_argument("--write", action="store_true", help="store (default: dry run)")

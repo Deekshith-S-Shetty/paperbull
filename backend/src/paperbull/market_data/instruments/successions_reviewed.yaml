@@ -20,6 +20,13 @@
 # pins a factor (residue, Task 1 report): JSLL INE0J5801011 -> INE0J5801029
 # (2025-06-12) and GICL INE947T01014 -> INE947T01022 (2025-10-15).
 #
+# Two optional fields (fix round, RULING 3), for reviewed entries only:
+#   gap_reason            a pair may span up to 5 sessions in which neither ISIN
+#                         traded, when this says why (typically a no-trade ex-date);
+#   consolidation_record  a factor above 1 (a consolidation) must cite its record.
+# Every entry must also pass the sanity check (RULING 4): the switch's first
+# close / last close within [0.75, 4/3] of the factor it implies.
+#
 # `make successions` prints any pair still needing review as a paste-ready
 # block marked UNREVIEWED; the validator refuses that marker.
 
@@ -146,8 +153,8 @@ successions:
     predecessor_isin: INF179KC1DA9
     successor_isin: INF179KC1HS2
     effective_date: 2023-10-20
-    factor: "0.0999808695"
-    evidence: "unit split ex on the switch day; the factor is the record's literal new/old face value (41.81 / 418.18, as parse_subject computes it). The record prints the new face value at 2 dp where its siblings print 3, so the split is probably exactly 1:10 (0.1); ruling T1-R6. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNEXT50 INF179KC1DA9 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 418.18/- Per Share To Rs 41.81/- Per Share\""
+    factor: "0.1"
+    evidence: "unit split ex on the switch day; factor 0.1: the record's face values, printed to 2 dp (41.81 / 418.18 = 0.09998), are a 1:10 sub-division truncated, as every sibling split that day is 1:10 and units are issued whole (fix round, RULING 5). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCNEXT50 INF179KC1DA9 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 418.18/- Per Share To Rs 41.81/- Per Share\""
   - symbol: HDFCNIF100
     predecessor_isin: INF179KC1DB7
     successor_isin: INF179KC1HR4
@@ -164,8 +171,8 @@ successions:
     predecessor_isin: INF179KC1FA4
     successor_isin: INF179KC1HT0
     effective_date: 2023-10-20
-    factor: "0.0999568780"
-    evidence: "unit split ex on the switch day; the factor is the record's literal new/old face value (11.59 / 115.95, as parse_subject computes it). The record prints the new face value at 2 dp where its siblings print 3, so the split is probably exactly 1:10 (0.1); ruling T1-R6. Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCMID150 INF179KC1FA4 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 115.95/- Per Share To Rs 11.59/- Per Share\""
+    factor: "0.1"
+    evidence: "unit split ex on the switch day; factor 0.1: the record's face values, printed to 2 dp (11.59 / 115.95 = 0.09996), are a 1:10 sub-division truncated, as every sibling split that day is 1:10 and units are issued whole (fix round, RULING 5). Record: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCMID150 INF179KC1FA4 ex 2023-10-20: \"Face Value Split (Sub-Division) - From Rs 115.95/- Per Share To Rs 11.59/- Per Share\""
   - symbol: HDFCPVTBAN
     predecessor_isin: INF179KC1DW3
     successor_isin: INF179KC1HZ7
@@ -366,3 +373,179 @@ successions:
     effective_date: 2026-09-18
     factor: "0.2"
     evidence: "SME-board record, ex on the switch day; split 10 -> 2: 0.2. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> ORIANA (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2026-09-18: \"FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE\""
+
+  # --- fix round, RULING 2: review-list pairs the rule rejects on one clause ---
+  # Each is continuous by NSE's own prev_close, and none carries a factor: the
+  # switch is continuous, or a corporate action ex on it already scales it.
+  - symbol: LTFOODS
+    predecessor_isin: INE818H01012
+    successor_isin: INE818H01020
+    effective_date: 2017-02-08
+    factor: null
+    evidence: "DAAWAT -> LTFOODS: same issuer INE818H01 (DAAWAT renamed LT Foods). The in-series 10:1 split went ex 2017-02-07, the predecessor's last session, as corporate_actions #11420 ('Fv Splt Frm Rs 10 To Re 1', stored as kind other with no factor: that in-series gap is outside successions). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2017-02-08: the successor's first prev_close 50.7000 equals the predecessor's last close 50.7000 (2017-02-07), so NSE states continuity"
+  - symbol: NIFTY1
+    predecessor_isin: INF174K01518
+    successor_isin: INF174K014P6
+    effective_date: 2017-07-28
+    factor: null
+    evidence: "KOTAKNIFTY -> NIFTY1: Kotak Nifty ETF re-issued under the same fund house; the successor is named KOTAK NIFTY ETF. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2017-07-28: the successor's first prev_close 101.1800 equals the predecessor's last close 101.1800 (2017-07-27), so NSE states continuity"
+  - symbol: CCAVENUE
+    predecessor_isin: INE483S01012
+    successor_isin: INE483S01020
+    effective_date: 2017-09-01
+    factor: null
+    evidence: "INFIBEAM -> CCAVENUE: same issuer INE483S01 (Infibeam Avenues, symbol CCAVENUE). The 10:1 split went ex 2017-08-31, the predecessor's last session: corporate_actions #12401 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2017-09-01: the successor's first prev_close 149.6500 equals the predecessor's last close 149.6500 (2017-08-31), so NSE states continuity"
+  - symbol: TARIL
+    predecessor_isin: INE763I01018
+    successor_isin: INE763I01026
+    effective_date: 2017-09-29
+    factor: null
+    evidence: "TRIL -> TARIL: same issuer INE763I01 (Transformers and Rectifiers). The 10:1 split went ex 2017-09-28, the predecessor's last session: corporate_actions #13232 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2017-09-29: the successor's first prev_close 31.8000 equals the predecessor's last close 31.8000 (2017-09-28), so NSE states continuity"
+  - symbol: UNITDSPR
+    predecessor_isin: INE854D01016
+    successor_isin: INE854D01024
+    effective_date: 2018-06-18
+    factor: null
+    evidence: "MCDOWELL-N -> UNITDSPR: same issuer INE854D01 (United Spirits). The 5:1 split went ex 2018-06-15, the predecessor's last session: corporate_actions #13695 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2018-06-18: the successor's first prev_close 677.2500 equals the predecessor's last close 677.2500 (2018-06-15), so NSE states continuity"
+  - symbol: GUJENERGY
+    predecessor_isin: INE844O01022
+    successor_isin: INE844O01030
+    effective_date: 2019-01-16
+    factor: null
+    evidence: "GUJGASLTD -> GUJENERGY: same issuer INE844O01. The 5:1 split went ex 2019-01-15, the predecessor's last session: corporate_actions #15423 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2019-01-16: the successor's first prev_close 143.3000 equals the predecessor's last close 143.3000 (2019-01-15), so NSE states continuity"
+  - symbol: HDFCSENSEX
+    predecessor_isin: INF179KB1KQ1
+    successor_isin: INF179KC1973
+    effective_date: 2021-02-19
+    factor: null
+    evidence: "HDFCSENETF -> HDFCSENSEX: HDFC BSE Sensex ETF re-issued (INF179KB1 -> INF179KC1). Its unit split went ex 2021-02-17 inside the old series: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> HDFCSENSEX INF179KC1973 ex 2021-02-17: 'Face Value Split (Sub-Division) - From Rs 2503.61/- Per Unit To Rs 250.361/- Per Unit'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-02-19: the successor's first prev_close 548.9100 equals the predecessor's last close 548.9100 (2021-02-18), so NSE states continuity"
+  - symbol: SNXT50BETA
+    predecessor_isin: INF789F1AHR6
+    successor_isin: INF789F1AUU3
+    effective_date: 2021-02-19
+    factor: null
+    evidence: "UTISXN50 -> SNXT50BETA: UTI ETF re-issued; its unit split went ex 2021-02-17 before the switch: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> SNXT50BETA INF789F1AUU3 ex 2021-02-17: 'Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit'. Its crossed sibling UTISXN50 -> BANKBETA is not continuous (prev 37.99 is UTIBANKETF's close). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-02-19: the successor's first prev_close 49.6900 equals the predecessor's last close 49.6900 (2021-02-18), so NSE states continuity"
+  - symbol: BANKBETA
+    predecessor_isin: INF789F1AUN8
+    successor_isin: INF789F1AUV1
+    effective_date: 2021-02-19
+    factor: null
+    evidence: "UTIBANKETF -> BANKBETA: UTI Nifty Bank ETF re-issued; its unit split went ex 2021-02-17 before the switch: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BANKBETA INF789F1AUV1 ex 2021-02-17: 'Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-02-19: the successor's first prev_close 37.9900 equals the predecessor's last close 37.9900 (2021-02-18), so NSE states continuity"
+  - symbol: VEEDOL
+    predecessor_isin: INE484C01022
+    successor_isin: INE484C01030
+    effective_date: 2021-07-27
+    factor: null
+    evidence: "TIDEWATER -> VEEDOL: same issuer INE484C01 (Tide Water Oil, renamed Veedol). The bonus 1:1 and 5:2 split went ex 2021-07-26, the predecessor's last session: corporate_actions #20446 and #20447 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-07-27: the successor's first prev_close 3127.1500 equals the predecessor's last close 3127.1500 (2021-07-26), so NSE states continuity"
+  - symbol: DHARAN
+    predecessor_isin: INE278R01026
+    successor_isin: INE278R01034
+    effective_date: 2021-08-13
+    factor: null
+    evidence: "KARDA -> DHARAN: same issuer INE278R01 (Karda Constructions, renamed Dharan). The 2:1 split and bonus 4:1 went ex 2021-08-12, the predecessor's last session: corporate_actions #20657 and #20658 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-08-13: the successor's first prev_close 21.1000 equals the predecessor's last close 21.1000 (2021-08-12), so NSE states continuity"
+  - symbol: BSE500IETF
+    predecessor_isin: INF109KC1CZ3
+    successor_isin: INF109KC1V59
+    effective_date: 2021-10-29
+    factor: null
+    evidence: "ICICI500 -> BSE500IETF: ICICI Prudential BSE 500 ETF re-issued; the successor is named ICICIPRAMC - ICICI500. Its unit split went ex 2021-10-28, the predecessor's last session: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> BSE500IETF INF109KC1V59 ex 2021-10-28: 'Face Value Split (Sub-Division) - From Rs 10/- Per Share To Re 1/- Per Share'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2021-10-29: the successor's first prev_close 25.4500 equals the predecessor's last close 25.4500 (2021-10-28), so NSE states continuity"
+  - symbol: SBIGOLD
+    predecessor_isin: INF200K01099
+    successor_isin: INF200KA16D8
+    effective_date: 2022-01-07
+    factor: null
+    evidence: "SETFGOLD -> SBIGOLD: SBI ETF Gold re-issued (INF200K01 -> INF200KA1); the successor is named SBI-ETF GOLD. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-01-07: the successor's first prev_close 42.3500 equals the predecessor's last close 42.3500 (2022-01-06), so NSE states continuity"
+  - symbol: AURIGROW
+    predecessor_isin: INE925Y01010
+    successor_isin: INE925Y01036
+    effective_date: 2022-03-25
+    factor: null
+    evidence: "GODHA -> AURIGROW: same issuer INE925Y01 (Godha Cabcon, renamed Auri Grow). The 10:1 split went ex 2022-03-24, the predecessor's last session: corporate_actions #22375 from https://www.nseindia.com/api/corporates-corporateActions?index=equities. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-03-25: the successor's first prev_close 16.6500 equals the predecessor's last close 16.6500 (2022-03-24), so NSE states continuity"
+  - symbol: BANKIETF
+    predecessor_isin: INF109KC1E27
+    successor_isin: INF109KC15I8
+    effective_date: 2022-09-02
+    factor: null
+    evidence: "ICICIBANKN -> BANKIETF: ICICI Prudential Nifty Bank ETF re-issued; the successor is named ICICIPRAMC - IPRU5008, the predecessor's original name. Its crossed sibling ICICIBANKN -> ITIETF is not continuous (prev 28.89 is ICICITECH's close). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-09-02: the successor's first prev_close 39.4500 equals the predecessor's last close 39.4500 (2022-09-01), so NSE states continuity"
+  - symbol: ITIETF
+    predecessor_isin: INF109KC1N67
+    successor_isin: INF109KC16I6
+    effective_date: 2022-09-02
+    factor: null
+    evidence: "ICICITECH -> ITIETF: ICICI Prudential IT ETF re-issued; the successor is named ICICIPRAMC - ICICITECH. Its unit split went ex 2022-09-01, the predecessor's last session: https://www.nseindia.com/api/corporates-corporateActions?index=mf&from_date=01-12-2019&to_date=30-09-2026 -> ITIETF INF109KC16I6 ex 2022-09-01: 'Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-09-02: the successor's first prev_close 28.8900 equals the predecessor's last close 28.8900 (2022-09-01), so NSE states continuity"
+  - symbol: LANDSMILL
+    predecessor_isin: INE688J01015
+    successor_isin: INE688J01023
+    effective_date: 2022-09-28
+    factor: null
+    evidence: "EXCEL -> LANDSMILL: same issuer INE688J01 (Excel Industries renamed Lands Mill). The switch is covered by corporate_actions #24263 (bonus 1:2) and #24264 (split 10:1), both ex 2022-09-28, the switch day, from https://www.nseindia.com/api/corporates-corporateActions?index=equities; so no factor here (S-F). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-09-28: the successor's first prev_close 8.8000 equals the predecessor's last close 8.8000 (2022-09-27), so NSE states continuity"
+  - symbol: GVPTECH
+    predecessor_isin: INE382T01022
+    successor_isin: INE382T01030
+    effective_date: 2023-01-23
+    factor: null
+    evidence: "4THDIM -> GVPTECH: same issuer INE382T01 (4th Dimension, renamed GVP Infotech). The switch is covered by corporate_actions #24595 (split 5:1) ex 2023-01-23, the switch day, from https://www.nseindia.com/api/corporates-corporateActions?index=equities; so no factor here (S-F). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2023-01-23: the successor's first prev_close 126.7000 equals the predecessor's last close 126.7000 (2023-01-20), so NSE states continuity"
+  - symbol: TIPSMUSIC
+    predecessor_isin: INE716B01011
+    successor_isin: INE716B01029
+    effective_date: 2023-04-21
+    factor: null
+    evidence: "TIPSINDLTD -> TIPSMUSIC: same issuer INE716B01 (Tips Industries, renamed Tips Music). The switch is covered by corporate_actions #24915 (split 10:1) ex 2023-04-21, the switch day, from https://www.nseindia.com/api/corporates-corporateActions?index=equities; so no factor here (S-F). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2023-04-21: the successor's first prev_close 1681.2500 equals the predecessor's last close 1681.2500 (2023-04-20), so NSE states continuity"
+  - symbol: ACUTAAS
+    predecessor_isin: INE00FF01017
+    successor_isin: INE00FF01025
+    effective_date: 2025-04-25
+    factor: null
+    evidence: "AMIORG -> ACUTAAS: same issuer INE00FF01 (Ami Organics, renamed Acutaas). The switch is covered by corporate_actions #30167 (split 2:1) ex 2025-04-25, the switch day, from https://www.nseindia.com/api/corporates-corporateActions?index=equities; so no factor here (S-F). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2025-04-25: the successor's first prev_close 2202.5000 equals the predecessor's last close 2202.5000 (2025-04-24), so NSE states continuity"
+
+  # --- fix round, RULING 3: reviewed gaps of at most 5 sessions, and a consolidation ---
+  - symbol: DRCSYSTEMS
+    predecessor_isin: INE03RS01019
+    successor_isin: INE03RS01027
+    effective_date: 2022-03-21
+    factor: null
+    evidence: "DRCSYSTEMS 2022-03-14 -> 2022-03-21: same symbol and issuer. The switch is covered by corporate_actions #22355 (split 10:1, ex 2022-03-16, inside the gap) from https://www.nseindia.com/api/corporates-corporateActions?index=equities; NSE's first prev_close 38.15 is the last close 381.30 / 10. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-03-21: first prev_close 38.1500 against the last close 381.3000"
+    gap_reason: "the 10:1 split went ex 2022-03-16, a session on which neither ISIN traded"
+  - symbol: VCL
+    predecessor_isin: INE098201010
+    successor_isin: INE098201028
+    effective_date: 2022-03-30
+    factor: null
+    evidence: "VCL 2022-03-28 -> 2022-03-30: same symbol and issuer INE098201. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2022-03-30: the successor's first prev_close 23.4000 equals the predecessor's last close 23.4000 (2022-03-28), so NSE states continuity"
+    gap_reason: "the move from the SME platform to the main board left 2022-03-29 with no trade in either ISIN"
+  - symbol: GOLDSTAR
+    predecessor_isin: INE405Y01013
+    successor_isin: INE405Y01021
+    effective_date: 2023-01-23
+    factor: "0.0555555556"
+    evidence: "GOLDSTAR 2023-01-19 -> 2023-01-23: same symbol and issuer. Factor = split 10:1 (0.1) x bonus 4:5 (5/9), at 10 dp ROUND_HALF_UP. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> GOLDSTAR (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2023-01-20: 'FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RE 1/- PER SHARE'; 'BONUS 4:5'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2023-01-23: the successor's first prev_close 161.9000 equals the predecessor's last close 161.9000 (2023-01-19), so NSE states continuity"
+    gap_reason: "the split and bonus went ex 2023-01-20, a session on which neither ISIN traded"
+  - symbol: SECL
+    predecessor_isin: INE00Y701018
+    successor_isin: INE00Y701026
+    effective_date: 2023-05-04
+    factor: "0.1"
+    evidence: "SECL 2023-05-02 -> 2023-05-04: same symbol and issuer. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> SECL (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2023-05-03: 'FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO Re 1/- PER SHARE'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2023-05-04: the successor's first prev_close 216.4500 equals the predecessor's last close 216.4500 (2023-05-02), so NSE states continuity"
+    gap_reason: "the split went ex 2023-05-03, a session on which neither ISIN traded"
+  - symbol: DOLPHIN
+    predecessor_isin: INE920A01029
+    successor_isin: INE920A01037
+    effective_date: 2024-01-29
+    factor: null
+    evidence: "DOLPHIN 2024-01-24 -> 2024-01-29: same symbol and issuer. The switch is covered by corporate_actions #27182 (split 10:1, ex 2024-01-25, inside the gap) from https://www.nseindia.com/api/corporates-corporateActions?index=equities; so no factor here (S-F). NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2024-01-29: the successor's first prev_close 1830.6000 equals the predecessor's last close 1830.6000 (2024-01-24), so NSE states continuity"
+    gap_reason: "the 10:1 split went ex 2024-01-25, a session on which neither ISIN traded"
+  - symbol: PRITIKA
+    predecessor_isin: INE0MJQ01012
+    successor_isin: INE0MJQ01020
+    effective_date: 2025-02-17
+    factor: "0.5"
+    evidence: "PRITIKA 2025-02-13 -> 2025-02-17: same symbol and issuer. Record: https://www.nseindia.com/api/corporates-corporateActions?index=sme&from_date=01-01-2023&to_date=30-09-2026 -> PRITIKA (the SME feed carries no ISIN: matched by symbol and ex-date) ex 2025-02-14: 'FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 5/- PER SHARE'. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2025-02-17: the successor's first prev_close 173.0000 equals the predecessor's last close 173.0000 (2025-02-13), so NSE states continuity"
+    gap_reason: "the split went ex 2025-02-14, a session on which neither ISIN traded"
+  - symbol: CCAVENUE
+    predecessor_isin: INE483S01020
+    successor_isin: INE483S01038
+    effective_date: 2026-10-19
+    factor: "10"
+    evidence: "CCAVENUE 2026-10-12 -> 2026-10-19: same symbol and issuer (Infibeam Avenues). A 10:1 consolidation: qty / 10, price x 10. NSE's first prev_close 138.30 is the last close 13.83 x 10. NSE CM bhavcopy (https://nsearchives.nseindia.com/content/cm/) for 2026-10-19: first prev_close 138.3000 against the last close 13.8300"
+    gap_reason: "trading in the consolidating ISIN stopped after 2026-10-12; the new ISIN listed 2026-10-19"
+    consolidation_record: "https://www.nseindia.com/api/corporates-corporateActions?index=equities&symbol=CCAVENUE (fetched 2026-12-05) -> CCAVENUE INE483S01020, exDate '-' (which is why the nightly ingest skipped it): 'Consolidation Of Equity Shares From Re 1 Per Share To Rs 10 Per Share'"

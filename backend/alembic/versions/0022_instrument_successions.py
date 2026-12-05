@@ -22,7 +22,10 @@ action to explain it: research does not stitch it and the engine does not apply
 it until the reviewed file gives a factor. `price_factor` is the same reciprocal
 `corporate_actions.price_factor` uses (`qty / factor`, `avg_cost * factor`),
 hence the same `NUMERIC(20,10)`, and it is NULL whenever a linked action covers
-the switch, so a factor is never applied twice.
+the switch, so a factor is never applied twice. That holds after the first
+insert too: `store` reconciles, clearing a stored factor once an action comes
+to cover its switch (Task 1 fix round, RULING 1). A reviewed factor may exceed
+1 for a consolidation, hence the CHECK is `> 0`, not `<= 1`.
 
 `instrument_succession_applications` is M2e's row-not-lock gate (see `0019`),
 one row per (succession, portfolio). Task 4 writes it. Like `0019`, it gets a
