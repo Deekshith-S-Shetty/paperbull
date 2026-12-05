@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     cache_dir: Path = _BACKEND_ROOT / "var" / "cache"
     nse_min_interval_seconds: float = 0.5
+    # Off until the ISIN-successions milestone's Task 5 has dry-run and
+    # reviewed the first real write (controller ruling, 2026-12-05). The
+    # worker runs from the working tree, so without this gate the nightly
+    # jobs would start storing successions and re-pointing corporate actions
+    # in the live database the moment Task 2's wiring was saved.
+    successions_live: bool = False
     celery_broker_url: str = "redis://localhost:6379/1"
     upstox_access_token: str = ""
     upstox_base_url: str = "https://api.upstox.com"

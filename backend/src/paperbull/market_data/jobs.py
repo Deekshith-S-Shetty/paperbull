@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.config import get_settings
 from paperbull.market_data.calendar.repository import load_calendar
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
 from paperbull.market_data.candles.ingest import ingest_day, update_delivery
@@ -93,6 +94,20 @@ async def sync_calendar(session: AsyncSession, deps: JobDeps, day: date) -> str:
     return f"holidays={count}"
 
 
+async def _detect_successions_if_live(session: AsyncSession, deps: JobDeps) -> int | str:
+    """`detect_successions`, only once `settings.successions_live` is on.
+
+    Off by default: the first real write of `instrument_successions` is the
+    ISIN-successions milestone's Task 5 step (dry run, review, then write),
+    not whichever nightly tick first ran after the wiring landed. With the
+    table empty, `link_instruments`' pass 2 finds no chain and re-points
+    nothing, so gating detection alone keeps both writes off.
+    """
+    if not get_settings().successions_live:
+        return "off"
+    return await detect_successions(session, clock=deps.clock)
+
+
 async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> str:
     text = (await deps.http.get_bytes(EQUITY_LIST_URL, cache=False)).decode("utf-8-sig")
     listings, malformed = parse_equity_list_with_errors(text)
@@ -117,7 +132,7 @@ async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> s
     # Detection before re-linking, deliberately (Task 2, S-C): a succession
     # accepted by *this* run is immediately available to the re-link pass
     # below, on the same tick, rather than waiting for tomorrow's.
-    detected = await detect_successions(session, clock=deps.clock)
+    detected = await _detect_successions_if_live(session, deps)
     linked = await CorporateActionsService(session, deps.clock).link_instruments()
     return (
         f"created={result.created} updated={result.updated} "
@@ -172,7 +187,7 @@ async def eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
     # Detection before re-linking (Task 2, S-C): see `sync_instruments`'s
     # comment. `backfill_day` shares `_ingest`'s re-link call but not this
     # detection call -- the plan wires only these two jobs to `detect_successions`.
-    detected = await detect_successions(session, clock=deps.clock)
+    detected = await _detect_successions_if_live(session, deps)
     detail = await _ingest(session, deps, day, missing_is_skip=False)
     return f"{detail} successions={detected}"
 

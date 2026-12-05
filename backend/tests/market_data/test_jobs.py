@@ -12,6 +12,7 @@ import respx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from paperbull.config import Settings
 from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
 from paperbull.market_data.candles.models import CandleDaily
@@ -180,7 +181,7 @@ async def test_sync_instruments(db_session: AsyncSession, deps: JobDeps) -> None
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
         "created=3 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
-        "skipped_malformed=0 successions=0 linked_actions=0 relinked=0 still_unlinked=0"
+        "skipped_malformed=0 successions=off linked_actions=0 relinked=0 still_unlinked=0"
     )
 
 
@@ -199,7 +200,7 @@ async def test_sync_instruments_skips_malformed_rows(
     detail = await sync_instruments(db_session, deps, DAY)
     assert detail == (
         "created=2 updated=0 symbol_changes=0 removed_from_master=0 unsuspended=0 "
-        "skipped_malformed=1 successions=0 linked_actions=0 relinked=0 still_unlinked=0"
+        "skipped_malformed=1 successions=off linked_actions=0 relinked=0 still_unlinked=0"
     )
 
 
@@ -225,6 +226,9 @@ async def test_sync_instruments_detects_successions_before_relinking(
         calls.append("link")
         return LinkReport(exact=0, relinked=0, still_unlinked=0)
 
+    monkeypatch.setattr(
+        "paperbull.market_data.jobs.get_settings", lambda: Settings(successions_live=True)
+    )
     monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
     monkeypatch.setattr(CorporateActionsService, "link_instruments", fake_link)
 
@@ -296,7 +300,7 @@ async def test_eod_ingest_writes_candles_with_delivery(
     detail = await eod_ingest(db_session, deps, DAY)
     assert detail == (
         "written=4 rejected=0 flagged=0 new_instruments=4 delivery_rows=4 source=nse_bhavcopy "
-        "relinked=0 successions=0"
+        "relinked=0 successions=off"
     )
     assert await db_session.scalar(select(func.count()).select_from(CandleDaily)) == 4
 
@@ -322,6 +326,9 @@ async def test_eod_ingest_detects_successions_before_relinking(
         calls.append("link")
         return LinkReport(exact=0, relinked=0, still_unlinked=0)
 
+    monkeypatch.setattr(
+        "paperbull.market_data.jobs.get_settings", lambda: Settings(successions_live=True)
+    )
     monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
     monkeypatch.setattr(CorporateActionsService, "link_instruments", fake_link)
 
@@ -338,7 +345,7 @@ async def test_eod_ingest_without_delivery_file(db_session: AsyncSession, deps: 
     )
     respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
     assert (await eod_ingest(db_session, deps, DAY)).endswith(
-        "delivery_rows=0 source=nse_bhavcopy relinked=0 successions=0"
+        "delivery_rows=0 source=nse_bhavcopy relinked=0 successions=off"
     )
 
 
@@ -968,3 +975,37 @@ async def test_market_series_job_distinguishes_a_published_file_with_no_pcr_from
     latest = await latest_points(db_session, [keys.NIFTY_50, keys.PCR_NIFTY])
     assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
     assert keys.PCR_NIFTY not in latest
+
+
+@respx.mock
+async def test_succession_detection_stays_off_until_the_setting_turns_it_on(
+    db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The nightly jobs must not write `instrument_successions` (or, through
+    it, re-point corporate actions) before the milestone's reviewed write
+    turns `successions_live` on."""
+    respx.get(EQUITY_LIST_URL).mock(
+        return_value=httpx.Response(200, content=(DEMO / "EQUITY_L.csv").read_bytes())
+    )
+    calls: list[str] = []
+
+    async def fake_detect(session: AsyncSession, *, clock: object) -> int:
+        calls.append("detect")
+        return 0
+
+    monkeypatch.setattr(
+        "paperbull.market_data.jobs.get_settings", lambda: Settings(successions_live=False)
+    )
+    monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
+
+    detail = await sync_instruments(db_session, deps, DAY)
+
+    assert calls == []
+    assert "successions=off" in detail
+
+
+def test_succession_detection_defaults_to_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default itself is the guard: a fresh deployment, or a worker that
+    reloads Task 2's wiring, must not start writing successions by accident."""
+    monkeypatch.delenv("PAPERBULL_SUCCESSIONS_LIVE", raising=False)
+    assert Settings().successions_live is False
