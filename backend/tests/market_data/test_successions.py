@@ -24,9 +24,10 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
-from paperbull.market_data.corporate_actions.service import CorporateActionsService
+from paperbull.market_data.corporate_actions.service import CorporateActionsService, plan_link
 from paperbull.market_data.instruments import successions as sx
 from paperbull.market_data.instruments.models import (
     Instrument,
@@ -911,11 +912,43 @@ async def test_the_dry_run_plans_the_clear_without_writing(
     assert (await _row(db_session, old)).price_factor == Decimal("0.2")
 
 
+# --- fix round: I-3, the dry run previews against the scan's own pairs -----
+
+
+async def test_the_dry_run_previews_the_linker_against_the_scans_own_pairs(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """I-3: the preview must use the pairs the scan *would* store, not the
+
+    (possibly still empty) table. `instrument_successions` has 0 rows
+    throughout this test -- `store` is never called. Fed nothing, `plan_link`
+    reads the empty table and correctly predicts 0; `run_successions`'s dry
+    run feeds it the scan's own would-be `active` pairs instead, so it
+    predicts what the *next* `store` would make relinkable (measured on real
+    data: the printed line read 0 against an actual ~1,834).
+    """
+    _old, _new = await _base_pair(db_session)
+    await _action(db_session, isin=THIRD, symbol="ACME", ex_date=JAN[9])
+    await db_session.commit()
+    empty = _write(tmp_path, "successions: []\n")
+
+    # Unfed (the bug): the table really is empty, so there is no chain yet.
+    unfed = await plan_link(db_session)
+    assert (unfed.exact, unfed.relinked) == (0, 0)
+
+    report = await sx.run_successions(db_session, clock=CLOCK, write=False, reviewed_path=empty)
+    assert len(report.scan.auto) == 1
+    assert report.link is not None
+    assert (report.link.exact, report.link.relinked) == (0, 1)
+    count = await db_session.scalar(select(func.count()).select_from(InstrumentSuccession))
+    assert count == 0
+
+
 # --- Task 2: the linker interacts with RULING 1, never doubling the factor ---
 
 
 async def test_the_linker_does_not_double_count_a_cleared_reviewed_factor(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """RULING 1 (Task 1) meets Task 2's linker.
 
@@ -928,7 +961,15 @@ async def test_the_linker_does_not_double_count_a_cleared_reviewed_factor(
     predicate -- never a second match. Confirms the order is harmless either
     way: nothing is cleared twice, and the physical link does not retrigger
     a clear.
+
+    `link_instruments` is monkeypatched live (M-4): pass 2 is gated by
+    `successions_live`, off by default, and this test is about pass 2's own
+    behaviour, not the gate.
     """
+    monkeypatch.setattr(
+        "paperbull.market_data.corporate_actions.service.get_settings",
+        lambda: Settings(successions_live=True),
+    )
     old, _new = await _base_pair(db_session, first_open=Decimal("20"))
     await sx.store(db_session, await sx.scan(db_session, [_reviewed()]), clock=CLOCK)
     assert (await _row(db_session, old)).price_factor == Decimal("0.2")

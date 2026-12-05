@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind, ParsedAction, parse_subject
@@ -20,6 +21,22 @@ from paperbull.market_data.instruments.models import (
 from paperbull.platform.clock import FakeClock
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "nse" / "corporate_actions.json"
+
+
+def _live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-4, controller RULING: pass 2 runs only once `successions_live` is on.
+
+    `plan_link` is never gated (it is a preview, not a write), but
+    `link_instruments` is -- the same gate `jobs.py` puts on detection. Every
+    test exercising pass 2 through the real `link_instruments` must turn
+    this on explicitly; the default (off) is covered by its own tests.
+    """
+    monkeypatch.setattr(
+        "paperbull.market_data.corporate_actions.service.get_settings",
+        lambda: Settings(successions_live=True),
+    )
+
+
 CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
 
 
@@ -293,13 +310,14 @@ async def _ca(
 
 
 async def test_hdfcbank_shape_the_switch_day_split_links_to_the_predecessor(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`ex_date` is the predecessor's last bar (the real HDFCBANK 2019 split's
 
     shape): the session before it is the predecessor's own second-to-last
     bar, which only the predecessor has.
     """
+    _live(monkeypatch)
     old, _new = await _chain(db_session)
     action_id = await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[8])
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
@@ -310,13 +328,14 @@ async def test_hdfcbank_shape_the_switch_day_split_links_to_the_predecessor(
 
 
 async def test_hdfcbank_shape_a_later_action_links_to_the_successor(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same filed-under-a-third-ISIN shape, well after the switch (the
 
     real HDFCBANK 2025 bonus): the successor is now the one with a bar on
     the session before `ex_date`.
     """
+    _live(monkeypatch)
     _old, new = await _chain(db_session)
     action_id = await _ca(
         db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[16], kind="bonus"
@@ -329,13 +348,14 @@ async def test_hdfcbank_shape_a_later_action_links_to_the_successor(
 
 
 async def test_mcx_shape_ex_date_on_the_successors_first_day_still_links_to_the_predecessor(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MCX shape: `ex_date` equals the successor's *first* bar, not the
 
     predecessor's last. The session immediately before it is still the
     predecessor's last bar -- the successor has no bar there yet.
     """
+    _live(monkeypatch)
     old, _new = await _chain(db_session)
     action_id = await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[9])
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
@@ -346,7 +366,7 @@ async def test_mcx_shape_ex_date_on_the_successors_first_day_still_links_to_the_
 
 
 async def test_a_dead_linked_action_is_repointed_to_the_live_member(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """NESTLEIND shape: already (exactly) linked to the predecessor, which an
 
@@ -355,6 +375,7 @@ async def test_a_dead_linked_action_is_repointed_to_the_live_member(
     §3.4 case: the split was applied before the switch was even known),
     is never touched either way.
     """
+    _live(monkeypatch)
     old, new = await _chain(db_session)
     applied_at = datetime(2025, 1, 9, 3, 0, tzinfo=UTC)
     action_id = await _ca(
@@ -375,13 +396,14 @@ async def test_a_dead_linked_action_is_repointed_to_the_live_member(
 
 
 async def test_pass_1_exact_match_to_a_live_instrument_is_never_repointed(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An action whose own ISIN exactly matches the successor is pass 1's
 
     catch, and the successor is never a predecessor in this chain -- pass 2
     does not even reconsider it.
     """
+    _live(monkeypatch)
     _old, new = await _chain(db_session)
     action_id = await _ca(db_session, isin=NEW_ISIN, symbol="HDFCBANK", ex_date=D[16], kind="bonus")
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
@@ -392,13 +414,14 @@ async def test_pass_1_exact_match_to_a_live_instrument_is_never_repointed(
 
 
 async def test_an_action_ex_dated_before_every_chain_member_existed_is_left_alone(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No session anywhere in this fixture precedes 6 Jan, so "the session
 
     before `ex_date`" does not exist, and no member can qualify. The row
     stays unlinked -- never pointed at some arbitrary member regardless.
     """
+    _live(monkeypatch)
     await _chain(db_session)
     action_id = await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=date(2025, 1, 3))
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
@@ -409,15 +432,20 @@ async def test_an_action_ex_dated_before_every_chain_member_existed_is_left_alon
 
 
 async def test_a_reused_symbol_outside_the_accepted_table_is_never_relinked(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Task 2 trap: a symbol shared with a chain member is not enough on
+    """The plan's trap, given a real target (M-1).
 
-    its own -- the action must also land on a candidate row (unlinked, or
-    linked to an *accepted* predecessor). An action already linked to a
-    live, unrelated instrument that merely shares a symbol string is left
-    alone, because it is not a pass-2 candidate at all.
+    `unrelated` is dead (no bars at all) and outside every chain, so after
+    I-1's widening it *is* a pass-2 candidate -- and its symbol ("HDFCBANK")
+    matches the chain, so `action_matches_chain` alone would admit it. Only
+    the issuer-prefix guard keeps it out: `unrelated`'s ISIN is `INE999Z01…`,
+    a different issuer from the chain's `INE040A01…` -- a reused symbol
+    after a gap, by an unrelated company. Sabotaging that guard away
+    relinks it to the successor (the live member with a bar the day before
+    `ex_date`) wrongly.
     """
+    _live(monkeypatch)
     old, _new = await _chain(db_session)
     unrelated = await _inst(db_session, "INE999Z01019", "HDFCBANK")  # reused symbol, no bars
     action_id = await _ca(
@@ -431,12 +459,15 @@ async def test_a_reused_symbol_outside_the_accepted_table_is_never_relinked(
     assert old
 
 
-async def test_link_report_surfaces_a_post_go_live_relink(db_session: AsyncSession) -> None:
+async def test_link_report_surfaces_a_post_go_live_relink(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """S-C: a relink whose action's `ex_date` is on or after 2026-09-30 -- the
 
     first user portfolio's creation -- is surfaced, so the owner sees what a
     live holder could have missed.
     """
+    _live(monkeypatch)
     old = await _inst(db_session, "INE500X01011", "LIVEBANK")
     for day in (date(2026, 9, 28), date(2026, 9, 29)):
         await _bar(db_session, old, day)
@@ -455,13 +486,16 @@ async def test_link_report_surfaces_a_post_go_live_relink(db_session: AsyncSessi
     assert [(r.action_id, r.new_instrument_id) for r in report.post_go_live] == [(action_id, old)]
 
 
-async def test_plan_link_matches_link_instruments_without_writing(db_session: AsyncSession) -> None:
+async def test_plan_link_matches_link_instruments_without_writing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`successions.run_successions`'s dry run previews this: a read-only
 
     count-for-count match to what `link_instruments` would actually do,
     confirmed inside `SET TRANSACTION READ ONLY` so a stray write would be
     refused by Postgres, not merely skipped by this process.
     """
+    _live(monkeypatch)
     old, _new = await _chain(db_session)
     await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[8])
     await db_session.commit()
@@ -482,7 +516,7 @@ async def test_plan_link_matches_link_instruments_without_writing(db_session: As
 
 
 async def test_plan_link_matches_link_instruments_when_the_isin_is_a_stale_predecessor(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The edge `plan_link` must not miscount: an action's own ISIN is the
 
@@ -495,6 +529,7 @@ async def test_plan_link_matches_link_instruments_when_the_isin_is_a_stale_prede
     again as a spurious no-op `relink`). `plan_link` must predict exactly
     what `link_instruments` does.
     """
+    _live(monkeypatch)
     old, new = await _chain(db_session)
     action_id = await _ca(db_session, isin=OLD_ISIN, symbol="HDFCBANK", ex_date=D[16], kind="bonus")
     await db_session.commit()
@@ -513,13 +548,16 @@ async def test_plan_link_matches_link_instruments_when_the_isin_is_a_stale_prede
     assert old
 
 
-async def test_the_linker_follows_a_symbol_change_in_the_chain(db_session: AsyncSession) -> None:
+async def test_the_linker_follows_a_symbol_change_in_the_chain(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The chain's symbol set includes `instrument_symbol_changes` history
 
     (Task 1's own T1-R2 issuer clause), so an action filed under a symbol
     the successor only used to carry still matches -- never a fresh,
     unaccepted symbol match, only this chain's own recorded history.
     """
+    _live(monkeypatch)
     old, new = await _chain(db_session)
     db_session.add(
         InstrumentSymbolChange(
@@ -538,7 +576,7 @@ async def test_the_linker_follows_a_symbol_change_in_the_chain(db_session: Async
 
 
 async def test_plan_link_freezes_an_exact_match_to_a_live_instrument(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The exclusion pass 2's preview needs: an exact match to the
 
@@ -546,6 +584,7 @@ async def test_plan_link_freezes_an_exact_match_to_a_live_instrument(
     asks whether a "better" chain member exists for it -- matching pass 1's
     own "never re-pointed" guarantee.
     """
+    _live(monkeypatch)
     _old, new = await _chain(db_session)
     action_id = await _ca(db_session, isin=NEW_ISIN, symbol="HDFCBANK", ex_date=D[16], kind="bonus")
     await db_session.commit()
@@ -560,7 +599,7 @@ async def test_plan_link_freezes_an_exact_match_to_a_live_instrument(
 
 
 async def test_an_unrelated_unlinked_action_matching_no_chain_is_left_alone(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Most unlinked actions have nothing to do with any succession at all --
 
@@ -568,6 +607,7 @@ async def test_an_unrelated_unlinked_action_matching_no_chain_is_left_alone(
     against, not merely the "right" one, or an unrelated dividend could be
     mis-pointed at a chain it shares nothing with.
     """
+    _live(monkeypatch)
     await _chain(db_session)
     action_id = await _ca(db_session, isin="INE999Z01019", symbol="UNRELATEDCO", ex_date=D[16])
     report = await CorporateActionsService(db_session, CLOCK).link_instruments()
@@ -577,7 +617,7 @@ async def test_an_unrelated_unlinked_action_matching_no_chain_is_left_alone(
 
 
 async def test_no_qualifying_member_on_the_session_before_ex_date_is_left_alone(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The chain matches uniquely, and a session before `ex_date` exists --
 
@@ -585,6 +625,7 @@ async def test_no_qualifying_member_on_the_session_before_ex_date_is_left_alone(
     Zero qualifying members is treated the same as two: no confident target,
     so the row is left exactly as it was.
     """
+    _live(monkeypatch)
     await _chain(db_session)
     filler = await _inst(db_session, "INE999Z01019", "FILLER")
     await _bar(db_session, filler, date(2025, 1, 20))
@@ -593,3 +634,42 @@ async def test_no_qualifying_member_on_the_session_before_ex_date_is_left_alone(
     assert report.relinked == 0
     action = await db_session.get(CorporateAction, action_id)
     assert action is not None and action.instrument_id is None
+
+
+# --- M-4, controller RULING: pass 2 gated by `successions_live` --------------
+
+
+async def test_link_instruments_skips_pass_2_when_successions_live_is_off(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit off (the default): pass 1 still runs, pass 2 does not.
+
+    `instrument_successions` can be populated (after `WRITE=1`) while the
+    nightly jobs are still off, and the next tick must not re-point actions
+    regardless (M-4) -- only `detect_successions` was gated before this fix,
+    and pass 2 does not care about the flag on its own.
+    """
+    monkeypatch.setattr(
+        "paperbull.market_data.corporate_actions.service.get_settings",
+        lambda: Settings(successions_live=False),
+    )
+    old, _new = await _chain(db_session)
+    action_id = await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[8])
+    report = await CorporateActionsService(db_session, CLOCK).link_instruments()
+    assert (report.exact, report.relinked) == (0, 0)
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None and action.instrument_id is None
+    assert old
+
+
+async def test_link_instruments_runs_pass_2_when_successions_live_is_on(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same fixture, flag on: pass 2 runs exactly as before this fix."""
+    _live(monkeypatch)
+    old, _new = await _chain(db_session)
+    action_id = await _ca(db_session, isin=THIRD_ISIN, symbol="HDFCBANK", ex_date=D[8])
+    report = await CorporateActionsService(db_session, CLOCK).link_instruments()
+    assert (report.exact, report.relinked) == (0, 1)
+    action = await db_session.get(CorporateAction, action_id)
+    assert action is not None and action.instrument_id == old

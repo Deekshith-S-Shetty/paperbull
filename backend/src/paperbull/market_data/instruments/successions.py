@@ -1344,11 +1344,25 @@ async def _table_exists(session: AsyncSession) -> bool:
     )
 
 
-async def _plan_link(session: AsyncSession) -> LinkReport:
-    """Lazy import: see the `TYPE_CHECKING` note above for why."""
+async def _plan_link(session: AsyncSession, found: SuccessionScan) -> LinkReport:
+    """Lazy import: see the `TYPE_CHECKING` note above for why.
+
+    **I-3.** Without an overlay, `plan_link` reads the *stored*
+    `instrument_successions` table, which before any `WRITE=1` is exactly
+    what this same dry run is about to recommend storing -- on real data,
+    empty, so the printed `relinked` line read 0 against an actual ~1,834.
+    `found`'s own would-be `active` pairs (`auto` and `manual` both; a
+    `needs_factor` succession is never a link, S-B) stand in for the table,
+    so this previews what the *next* `store` would also make relinkable.
+    """
     from paperbull.market_data.corporate_actions.service import plan_link
 
-    return await plan_link(session)
+    overlay = [
+        (s.predecessor_id, s.successor_id)
+        for s in (*found.auto, *found.manual)
+        if s.status == ACTIVE
+    ]
+    return await plan_link(session, overlay_pairs=overlay)
 
 
 async def run_successions(
@@ -1370,7 +1384,7 @@ async def run_successions(
         stored = await store(session, found, clock=clock) if write else None
         table_exists = not write and await _table_exists(session)
         plan = await plan_store(session, found) if table_exists else None
-        link = await _plan_link(session) if table_exists else None
+        link = await _plan_link(session, found) if table_exists else None
     except BaseException:
         await session.rollback()
         raise
@@ -1439,7 +1453,8 @@ def render(report: RunReport) -> list[str]:
     if report.link is not None:
         link = report.link
         lines.append(
-            f"would re-link corporate actions: exact {link.exact}, relinked {link.relinked}, "
+            "would re-link corporate actions (against this scan's own would-store pairs, "
+            f"I-3): exact {link.exact}, relinked {link.relinked}, "
             f"still unlinked {link.still_unlinked}"
         )
         if link.post_go_live:

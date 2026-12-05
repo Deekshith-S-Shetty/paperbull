@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.config import get_settings
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind, parse_subject
@@ -62,22 +64,40 @@ class _Chain:
     symbols: frozenset[str]
 
 
-async def _accepted_chains(session: AsyncSession) -> tuple[list[_Chain], set[int]]:
+async def _accepted_chains(
+    session: AsyncSession, *, overlay_pairs: Sequence[tuple[int, int]] | None = None
+) -> tuple[list[_Chain], set[int]]:
     """Chains built only from `instrument_successions` rows with `status = 'active'`.
 
     **Never a fresh symbol match** (the Task 2 trap): a reused symbol that
     never went through the accepted rule must not be re-pointed. Returns the
-    chains and the set of every predecessor id in them -- an existing link to
-    one of those ids is necessarily stale, since an accepted succession's
-    predecessor never trades again (S-C).
+    chains and the set of every predecessor id in them. An existing link to
+    one of those ids is not always wrong -- a predecessor's own pre-switch
+    actions are correctly linked there, and pass 2 leaves those as a no-op
+    (M-3 corrects this docstring's earlier overclaim) -- but it is always
+    worth reconsidering, since the predecessor itself never trades again and
+    a later action misfiled under its ISIN needs to move on.
+
+    `overlay_pairs` (I-3): the scan's own would-be `active` pairs, read in
+    place of the stored table. `plan_link` passes these so a dry run, before
+    anything is stored, previews what the *next* `store` would also make
+    relinkable -- otherwise it previews against whatever is in the table
+    today, which may still be empty.
     """
-    rows = (
-        await session.execute(
-            select(InstrumentSuccession.predecessor_id, InstrumentSuccession.successor_id).where(
-                InstrumentSuccession.status == ACTIVE
+    if overlay_pairs is not None:
+        rows: Sequence[tuple[int, int]] = overlay_pairs
+    else:
+        rows = (
+            (
+                await session.execute(
+                    select(
+                        InstrumentSuccession.predecessor_id, InstrumentSuccession.successor_id
+                    ).where(InstrumentSuccession.status == ACTIVE)
+                )
             )
+            .tuples()
+            .all()
         )
-    ).all()
     if not rows:
         return [], set()
     successor_of = {p: s for p, s in rows}
@@ -130,23 +150,36 @@ async def _accepted_chains(session: AsyncSession) -> tuple[list[_Chain], set[int
     return out, predecessor_ids
 
 
-async def _previous_session(
-    session: AsyncSession, day: date, cache: dict[date, date | None]
-) -> date | None:
-    """The `nse_equity` trading session immediately before `day`.
+async def _session_calendar(session: AsyncSession) -> list[date]:
+    """Every `nse_equity` trading day, loaded once per call (I-4).
 
-    **Bound by a date range, never an `IN` list against `candles_daily`**
-    (the 2026-12-05 incident this plan's dispatch records): one
-    ``MAX(trade_date) WHERE trade_date < day`` per distinct `ex_date`, cached
-    across every action that shares one.
+    The query `_previous_session` used to run -- one ``MAX(trade_date) WHERE
+    trade_date < day`` per *distinct* `ex_date` -- measured at 1,306 queries
+    on the real table, each touching the hypertable's full history below
+    that date (~5.2M rows, 143 ms warm), for 184-238 s per `plan_link` or
+    `link_instruments` call. This loads the whole `nse_equity` session list
+    with one ``GROUP BY trade_date`` -- the same shape `successions.py`'s
+    `_load_facts` already uses safely -- and every lookup after that is a
+    bisection in memory. **Still never an `IN` list against `candles_daily`**
+    (the 2026-12-05 incident): a `GROUP BY` plans as an index/seq scan with
+    no literal key list, the same class of query Task 1's own dry run runs.
     """
-    if day not in cache:
-        cache[day] = await session.scalar(
-            select(func.max(CandleDaily.trade_date))
-            .join(Instrument, Instrument.id == CandleDaily.instrument_id)
-            .where(Instrument.asset_class == AssetClass.NSE_EQUITY, CandleDaily.trade_date < day)
-        )
-    return cache[day]
+    return sorted(
+        (
+            await session.scalars(
+                select(CandleDaily.trade_date)
+                .join(Instrument, Instrument.id == CandleDaily.instrument_id)
+                .where(Instrument.asset_class == AssetClass.NSE_EQUITY)
+                .group_by(CandleDaily.trade_date)
+            )
+        ).all()
+    )
+
+
+def _previous_session(calendar: Sequence[date], day: date) -> date | None:
+    """The `nse_equity` trading session immediately before `day`, by bisection."""
+    i = bisect_left(calendar, day)
+    return calendar[i - 1] if i > 0 else None
 
 
 async def _has_bar(
@@ -170,17 +203,34 @@ async def _relink_candidates(
     *,
     skip_action_ids: frozenset[int] = frozenset(),
     old_overrides: Mapping[int, int] | None = None,
+    overlay_pairs: Sequence[tuple[int, int]] | None = None,
 ) -> list[Relink]:
     """What pass 2 would point or re-point, read-only (so `plan_link` can use it unchanged).
 
-    A candidate is a corporate action that is either unlinked, or linked to
-    the predecessor of an accepted succession (the only link pass 1 could
-    have made that is now stale). **`action_matches_chain` -- Task 1's own
-    rule, never a second match -- decides which chain, if any, it belongs
-    to.** Among that chain's members, the one with a bar on the session
-    immediately before `ex_date` is the one a holder actually held on the
-    ex-date: the same test covers both Pre-flight 1 shapes (HDFCBANK's jump
-    at the switch and MCX's continuous-at-the-switch, S-C).
+    A candidate is a corporate action that is (S-C, widened by I-1):
+    - unlinked;
+    - linked to the predecessor of an accepted succession (who can never
+      trade again); or
+    - linked to an instrument **outside every accepted chain** that has no
+      bar on the session before `ex_date` (dead at the switch) **and** whose
+      own ISIN shares that chain's 9-character `INE` issuer prefix.
+
+    The third arm is SUMEETINDS's real shape: a split correctly, exactly
+    linked long ago to an *older* listing of the same issuer that the
+    accepted table does not yet chain to -- `scan`'s own coverage check
+    (`action_matches_chain` on the action's raw fields) already treats it as
+    covering the switch, so leaving it outside the chain means the switch is
+    scaled **zero** times, the direction T2-R4 does not cover. The issuer-
+    prefix requirement is the guard the plan's trap test needs: a *dead,
+    unrelated* company that merely reused the same symbol has a different
+    prefix, so it is never pulled in by symbol alone (M-1).
+
+    **`action_matches_chain` -- Task 1's own rule, never a second match --
+    decides which chain, if any, an action belongs to.** Among that chain's
+    members, the one with a bar on the session immediately before `ex_date`
+    is the one a holder actually held on the ex-date: the same test covers
+    both Pre-flight 1 shapes (HDFCBANK's jump at the switch and MCX's
+    continuous-at-the-switch, S-C).
 
     `old_overrides` is `plan_link`'s own device, never used by the real
     `link_instruments`: in the real sequential run, pass 1's writes are
@@ -191,11 +241,15 @@ async def _relink_candidates(
     have set, for this comparison alone -- otherwise it would double-count
     the row (once as `exact`, again as a no-op `relink`) whenever the exact
     match was already correct.
+
+    `overlay_pairs` (I-3) is forwarded to `_accepted_chains` unchanged.
     """
-    chains, predecessor_ids = await _accepted_chains(session)
+    chains, predecessor_ids = await _accepted_chains(session, overlay_pairs=overlay_pairs)
     if not chains:
         return []
     overrides = old_overrides or {}
+    member_ids = {m for chain in chains for m in chain.members}
+    calendar = await _session_calendar(session)
     candidates = (
         await session.execute(
             select(
@@ -209,12 +263,31 @@ async def _relink_candidates(
                 or_(
                     CorporateAction.instrument_id.is_(None),
                     CorporateAction.instrument_id.in_(predecessor_ids),
+                    CorporateAction.instrument_id.not_in(member_ids),
                 )
             )
         )
     ).all()
+    # Isins for every instrument the loop below might need to check the
+    # issuer prefix of: a row's raw link, or (via `old_overrides`) a target
+    # pass 1 would set but has not yet, in a read-only preview. A plain `IN`
+    # list against `instruments` (a normal table, not the hypertable the
+    # 2026-12-05 incident was about), bounded by this call's own candidates.
+    needed_ids = {iid for _, iid, *_ in candidates if iid is not None} | set(overrides.values())
+    isin_by_id = (
+        dict(
+            (
+                await session.execute(
+                    select(Instrument.id, Instrument.isin).where(Instrument.id.in_(needed_ids))
+                )
+            )
+            .tuples()
+            .all()
+        )
+        if needed_ids
+        else {}
+    )
 
-    session_cache: dict[date, date | None] = {}
     bar_cache: dict[tuple[int, date], bool] = {}
     out: list[Relink] = []
     for action_id, old_instrument_id, isin, symbol, ex_date, kind in candidates:
@@ -224,12 +297,25 @@ async def _relink_candidates(
         matches = [c for c in chains if action_matches_chain(isin, symbol, c.isins, c.symbols)]
         if len(matches) != 1:
             continue
-        before = await _previous_session(session, ex_date, session_cache)
+        chain = matches[0]
+        before = _previous_session(calendar, ex_date)
         if before is None:
             continue
-        qualifying = [
-            m for m in matches[0].members if await _has_bar(session, m, before, bar_cache)
-        ]
+        if effective_old is not None and effective_old not in predecessor_ids:
+            # The third arm: outside every chain (the SQL above refused
+            # anything still chain-linked except a predecessor). Only a
+            # dead, same-issuer listing is reconsidered. `effective_old`,
+            # not the raw column, so `plan_link`'s own exact-match overrides
+            # (an unlinked row pass 1 would point at a dead, same-issuer,
+            # non-chain instrument) are gated exactly as the real sequential
+            # run would gate them once pass 1 has actually written that link.
+            ine_prefixes = {i[:9] for i in chain.isins if i.startswith("INE")}
+            linked_isin = isin_by_id.get(effective_old)
+            if await _has_bar(session, effective_old, before, bar_cache):
+                continue
+            if linked_isin is None or linked_isin[:9] not in ine_prefixes:
+                continue
+        qualifying = [m for m in chain.members if await _has_bar(session, m, before, bar_cache)]
         if len(qualifying) != 1:
             continue
         target = qualifying[0]
@@ -253,23 +339,42 @@ def _post_go_live(relinks: list[Relink]) -> list[Relink]:
     return sorted((r for r in relinks if r.ex_date >= GO_LIVE_DATE), key=lambda r: r.ex_date)
 
 
-async def plan_link(session: AsyncSession) -> LinkReport:
+async def plan_link(
+    session: AsyncSession, *, overlay_pairs: Sequence[tuple[int, int]] | None = None
+) -> LinkReport:
     """Read-only preview of what `link_instruments` would do.
 
     For `successions.run_successions`'s dry run: it never writes, so it is
-    safe inside `SET TRANSACTION READ ONLY`, unlike `link_instruments` itself.
+    safe inside `SET TRANSACTION READ ONLY`, unlike `link_instruments` itself
+    -- and unlike `link_instruments`, it is never gated by `successions_live`
+    (M-4): the whole point of a preview is to show what *would* happen,
+    including with the flag on.
 
-    An exact ISIN match to a *predecessor* is not excluded from pass 2's
-    preview -- the predecessor can never trade again (S-C), so the real
-    sequential run would reconsider it too, and might improve it to the
-    live member. Only a match to something else (a live or unrelated
-    instrument) is frozen, matching pass 1's "never re-pointed" guarantee.
+    `overlay_pairs` (I-3): pass the scan's own would-be `active` pairs (both
+    `auto` and `manual`) to preview against those instead of the stored
+    table, which may still be empty. Forwarded to `_accepted_chains`.
+
+    An exact ISIN match to a *live chain member* (a current successor) is
+    frozen, matching pass 1's "never re-pointed" guarantee -- the real run
+    never reconsiders it either, because after pass 1 writes it the row is
+    linked to something `_relink_candidates`'s own SQL excludes. Every other
+    exact match (to a predecessor, or to anything outside every chain) is
+    **not** frozen: it is fed in as `old_overrides`, so pass 2's own gates
+    (the predecessor arm, or the dead-and-same-issuer arm, I-1) decide its
+    fate exactly as the real sequential run would, once pass 1 has written it.
     """
-    _, predecessor_ids = await _accepted_chains(session)
+    chains, predecessor_ids = await _accepted_chains(session, overlay_pairs=overlay_pairs)
+    member_ids = {m for chain in chains for m in chain.members}
     exact = await _exact_candidates(session)
-    frozen = frozenset(aid for aid, target in exact.items() if target not in predecessor_ids)
+    frozen = frozenset(
+        aid
+        for aid, target in exact.items()
+        if target in member_ids and target not in predecessor_ids
+    )
     overrides = {aid: target for aid, target in exact.items() if aid not in frozen}
-    relinks = await _relink_candidates(session, skip_action_ids=frozen, old_overrides=overrides)
+    relinks = await _relink_candidates(
+        session, skip_action_ids=frozen, old_overrides=overrides, overlay_pairs=overlay_pairs
+    )
     total_unlinked = (
         await session.scalar(
             select(func.count())
@@ -401,10 +506,22 @@ class CorporateActionsService:
     async def link_instruments(self) -> LinkReport:
         """Pass 1: exact ISIN match, unchanged. Pass 2: follows accepted successions (S-C).
 
-        Pass 2 only reconsiders a row that is unlinked, or linked to the
-        predecessor of an accepted succession -- never a row pass 1 just
-        linked exactly, and never a fresh symbol match outside the accepted
-        table. It never touches `applied_at`.
+        Pass 2 reconsiders a row that is unlinked, linked to the predecessor
+        of an accepted succession (who can never trade again), or linked to
+        a dead, same-issuer listing outside every chain (I-1). A row pass 1
+        *just* linked exactly, this same call, is not exempt from that
+        reconsideration if the target was a predecessor or outside every
+        chain -- only a live chain member (a current successor) is pass 1's
+        permanent, uncontested domain. It never touches `applied_at`, and
+        never widens `action_matches_chain` itself.
+
+        **Pass 2 is gated by `settings.successions_live`, the same gate
+        `jobs.py` puts on detection** (M-4, controller RULING, 2026-12-05):
+        with `instrument_successions` populated (after `WRITE=1`), pass 2
+        would otherwise re-point corporate actions on every
+        `sync_instruments`/`eod_ingest`/`backfill_day` tick regardless of the
+        flag, which only ever gated *detection*. Pass 1's exact links are
+        unaffected -- they carry no judgement about chains at all.
         """
         exact_result = cast(
             "CursorResult[Any]",
@@ -417,7 +534,7 @@ class CorporateActionsService:
             ),
         )
         exact = exact_result.rowcount or 0
-        relinks = await _relink_candidates(self._db)
+        relinks = await _relink_candidates(self._db) if get_settings().successions_live else []
         for relink in relinks:
             await self._db.execute(
                 update(CorporateAction)

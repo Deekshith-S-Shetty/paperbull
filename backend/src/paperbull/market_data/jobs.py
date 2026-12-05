@@ -155,7 +155,14 @@ async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date
     return f"actions={count}"
 
 
-async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is_skip: bool) -> str:
+async def _ingest(
+    session: AsyncSession,
+    deps: JobDeps,
+    day: date,
+    *,
+    missing_is_skip: bool,
+    detect: bool = False,
+) -> str:
     router: SourceRouter[BhavcopySource] = SourceRouter(
         "daily_candles", [NseBhavcopySource(deps.http)], deps.clock, quiet=(NotPublished,)
     )
@@ -173,23 +180,29 @@ async def _ingest(session: AsyncSession, deps: JobDeps, day: date, *, missing_is
         parse_delivery(raw.decode("utf-8-sig")) if raw is not None else {}
     )
     result = await ingest_day(session, deps.clock, day, parsed, delivery, EOD_SOURCE)
+    detail = f"{result.summary()} delivery_rows={len(delivery)} source={source_name}"
+    if not detect:
+        # `backfill_day` (T2-R2): re-linking still runs below against
+        # whatever is already in `instrument_successions`, but growing that
+        # table during a historical backfill is not this call's moment.
+        linked = await CorporateActionsService(session, deps.clock).link_instruments()
+        return f"{detail} relinked={linked.relinked}"
+    # Detection *after* the day's candles exist (S-E), never before (I-2):
+    # a switch whose successor's first bar is *today's* can only be seen
+    # once today's candle is written. Detecting before `ingest_day` (the
+    # first-shipped version of this job) meant the evening tick saw exactly
+    # what the morning's `sync_instruments` already saw -- a same-day switch
+    # was invisible until tomorrow's 08:00, one tick later than S-E intends.
+    detected = await _detect_successions_if_live(session, deps)
     linked = await CorporateActionsService(session, deps.clock).link_instruments()
-    return (
-        f"{result.summary()} delivery_rows={len(delivery)} source={source_name} "
-        f"relinked={linked.relinked}"
-    )
+    return f"{detail} relinked={linked.relinked} successions={detected}"
 
 
 async def eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
     calendar = await load_calendar(session)
     if not calendar.is_trading_day(day):
         raise SkipJob(f"{day} is not a trading day")
-    # Detection before re-linking (Task 2, S-C): see `sync_instruments`'s
-    # comment. `backfill_day` shares `_ingest`'s re-link call but not this
-    # detection call -- the plan wires only these two jobs to `detect_successions`.
-    detected = await _detect_successions_if_live(session, deps)
-    detail = await _ingest(session, deps, day, missing_is_skip=False)
-    return f"{detail} successions={detected}"
+    return await _ingest(session, deps, day, missing_is_skip=False, detect=True)
 
 
 async def backfill_day(session: AsyncSession, deps: JobDeps, day: date) -> str:

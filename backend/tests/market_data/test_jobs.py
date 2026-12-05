@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from paperbull.config import Settings
 from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.calendar.sync import parse_holiday_master, upsert_holidays
+from paperbull.market_data.candles.ingest import IngestResult
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.service import CorporateActionsService, LinkReport
@@ -306,10 +307,19 @@ async def test_eod_ingest_writes_candles_with_delivery(
 
 
 @respx.mock
-async def test_eod_ingest_detects_successions_before_relinking(
+async def test_eod_ingest_detects_successions_after_ingest_then_links(
     db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Task 2, S-C: the same order as `sync_instruments`, for the same reason."""
+    """Task 2, S-C/S-E, I-2 fix round: candles first, then detection, then re-linking.
+
+    A switch whose successor's first bar is *today's* can only be seen once
+    today's candle exists -- detecting before `ingest_day` would see exactly
+    what this morning's `sync_instruments` already saw, undercutting Task 4's
+    "the migration runs again after `eod_ingest`" by a full tick. The
+    previous version of this test recorded only `detect`/`link` and could
+    not see where `ingest_day` fell -- it passed on either side of it
+    (catalogue C/D). This one pins all three.
+    """
     respx.get(bhavcopy_url(DAY)).mock(
         return_value=httpx.Response(
             200, content=zipped(DEMO / "BhavCopy_NSE_CM_0_0_0_20260911_F_0000.csv")
@@ -317,6 +327,17 @@ async def test_eod_ingest_detects_successions_before_relinking(
     )
     respx.get(delivery_url(DAY)).mock(return_value=httpx.Response(404))
     calls: list[str] = []
+
+    async def fake_ingest_day(
+        session: AsyncSession,
+        clock: object,
+        day: date,
+        parsed: object,
+        delivery: object,
+        source: str,
+    ) -> IngestResult:
+        calls.append("ingest_day")
+        return IngestResult(trade_date=day, written=0, rejected=0, flagged=0, new_instruments=0)
 
     async def fake_detect(session: AsyncSession, *, clock: object) -> int:
         calls.append("detect")
@@ -329,11 +350,12 @@ async def test_eod_ingest_detects_successions_before_relinking(
     monkeypatch.setattr(
         "paperbull.market_data.jobs.get_settings", lambda: Settings(successions_live=True)
     )
+    monkeypatch.setattr("paperbull.market_data.jobs.ingest_day", fake_ingest_day)
     monkeypatch.setattr("paperbull.market_data.jobs.detect_successions", fake_detect)
     monkeypatch.setattr(CorporateActionsService, "link_instruments", fake_link)
 
     await eod_ingest(db_session, deps, DAY)
-    assert calls == ["detect", "link"]
+    assert calls == ["ingest_day", "detect", "link"]
 
 
 @respx.mock
