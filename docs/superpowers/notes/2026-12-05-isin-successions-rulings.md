@@ -357,3 +357,166 @@ SME and old-ISIN corporate actions) is the controller's separate task.
   `fake_universe_at` in `test_index_universe.py`'s tie-break test now
   accepts `**_successions`, because `index_universe_at` passes the loaded
   rows to `universe_at`. No assertion changed.
+
+## Task 3b — the corporate-action gap (controller RULING 9)
+
+Commits `c1d6f8e` (feeds, pass 3, history command), `aaac8e5` (SME record
+numbers), `0be96b3` (a witness the sabotage round found missing). Not in the
+plan file: the controller added this task.
+
+**Measured facts the rulings rest on (2026-12-06, read-only; 7 NSE requests).**
+- NSE's `mf` and `sme` feeds accept a date range: `mf` for 2017 returned 2,218
+  records, `sme` for January 2023 returned 6. (The brief said Task 1 fetched
+  them by symbol. Task 1's report shows date ranges for both.)
+- **An SME record carries no ISIN.** Its `isin` field is a numeric NSE record
+  number: 644 of 644 records for 2023-2026, and 6 of 6 for January 2023.
+  GOLDSTAR's two January 2023 records read 386040 and 386046 in both fetches.
+- The ETF feed writes unit splits as "From Rs 10/- To Rs 1/-" (no unit) or
+  "... Per Unit". The old parser read 78 of the 126 split subjects in
+  `mf.json` and missed 48, including NIFTYBEES and GOLDBEES. The ETF feed
+  repeats each record for the EQ and BL series. The table's key collapses
+  the two.
+- No `mf` or `sme` record shares a symbol and ex-date with a stored equity
+  row, so a company is never ingested from two feeds.
+
+**Rulings.**
+- **T3b-R1. An SME action is stored with its record number in `isin` and
+  linked by symbol.** The number is NSE's own identifier for the record and
+  keeps `(isin, ex_date, subject)` working as the de-duplication key. A
+  record number has no issuer prefix, so pass 3 links it to the one listing
+  with that symbol that traded on the session before the ex-date. An NSE
+  symbol names one company at a time, and the session fixes the time. The
+  stability evidence is thin (two records, a day apart), so a re-sent record
+  under a new number keeps the stored number when symbol, ex-date and
+  subject match (`_keep_record_numbers`). *Cost if wrong:* without the
+  guard, a renumbered re-send would insert a second split and apply it
+  twice, both in research and to a holder. With it, two genuinely distinct
+  SME actions sharing a symbol, an ex-date and a subject would merge into
+  one row. No real instance exists.
+- **T3b-R2. The orphan link is a new pass 3, after pass 2, not part of pass
+  1.** Pass 1 is identity (exact ISIN) and carries no judgement. Pass 3
+  judges by issuer prefix, symbol and session, so an accepted chain decides
+  first. Rule: an action whose `isin` matches no instrument links when
+  exactly one `nse_equity` instrument carries its symbol (now, or through
+  `instrument_symbol_changes`), shares its 9-character `INE` prefix (or the
+  `isin` is an SME record number), and has a bar on the session before
+  `ex_date`. `INF` never qualifies by prefix, and neither does a placeholder
+  such as `IN0000000000` (left to chains). Every pass-3 link is one
+  `action_matches_chain` would accept against that listing as a chain of one.
+  *Measured:* of the 273 stored orphans that pass 2 (against the scan's
+  would-store chains) and pass 3 would both link, they agree on all 273. 14
+  rows only pass 2 reaches (placeholder or cross-prefix filings). *Cost if
+  wrong:* a split linked to a listing the holder did not hold would scale
+  the wrong position. The session test is the guard against that, and it is
+  the same test pass 2 uses.
+- **T3b-R3. One new setting, `extended_actions_live` (off), gates the
+  nightly `mf`/`sme` fetch and pass 3.** It is separate from
+  `successions_live` because neither write depends on a succession, so
+  neither should wait for Task 5. The reviewed first write is `make
+  corporate-actions-history WRITE=1`. It stores and runs pass 3 once
+  (`link_instruments(lone=True)`) whatever the setting says. The controller
+  turns the setting on afterwards. *Cost if wrong:* if the setting is never
+  turned on, new ETF and SME actions and new orphans are missed nightly, the
+  same staleness as before this task. Nothing is wrong that was right.
+- **T3b-R4. A re-sent NSE record keeps its link unless an exact ISIN match
+  now exists** (`COALESCE(excluded.instrument_id, instrument_id)`). Before,
+  the 07:30 sync wrote `instrument_id` from the exact match alone. That set
+  every pass-2 link back to NULL each morning until 08:00, and with pass 3
+  gated off it would have undone the reviewed write's TECHM link at the next
+  sync, because TECHM's bonus is inside NSE's re-send window. *Cost if
+  wrong:* a re-send can no longer withdraw a link. Nothing relied on that:
+  passes 2 and 3 re-derive their links from the same row on every run.
+- **T3b-R5. Pass 3 links every kind of action, not only splits and
+  bonuses.** TECHM's two orphan dividends (₹36 ex 2026-07-03, ₹15 ex
+  2026-10-23) have the bonus's exact shape, and a holder is owed them. On
+  real data that is 2,169 stored rows (bonus 49, split 15, dividend 1,635,
+  other 470), plus 561 new SME rows. *Cost if wrong:* the first 08:45 sweep
+  after the write processes about 2,800 newly due historical actions. Each
+  is fenced by `_opened_after_the_ex_date` (see the apply-path note below).
+- **T3b-R6. The split pattern's unit is optional** ("Per Share", "Per
+  Unit" or none). Every stored subject (22,529) re-parses to the same kind
+  and factor. *Cost if wrong:* a non-split subject reading "From Rs X To Rs
+  Y" would be stored as a split. None exists today, and capital reductions
+  and buybacks are refused before the split pattern is tried.
+- **T3b-R7. A failed `mf` or `sme` fetch does not fail the nightly job.**
+  Equities is the feed the 08:45 applier has always depended on, and the
+  job's detail names the failure (`mf=failed`). *Cost if wrong:* a
+  persistent outage of the new feeds shows green on `/system/status`, read
+  only in the detail. The next day's window overlaps by 119 days.
+- **T3b-R8. `make backfill` fetches all three feeds per yearly window**, so
+  a rebuilt database holds the ETF splits. *Cost:* three NSE requests per
+  window, not one (33 over ten years, not 11).
+- **T3b-R9. The dry run asks `trading` which portfolios the next sweep
+  would reach** (`sweep_reach`, extracted from `apply_due_corporate_actions`,
+  which now calls it). It does not read `holdings` from `market_data`,
+  because spec §2.2 forbids querying another module's tables. *Cost if
+  wrong:* none found. The extraction preserves behaviour, and every existing
+  late-path test passes unchanged.
+- **T3b-R10. `successions_reviewed.yaml` is not edited.** Against the whole
+  `mf`/`sme` history, 49 of its 50 reviewed factors are switch-day splits
+  that the new actions cover. The scan refuses each one as a conflict, and
+  `store` would clear any already stored (RULING 1). All 49 products pass
+  `_sanity`, so 0 entries are rejected. The one factor left is CCAVENUE's
+  consolidation. **Do not set those factors to null before the write**:
+  until the actions are stored, a null factor on a jump switch fails the
+  sanity check (expected 1) and the strict CLI raises. After the write,
+  either leave them (49 conflict lines on every dry run, and both states
+  converge) or set them to null, citing the action. *Cost if wrong:* if a
+  factor were nulled and the action row later deleted, the switch would be
+  unscaled. Nothing deletes `corporate_actions` rows.
+- **T3b-R11. For a future ex-date, pass 3's "session before" is the last
+  known session**, as in pass 2. An action announced ahead links to the
+  listing trading now. *Cost if wrong:* none in practice. That listing is
+  the one a holder holds up to the ex-date.
+
+**Apply-path safety (measured, read-only).** `paperbull` has 3 active user
+portfolios and **0 `holdings` rows**, so no write in this task reaches a
+position today. A historical action (2016-2026) that is linked late is due
+at the next 08:45 sweep, on the late path. There `_opened_after_the_ex_date`
+drops every portfolio whose whole position was bought at or after the
+ex-date, and every position opened after go-live (2026-09-30) is such a
+position. `test_a_historical_unit_split_ingested_late_never_touches_a_live_position`
+witnesses this with GOLDBEES's 0.01. **Two holes remain, both pre-existing:**
+- a holding with no fills behind it is never fenced (by design: the fills
+  log is the only evidence of when a position was bought). Task 4's
+  migration must therefore leave a migrated holding's fills reachable, or
+  every historical action on the successor would reach it;
+- a position partly bought before the ex-date is scaled whole (M2e's
+  deferred limitation).
+
+**TECHM, if a portfolio held it at the next 08:45 after the links land.**
+The three orphans are applied in `ex_date` order, all on the late path.
+- The ₹36 (07-03) and ₹15 (10-23) dividends are credited at ₹ per share ×
+  the *current* quantity, to active portfolios not fenced out.
+- The 1:1 bonus (11-30, factor 0.5) applies to active and archived holders,
+  and to portfolios with a pending TECHM limit order. For a holder:
+  quantity × 2; average cost, stop and target × 0.5 (tick-aligned); and
+  every pending TECHM limit order placed before that run is cancelled, its
+  reservation released, even one placed after 11-30 at post-bonus prices.
+- A position bought entirely on or after a given ex-date is skipped for that
+  action, and no application row is written for it.
+- Model portfolios are not admitted until Task 4.
+- `applied_at` is stamped once every candidate succeeds.
+
+**Measured, R10 (read-only, 2018-01-01 → 2026-12-04, Task 3's overlay plus
+the would-ingest actions):**
+
+| entrant | CAGR / max DD | held through a move above 35 % | frozen |
+|---|---|---|---|
+| `dual_momentum` | **0.1510 / 0.3198** (from −0.2220 / 0.9719) | 0 (was 1: GOLDBEES −99 %) | 0 % |
+| `lowvol50` | **0.1114 / 0.2512** (from 0.1013 / 0.2669) | 0 (was 5: three ETF splits, EMAMILTD and RELAXO bonuses) | 3.54 %: GSKCONS, HDFC, JBCHEPHARM, none with a successor |
+| `nifty200_mom30` | 0.1577 / 0.3870 (Task 3: 0.1549 / 0.3958) | **2: PCJEWELLER, real moves** | 0.458 % |
+
+**R10 as worded fails `nifty200_mom30` on a real price move.** PCJEWELLER
+rose +43.8 % on 2018-05-04 and +37.6 % on 2018-05-07. NSE's `prev_close`
+equals the prior close on both days, which is the bhavcopy stating that no
+action applied. Task 5's gate should exempt a move that `prev_close` shows
+continuous. That test is exact, and it is the signal Task 1's review already
+uses.
+
+**Deferred, found here.** Four equity subjects combine a bonus and a split
+("Bonus 1:5/Face Value Split ... From Rs 10/- To Rs 2/-": BEARDSELL 2017,
+HINDCOMPOS 2017, AVANTIFEED 2018, SUNILHITEC 2016). They are stored as
+bonuses only, so the split's factor is lost. **Owner:** whoever next touches
+`parser.py`. Correcting a stored factor has M2e's replay hazard (see
+`upsert_from_nse`).
