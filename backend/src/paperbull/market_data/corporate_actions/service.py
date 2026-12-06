@@ -598,7 +598,7 @@ class CorporateActionsService:
         self._clock = clock
 
     async def upsert_from_nse(self, records: Sequence[Mapping[str, Any]]) -> int:
-        values = normalise_records(records, self._clock.now())
+        values = await self._keep_record_numbers(normalise_records(records, self._clock.now()))
         if not values:
             return 0
         known = await InstrumentsService(self._db, self._clock).by_isins(
@@ -673,6 +673,41 @@ class CorporateActionsService:
         )
         await self._db.execute(stmt)
         return len(values)
+
+    async def _keep_record_numbers(self, values: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """An SME record re-sent under a new record number keeps the stored one (Task 3b).
+
+        The `(isin, ex_date, subject)` key is what makes a re-send an update.
+        For an SME record that `isin` is NSE's record number, measured stable
+        but only on two records a day apart. If NSE renumbered one, the re-send
+        would insert a second row and the split would be applied twice, to
+        research's prices and to a holder. So a numbered record matching a
+        stored numbered row by symbol, ex-date and subject takes that row's
+        number. One query, bounded by the batch's own symbols.
+        """
+        numbered = [v for v in values if is_record_number(v["isin"])]
+        if not numbered:
+            return values
+        stored = {
+            (symbol, ex_date, subject): isin
+            for isin, symbol, ex_date, subject in (
+                await self._db.execute(
+                    select(
+                        CorporateAction.isin,
+                        CorporateAction.symbol,
+                        CorporateAction.ex_date,
+                        CorporateAction.subject,
+                    ).where(CorporateAction.symbol.in_({v["symbol"] for v in numbered}))
+                )
+            ).tuples()
+            if is_record_number(isin)
+        }
+        for value in numbered:
+            value["isin"] = stored.get(
+                (value["symbol"], value["ex_date"], value["subject"]), value["isin"]
+            )
+        # Two numbers for one record in a single batch now share a key.
+        return list({(v["isin"], v["ex_date"], v["subject"]): v for v in values}.values())
 
     async def link_instruments(self, *, lone: bool | None = None) -> LinkReport:
         """Pass 1: exact ISIN match, unchanged. Pass 2: follows accepted successions (S-C).

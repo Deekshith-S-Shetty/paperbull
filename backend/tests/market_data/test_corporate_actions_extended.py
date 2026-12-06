@@ -369,6 +369,37 @@ async def test_a_resent_record_still_takes_an_exact_match(
     assert linked == exact
 
 
+async def test_an_sme_record_resent_under_a_new_number_updates_the_stored_row(
+    db_session: AsyncSession,
+) -> None:
+    """Renumbered, the re-send would otherwise be a second row: the split twice."""
+    service = CorporateActionsService(db_session, CLOCK)
+    subject = "FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RE 1/- PER SHARE"
+    await service.upsert_from_nse([_nse("386040", "GOLDSTAR", "20-Jan-2023", subject)])
+
+    await service.upsert_from_nse([_nse("999999", "GOLDSTAR", "20-Jan-2023", subject)])
+
+    rows = (await db_session.execute(select(CorporateAction.isin, CorporateAction.symbol))).all()
+    assert [tuple(row) for row in rows] == [("386040", "GOLDSTAR")]
+
+
+async def test_another_sme_record_of_the_same_symbol_is_its_own_row(
+    db_session: AsyncSession,
+) -> None:
+    """GOLDSTAR's bonus and split share a symbol and an ex-date, not a subject."""
+    service = CorporateActionsService(db_session, CLOCK)
+    await service.upsert_from_nse(
+        [
+            _nse("386040", "GOLDSTAR", "20-Jan-2023", "FACE VALUE SPLIT FROM RS 10/- TO RE 1/-"),
+            _nse("386046", "GOLDSTAR", "20-Jan-2023", "BONUS 4:5"),
+        ]
+    )
+    await service.upsert_from_nse([_nse("386046", "GOLDSTAR", "20-Jan-2023", "BONUS 4:5")])
+
+    isins = await db_session.scalars(select(CorporateAction.isin).order_by(CorporateAction.isin))
+    assert list(isins) == ["386040", "386046"]
+
+
 # --- RULING 1: a newly ingested action covers a reviewed switch factor --------
 #
 # An ETF unit split ex on the switch day (NIFTYBETA's shape, ex 2023-09-25):
