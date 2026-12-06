@@ -280,3 +280,28 @@ resolves its ETFs to the listing trading on `as_of`.
   listing and, by my reading, was amalgamated into JSL (a different issuer).
   That is a merger, which §4.5 freezes and this milestone does not model
   (S-I's class). Task 5's gate needs a ruling on how merged names count.
+
+## Controller rulings after Task 3's exit measurement
+
+- **R9. A new Task 3b fixes the corporate-action gap before Task 5.** The
+  stitched history exposed actions the data never had:
+  - NSE's ETF and SME corporate actions are never ingested (the nightly
+    feed asks for `index=equities` only). NIFTYBEES's 10:1 and GOLDBEES's
+    100:1 unit splits (2019-12-19) are missing, which turns
+    `dual_momentum`'s 2018–2026 CAGR to −22 % and costs `lowvol50` 5.3 % on
+    that day.
+  - 25 equity split/bonus records since 2018 are filed under an older ISIN
+    of a company with a single listing, and match nothing. TECHM's
+    2026-11-30 bonus reads as a −48 % day, and the live applier would never
+    apply it.
+  Task 3b ingests the ETF and SME feeds (history and nightly), links those
+  orphaned records by issuer prefix and symbol, reconciles both with R1, and
+  re-measures the affected entrants.
+- **R10. The exit gate measures what a succession should fix.** It fails on
+  a held position with no bar in the last 5 sessions that has an accepted
+  successor, or on any holding carried through a one-day adjusted move over
+  35 % (the signature of an unrecorded action). A delisting or merger with no
+  successor is reported, not failed. The case in hand is JSLHISAR, an
+  apparent amalgamation into JSL; mergers are out of scope. Measured before
+  any fix, the "frozen value" was 18.42 % on adjusted prices, not the
+  pre-flight's 58.6 % on raw closes.
