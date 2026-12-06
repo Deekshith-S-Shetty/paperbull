@@ -49,9 +49,12 @@ plan).
 NIFTYBEES split 10:1 and GOLDBEES 100:1 on 2019-12-19, the old listings' last
 session, and NSE files ETF actions under `index=mf`, which is not ingested
 (ISIN-successions Task 1 report). Their candles therefore fall 90 % and 99 %
-on that day, unadjusted, and a position held through it is marked down by the
-same. Until those actions are ingested, a figure for this entrant that spans
-2019-12-19 is wrong by the size of any holding on that day.
+on that day, unadjusted. **Both the mark and the signal are wrong.** A
+position held through the day is marked down by the same (measured: the book
+held GOLDBEES and fell 96.5 %). And the gold leg is scored from GOLDBEES's own
+candles, so the false 99 % fall sits inside gold's 12-month return for the
+next 252 sessions and gold cannot win during 2020. Until those actions are
+ingested, a figure for this entrant that spans 2019-12-19 is wrong.
 
 **Signal and execution use different series on purpose, and the rule is
 uniform.** Each leg is scored from the most direct price series of its

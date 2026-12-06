@@ -81,9 +81,10 @@ class InstrumentSymbolChange(Base):
 class InstrumentSuccession(Base):
     """One listing continued by another (alembic `0022`, whose docstring says why).
 
-    `instrument_successions` is read through `successions.successor_of` and
-    `successions.chain_members`, never directly from `research` or `trading`
-    (spec §2.2). `price_factor` is the reciprocal `corporate_actions` uses.
+    `instrument_successions` is read through `successions.successor_of`,
+    `successions.chain_members` and `successions.active_successions`, never
+    directly from `research` or `trading` (spec §2.2). `price_factor` is the
+    reciprocal `corporate_actions` uses.
     """
 
     __tablename__ = "instrument_successions"

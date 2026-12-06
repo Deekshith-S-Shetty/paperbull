@@ -25,6 +25,7 @@ from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.models import Instrument, InstrumentSuccession
+from paperbull.market_data.instruments.successions import ChainLink
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
@@ -627,6 +628,30 @@ async def test_the_listing_is_the_one_trading_at_as_of(db_session: AsyncSession)
     assert await PointInTimeData(db_session, switch).listing(new.isin) == new.id
     assert await PointInTimeData(db_session, switch).listing(old.isin) == new.id
     assert await PointInTimeData(db_session, AS_OF).listing("INFNOSUCH011") is None
+
+
+async def test_a_succession_factor_is_fenced_in_pit_itself(db_session: AsyncSession) -> None:
+    """`_price_factors`' succession clause carries its own `<= self._as_of`.
+
+    `chain_at` already drops a link effective after `as_of`, so through the
+    supported path this fence is redundant, and only a direct call can
+    witness it (review finding 1, the same shape as `backtest.py`'s
+    entry-day backstop test). Handed a chain whose second link is effective
+    the day after `as_of`, with a reviewed factor of 0.2, `_price_factors`
+    must return nothing; on `as_of` itself the factor is in force.
+    """
+    old = await make_instrument(db_session, symbol="FENCECO", isin="INEFENC01011")
+    new = await make_instrument(db_session, symbol="FENCECO", isin="INEFENC01029")
+    await db_session.commit()
+    chain = (
+        ChainLink(old.id, None, None),
+        ChainLink(new.id, date(2026, 10, 2), Decimal("0.2")),
+    )
+
+    assert await PointInTimeData(db_session, AS_OF)._price_factors(chain) == []
+    assert await PointInTimeData(db_session, date(2026, 10, 2))._price_factors(chain) == [
+        (date(2026, 10, 2), Decimal("0.2"))
+    ]
 
 
 async def test_the_index_series_stops_at_as_of(db_session: AsyncSession) -> None:

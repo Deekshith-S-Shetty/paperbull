@@ -3222,14 +3222,53 @@ SPLIT_SWITCH = SPLIT_DAYS[12]  # 2026-01-21, a Wednesday: weeks straddle it
 
 
 async def _split_listing(
-    db_session: AsyncSession, instrument: Instrument, days: Sequence[date]
+    db_session: AsyncSession,
+    instrument: Instrument,
+    days: Sequence[date],
+    turnover: Callable[[int], Decimal] = lambda _i: TURNOVER_PER_DAY,
 ) -> None:
-    """`500 + 5i` before the switch, `100 + i` from it: a 1:5 split at the switch."""
+    """`500 + 5i` before the switch, `100 + i` from it: a 1:5 split at the switch.
+    `turnover(i)` is session i's rupee turnover (₹1,000 cr by default)."""
     for i, day in enumerate(SPLIT_DAYS):
         if day in days:
             await make_candle(
-                db_session, instrument.id, day, close=str(500 + 5 * i if i < 12 else 100 + i)
+                db_session,
+                instrument.id,
+                day,
+                close=str(500 + 5 * i if i < 12 else 100 + i),
+                turnover=turnover(i),
             )
+
+
+async def _split_company(
+    db_session: AsyncSession,
+    tag: str,
+    turnover: Callable[[int], Decimal] = lambda _i: TURNOVER_PER_DAY,
+) -> tuple[Instrument, Instrument, Instrument]:
+    """OLD -> NEW at `SPLIT_SWITCH` with a 1:5 split linked to OLD, and SAME:
+    the same bars and split on one listing that never changed ISIN."""
+    old = await make_instrument(db_session, symbol=f"{tag}CO", isin=f"INE{tag}1011")
+    new = await make_instrument(db_session, symbol=f"{tag}CO", isin=f"INE{tag}1029")
+    same = await make_instrument(db_session, symbol=f"{tag}SAME", isin=f"INE{tag}2011")
+    await _split_listing(db_session, old, SPLIT_DAYS[:12], turnover)
+    await _split_listing(db_session, new, SPLIT_DAYS[12:], turnover)
+    await _split_listing(db_session, same, SPLIT_DAYS, turnover)
+    for listing in (old, same):
+        db_session.add(
+            CorporateAction(
+                instrument_id=listing.id,
+                isin=listing.isin,
+                symbol=listing.symbol,
+                ex_date=SPLIT_SWITCH,
+                kind=ActionKind.SPLIT.value,
+                price_factor=Decimal("0.2"),
+                subject="Face Value Split (Sub-Division) - From Rs 10/- To Rs 2/-",
+                created_at=NOW,
+            )
+        )
+    await make_succession(db_session, old, new, SPLIT_SWITCH)
+    await db_session.commit()
+    return old, new, same
 
 
 async def test_a_position_held_through_an_isin_change_is_never_stranded(
@@ -3246,30 +3285,12 @@ async def test_a_position_held_through_an_isin_change_is_never_stranded(
     **The control is the same company with no ISIN change**: SAME carries
     every bar and the same 1:5 split on one listing, and a strategy that
     holds it throughout. The two runs must agree fill for fill (date, side,
-    quantity, price, charge, reason) and on every equity point. Slippage
-    reads the chain's 20-day turnover, so it agrees too.
+    quantity, price, charge, reason) and on every equity point. At ₹1,000 cr
+    a day the slippage impact term rounds away, so this test says nothing
+    about slippage: `test_slippage_reads_the_chain_s_turnover_at_the_fill_day`
+    does.
     """
-    old = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1011")
-    new = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1029")
-    same = await make_instrument(db_session, symbol="SAMECO", isin="INESAMEC1011")
-    await _split_listing(db_session, old, SPLIT_DAYS[:12])
-    await _split_listing(db_session, new, SPLIT_DAYS[12:])
-    await _split_listing(db_session, same, SPLIT_DAYS)
-    for listing in (old, same):
-        db_session.add(
-            CorporateAction(
-                instrument_id=listing.id,
-                isin=listing.isin,
-                symbol=listing.symbol,
-                ex_date=SPLIT_SWITCH,
-                kind=ActionKind.SPLIT.value,
-                price_factor=Decimal("0.2"),
-                subject="Face Value Split (Sub-Division) - From Rs 10/- To Rs 2/-",
-                created_at=NOW,
-            )
-        )
-    await make_succession(db_session, old, new, SPLIT_SWITCH)
-    await db_session.commit()
+    old, new, same = await _split_company(db_session, "SPLT")
 
     def chain_pick(_index: int, day: date) -> list[TargetPosition]:
         listing = old.id if day < SPLIT_SWITCH else new.id
@@ -3314,3 +3335,69 @@ async def test_two_listings_of_one_company_in_one_selection_are_refused(
     )
     with pytest.raises(ValueError, match="listings of one company"):
         await run_simulation(db_session, both, start=SPLIT_DAYS[0], end=SPLIT_DAYS[-1], rates=RATES)
+
+
+async def test_slippage_reads_the_chain_s_turnover_at_the_fill_day(
+    db_session: AsyncSession,
+) -> None:
+    """§4.2's impact term, across an ISIN change (review finding 2).
+
+    Turnover is ₹2 cr a session for the first 16 sessions and ₹20 cr after,
+    on the chain and on SAME alike. The position is keyed by NEW, which has
+    no bars until 2026-01-21, so the entry on 2026-01-06 is the case that
+    matters: **every pre-switch fill** asks for the head's ADTV.
+
+    The entry, derived by hand:
+    - signal 2026-01-05 at the adjusted close 100 (500 x 0.2); weight 0.5;
+      qty = floor(500,000 / (102.00 x 1.005)) = floor(4877.57) = **4877**;
+    - fill 2026-01-06 at the adjusted open **101**; the chain's bars at or
+      before that day are two sessions at ₹2 cr, so ADTV = 20,000,000;
+    - fraction = 0.0005 + 0.10 x (4877 x 101 / 20,000,000)
+      = 0.0005 + 0.10 x 0.02462885 = 0.002962885;
+    - 101 x 1.002962885 = 101.29925..., rounded up to the paisa: **101.30**.
+
+    The two mutations this pins, each a different price:
+    - ADTV read at `end` (the last 20 sessions: 6 at ₹2 cr, 14 at ₹20 cr,
+      mean ₹14.6 cr): fraction 0.000837..., price **101.09**. A look-ahead
+      that SAME would share, so only the literal sees it;
+    - ADTV from NEW's own bars: none before the switch, so `None`, base
+      slippage 0.0005, price **101.06**. SAME disagrees, so the fill-for-fill
+      comparison sees it too.
+    """
+    old, new, same = await _split_company(
+        db_session,
+        "SLIP",
+        lambda i: Decimal("20000000.00") if i < 16 else Decimal("200000000.00"),
+    )
+
+    def chain_pick(_index: int, day: date) -> list[TargetPosition]:
+        listing = old.id if day < SPLIT_SWITCH else new.id
+        return [TargetPosition(instrument_id=listing, weight=Decimal("0.5"))]
+
+    start, end = SPLIT_DAYS[0], SPLIT_DAYS[-1]
+    run = await run_simulation(
+        db_session,
+        Entrant(chain_pick, rebalance=RebalanceSchedule.WEEKLY),
+        start=start,
+        end=end,
+        rates=RATES,
+    )
+    reference = await run_simulation(
+        db_session,
+        Entrant(hold(same.id, "0.5"), rebalance=RebalanceSchedule.WEEKLY),
+        start=start,
+        end=end,
+        rates=RATES,
+    )
+
+    entry = run.fills[0]
+    assert (entry.trade_date, entry.side, entry.qty, entry.reason) == (
+        date(2026, 1, 6),
+        OrderSide.BUY,
+        Decimal(4877),
+        FillReason.ENTRY,
+    )
+    assert entry.price == Decimal("101.30")
+    assert [(f.trade_date, f.side, f.qty, f.price, f.charge, f.reason) for f in run.fills] == [
+        (f.trade_date, f.side, f.qty, f.price, f.charge, f.reason) for f in reference.fills
+    ]

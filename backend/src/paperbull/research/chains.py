@@ -25,11 +25,20 @@ factor would score the jump as a return.
 `candles_daily` is read only by `average_turnover`, bounded by a handful of
 instrument ids and a `LIMIT`.
 
+**Every function takes an optional `successions`: the rows, already loaded.**
+A caller that reads many chains (`PointInTimeData`, one per rebalance; the
+backtester, one per run) loads the table once and passes it in, so the table
+is not re-read on every candle read (review finding 5: 240k reads on a
+2018-2026 `clenow_momentum` run). The rows are unfenced, so passing them in
+changes nothing about the date fence each function applies. Omitted, the
+function loads them itself.
+
 **Who calls what.** `pit.py` stitches candles with `chain_at` and
 `stitch_windows`, and resolves `dual_momentum`'s ETFs with `listing_at`.
-`universe.py` drops `superseded` listings. `index_universe.py` ranks a chain
-as one name through `chains_at`. `backtest.py` names positions with
-`canonical_ids` and prices slippage with `average_turnover`.
+`universe.py` drops `superseded` listings and admits `succeeded` ones.
+`index_universe.py` ranks a chain as one name through `chains_at`.
+`backtest.py` names positions with `canonical_ids` and prices slippage with
+`average_turnover`.
 """
 
 from collections.abc import Iterable, Sequence
@@ -48,9 +57,16 @@ from paperbull.market_data.instruments.successions import (
     active_successions,
 )
 
+Successions = Sequence[ActiveSuccession]
+"""The active rows of `instrument_successions`, as `active_successions` returns them."""
+
 _TURNOVER_SCALE = Decimal("0.01")
 """`candles_daily.turnover` is `NUMERIC(20,2)`; `average_daily_traded`
 quantizes its mean to the same scale, and so does `average_turnover`."""
+
+
+async def _rows(session: AsyncSession, successions: Successions | None) -> Successions:
+    return successions if successions is not None else await active_successions(session)
 
 
 @dataclass(frozen=True)
@@ -101,7 +117,13 @@ def _walk(links: _Links, instrument_id: int) -> tuple[ChainLink, ...]:
     return tuple(chain)
 
 
-async def chain_at(session: AsyncSession, instrument_id: int, as_of: date) -> tuple[ChainLink, ...]:
+async def chain_at(
+    session: AsyncSession,
+    instrument_id: int,
+    as_of: date,
+    *,
+    successions: Successions | None = None,
+) -> tuple[ChainLink, ...]:
     """The listings `instrument_id` belongs to, as known on `as_of`, root first.
 
     Every link has `effective_date <= as_of`. An instrument whose own
@@ -111,15 +133,22 @@ async def chain_at(session: AsyncSession, instrument_id: int, as_of: date) -> tu
 
     **The AST fence in `test_pit.py` cannot see this function.** `pit.py`
     calls it and issues no `select` of `instrument_successions` itself, so
-    the structural test has nothing to read. The only cover for the fence
-    below is behavioural:
-    `test_truncating_every_row_after_as_of_changes_no_read`
-    (`tests/research/test_chains.py`), a Hypothesis property that deletes
-    every row dated after `as_of` (successions included) and requires every
-    read to come back identical. Drop the fence and that test fails; nothing
-    else does.
+    the structural test has nothing to read. The fence below is covered
+    behaviourally. `test_truncating_every_row_after_as_of_changes_no_read`
+    (`tests/research/test_chains.py`) is the general cover: a Hypothesis
+    property that deletes every row dated after `as_of` (successions
+    included) and requires every read to come back identical. Dropping the
+    fence also fails `test_a_chain_of_three_is_fenced_link_by_link`,
+    `test_a_reviewed_succession_factor_is_a_split_dated_the_switch` and
+    `test_before_the_switch_the_old_listing_reads_as_it_did_and_the_new_reads_empty`.
+
+    **The property sees a one-day-early fence only because a switch in its
+    fixture falls mid-week** (B -> C on a Wednesday, so `as_of` can be the
+    Tuesday before). Its `as_of` is drawn from weekdays, so a switch on a
+    Monday leaves a three-day gap that a `<= as_of + 1 day` mutation crosses
+    unseen (review finding 1). Keep a mid-week switch in that fixture.
     """
-    return _walk(_index(await active_successions(session), as_of), instrument_id)
+    return _walk(_index(await _rows(session, successions), as_of), instrument_id)
 
 
 def stitch_windows(
@@ -150,7 +179,13 @@ def stitch_windows(
     return windows
 
 
-async def canonical_ids(session: AsyncSession, ids: Iterable[int], *, end: date) -> dict[int, int]:
+async def canonical_ids(
+    session: AsyncSession,
+    ids: Iterable[int],
+    *,
+    end: date,
+    successions: Successions | None = None,
+) -> dict[int, int]:
     """Each id mapped to its chain's head as of `end`: the backtester's position key.
 
     `end` is the backtest window's last day, the one date the simulation's own
@@ -160,11 +195,13 @@ async def canonical_ids(session: AsyncSession, ids: Iterable[int], *, end: date)
     fact known only at `end`, which is why only the simulation may call it,
     never a strategy.
     """
-    links = _index(await active_successions(session), end)
+    links = _index(await _rows(session, successions), end)
     return {instrument_id: _walk(links, instrument_id)[-1].instrument_id for instrument_id in ids}
 
 
-async def superseded(session: AsyncSession, as_of: date) -> frozenset[int]:
+async def superseded(
+    session: AsyncSession, as_of: date, *, successions: Successions | None = None
+) -> frozenset[int]:
     """Listings whose successor is effective by `as_of`.
 
     A superseded listing never trades again: the company trades under the
@@ -173,23 +210,43 @@ async def superseded(session: AsyncSession, as_of: date) -> frozenset[int]:
     """
     return frozenset(
         row.predecessor_id
-        for row in await active_successions(session)
+        for row in await _rows(session, successions)
         if row.effective_date <= as_of
     )
 
 
-async def chains_at(session: AsyncSession, as_of: date) -> dict[int, tuple[int, ...]]:
+async def succeeded(
+    session: AsyncSession, as_of: date, *, successions: Successions | None = None
+) -> frozenset[int]:
+    """Listings that continue a predecessor by `as_of`: trading, whatever `listing_date` says.
+
+    A successor's first bar is its `effective_date`. Six real successors carry
+    a later `listing_date` (LANCER by 1,398 days, review finding 6), and
+    `universe_at`'s listing-date bound would keep them out while their
+    predecessor is already dropped, so the company would vanish. `universe_at`
+    admits these from `effective_date` (T3-R8).
+    """
+    return frozenset(
+        row.successor_id for row in await _rows(session, successions) if row.effective_date <= as_of
+    )
+
+
+async def chains_at(
+    session: AsyncSession, as_of: date, *, successions: Successions | None = None
+) -> dict[int, tuple[int, ...]]:
     """Every chain of two or more listings on `as_of`, keyed by its head.
 
     The value is every member, root first, head included. An instrument in no
     chain is absent, and stands for itself.
     """
-    links = _index(await active_successions(session), as_of)
+    links = _index(await _rows(session, successions), as_of)
     heads = {succ for succ in links.backward if succ not in links.forward}
     return {head: tuple(link.instrument_id for link in _walk(links, head)) for head in heads}
 
 
-async def listing_at(session: AsyncSession, isin: str, as_of: date) -> int | None:
+async def listing_at(
+    session: AsyncSession, isin: str, as_of: date, *, successions: Successions | None = None
+) -> int | None:
     """The listing that trades, on `as_of`, as the company `isin` names today.
 
     `dual_momentum` names its ETFs by today's ISIN (NIFTYBEES is
@@ -203,11 +260,19 @@ async def listing_at(session: AsyncSession, isin: str, as_of: date) -> int | Non
     listing the name meant, as a symbol would. It never returns a listing
     that had not started trading by `as_of`, so it cannot reach a future
     price. `None` when no instrument carries `isin`.
+
+    **This departs from §9.3's test of no look-ahead** ("data truncated at t
+    gives the same answer as full data at t"): delete the 2019-12-20
+    succession and, in 2018, the answer changes from the old listing (which
+    has bars) to the new one (which has none). It is accepted as identity
+    (T3-R5): the hindsight is the same as a hard-coded ETF list naming the
+    fund, and the answer is always a listing already trading on `as_of`. So
+    `listing` is deliberately left out of the truncation property.
     """
     instrument_id = await session.scalar(select(Instrument.id).where(Instrument.isin == isin))
     if instrument_id is None:
         return None
-    chain = _walk(_index(await active_successions(session), None), instrument_id)
+    chain = _walk(_index(await _rows(session, successions), None), instrument_id)
     live = chain[0].instrument_id
     for link in chain[1:]:
         if link.effective_date is not None and link.effective_date <= as_of:

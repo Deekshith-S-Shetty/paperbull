@@ -82,8 +82,10 @@ fresh scan. A pair accepted by the rule keeps `rule = 'auto'` even when its
 factor came from review: `rule` says how the *pair* was accepted, and
 `evidence` says where the factor came from.
 
-`research` and `trading` read this table only through `successor_of` and
-`chain_members` (spec §2.2, S-J). Both see `active` successions only.
+`research` and `trading` read this table only through this module's service
+functions (spec §2.2, S-J): `successor_of` and `chain_members` for one chain,
+and `active_successions`, the whole active table in one query, for research's
+bulk reads (ISIN-successions T3-R1). All three see `active` successions only.
 
 `python -m paperbull.market_data.instruments.successions [--write]`, or
 `make successions [WRITE=1]`. **The dry run is the default, inside `SET

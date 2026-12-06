@@ -301,7 +301,9 @@ async def test_equal_turnover_breaks_the_tie_by_instrument_id(
         ),
     ]
 
-    async def fake_universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember]:
+    async def fake_universe_at(
+        session: AsyncSession, as_of: date, **_successions: object
+    ) -> list[UniverseMember]:
         return reversed_members
 
     monkeypatch.setattr("paperbull.research.index_universe.universe_at", fake_universe_at)

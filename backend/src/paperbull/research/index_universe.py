@@ -74,7 +74,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
-from paperbull.research.chains import chains_at
+from paperbull.market_data.instruments.successions import active_successions
+from paperbull.research.chains import Successions, chains_at
 from paperbull.research.universe import UniverseMember, universe_at
 
 _TURNOVER_SCALE = Decimal("0.01")
@@ -96,6 +97,7 @@ async def index_universe_at(
     size: int,
     lookback_days: int = 20,
     min_sessions: int = 15,
+    successions: Successions | None = None,
 ) -> list[UniverseMember]:
     """The `size` most-traded members of the universe on `as_of`.
 
@@ -110,18 +112,22 @@ async def index_universe_at(
     candles in the window at all, so it cannot keep the slot its final
     turnover earned.
 
+    `successions` is the active rows, already loaded (see `universe_at`).
+
     Returns fewer than `size` entries when the universe is smaller, or when
     the session floor excludes enough names. That is not an error -- a
     backtest's early dates legitimately have a thinner universe.
     """
     if size <= 0:
         raise ValueError(f"index_universe_at needs a positive size, got {size}")
-    members = await universe_at(session, as_of)
+    if successions is None:
+        successions = await active_successions(session)
+    members = await universe_at(session, as_of, successions=successions)
     window_start = await _market_window_start(session, as_of, lookback_days)
     if not members or window_start is None:
         return []
     traded = await _windowed_turnover(session, window_start, as_of)
-    chains = await chains_at(session, as_of)
+    chains = await chains_at(session, as_of, successions=successions)
     ranked: list[_Ranked] = []
     # Iterate `universe_at`'s members, not the aggregate's rows, so the sort
     # below is the only thing that orders the result -- the tie-break test

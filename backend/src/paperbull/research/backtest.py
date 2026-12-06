@@ -262,9 +262,13 @@ moves a company to a new ISIN, the old `instrument_id` stops printing bars
 and the company trades on under a new one. Keyed by the id a strategy
 emitted, a held position would then have no bar to sell on, ever: every
 removal declines `NO_FILL_BAR` and the holding is carried at its pre-switch
-close for the rest of the run. Measured before this ruling, on 2018-2026
-runs, such frozen holdings were 58.6 % of `nifty200_mom30`'s final equity and
-75.3 % of `clenow_momentum`'s.
+close for the rest of the run. Measured before this ruling (2018-01-01 to
+2026-12-04, at the book's own adjusted mark), such frozen holdings were
+18.4 % of `nifty200_mom30`'s final equity and 20.2 % of `clenow_momentum`'s.
+The 58.6 % and 75.3 % quoted in the ISIN-successions plan value the same
+holdings at their raw last close, which overstates each by the inverse of
+its split factor; the final-equity change is the truer size of the damage
+(`nifty200_mom30`: 2.66 M before, 3.52 M after).
 
 So `_rebalance` maps every emitted id to its chain's head **as of `end`**
 (`chains.canonical_ids`), and positions, orders, fills and declines all carry
@@ -347,6 +351,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.candles.queries import Candle
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.instruments.successions import ActiveSuccession, active_successions
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.chains import average_turnover, canonical_ids, chain_at
 from paperbull.research.costs import slipped_price, trade_cost
@@ -1074,6 +1079,8 @@ class _Simulation:
         self._prices = PointInTimeData(session, self._days[-1])
         self._since = Since(self._days[0])
         self._listings: dict[int, tuple[int, ...]] = {}
+        # The active successions, read once per run (review finding 5).
+        self._successions: list[ActiveSuccession] | None = None
         self._bars: dict[int, dict[date, Candle]] = {}
         self._instruments: dict[int, Instrument | None] = {}
         self._adtv: dict[tuple[int, date], Decimal | None] = {}
@@ -1213,7 +1220,10 @@ class _Simulation:
             _check_exit_shape(target)
             await self._refuse_if_index(target.instrument_id)
         heads = await canonical_ids(
-            self._session, {target.instrument_id for target in targets}, end=self._days[-1]
+            self._session,
+            {target.instrument_id for target in targets},
+            end=self._days[-1],
+            successions=await self._links(),
         )
         wanted: dict[int, TargetPosition] = {}
         named: dict[int, int] = {}
@@ -1591,6 +1601,13 @@ class _Simulation:
             self._bars[instrument_id] = {candle.trade_date: candle for candle in candles}
         return self._bars[instrument_id].get(day)
 
+    async def _links(self) -> list[ActiveSuccession]:
+        """The active successions, read once per run: the table cannot change
+        inside one simulation, and `canonical_ids`/`chain_at` fence them."""
+        if self._successions is None:
+            self._successions = await active_successions(self._session)
+        return self._successions
+
     async def _instrument(self, instrument_id: int) -> Instrument | None:
         """The instrument row, for `asset_class` and `tick_size_rupees`.
 
@@ -1630,16 +1647,23 @@ class _Simulation:
         rupee turnover is invariant across a split, unlike the volume the
         factor divides.
 
-        Over every listing of the position's chain (Ruling 7), so a buy days
-        after an ISIN change slips on the company's twenty sessions, not on
-        the successor's first few. The members are read at `end`, but the
-        bars are fenced at `day`, and a later listing has none before its
-        switch, so the figure is the one `day` itself would give.
+        Over every listing of the position's chain (Ruling 7). This matters
+        most **before** a switch: the position is keyed by the head as of
+        `end`, which has no bars yet, so a read of the head alone gives no
+        ADTV and every pre-switch fill would pay base slippage only. The
+        members are read at `end`, but the bars are fenced at `day`, and a
+        later listing has none before its switch, so the figure is the one
+        `day` itself would give. Both halves are witnessed by
+        `test_slippage_reads_the_chain_s_turnover_at_the_fill_day`, whose
+        first fill price is a literal: an ADTV read at `end` fills it at
+        101.09 and a head-only read at 101.06, against 101.30.
         """
         key = (instrument_id, day)
         if key not in self._adtv:
             if instrument_id not in self._listings:
-                chain = await chain_at(self._session, instrument_id, self._days[-1])
+                chain = await chain_at(
+                    self._session, instrument_id, self._days[-1], successions=await self._links()
+                )
                 self._listings[instrument_id] = tuple(link.instrument_id for link in chain)
             self._adtv[key] = await average_turnover(
                 self._session, self._listings[instrument_id], day

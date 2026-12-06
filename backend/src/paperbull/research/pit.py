@@ -161,7 +161,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.candles.queries import Candle, apply_price_factors
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
-from paperbull.market_data.instruments.successions import ChainLink
+from paperbull.market_data.instruments.successions import (
+    ActiveSuccession,
+    ChainLink,
+    active_successions,
+)
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
 from paperbull.platform.clock import IST
@@ -258,13 +262,27 @@ class PointInTimeData:
     accessor. Neither is a defence against `obj._as_of = ...`, which works --
     see the module docstring; private here means private by convention, the
     same as `_session`.
+
+    `_successions` is a cache, not a third input: the active rows of
+    `instrument_successions`, loaded on first use and reused by every chain
+    read of this accessor (review finding 5). They are unfenced rows; every
+    function they are handed to applies `as_of` itself. A backtest builds a
+    fresh accessor per rebalance, so the table is read once per rebalance
+    rather than once per candle read.
     """
 
-    __slots__ = ("_as_of", "_session")
+    __slots__ = ("_as_of", "_session", "_successions")
 
     def __init__(self, session: AsyncSession, as_of: date) -> None:
         self._session = session
         self._as_of = as_of
+        self._successions: list[ActiveSuccession] | None = None
+
+    async def _links(self) -> list[ActiveSuccession]:
+        """The active successions, read once per accessor. See the class docstring."""
+        if self._successions is None:
+            self._successions = await active_successions(self._session)
+        return self._successions
 
     @property
     def as_of(self) -> date:
@@ -284,7 +302,9 @@ class PointInTimeData:
         own, and `lookback` counts bars across all of them. See "Listings and
         companies" in the module docstring.
         """
-        chain = await chain_at(self._session, instrument_id, self._as_of)
+        chain = await chain_at(
+            self._session, instrument_id, self._as_of, successions=await self._links()
+        )
         rows = (
             await self._session.scalars(
                 select(CandleDaily)
@@ -322,7 +342,9 @@ class PointInTimeData:
 
         Stitched across an ISIN change exactly as `candles` is.
         """
-        chain = await chain_at(self._session, instrument_id, self._as_of)
+        chain = await chain_at(
+            self._session, instrument_id, self._as_of, successions=await self._links()
+        )
         rows = (
             await self._session.scalars(
                 select(CandleDaily)
@@ -357,7 +379,7 @@ class PointInTimeData:
 
     async def universe(self) -> list[UniverseMember]:
         """The survivorship-free tradeable universe on `as_of` (Task 2)."""
-        return await universe_at(self._session, self._as_of)
+        return await universe_at(self._session, self._as_of, successions=await self._links())
 
     async def index_universe(
         self, *, size: int, lookback_days: int = 20, min_sessions: int = 15
@@ -388,6 +410,7 @@ class PointInTimeData:
             size=size,
             lookback_days=lookback_days,
             min_sessions=min_sessions,
+            successions=await self._links(),
         )
 
     async def listing(self, isin: str) -> int | None:
@@ -404,7 +427,7 @@ class PointInTimeData:
         not lookahead. The behavioural cover is
         `test_the_listing_is_the_one_trading_at_as_of`.
         """
-        return await listing_at(self._session, isin, self._as_of)
+        return await listing_at(self._session, isin, self._as_of, successions=await self._links())
 
     async def index_series(self, series_key: str, lookback: int) -> list[SeriesPoint]:
         """The most recent `lookback` points of `series_key` at or before `as_of`.
@@ -462,8 +485,12 @@ class PointInTimeData:
         is filed. A reviewed succession factor (S-B) is a split dated the
         switch: `price_factor` at `effective_date`. It is non-NULL only when
         no linked action covers the switch (Task 1's RULING 1), so the two
-        never scale one switch twice. `chain_at` admits only links effective
-        by `as_of`, so a succession factor obeys the same fence as an ex-date.
+        never scale one switch twice. A succession factor carries its own
+        `effective_date <= self._as_of` fence here, the same fence as an
+        ex-date, although `chain_at` already admits only links effective by
+        `as_of`: the fence is local to this file, like the `ex_date` one, and
+        does not rest on a function the AST test cannot read
+        (`test_a_succession_factor_is_fenced_in_pit_itself`).
         """
         service = CorporateActionsService(self._session, _AsOfClock(self._as_of))
         factors = [
@@ -475,6 +502,8 @@ class PointInTimeData:
         factors.extend(
             (link.effective_date, link.price_factor)
             for link in chain
-            if link.effective_date is not None and link.price_factor is not None
+            if link.effective_date is not None
+            and link.effective_date <= self._as_of
+            and link.price_factor is not None
         )
         return sorted(factors)

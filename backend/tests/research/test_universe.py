@@ -219,15 +219,21 @@ async def test_a_superseded_listing_leaves_when_its_successor_takes_effect(
     it). From it, the old listing is gone and the new one stays. A listing
     that simply stopped trading, with no successor (a true delisting), is
     never dropped: that is the survivorship rule above, untouched.
+
+    **The switch is a Wednesday and `before` is the Tuesday**, one calendar
+    day apart, so a supersession fence moved one day early fails here
+    (review finding 1: with a Monday switch, the closest weekday before it
+    was three days early, and that mutation passed).
     """
     old = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1011")
     new = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1029")
     delisted = await make_instrument(db_session, symbol="DEADCO", isin="INEDEADC1011")
-    switch = date(2026, 9, 21)
+    switch = date(2026, 9, 23)
+    assert switch.weekday() == 2
     await make_succession(db_session, old, new, switch)
     await db_session.commit()
 
-    before = {m.instrument_id for m in await universe_at(db_session, date(2026, 9, 18))}
+    before = {m.instrument_id for m in await universe_at(db_session, date(2026, 9, 22))}
     after = {m.instrument_id for m in await universe_at(db_session, switch)}
     assert before == {old.id, new.id, delisted.id}
     assert after == {new.id, delisted.id}
@@ -267,3 +273,24 @@ async def test_a_symbol_change_and_an_isin_change_together_are_one_member(
 
     members = await universe_at(db_session, date(2026, 10, 1))
     assert [(m.instrument_id, m.symbol) for m in members] == [(new.id, "OLDNAME")]
+
+
+async def test_a_successor_is_admitted_from_its_switch_whatever_its_listing_date(
+    db_session: AsyncSession,
+) -> None:
+    """T3-R8. LATECO moved to a new ISIN on Wed 2026-09-23, and the new
+    listing's `listing_date` says 2026-11-02 (six real successors look like
+    this; LANCER's is 1,398 days late). From the switch, the old listing is
+    superseded. If the new one waited for its `listing_date`, the company would
+    be in neither for six weeks while it traded. Before the switch, the
+    listing-date bound still keeps the new listing out, as it always did."""
+    old = await make_instrument(db_session, symbol="LATECO", isin="INELATEC1011")
+    new = await make_instrument(db_session, symbol="LATECO", isin="INELATEC1029")
+    new.listing_date = date(2026, 11, 2)
+    switch = date(2026, 9, 23)
+    await make_succession(db_session, old, new, switch)
+    await db_session.commit()
+
+    assert {m.instrument_id for m in await universe_at(db_session, date(2026, 9, 22))} == {old.id}
+    assert {m.instrument_id for m in await universe_at(db_session, switch)} == {new.id}
+    assert {m.instrument_id for m in await universe_at(db_session, date(2026, 10, 1))} == {new.id}

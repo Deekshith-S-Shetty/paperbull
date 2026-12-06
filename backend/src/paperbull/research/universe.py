@@ -69,7 +69,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
 from paperbull.market_data.sessions import AssetClass
-from paperbull.research.chains import superseded
+from paperbull.research.chains import Successions, succeeded, superseded
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,9 @@ class UniverseMember:
     asset_class: str
 
 
-async def universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember]:
+async def universe_at(
+    session: AsyncSession, as_of: date, *, successions: Successions | None = None
+) -> list[UniverseMember]:
     """The survivorship-free, point-in-time tradeable universe on `as_of`.
 
     Every non-index instrument is included regardless of its *current*
@@ -113,13 +115,27 @@ async def universe_at(session: AsyncSession, as_of: date) -> list[UniverseMember
     docstring): one company, one member. The supersession is matched by
     `instrument_successions`, never by symbol, so a company whose symbol and
     ISIN both changed at once is still one member and not two.
+
+    **A listing that continues a predecessor by `as_of` is admitted whatever
+    its `listing_date`** (T3-R8). Its first bar is its `effective_date`, and
+    six real successors carry a later `listing_date` (LANCER by 1,398 days).
+    Without this, the predecessor is dropped as superseded and the successor
+    kept out as not yet listed, so a trading company is in neither.
+
+    `successions` (the active rows, already loaded) is for a caller that
+    holds them, such as `PointInTimeData`; omitted, they are read here.
     """
-    gone = await superseded(session, as_of)
+    gone = await superseded(session, as_of, successions=successions)
+    continuing = await succeeded(session, as_of, successions=successions)
     rows = (
         await session.scalars(
             select(Instrument).where(
                 Instrument.asset_class != AssetClass.NSE_INDEX,
-                or_(Instrument.listing_date.is_(None), Instrument.listing_date <= as_of),
+                or_(
+                    Instrument.listing_date.is_(None),
+                    Instrument.listing_date <= as_of,
+                    Instrument.id.in_(continuing),
+                ),
             )
         )
     ).all()

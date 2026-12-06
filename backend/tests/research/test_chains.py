@@ -26,7 +26,7 @@ from decimal import Decimal
 from itertools import pairwise
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,7 @@ from paperbull.research.chains import (
     chain_at,
     chains_at,
     listing_at,
+    succeeded,
     superseded,
 )
 from paperbull.research.factors import risk_adjusted_momentum
@@ -385,6 +386,15 @@ async def test_before_the_switch_the_old_listing_reads_as_it_did_and_the_new_rea
 # The Hypothesis fixture: a chain A -> B -> C and a lone D, with an action of
 # every kind the fence must hold back. Seeded once; `db_session` is shared
 # across examples, as in test_pit.py.
+#
+# **Both switches fall on a Wednesday (DAYS[12] = 2026-01-21, DAYS[22] =
+# 2026-02-04), and that is load-bearing** (review finding 1). `as_of` is drawn
+# from weekdays, so a Monday switch leaves the closest `as_of` three calendar
+# days early, and a fence moved one day early (`<= as_of + 1 day`) crossed it
+# unseen. A mid-week switch puts `as_of` one day before it. C also carries a
+# `listing_date` (DAYS[27]) after its switch, the shape T3-R8 admits.
+_PROP_SWITCH_AB = DAYS[12]
+_PROP_SWITCH_BC = DAYS[22]
 _PROP_TAGS = ("PROPA", "PROPB", "PROPC", "PROPD")
 
 
@@ -398,15 +408,16 @@ async def _seed_chain_property(db_session: AsyncSession) -> list[Instrument]:
         await make_instrument(db_session, symbol=tag, isin=f"INE{tag}011") for tag in _PROP_TAGS
     ]
     for i, day in enumerate(DAYS):
-        owner = a if i < 10 else b if i < 20 else c
+        owner = a if i < 12 else b if i < 22 else c
         await make_bar(db_session, owner.id, day, Decimal(1000 - 7 * i), volume=100 + i)
         await make_bar(db_session, d.id, day, Decimal(300 + i), volume=50 + i)
-    await make_action(db_session, a, DAYS[10], "0.2")  # a split at the A -> B switch
-    await make_action(db_session, b, DAYS[15], "0.5", kind=ActionKind.BONUS)  # in B's series
-    await make_action(db_session, c, DAYS[25], "0.5")  # in C's series
+    await make_action(db_session, a, _PROP_SWITCH_AB, "0.2")  # a split at the A -> B switch
+    await make_action(db_session, b, DAYS[16], "0.5", kind=ActionKind.BONUS)  # in B's series
+    await make_action(db_session, c, DAYS[26], "0.5")  # in C's series
     await make_action(db_session, d, DAYS[12], "0.25")  # an unrelated listing
-    await make_succession(db_session, a, b, DAYS[10])
-    await make_succession(db_session, b, c, DAYS[20], factor="0.1", rule="manual")
+    await make_succession(db_session, a, b, _PROP_SWITCH_AB)
+    await make_succession(db_session, b, c, _PROP_SWITCH_BC, factor="0.1", rule="manual")
+    c.listing_date = DAYS[27]
     await db_session.commit()
     return [a, b, c, d]
 
@@ -424,6 +435,7 @@ async def _reads(db_session: AsyncSession, ids: Sequence[int], as_of: date) -> d
         m.instrument_id for m in await pit.index_universe(size=4, lookback_days=6, min_sessions=4)
     ]
     out["superseded"] = await superseded(db_session, as_of)
+    out["succeeded"] = await succeeded(db_session, as_of)
     out["chains"] = await chains_at(db_session, as_of)
     out["canonical"] = await canonical_ids(db_session, ids, end=as_of)
     return out
@@ -434,6 +446,8 @@ async def _reads(db_session: AsyncSession, ids: Sequence[int], as_of: date) -> d
     deadline=None, max_examples=60, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
 @given(index=st.integers(min_value=0, max_value=len(DAYS) - 1))
+@example(index=11)  # the Tuesday before A -> B
+@example(index=21)  # the Tuesday before B -> C, whose 0.1 factor would rescale B
 async def test_truncating_every_row_after_as_of_changes_no_read(
     db_session: AsyncSession, index: int
 ) -> None:
@@ -445,8 +459,13 @@ async def test_truncating_every_row_after_as_of_changes_no_read(
     read at `as_of` must be identical after deleting every row dated after
     `as_of` -- candles, corporate actions **and successions**. A read that
     could see a succession effective after `as_of` (B -> C, effective
-    `DAYS[20]`, carries a 0.1 factor that would rescale all of B's history)
-    changes the moment the row is gone.
+    `DAYS[22]`, carries a 0.1 factor that would rescale all of B's history)
+    changes the moment the row is gone. The two `@example`s pin the Tuesday
+    before each Wednesday switch, so a fence one calendar day early is always
+    tried, not only when Hypothesis happens to draw it.
+
+    `listing` is deliberately absent: it is not truncation-invariant, by
+    ruling (T3-R5, `chains.listing_at`'s docstring).
 
     The deletes run in a savepoint that is rolled back, and the counts are
     re-asserted each example so a vacuous fixture cannot pass.
@@ -482,13 +501,14 @@ async def test_a_chain_of_three_is_fenced_link_by_link(db_session: AsyncSession)
     a, b, c, _d = await _seed_chain_property(db_session)
     whole = (
         ChainLink(a.id, None, None),
-        ChainLink(b.id, DAYS[10], None),
-        ChainLink(c.id, DAYS[20], Decimal("0.1")),
+        ChainLink(b.id, _PROP_SWITCH_AB, None),
+        ChainLink(c.id, _PROP_SWITCH_BC, Decimal("0.1")),
     )
     for member in (a, b, c):
         assert await chain_at(db_session, member.id, DAYS[29]) == whole
-    assert await chain_at(db_session, a.id, DAYS[19]) == whole[:2]
-    assert await chain_at(db_session, c.id, DAYS[19]) == (ChainLink(c.id, None, None),)
+    assert await chain_at(db_session, a.id, DAYS[21]) == whole[:2]
+    assert await chain_at(db_session, c.id, DAYS[21]) == (ChainLink(c.id, None, None),)
+    assert await chain_at(db_session, a.id, DAYS[11]) == whole[:1]
     assert await canonical_ids(db_session, [a.id, b.id, c.id], end=DAYS[29]) == {
         a.id: c.id,
         b.id: c.id,
@@ -500,8 +520,11 @@ async def test_a_chain_of_three_is_fenced_link_by_link(db_session: AsyncSession)
         c.id: c.id,
     }
     assert await chains_at(db_session, DAYS[29]) == {c.id: (a.id, b.id, c.id)}
-    assert await chains_at(db_session, DAYS[9]) == {}
-    assert await superseded(db_session, DAYS[20]) == {a.id, b.id}
+    assert await chains_at(db_session, DAYS[11]) == {}
+    assert await superseded(db_session, DAYS[21]) == {a.id}
+    assert await superseded(db_session, DAYS[22]) == {a.id, b.id}
+    assert await succeeded(db_session, DAYS[21]) == {b.id}
+    assert await succeeded(db_session, DAYS[22]) == {b.id, c.id}
 
 
 async def test_the_listing_of_an_isin_is_the_one_trading_on_the_date(
@@ -511,11 +534,11 @@ async def test_the_listing_of_an_isin_is_the_one_trading_on_the_date(
     member trading on `as_of`: from any member, before or after a switch."""
     a, b, c, _d = await _seed_chain_property(db_session)
     for isin in (a.isin, b.isin, c.isin):
-        assert await listing_at(db_session, isin, DAYS[3]) == a.id
-        assert await listing_at(db_session, isin, DAYS[10]) == b.id
-        assert await listing_at(db_session, isin, DAYS[19]) == b.id
-        assert await listing_at(db_session, isin, DAYS[20]) == c.id
-    assert await listing_at(db_session, "INENOSUCH011", DAYS[20]) is None
+        assert await listing_at(db_session, isin, DAYS[11]) == a.id
+        assert await listing_at(db_session, isin, DAYS[12]) == b.id
+        assert await listing_at(db_session, isin, DAYS[21]) == b.id
+        assert await listing_at(db_session, isin, DAYS[22]) == c.id
+    assert await listing_at(db_session, "INENOSUCH011", DAYS[22]) is None
 
 
 async def test_average_turnover_spans_the_chain(db_session: AsyncSession) -> None:
