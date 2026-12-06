@@ -245,16 +245,34 @@ resolves its ETFs to the listing trading on `as_of`.
   is always a listing that had started trading by `as_of`. The universe check
   stays. Existing accessor signatures are unchanged.
   `test_the_listing_is_the_one_trading_at_as_of` is its behavioural cover.
+  **Amended (fix round, review finding 4): this departs from §9.3's test of no
+  look-ahead** ("data truncated at t gives the same answer as full data at
+  t"). Delete the 2019-12-20 NIFTYBEES succession and, in 2018,
+  `listing(INF204KB14I2)` returns the new listing, which has no bars, instead
+  of the old one. So `listing` is deliberately left out of the truncation
+  property. It is accepted because the hindsight is identity only, the same
+  as a hard-coded list naming the fund. The answer is always a listing that
+  was trading on `as_of`, so no price, bar or factor from after `as_of` is
+  reachable through it. *Cost if wrong:* an entrant that names its
+  instruments by today's ISIN could trade a company in a year when
+  point-in-time data would not yet have tied that ISIN to it. That reaches
+  only the choice of instrument, never its prices. The fenced alternative
+  (each leg carries its own ISIN history) was rejected because it
+  hand-maintains, in the entrant, what the reviewed file already records.
 - **T3-R6. `index_universe_at` takes the mean in Python (`sum / count`,
   quantized half-up to paise) instead of Postgres `avg`**, so a chain's
   listings can be summed first. Every existing test passes unchanged.
 - **T3-R7. The backtester's slippage ADTV reads the chain's last 20 bars**
-  (`chains.average_turnover`). **Unwitnessed:** sabotage x10 (the head's own
-  bars only) fires no test, because the never-stranded fixture trades
-  ₹1,000 cr a day, so the impact term (about 5e-6) rounds away at the paise,
-  and after the switch the head's own bars carry the same constant turnover
-  (catalogue A). *Cost if wrong:* a buy days after a switch pays base
-  slippage instead of base plus impact.
+  (`chains.average_turnover`), fenced at the fill day. **Corrected cost (fix
+  round, review finding 2):** if it read the head's own bars, *every fill
+  before a switch* in a company whose ISIN changes inside the window would
+  pay base slippage only. The position is keyed by the head as of `end`,
+  which has no bars before its switch. The earlier wording ("a buy days after
+  a switch") named the nearly harmless case. It is now witnessed by
+  `test_slippage_reads_the_chain_s_turnover_at_the_fill_day`, whose first
+  fill is the literal 101.30: 101.06 under a head-only read, 101.09 under an
+  ADTV read at `end` (a look-ahead inherited from before this milestone,
+  which a chain-versus-control comparison cannot see).
 
 **Findings for the controller (measurements, 2026-12-06, read-only).**
 
@@ -305,3 +323,37 @@ resolves its ETFs to the listing trading on `as_of`.
   apparent amalgamation into JSL; mergers are out of scope. Measured before
   any fix, the "frozen value" was 18.42 % on adjusted prices, not the
   pre-flight's 58.6 % on raw closes.
+
+## Task 3 — fix round (opus review: approved with findings 1, 2, 4-7)
+
+Commit `3413ef4`. T3-R5 and T3-R7 are amended in place above. Finding 3 (ETF,
+SME and old-ISIN corporate actions) is the controller's separate task.
+
+- **T3-R8. A successor is admitted to the universe from its
+  `effective_date`, whatever its `listing_date`** (finding 6). Six real
+  successors carry a later `listing_date` (LANCER by 1,398 days; MCL, HNDFDS,
+  AIRAN, HLEGLAS, LATTEYS). The predecessor was dropped as superseded and the
+  successor kept out as not yet listed, so a trading company was in neither.
+  Its first bar is its `effective_date`, so `listing_date` is the metadata
+  that is wrong. *Cost if wrong:* a successor whose bars began before its
+  true listing would be admitted early. The chain's bars are real prints,
+  so no price is invented.
+- **T3-R9. The successions table is read once per `PointInTimeData` (a
+  `_successions` slot, filled lazily) and once per backtest run** (finding
+  5). Every chain function takes the loaded rows as an optional
+  `successions`. The rows are unfenced; each function applies its own date
+  fence, so caching cannot move a fence. *Cost if wrong:* none inside one
+  read-only transaction, where the table cannot change. An accessor held
+  across a live `detect_successions` write would not see the new row, and
+  nothing holds one that long.
+- **T3-R10. The look-ahead fences are witnessed at their value, not only
+  their existence** (finding 1). Fixture switches now fall on Wednesdays,
+  with `@example` pinning the Tuesday before each in the property, and
+  `_price_factors`' succession clause carries its own `<= as_of`. Every real
+  switch on a Tuesday-Friday (391 of 448) is otherwise invisible to a
+  weekday-drawn `as_of`. *Rule for later fixtures:* a date boundary is tested
+  with a value one calendar day before it, never across a weekend.
+- **Test change outside Task 3's own tests:** the monkeypatched
+  `fake_universe_at` in `test_index_universe.py`'s tie-break test now
+  accepts `**_successions`, because `index_universe_at` passes the loaded
+  rows to `universe_at`. No assertion changed.
