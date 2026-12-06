@@ -94,6 +94,28 @@ CLOCK = FakeClock(datetime(2026, 9, 15, 3, 0, tzinfo=UTC))
             "Capital Reduction From Rs 10/- Per Share To Re 1/- Per Share",
             ParsedAction(ActionKind.OTHER, None, None),
         ),
+        # Task 3b: NSE's ETF feed (`index=mf`) and SME feed, verbatim after
+        # whitespace normalisation. NIFTYBEES and GOLDBEES, ex 2019-12-19:
+        (
+            "Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.1"), None),
+        ),
+        (
+            "Face Value Split (Sub-Division) - From Rs 100/- To Rs 1/-",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.01"), None),
+        ),
+        (
+            "Face Value Split (Sub-Division) - From Rs 10/- Per Unit To Re 1/- Per Unit",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.1"), None),
+        ),
+        # PSRAJ (SME), ex 2026-07-24: no space between "RS" and the amount.
+        (
+            "FACE VALUE SPLIT (SUB-DIVISION) - FROM RS10/- PER SHARE TO RS 2/- PER SHARE",
+            ParsedAction(ActionKind.SPLIT, Decimal("0.2"), None),
+        ),
+        # GOLDSTAR (SME), ex 2023-01-20.
+        ("BONUS 4:5", ParsedAction(ActionKind.BONUS, Decimal(5) / Decimal(9), None)),
+        ("RIGHTS 1:1", ParsedAction(ActionKind.OTHER, None, None)),
     ],
 )
 def test_parse_subject(subject: str, expected: ParsedAction) -> None:

@@ -28,10 +28,21 @@ def delivery_url(day: date) -> str:
     return f"{ARCHIVES}/products/content/sec_bhavdata_full_{day:%d%m%Y}.csv"
 
 
-def corporate_actions_url(start: date, end: date) -> str:
+#: NSE's corporate-action feeds. `equities` is the main board; `mf` holds the
+#: ETF unit splits (NIFTYBEES 10:1, GOLDBEES 100:1, ex 2019-12-19) and `sme`
+#: the SME board's splits and bonuses. Each accepts a date range (probed
+#: 2026-12-06: `mf` 2017 returned 2,218 records, `sme` Jan 2023 returned 6).
+#: ISIN-successions Task 3b.
+ACTION_INDICES = ("equities", "mf", "sme")
+EXTENDED_ACTION_INDICES = ("mf", "sme")
+
+
+def corporate_actions_url(start: date, end: date, index: str = "equities") -> str:
+    if index not in ACTION_INDICES:
+        raise ValueError(f"unknown corporate-actions index {index!r}")
     return (
         f"{WWW}/api/corporates-corporateActions"
-        f"?index=equities&from_date={start:%d-%m-%Y}&to_date={end:%d-%m-%Y}"
+        f"?index={index}&from_date={start:%d-%m-%Y}&to_date={end:%d-%m-%Y}"
     )
 
 

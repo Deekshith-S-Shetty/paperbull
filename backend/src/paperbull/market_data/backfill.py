@@ -4,10 +4,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import partial
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.config import get_settings
+from paperbull.market_data.corporate_actions.history import yearly_windows
 from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.jobs import (
     JobDeps,
@@ -16,7 +18,7 @@ from paperbull.market_data.jobs import (
     sync_instruments,
 )
 from paperbull.market_data.nse.http import NseHttp
-from paperbull.market_data.nse.urls import corporate_actions_url
+from paperbull.market_data.nse.urls import ACTION_INDICES, corporate_actions_url
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import JobOutcome, JobStatus, run_job
@@ -68,10 +70,23 @@ def _tally(outcome: JobOutcome, counts: dict[JobStatus, int]) -> int:
 
 
 async def _actions_range(session: AsyncSession, deps: JobDeps, start: date, end: date) -> str:
-    records = await deps.http.get_json(corporate_actions_url(start, end))
-    if not isinstance(records, list):
-        raise ValueError("unexpected corporate actions payload")
-    return f"actions={await CorporateActionsService(session, deps.clock).upsert_from_nse(records)}"
+    """Every NSE corporate-action feed for one window: equities, ETFs (`mf`) and SME.
+
+    `mf` and `sme` since ISIN-successions Task 3b, so a database rebuilt by
+    `make backfill` holds the ETF unit splits too. One request per index,
+    sequentially through the paced `NseHttp`. All three are fetched before
+    anything is stored, so a failure leaves the window unclaimed and the next
+    run retries it whole.
+    """
+    fetched: list[tuple[str, list[Any]]] = []
+    for index in ACTION_INDICES:
+        records = await deps.http.get_json(corporate_actions_url(start, end, index))
+        if not isinstance(records, list):
+            raise ValueError(f"unexpected {index} corporate actions payload")
+        fetched.append((index, records))
+    service = CorporateActionsService(session, deps.clock)
+    counts = [f"{index}={await service.upsert_from_nse(records)}" for index, records in fetched]
+    return "actions " + " ".join(counts)
 
 
 async def run_backfill(
@@ -90,8 +105,7 @@ async def run_backfill(
         await run_job(
             sm, clock, "instruments_sync", today, partial(sync_instruments, deps=deps, day=today)
         )
-        for year in range(start.year, end.year + 1):
-            window = (max(start, date(year, 1, 1)), min(end, date(year, 12, 31)))
+        for window in yearly_windows(start, end):
             # Key the job by the actual window, not a fixed Jan 1 -- otherwise a
             # narrower run marks the whole year done and a later, wider run for
             # the same year silently skips the extra days.

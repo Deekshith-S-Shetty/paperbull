@@ -470,6 +470,12 @@ class _Action:
     symbol: str
     kind: str
     factor: Decimal
+    label: str | None = None
+
+    @property
+    def name(self) -> str:
+        """`#<id>` for a stored row; the record's own label for an `ExtraAction`."""
+        return self.label if self.label is not None else f"#{self.id}"
 
 
 @dataclass(frozen=True)
@@ -600,7 +606,25 @@ class _Facts:
         )
 
 
-async def _load_facts(session: AsyncSession) -> _Facts:
+@dataclass(frozen=True)
+class ExtraAction:
+    """A split or bonus not yet in `corporate_actions`, for a dry run's coverage check.
+
+    The Task 3b history command's dry run passes the `mf` and `sme` actions it
+    has fetched but not stored, so the scan lists the reviewed factors they
+    would clash with (RULING 1) before anything is written. `label` names the
+    record in the conflict line, in place of a `corporate_actions` id.
+    """
+
+    label: str
+    isin: str
+    symbol: str
+    ex_date: date
+    kind: str
+    factor: Decimal
+
+
+async def _load_facts(session: AsyncSession, extra: Sequence[ExtraAction] = ()) -> _Facts:
     spans = {
         iid: (first, last)
         for iid, first, last in (
@@ -668,6 +692,11 @@ async def _load_facts(session: AsyncSession) -> _Facts:
     ).tuples():
         if factor is not None:
             actions[ex_date].append(_Action(aid, linked, isin, symbol, kind, factor))
+    for n, more in enumerate(extra, start=1):
+        # A negative id never collides with a stored row; `label` is printed.
+        actions[more.ex_date].append(
+            _Action(-n, None, more.isin, more.symbol, more.kind, more.factor, more.label)
+        )
     return _Facts(
         listings=listings,
         by_isin={listing.isin: listing for listing in listings.values()},
@@ -834,15 +863,23 @@ def _auto_evidence(old: _Listing, new: _Listing, ratio: Decimal | None) -> str:
 
 
 async def scan(
-    session: AsyncSession, reviewed: Sequence[ReviewedSuccession] = (), *, strict: bool = True
+    session: AsyncSession,
+    reviewed: Sequence[ReviewedSuccession] = (),
+    *,
+    strict: bool = True,
+    extra_actions: Sequence[ExtraAction] = (),
 ) -> SuccessionScan:
     """Detect successions. Read-only: it writes nothing and reads no stored succession.
 
     `strict` (the CLI) raises `ReviewedFileError` for any reviewed entry the
     data contradicts; the nightly hook runs lenient and reports such entries
     in `rejected_reviewed` instead of letting one stop detection.
+
+    `extra_actions` (Task 3b) adds splits and bonuses that are not stored yet,
+    so a dry run sees which switches they would cover and which reviewed
+    factors they would refuse. Nothing else passes it.
     """
-    facts = await _load_facts(session)
+    facts = await _load_facts(session, extra_actions)
     bars = _Bars(session)
     resolved, problems = await _resolve_reviewed(facts, bars, reviewed)
     if problems and strict:
@@ -915,7 +952,7 @@ async def scan(
             status = ACTIVE
             if covering:
                 evidence += "; covered by " + ", ".join(
-                    f"{a.kind} #{a.id} ({a.isin}) factor {a.factor.normalize()}" for a in covering
+                    f"{a.kind} {a.name} ({a.isin}) factor {a.factor.normalize()}" for a in covering
                 )
             if entry is not None:
                 if rule == AUTO:
@@ -923,7 +960,7 @@ async def scan(
                 if entry.factor is not None and covering:
                     conflicts.append(
                         f"{old.isin} -> {new.isin}: reviewed factor {entry.factor} refused: "
-                        f"{covering[0].kind} #{covering[0].id} already covers the switch (S-F)"
+                        f"{covering[0].kind} {covering[0].name} already covers the switch (S-F)"
                     )
                 else:
                     factor = entry.factor
@@ -1488,6 +1525,8 @@ def render(report: RunReport) -> list[str]:
             if c.kind != "insert"
         )
     if report.link is not None:
+        from paperbull.market_data.corporate_actions.service import GO_LIVE_DATE as go_live
+
         link = report.link
         lines.append(
             "would re-link corporate actions (against this scan's own would-store pairs, "
@@ -1503,6 +1542,18 @@ def render(report: RunReport) -> list[str]:
                 f"{r.old_instrument_id} -> {r.new_instrument_id}"
                 for r in link.post_go_live
             )
+        lines.append(
+            f"would link to a lone listing (pass 3, Task 3b; gated by "
+            f"extended_actions_live): {len(link.lone)}"
+        )
+        lines.extend(
+            f"   {a.kind} {a.symbol} {a.isin} ex {a.ex_date} -> {a.instrument_id} "
+            f"({a.instrument_isin})"
+            for a in link.lone
+            # Every split or bonus (each moves a price series), and every
+            # action a live holder could be owed; not the historical dividends.
+            if a.kind in (ActionKind.SPLIT, ActionKind.BONUS) or a.ex_date >= go_live
+        )
     for title, items in (
         ("conflicts", found.conflicts),
         ("rejected reviewed", found.rejected_reviewed),

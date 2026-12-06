@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     # jobs would start storing successions and re-pointing corporate actions
     # in the live database the moment Task 2's wiring was saved.
     successions_live: bool = False
+    # Off until the controller has run the reviewed first write of the
+    # ISIN-successions Task 3b ingest (`make corporate-actions-history
+    # WRITE=1`). Gates two nightly writes: fetching NSE's `mf` (ETF) and `sme`
+    # corporate-action feeds in `sync_corporate_actions`, and the linker's
+    # third pass (a lone listing found by issuer prefix and symbol). Separate
+    # from `successions_live` because neither depends on a succession.
+    extended_actions_live: bool = False
     celery_broker_url: str = "redis://localhost:6379/1"
     upstox_access_token: str = ""
     upstox_base_url: str = "https://api.upstox.com"

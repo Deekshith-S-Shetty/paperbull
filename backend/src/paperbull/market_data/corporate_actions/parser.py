@@ -19,8 +19,15 @@ class ParsedAction:
 
 
 _BONUS = re.compile(r"\bBonus\s+(\d+)\s*:\s*(\d+)\b", re.IGNORECASE)
+# The unit is optional (ISIN-successions Task 3b). NSE's equity feed writes
+# "From Rs 10/- Per Share To Rs 2/- Per Share"; its ETF feed (`index=mf`) also
+# writes "... Per Unit To Re 1/- Per Unit" and the bare "From Rs 10/- To Rs 1/-"
+# (NIFTYBEES and GOLDBEES, ex 2019-12-19). Widening it re-classified no stored
+# row: every stored subject parses to the same kind and factor (measured
+# 2026-12-06 over all 22,529 rows).
 _SPLIT = re.compile(
-    r"From\s+R[se]\.?\s*(\d+(?:\.\d+)?)\s*/?-?\s*Per\s+Share\s+To\s+R[se]\.?\s*(\d+(?:\.\d+)?)",
+    r"From\s+R[se]\.?\s*(\d+(?:\.\d+)?)\s*/?-?\s*(?:Per\s+(?:Share|Unit)\s+)?"
+    r"To\s+R[se]\.?\s*(\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _DIVIDEND = re.compile(r"Dividend\s*-?\s*R[se]\.?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)

@@ -46,6 +46,7 @@ from paperbull.trading.corporate_actions import (
     adjust,
     apply_due_corporate_actions,
     apply_to_portfolio,
+    sweep_reach,
 )
 from paperbull.trading.enums import (
     CancelReason,
@@ -3617,3 +3618,71 @@ async def test_a_late_action_with_no_candidates_at_all_still_completes(
     assert claimed == 0
     assert await _applications(db_session, action) == []
     assert await _applied_at(db_session, action) == clock.now()
+
+
+# --- ISIN-successions Task 3b: historical actions ingested years late ------
+#
+# The ETF and SME history (`make corporate-actions-history WRITE=1`) and the
+# linker's third pass make thousands of historical actions due at once:
+# `applied_at` NULL, `ex_date` in 2016-2026, now linked. Every live position
+# was opened after the platform went live (2026-09-30), so every one of them
+# is a latecomer to every such action.
+
+
+async def test_a_historical_unit_split_ingested_late_never_touches_a_live_position(
+    db_session, redis_client
+) -> None:
+    """GOLDBEES's 100:1 unit split (ex 2019-12-19, factor 0.01), linked years
+    late, against a holder who bought on 09-29: not scaled, and the action
+    completes. Scaled, the holding would read 10,000 units at ₹12.50.
+    """
+    clock = FakeClock(_NEXT_DAY)
+    owner = await make_portfolio(db_session, "late-etf@example.com")
+    instrument = await make_instrument(db_session, symbol="GOLDBEES", isin="INF732E01102")
+    holding = await make_holding(db_session, owner.id, instrument.id)
+    await _filled_buy(db_session, portfolio_id=owner.id, instrument_id=instrument.id, at=_NEXT_DAY)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="Face Value Split (Sub-Division) - From Rs 100/- To Rs 1/-",
+        price_factor=Decimal("0.01"),
+        ex_date=date(2019, 12, 19),
+    )
+
+    reach = await sweep_reach(
+        db_session,
+        instrument_id=instrument.id,
+        ex_date=date(2019, 12, 19),
+        price_factor=Decimal("0.01"),
+        today=date(2026, 9, 29),
+    )
+    assert (reach.visited, reach.latecomers) == ((), (owner.id,))
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert claimed == 0
+    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert await _applications(db_session, action) == []
+    assert await _applied_at(db_session, action) == clock.now()
+
+
+async def test_sweep_reach_visits_an_on_time_holder_without_the_latecomer_fence(
+    db_session,
+) -> None:
+    """On the ex-date itself (`ex_date == today`) the fence is not consulted:
+    a holder who bought *that morning* is still visited, because at 08:45 the
+    market has not opened and no such fill exists in production."""
+    owner = await make_portfolio(db_session, "on-time@example.com")
+    instrument = await make_instrument(db_session, symbol="ONTIME", isin="INEONTIME0AB")
+    await make_holding(db_session, owner.id, instrument.id)
+    await _filled_buy(db_session, portfolio_id=owner.id, instrument_id=instrument.id, at=NOW)
+
+    reach = await sweep_reach(
+        db_session,
+        instrument_id=instrument.id,
+        ex_date=_EX_DATE,
+        price_factor=Decimal("0.5"),
+        today=_EX_DATE,
+    )
+    assert (reach.visited, reach.latecomers) == ((owner.id,), ())

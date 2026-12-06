@@ -1565,6 +1565,61 @@ async def _opened_after_the_ex_date(
     )
 
 
+@dataclass(frozen=True)
+class SweepReach:
+    """The portfolios the sweep applies one due action to, and the latecomers it skips."""
+
+    visited: tuple[int, ...]
+    latecomers: tuple[int, ...]
+
+
+async def sweep_reach(
+    session: AsyncSession,
+    *,
+    instrument_id: int,
+    ex_date: date,
+    price_factor: Decimal | None,
+    today: date,
+) -> SweepReach:
+    """Which portfolios `apply_due_corporate_actions` visits for one due action. Read-only.
+
+    The sweep's own selection, extracted so a dry run can ask it without
+    applying anything (ISIN-successions Task 3b: the corporate-action history
+    command lists every current holder its first write would expose). It is
+    `_candidate_portfolios`, then, **only when `ex_date < today`** (the
+    late path), minus `_opened_after_the_ex_date`'s latecomers. The sweep
+    itself calls this, so the preview and the 08:45 run cannot drift apart.
+    """
+    candidates = await _candidate_portfolios(
+        session,
+        instrument_id=instrument_id,
+        include_archived=price_factor is not None,
+        # Both resolved from the same fact, and deliberately passed as two
+        # parameters rather than one: Ruling 19 is about *whose* holdings a
+        # factor reaches, and F1's order arm is about §3.4 row 1's second
+        # half reaching a portfolio that holds nothing at all. A dividend
+        # wants neither.
+        include_pending_limit_orders=price_factor is not None,
+    )
+    if ex_date >= today:
+        return SweepReach(tuple(candidates), ())
+    # The retry path, and only it. For `ex_date == today` the 08:45
+    # schedule already makes `holdings.qty` the quantity held at the
+    # ex-date (no fill can have landed: the market has not opened), so
+    # this costs nothing on the ordinary path and changes nothing about
+    # it. See `_opened_after_the_ex_date` for what it excludes and why
+    # the fence belongs here rather than inside the applier.
+    latecomers = await _opened_after_the_ex_date(
+        session,
+        instrument_id=instrument_id,
+        portfolio_ids=candidates,
+        boundary=_ex_date_boundary(ex_date),
+    )
+    return SweepReach(
+        tuple(p for p in candidates if p not in latecomers), tuple(sorted(latecomers))
+    )
+
+
 async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, redis: Redis) -> int:
     """§3.4's sweep: every unapplied, due action, across every portfolio
 
@@ -1800,42 +1855,23 @@ async def apply_due_corporate_actions(session: AsyncSession, clock: Clock, *, re
     )
     claimed = 0
     for action_id, instrument_id, price_factor, ex_date in due:
-        candidates = await _candidate_portfolios(
+        assert instrument_id is not None  # `due` filters IS NOT NULL
+        reach = await sweep_reach(
             session,
             instrument_id=instrument_id,
-            include_archived=price_factor is not None,
-            # Both resolved from the same fact, and deliberately passed as two
-            # parameters rather than one: Ruling 19 is about *whose* holdings a
-            # factor reaches, and F1's order arm is about §3.4 row 1's second
-            # half reaching a portfolio that holds nothing at all. A dividend
-            # wants neither.
-            include_pending_limit_orders=price_factor is not None,
+            ex_date=ex_date,
+            price_factor=price_factor,
+            today=today,
         )
-        if ex_date < today:
-            # The retry path, and only it. For `ex_date == today` the 08:45
-            # schedule already makes `holdings.qty` the quantity held at the
-            # ex-date (no fill can have landed: the market has not opened), so
-            # this costs nothing on the ordinary path and changes nothing about
-            # it. See `_opened_after_the_ex_date` for what it excludes and why
-            # the fence belongs here rather than inside the applier.
-            assert instrument_id is not None  # `due` filters IS NOT NULL
-            latecomers = await _opened_after_the_ex_date(
-                session,
-                instrument_id=instrument_id,
-                portfolio_ids=candidates,
-                boundary=_ex_date_boundary(ex_date),
+        if reach.latecomers:
+            log.info(
+                "apply_due_corporate_actions: action %s (ex_date %s, applied late) skips "
+                "portfolios %s, which hold nothing they owned at the ex-date",
+                action_id,
+                ex_date,
+                list(reach.latecomers),
             )
-            if latecomers:
-                log.info(
-                    "apply_due_corporate_actions: action %s (ex_date %s, applied late) skips "
-                    "portfolios %s, which hold nothing they owned at the ex-date",
-                    action_id,
-                    ex_date,
-                    sorted(latecomers),
-                )
-                candidates = [
-                    portfolio_id for portfolio_id in candidates if portfolio_id not in latecomers
-                ]
+        candidates = list(reach.visited)
         completed = True
         for portfolio_id in candidates:
             action = await session.get(CorporateAction, action_id)

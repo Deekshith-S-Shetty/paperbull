@@ -274,7 +274,9 @@ async def test_sync_corporate_actions_uses_window(db_session: AsyncSession, deps
     route = respx.get(url).mock(
         return_value=httpx.Response(200, content=(FIX / "corporate_actions.json").read_bytes())
     )
-    assert await sync_corporate_actions(db_session, deps, DAY) == "actions=5"
+    # `mf=off sme=off`: the ETF and SME feeds wait for `extended_actions_live`
+    # (Task 3b); `test_corporate_actions_extended.py` covers them.
+    assert await sync_corporate_actions(db_session, deps, DAY) == "actions=5 mf=off sme=off"
     assert route.called
     assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 5
 

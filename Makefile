@@ -1,4 +1,4 @@
-.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history pcr-history global-history mood-history successions backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
+.PHONY: up down dev-api dev-web dev-worker dev-beat streamer dev-stack dev-stack-logs dev-stack-down dev-stack-build seed-calendar seed-demo backfill flow-history pcr-history global-history mood-history successions corporate-actions-history backend-check coverage-domain frontend-check e2e check api-types api-types-check cache-prune proto
 
 DEV_STACK = docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full
 
@@ -97,6 +97,18 @@ mood-history:
 successions:
 	cd backend && uv run python -m paperbull.market_data.instruments.successions \
 	  $(if $(WRITE),--write)
+
+# NSE's ETF (mf) and SME corporate actions, 2016-11 to 90 days ahead, at the
+# backfill's yearly windows (corporate_actions/history.py; ISIN-successions
+# Task 3b). About 22 paced NSE requests. The dry run fetches, then reads the
+# DB READ ONLY: what would be stored, linked (pass 3 included), which reviewed
+# succession factors it would refuse, and which portfolios the next 08:45
+# sweep would reach. WRITE=1 stores and links in one transaction. Not gated on
+# `up`, for the same reason as mood-history. INDEX=mf or INDEX=sme limits it.
+corporate-actions-history:
+	cd backend && uv run python -m paperbull.market_data.corporate_actions.history \
+	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) \
+	  $(if $(INDEX),--index $(INDEX)) $(if $(WRITE),--write)
 
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \

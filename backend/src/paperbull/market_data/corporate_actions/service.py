@@ -2,7 +2,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, cast
 
@@ -46,6 +46,34 @@ class Relink:
 
 
 @dataclass(frozen=True)
+class PendingAction:
+    """A corporate action as pass 3 reads it: stored (`action_id`), or about to be (None).
+
+    The history command's dry run previews pass 3 over records it has fetched
+    but not stored, so the rule cannot read `corporate_actions` itself.
+    """
+
+    action_id: int | None
+    isin: str
+    symbol: str
+    ex_date: date
+    kind: str
+
+
+@dataclass(frozen=True)
+class LoneLink:
+    """One action pass 3 links to a lone listing by issuer prefix and symbol (Task 3b)."""
+
+    action_id: int | None
+    isin: str
+    symbol: str
+    ex_date: date
+    kind: str
+    instrument_id: int
+    instrument_isin: str
+
+
+@dataclass(frozen=True)
 class LinkReport:
     """What `link_instruments` did (or, from `plan_link`, would do)."""
 
@@ -53,6 +81,8 @@ class LinkReport:
     relinked: int
     still_unlinked: int
     post_go_live: list[Relink] = field(default_factory=list)
+    #: Pass 3 (Task 3b): every action linked to a lone listing, oldest first.
+    lone: list[LoneLink] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -335,6 +365,128 @@ async def _exact_candidates(session: AsyncSession) -> dict[int, int]:
     return dict(rows.tuples().all())
 
 
+def is_record_number(identifier: str) -> bool:
+    """Whether an action's `isin` is NSE's SME record number rather than an ISIN.
+
+    NSE's `index=sme` feed puts a numeric record number in the `isin` field:
+    644 of 644 records for 2023-2026, and 6 of 6 for January 2023 (measured
+    2026-12-06). The number is stable across fetches (GOLDSTAR's two January
+    2023 records read 386046 and 386040 in both), so it still serves as the
+    `(isin, ex_date, subject)` de-duplication key, but it never names a
+    listing: such an action is linked by its symbol alone (pass 3).
+    """
+    return identifier.isdigit()
+
+
+async def lone_links(
+    session: AsyncSession,
+    actions: Sequence[PendingAction],
+    *,
+    calendar: Sequence[date] | None = None,
+) -> list[LoneLink]:
+    """Pass 3 (ISIN-successions Task 3b): an orphan action's one listing, read-only.
+
+    An action whose `isin` matches no instrument is linked to an instrument
+    when exactly one `nse_equity` instrument
+    - carries the action's symbol (now, or through `instrument_symbol_changes`);
+    - shares the action's 9-character `INE` issuer prefix, **or** the action's
+      `isin` is an SME record number (`is_record_number`), which has none; and
+    - has a bar on the session immediately before `ex_date` (the holder's
+      listing, the same test pass 2 uses).
+
+    The measured case is TECHM's bonus (ex 2026-11-30), filed under
+    `INE669C01028` while TECHM's one listing is `INE669C01036`: 37 split and
+    bonus rows had this shape, matching nothing in pass 1 (exact ISIN) or pass
+    2 (accepted chains). Each link made here is one that Task 1's
+    `action_matches_chain` would accept against that listing as a chain of
+    one, since it requires the symbol.
+
+    **Never for a mutual-fund ISIN** (`INF`): its prefix names the fund house,
+    not the scheme, so an ETF action links by exact ISIN (pass 1) or through
+    an accepted chain (pass 2) only. **Never for a placeholder** such as
+    `IN0000000000` (KSHITIJPOL 2022), which names no issuer: chains only.
+    """
+    known = set(await session.scalars(select(Instrument.isin)))
+    isin_of: dict[int, str] = {}
+    symbols: dict[int, set[str]] = defaultdict(set)
+    for iid, isin, symbol in (
+        await session.execute(
+            select(Instrument.id, Instrument.isin, Instrument.symbol).where(
+                Instrument.asset_class == AssetClass.NSE_EQUITY
+            )
+        )
+    ).tuples():
+        isin_of[iid] = isin
+        symbols[iid].add(symbol)
+    for iid, old_symbol, new_symbol in (
+        await session.execute(
+            select(
+                InstrumentSymbolChange.instrument_id,
+                InstrumentSymbolChange.old_symbol,
+                InstrumentSymbolChange.new_symbol,
+            )
+        )
+    ).tuples():
+        if iid in isin_of:
+            symbols[iid].update((old_symbol, new_symbol))
+    by_symbol: dict[str, set[int]] = defaultdict(set)
+    for iid, names in symbols.items():
+        for name in names:
+            by_symbol[name].add(iid)
+
+    sessions = calendar if calendar is not None else await _session_calendar(session)
+    bar_cache: dict[tuple[int, date], bool] = {}
+    out: list[LoneLink] = []
+    for action in actions:
+        if action.isin in known:
+            continue  # pass 1's
+        pool = sorted(by_symbol.get(action.symbol, ()))
+        if action.isin.startswith("INE"):
+            pool = [iid for iid in pool if isin_of[iid][:9] == action.isin[:9]]
+        elif not is_record_number(action.isin):
+            continue
+        if not pool:
+            continue
+        before = _previous_session(sessions, action.ex_date)
+        if before is None:
+            continue
+        qualifying = [iid for iid in pool if await _has_bar(session, iid, before, bar_cache)]
+        if len(qualifying) != 1:
+            continue
+        target = qualifying[0]
+        out.append(
+            LoneLink(
+                action.action_id,
+                action.isin,
+                action.symbol,
+                action.ex_date,
+                action.kind,
+                target,
+                isin_of[target],
+            )
+        )
+    return sorted(out, key=lambda link: (link.ex_date, link.symbol, link.action_id or 0))
+
+
+async def _unlinked(session: AsyncSession) -> list[PendingAction]:
+    return [
+        PendingAction(*row)
+        for row in (
+            await session.execute(
+                select(
+                    CorporateAction.id,
+                    CorporateAction.isin,
+                    CorporateAction.symbol,
+                    CorporateAction.ex_date,
+                    CorporateAction.kind,
+                )
+                .where(CorporateAction.instrument_id.is_(None))
+                .order_by(CorporateAction.id)
+            )
+        ).tuples()
+    ]
+
+
 def _post_go_live(relinks: list[Relink]) -> list[Relink]:
     return sorted((r for r in relinks if r.ex_date >= GO_LIVE_DATE), key=lambda r: r.ex_date)
 
@@ -362,6 +514,9 @@ async def plan_link(
     **not** frozen: it is fed in as `old_overrides`, so pass 2's own gates
     (the predecessor arm, or the dead-and-same-issuer arm, I-1) decide its
     fate exactly as the real sequential run would, once pass 1 has written it.
+
+    Pass 3 (Task 3b) is previewed over what passes 1 and 2 would leave
+    unlinked, and, like pass 2, whatever `extended_actions_live` says.
     """
     chains, predecessor_ids = await _accepted_chains(session, overlay_pairs=overlay_pairs)
     member_ids = {m for chain in chains for m in chain.members}
@@ -375,19 +530,17 @@ async def plan_link(
     relinks = await _relink_candidates(
         session, skip_action_ids=frozen, old_overrides=overrides, overlay_pairs=overlay_pairs
     )
-    total_unlinked = (
-        await session.scalar(
-            select(func.count())
-            .select_from(CorporateAction)
-            .where(CorporateAction.instrument_id.is_(None))
-        )
-    ) or 0
+    # Pass 3 sees what passes 1 and 2 leave unlinked, as in the real run.
+    unlinked = await _unlinked(session)
+    resolved = set(exact) | {r.action_id for r in relinks}
+    lone = await lone_links(session, [a for a in unlinked if a.action_id not in resolved])
     resolved_from_unlinked = len(exact) + sum(1 for r in relinks if r.old_instrument_id is None)
     return LinkReport(
         exact=len(exact),
         relinked=len(relinks),
-        still_unlinked=total_unlinked - resolved_from_unlinked,
+        still_unlinked=len(unlinked) - resolved_from_unlinked - len(lone),
         post_go_live=_post_go_live(relinks),
+        lone=lone,
     )
 
 
@@ -401,44 +554,53 @@ def _optional_date(value: object) -> date | None:
         return None
 
 
+def normalise_records(records: Sequence[Mapping[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """NSE records as `corporate_actions` rows, parsed and de-duplicated, without links.
+
+    `upsert_from_nse` stores exactly these; the history command's dry run
+    reads them without storing anything.
+    """
+    values: list[dict[str, Any]] = []
+    for record in records:
+        isin = str(record.get("isin") or "").strip()
+        ex_date = _optional_date(record.get("exDate"))
+        subject = " ".join(str(record.get("subject") or "").split())
+        if not isin or ex_date is None or not subject:
+            continue
+        parsed = parse_subject(subject)
+        values.append(
+            {
+                "isin": isin,
+                "symbol": str(record.get("symbol") or "").strip(),
+                "ex_date": ex_date,
+                "record_date": _optional_date(record.get("recDate")),
+                "kind": parsed.kind.value,
+                "price_factor": parsed.price_factor,
+                "dividend_amount": parsed.dividend_amount,
+                "subject": subject,
+                "created_at": now,
+            }
+        )
+    # NSE returns one record per (symbol, series); a company listed in both
+    # EQ and BE yields duplicate (isin, ex_date, subject) rows that would
+    # otherwise trip Postgres's cardinality_violation for a multi-row
+    # ON CONFLICT hitting the same target twice. Keep the last occurrence.
+    # The ETF feed does the same for EQ and BL (NIFTYBEES 2019-12-19).
+    deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
+    for value in values:
+        deduped[(value["isin"], value["ex_date"], value["subject"])] = value
+    return list(deduped.values())
+
+
 class CorporateActionsService:
     def __init__(self, session: AsyncSession, clock: Clock) -> None:
         self._db = session
         self._clock = clock
 
     async def upsert_from_nse(self, records: Sequence[Mapping[str, Any]]) -> int:
-        now = self._clock.now()
-        values: list[dict[str, Any]] = []
-        for record in records:
-            isin = str(record.get("isin") or "").strip()
-            ex_date = _optional_date(record.get("exDate"))
-            subject = " ".join(str(record.get("subject") or "").split())
-            if not isin or ex_date is None or not subject:
-                continue
-            parsed = parse_subject(subject)
-            values.append(
-                {
-                    "isin": isin,
-                    "symbol": str(record.get("symbol") or "").strip(),
-                    "ex_date": ex_date,
-                    "record_date": _optional_date(record.get("recDate")),
-                    "kind": parsed.kind.value,
-                    "price_factor": parsed.price_factor,
-                    "dividend_amount": parsed.dividend_amount,
-                    "subject": subject,
-                    "created_at": now,
-                }
-            )
+        values = normalise_records(records, self._clock.now())
         if not values:
             return 0
-        # NSE returns one record per (symbol, series); a company listed in both
-        # EQ and BE yields duplicate (isin, ex_date, subject) rows that would
-        # otherwise trip Postgres's cardinality_violation for a multi-row
-        # ON CONFLICT hitting the same target twice. Keep the last occurrence.
-        deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
-        for value in values:
-            deduped[(value["isin"], value["ex_date"], value["subject"])] = value
-        values = list(deduped.values())
         known = await InstrumentsService(self._db, self._clock).by_isins(
             {v["isin"] for v in values}
         )
@@ -489,10 +651,19 @@ class CorporateActionsService:
         # looked complete and was not. Recorded in the M2e deferred note with
         # three options -- the `CASE` above being the cheapest -- so the fix
         # can be chosen whole rather than half-applied here.
+        # `instrument_id`: an exact match wins, as it always did, but a
+        # re-ingest with no exact match keeps the link the row already has
+        # (Task 3b). NSE re-sends every row for about a month, and before this
+        # the 07:30 sync set every pass-2 or pass-3 link back to NULL each
+        # morning until the 08:00 link run restored it. With pass 3 gated
+        # off, a link made by the reviewed first write would have been lost
+        # for good on the next morning's sync.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_corporate_actions_isin_ex_subject",
             set_={
-                "instrument_id": stmt.excluded.instrument_id,
+                "instrument_id": func.coalesce(
+                    stmt.excluded.instrument_id, CorporateAction.__table__.c.instrument_id
+                ),
                 "symbol": stmt.excluded.symbol,
                 "record_date": stmt.excluded.record_date,
                 "kind": stmt.excluded.kind,
@@ -503,7 +674,7 @@ class CorporateActionsService:
         await self._db.execute(stmt)
         return len(values)
 
-    async def link_instruments(self) -> LinkReport:
+    async def link_instruments(self, *, lone: bool | None = None) -> LinkReport:
         """Pass 1: exact ISIN match, unchanged. Pass 2: follows accepted successions (S-C).
 
         Pass 2 reconsiders a row that is unlinked, linked to the predecessor
@@ -522,6 +693,11 @@ class CorporateActionsService:
         `sync_instruments`/`eod_ingest`/`backfill_day` tick regardless of the
         flag, which only ever gated *detection*. Pass 1's exact links are
         unaffected -- they carry no judgement about chains at all.
+
+        **Pass 3 (Task 3b) links an orphan to a lone listing** (`lone_links`),
+        after pass 2, so an accepted chain always decides first. It is gated by
+        `settings.extended_actions_live`; `lone=True` runs it regardless, which
+        only the history command's reviewed `--write` does.
         """
         exact_result = cast(
             "CursorResult[Any]",
@@ -534,13 +710,23 @@ class CorporateActionsService:
             ),
         )
         exact = exact_result.rowcount or 0
-        relinks = await _relink_candidates(self._db) if get_settings().successions_live else []
+        settings = get_settings()
+        relinks = await _relink_candidates(self._db) if settings.successions_live else []
         for relink in relinks:
             await self._db.execute(
                 update(CorporateAction)
                 .where(CorporateAction.id == relink.action_id)
                 .values(instrument_id=relink.new_instrument_id)
             )
+        found: list[LoneLink] = []
+        if settings.extended_actions_live if lone is None else lone:
+            found = await lone_links(self._db, await _unlinked(self._db))
+            for link in found:
+                await self._db.execute(
+                    update(CorporateAction)
+                    .where(CorporateAction.id == link.action_id)
+                    .values(instrument_id=link.instrument_id)
+                )
         still_unlinked = (
             await self._db.scalar(
                 select(func.count())
@@ -553,6 +739,7 @@ class CorporateActionsService:
             relinked=len(relinks),
             still_unlinked=still_unlinked,
             post_go_live=_post_go_live(relinks),
+            lone=found,
         )
 
     async def price_factors(self, instrument_id: int) -> list[tuple[date, Decimal]]:

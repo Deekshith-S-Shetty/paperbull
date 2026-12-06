@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from paperbull.market_data.backfill import BackfillSummary, JobCounts, run_backfill
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.demo_seed import seed_demo
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.nse.http import NseHttp
@@ -264,11 +265,28 @@ async def test_corporate_actions_backfill_keyed_by_window_start(
     for day in (1, 4, 5):
         respx.get(bhavcopy_url(date(2016, 1, day))).mock(return_value=httpx.Response(404))
 
-    narrow_route = respx.get(corporate_actions_url(date(2016, 9, 16), date(2016, 9, 20))).mock(
-        return_value=httpx.Response(200, json=[])
-    )
-    wide_route = respx.get(corporate_actions_url(date(2016, 1, 1), date(2016, 1, 5))).mock(
-        return_value=httpx.Response(200, json=[])
+    # One route per feed per window: since Task 3b the backfill fetches the
+    # ETF (`mf`) and SME feeds with the equities, and an unmocked one would
+    # fail the job inside `run_job` while these counts still read 1.
+    etf_split = {
+        "isin": "INF174K014P6",
+        "symbol": "NIFTY1",
+        "exDate": "19-Sep-2016",
+        "subject": " Face Value Split (Sub-Division) - From Rs 10/- To Rs 1/-",
+    }
+    narrow_route, wide_route = (
+        [
+            respx.get(corporate_actions_url(start, end, index)).mock(
+                return_value=httpx.Response(
+                    200, json=[etf_split] if (index, start.month) == ("mf", 9) else []
+                )
+            )
+            for index in ("equities", "mf", "sme")
+        ]
+        for start, end in (
+            (date(2016, 9, 16), date(2016, 9, 20)),
+            (date(2016, 1, 1), date(2016, 1, 5)),
+        )
     )
     # Registered last so it catches only what the specific routes above did
     # not: respx matches in registration order. Same reason as the index-close
@@ -301,8 +319,11 @@ async def test_corporate_actions_backfill_keyed_by_window_start(
             assets=assets,
         )
 
-    assert narrow_route.call_count == 1
-    assert wide_route.call_count == 1
+    assert [route.call_count for route in narrow_route] == [1, 1, 1]
+    assert [route.call_count for route in wide_route] == [1, 1, 1]
+    async with sm() as s:
+        stored = (await s.execute(select(CorporateAction.symbol, CorporateAction.ex_date))).all()
+    assert [tuple(row) for row in stored] == [("NIFTY1", date(2016, 9, 19))]
 
 
 async def test_demo_seed_is_offline_and_idempotent(sm: async_sessionmaker[AsyncSession]) -> None:
@@ -330,6 +351,10 @@ async def test_corporate_action_window_is_part_of_the_job_key(
         return_value=httpx.Response(200, json=[])
     )
     wide = respx.get(corporate_actions_url(date(2019, 3, 1), date(2019, 12, 31))).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    # The ETF and SME feeds (Task 3b), so each window's job can succeed.
+    respx.get(url__regex=r".*corporates-corporateActions\?index=(mf|sme).*").mock(
         return_value=httpx.Response(200, json=[])
     )
     respx.get(bhavcopy_url(date(2019, 3, 1))).mock(return_value=httpx.Response(404))

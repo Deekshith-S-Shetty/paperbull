@@ -28,6 +28,7 @@ from paperbull.market_data.nse.parsers import (
 )
 from paperbull.market_data.nse.urls import (
     EQUITY_LIST_URL,
+    EXTENDED_ACTION_INDICES,
     FII_DII_URL,
     HOLIDAY_MASTER_URL,
     corporate_actions_url,
@@ -146,13 +147,40 @@ async def sync_instruments(session: AsyncSession, deps: JobDeps, day: date) -> s
 
 
 async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date) -> str:
-    records = await deps.http.get_json(
-        corporate_actions_url(day - timedelta(days=30), day + timedelta(days=90))
-    )
+    """NSE's corporate actions from 30 days back to 90 ahead: equities, then `mf` and `sme`.
+
+    The ETF (`mf`) and SME (`sme`) feeds (ISIN-successions Task 3b) are
+    fetched only once `settings.extended_actions_live` is on, after the
+    reviewed first write of their history. **Each is a separate, sequential
+    request through the same paced `NseHttp`**: never concurrent.
+
+    **A failed `mf` or `sme` fetch does not fail the job.** Equities is the
+    feed the 08:45 applier has always depended on, and a new feed's outage
+    must not hold it back. The failure is logged and named in the job's
+    detail (`mf=failed`), and the next morning's window, which overlaps this
+    one by 119 days, fetches it again.
+    """
+    start, end = day - timedelta(days=30), day + timedelta(days=90)
+    service = CorporateActionsService(session, deps.clock)
+    records = await deps.http.get_json(corporate_actions_url(start, end))
     if not isinstance(records, list):
         raise ValueError("unexpected corporate actions payload")
-    count = await CorporateActionsService(session, deps.clock).upsert_from_nse(records)
-    return f"actions={count}"
+    parts = [f"actions={await service.upsert_from_nse(records)}"]
+    live = get_settings().extended_actions_live
+    for index in EXTENDED_ACTION_INDICES:
+        if not live:
+            parts.append(f"{index}=off")
+            continue
+        try:
+            extra = await deps.http.get_json(corporate_actions_url(start, end, index))
+            if not isinstance(extra, list):
+                raise ValueError(f"unexpected {index} corporate actions payload")
+        except Exception:
+            log.warning("corporate actions: %s feed failed; equities kept", index, exc_info=True)
+            parts.append(f"{index}=failed")
+            continue
+        parts.append(f"{index}={await service.upsert_from_nse(extra)}")
+    return " ".join(parts)
 
 
 async def _ingest(

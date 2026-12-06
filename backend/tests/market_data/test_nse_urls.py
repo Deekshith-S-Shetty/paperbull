@@ -1,5 +1,7 @@
 from datetime import date
 
+import pytest
+
 from paperbull.market_data.nse.urls import (
     FO_UDIFF_FROM,
     bhavcopy_url,
@@ -38,6 +40,22 @@ def test_corporate_actions_url() -> None:
         "https://www.nseindia.com/api/corporates-corporateActions"
         "?index=equities&from_date=01-08-2026&to_date=15-09-2026"
     )
+
+
+def test_corporate_actions_url_names_the_etf_and_sme_feeds() -> None:
+    assert corporate_actions_url(date(2019, 12, 1), date(2019, 12, 31), "mf") == (
+        "https://www.nseindia.com/api/corporates-corporateActions"
+        "?index=mf&from_date=01-12-2019&to_date=31-12-2019"
+    )
+    assert corporate_actions_url(date(2023, 1, 1), date(2023, 1, 31), "sme") == (
+        "https://www.nseindia.com/api/corporates-corporateActions"
+        "?index=sme&from_date=01-01-2023&to_date=31-01-2023"
+    )
+
+
+def test_corporate_actions_url_refuses_an_unknown_feed() -> None:
+    with pytest.raises(ValueError, match="unknown corporate-actions index 'etf'"):
+        corporate_actions_url(date(2019, 12, 1), date(2019, 12, 31), "etf")
 
 
 def test_fo_bhavcopy_legacy_url() -> None:
