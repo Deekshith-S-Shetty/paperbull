@@ -749,3 +749,35 @@ async def test_the_history_write_stores_and_links_with_the_flags_off(
         ("TECHM", techm, Decimal("0.5000000000")),
     ]
     assert any(line.startswith("linked: exact 0, relinked 0") for line in history.render(report))
+
+
+async def test_the_history_dry_run_sends_an_exactly_linked_due_action_to_the_sweep(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """An ETF split under the held listing's own ISIN is linked at insert, so
+    it is due at the next 08:45 the moment it is stored; one dated after
+    today is not yet."""
+    from tests.trading.test_ledger import make_portfolio
+    from tests.trading.test_schema import make_holding
+
+    await _market(db_session)
+    niftybees = await _inst(db_session, ETF_OLD, "NIFTYBEES")
+    await _bars(db_session, niftybees, SESSIONS)
+    owner = (await make_portfolio(db_session, "etf-holder@example.com")).id
+    await make_holding(db_session, owner, niftybees)
+    await db_session.commit()
+    empty = tmp_path / "reviewed.yaml"
+    empty.write_text("successions: []\n")
+    fetched = {
+        "mf": [
+            _nse(ETF_OLD, "NIFTYBEES", "25-Nov-2026", "From Rs 10/- To Rs 1/-"),
+            _nse(ETF_OLD, "NIFTYBEES", "10-Dec-2026", "Dividend - Rs 2 Per Unit"),
+        ]
+    }
+
+    report = await history.preview(db_session, fetched, clock=CLOCK, reviewed_path=empty)
+
+    assert report.exact == 2
+    assert [(e.kind, e.ex_date, e.visited) for e in report.exposure] == [
+        ("split", NOV[25], (owner,))
+    ]
