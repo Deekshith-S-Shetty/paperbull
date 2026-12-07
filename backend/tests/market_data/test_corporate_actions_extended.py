@@ -431,12 +431,13 @@ async def test_a_split_sent_twice_in_one_batch_is_applied_once(
         _nse("287122", "HECPROJECT", "25-Nov-2026", HECPROJECT_SPLIT),
         _nse("287057", "HECPROJECT", "25-Nov-2026", HECPROJECT_SPLIT),
     ]
-    assert len(normalise_records(records, CLOCK.now())) == 1
 
     await service.upsert_from_nse(records)
     await service.link_instruments(lone=True)
 
     assert await service.price_factors(hec) == [(NOV[25], Decimal("0.2000000000"))]
+    # The dry run reads the same normalisation, so it counts one row too.
+    assert len(normalise_records(records, CLOCK.now())) == 1
 
 
 async def test_another_sme_record_of_the_same_symbol_is_its_own_row(
