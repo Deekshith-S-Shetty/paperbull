@@ -602,6 +602,11 @@ listing."
   A reviewed factor is never applied beside a linked action, which also
   covers the window before `store` clears a stale factor (RULING 1). *Cost if
   wrong:* the same split filed once under each ISIN would be scaled twice.
+  **Amended (fix round, M-4):** that holds outside the switch window too. A
+  bonus dated before the switch, applied on the old listing, then filed again
+  under the new ISIN, reaches the migrated holder a second time (the review
+  measured 100 -> 200 -> 400). The window guard owns only the window, and the
+  fence cannot exclude a holder who really held at the ex-date.
   Measured on `paperbull`: 0 such pairs. The 4 same-symbol, same-ex-date,
   cross-ISIN factor pairs are all a bonus and a split on the same day (SME
   record numbers: CLOUD, COOLCAPS, GOLDSTAR, ISHAN), two real events linked
@@ -711,3 +716,119 @@ named test; none is unwitnessed. One finding: removing the migration's wait
 for the predecessor's sweep (T4-R3) fails only the hand-built fixture, not the
 §4.7 property, because the property's job always sweeps before it migrates.
 The full table is in the task report.
+
+## Task 4 — fix round (opus review: approved, I-1 and M-1 to M-4, N-1)
+
+Commit `79a87d0` (code and tests), then the docs commit. The controller's
+rulings: I-1 to be fixed by following the migration; M-1 to be fixed with cash
+in lieu; M-2 to be made visible and narrower.
+
+- **T4-R14. An action on an old listing linked after its holders migrated
+  follows them** (I-1). The review measured the gap: a ₹7 dividend credited
+  nobody, a 1:1 bonus left 100 shares at 100, and both actions were stamped,
+  so the loss was permanent. Now, for an action on a listing with a
+  succession out of it and an ex-date on or before the switch, every
+  portfolio whose migration moved a holding off it (`moved` or `merged`) is a
+  **follower**, applied by `apply_through_migration`. The rules:
+  - **A dividend** is credited on the predecessor quantity carried off,
+    `detail.before.qty`. That is the quantity the sweep would have met had the
+    action been swept before the migration. Selling since does not undo an
+    entitlement fixed at the ex-date.
+  - **A split or bonus** adds the shares that quantity would have gained. The
+    carried quantity is re-run through the migration's own factors with and
+    without this one, and the difference is converted through any later
+    migration. A merged holding scales only its carried part: the review's
+    probes give 100 -> 200 @ 625.0000, and a merge 150 @ 920.0000 ->
+    250 @ 552.0000.
+  - **The fence** is the predecessor's own: a follower that bought everything
+    it carried off after the ex-date is a latecomer.
+  - **Ruling 19 holds:** a dividend reaches only active followers.
+  - **The switch window stays owned.** A split or bonus inside it is owned by
+    the migration from the predecessor's side too, so the closed row a merge
+    leaves behind is no longer even visited.
+
+  *Cost if wrong:* a holder who added to the old listing between the ex-date
+  and the switch is credited or scaled on the whole carried quantity. That is
+  M2e's partial-position limitation, unchanged.
+- **T4-R15. Such an action is stamped only once every follower has it.** A
+  failing follower leaves it unstamped, as a failing holder does. The only
+  pairs that end with nothing are a latecomer follower and an archived
+  follower under a dividend, and the sweep's own rules exclude those. *Cost
+  if wrong:* none known; this is the existing stamping rule, now with
+  followers counted.
+- **T4-R16. A follower's split or bonus moves no exit plan and adds its
+  shares at no added cost.** The holding's cost is spread over the new
+  quantity, which preserves the amount invested, as `adjust()` does. The plan
+  is left alone: every price since the switch already reflects an action
+  dated before it, so a plan set since then is right. A position closed
+  since gets the shares at zero cost. *Cost if wrong:* a plan carried
+  unchanged from before the ex-date stays at its pre-action levels (if it is
+  still live, those prices did not fire it). A reopened position's earlier
+  sale is not re-costed, so its realised P&L stays overstated by the missed
+  shares.
+- **T4-R17. A consolidation at a switch floors the holding and pays the
+  fraction in cash** (M-1). This is Indian practice for a fractional
+  entitlement: the company sells the consolidated fractions and pays each
+  holder the proceeds.
+  - **Scope.** It applies only when a migration factor is above 1 (CCAVENUE's
+    10:1 is the one real case). A factor below 1 leaves an 8-place residue,
+    because 1/3 is stored to ten places. That is a representation artefact,
+    not an entitlement, and stays as M2e left it.
+  - **Price basis: the successor's first close**, the market's first price
+    for the new shares. The carried cost was rejected: it would pay back what
+    the holder paid, not what the market gave, and make the payment P&L-neutral
+    by construction. With no bar on that day, the carried cost is used and
+    named in `detail.cash_in_lieu.price_basis`.
+  - **Booking.**
+    - The cash is credited as a new ledger type, `cash_in_lieu`, with
+      `ref_type = 'succession'` and `ref_id` = the predecessor's id.
+    - The gain over the carried cost is realised on the holding.
+    - An archived book keeps its fraction (Ruling 19).
+    - A holding that was all fraction is closed and its plan deleted, as
+      `fills.py` closes a position.
+  - **§3.4 does not contradict this.** It says only "qty × r", and §4.1 trades
+    whole shares.
+  - **Measured:** 25 @ 50.0000 at factor 10, first close 520.00, gives 2 @
+    500.0000, ₹260.00 in cash and ₹10.00 realised.
+
+  *Cost if wrong:* the company sells the fractions later and at its own
+  price, so the cash differs from a real payout by that price move. A
+  consolidation applied by the ordinary sweep (M2e's path) still leaves a
+  fraction. That is deferred to whoever next touches `apply_to_portfolio`.
+- **T4-R18. A stuck migration is visible, and narrower** (M-2).
+  - **Visible.** Both jobs now report `waiting=N on=<predecessor ids>`, where
+    N counts the holders still on an effective predecessor after the run. The
+    System status page renders the job detail as it is, so it now shows an
+    amber "N holdings waiting" badge whenever N > 0. The count is read from
+    the detail string for display only.
+  - **Narrower.** Only the portfolios still holding the predecessor wait for
+    a successor's action. Native holders of the successor get it now, and the
+    action stays unstamped until the stuck holders migrate.
+  - **Orders.** A stuck holder's pending orders on the old listing are
+    cancelled while the migration waits, so no reservation is held for up to
+    30 days.
+
+  *Cost if wrong:* a successor's action that waits stays unstamped and is
+  re-offered at every sweep. The gate makes each re-visit a no-op for anyone
+  already done.
+- **T4-R19. A stuck holder still cannot sell the old listing** (M-2). The
+  refusal stays. A sale there would fill at a frozen last close that nobody
+  can trade at, which is §4.5's "not sellable". The fix is to repair the
+  stuck action, and `waiting=N` now surfaces it. *Cost if wrong:* the holder
+  cannot exit until a human fixes the row, and is valued at the last close
+  meanwhile.
+- **T4-R20 (M-4).** T4-R1's cost is amended in place (above): a duplicate
+  filing outside the switch window is also applied twice. Real data has 0
+  such pairs (the review's whole-table measurement).
+- **N-1.** The `_candidate_portfolios` docstring now marks its quoted query
+  plan as the M2e-era measurement, from before the kind filter was removed.
+
+**New witnesses (M-3).**
+- `test_a_moved_plan_is_aligned_to_the_successors_tick`: a 10-paise successor
+  tick, giving 220.10 and 300.10.
+- `test_a_failed_post_eod_migration_does_not_fail_or_undo_the_ingest`: the
+  stubbed ingest writes a row, and the row survives.
+- `test_a_merged_holding_stays_fenced_through_its_predecessor_fills`: 550
+  shares, not 1,100.
+
+Each fires under the reviewer's mutation (see the task report).
