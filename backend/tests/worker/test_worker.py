@@ -564,6 +564,128 @@ async def test_corporate_actions_apply_claims_nothing_before_the_ingest_has_run(
     assert after == "claimed=1 pairs"
 
 
+async def _held_through_a_switch(db_session: AsyncSession, tag: str):
+    """A holding on a superseded listing, and a dividend due on its successor.
+
+    The switch took effect on PREVIOUS_SESSION (Friday); the dividend's
+    ex-date is DAY (Monday), so at 08:45 on DAY it is due, and it is owed
+    to the predecessor's holder once that holder is on the successor.
+    """
+    from paperbull.market_data.instruments.models import InstrumentSuccession
+
+    portfolio = await make_portfolio(db_session, f"switch-{tag}@example.com")
+    pred = await make_instrument(db_session, symbol=f"SW{tag}", isin=f"INE0{tag}0A01026")
+    succ = await make_instrument(db_session, symbol=f"SW{tag}", isin=f"INE0{tag}0A01034")
+    holding = await make_holding(db_session, portfolio.id, pred.id)
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=pred.id,
+            successor_id=succ.id,
+            effective_date=PREVIOUS_SESSION,
+            rule="auto",
+            status="active",
+            price_factor=None,
+            evidence="test fixture",
+            detected_at=NOW,
+        )
+    )
+    await seed_due_dividend(db_session, succ, ex_date=DAY)
+    await db_session.commit()
+    return portfolio, pred, succ, holding
+
+
+async def _holding_instrument(db_session: AsyncSession, holding_id: int) -> int:
+    from paperbull.trading.models import Holding
+
+    instrument_id = await db_session.scalar(
+        select(Holding.instrument_id).where(Holding.id == holding_id)
+    )
+    assert instrument_id is not None
+    return instrument_id
+
+
+async def test_corporate_actions_apply_migrates_between_two_sweeps_once_successions_are_live(
+    db_session: AsyncSession, job_deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ISIN-successions S-F: actions, then migrations, then actions again.
+
+    The successor's ₹5 dividend waits in the first sweep (its predecessor's
+    holder has not migrated), the holding then moves, and the second sweep
+    pays 100 x 5 = ₹500.00 on it: one pair claimed, one migrated.
+    """
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings", lambda: Settings(successions_live=True)
+    )
+    portfolio, _, succ, holding = await _held_through_a_switch(db_session, "L")
+    job_deps.clock.set(datetime(2026, 9, 28, 3, 15, tzinfo=UTC))  # DAY 08:45 IST
+
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+
+    assert detail == "claimed=1 pairs migrated=1"
+    assert await _holding_instrument(db_session, holding.id) == succ.id
+    from paperbull.trading import ledger
+
+    assert await ledger.balance(db_session, portfolio.id) == Decimal("1000500.00")
+
+
+async def test_corporate_actions_apply_leaves_holdings_alone_while_successions_are_off(
+    db_session: AsyncSession, job_deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8: nothing moves a holding until `successions_live` is on, and the
+    sweep is what it was: the dividend reaches nobody on the successor."""
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings", lambda: Settings(successions_live=False)
+    )
+    _, pred, _, holding = await _held_through_a_switch(db_session, "F")
+    job_deps.clock.set(datetime(2026, 9, 28, 3, 15, tzinfo=UTC))
+
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+
+    assert detail == "claimed=0 pairs"
+    assert await _holding_instrument(db_session, holding.id) == pred.id
+
+
+async def test_eod_ingest_migrates_after_the_ingest_once_successions_are_live(
+    db_session: AsyncSession, job_deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-E's post-EOD call: tonight's ingest is what makes a switch
+    detectable, so the holder moves the same evening. The ingest itself is
+    stubbed: what is under test is what runs after it, and in which state."""
+    import paperbull.worker.tasks as tasks
+
+    async def ingested(session: AsyncSession, deps: JobDeps, day: date) -> str:
+        return "ingested"
+
+    monkeypatch.setattr(tasks, "eod_ingest", ingested)
+    _, pred, succ, holding = await _held_through_a_switch(db_session, "E")
+
+    monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=False))
+    assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested"
+    assert await _holding_instrument(db_session, holding.id) == pred.id
+
+    monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=True))
+    assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested migrated=1"
+    assert await _holding_instrument(db_session, holding.id) == succ.id
+
+
+async def test_a_failed_post_eod_migration_does_not_fail_the_ingest(
+    db_session: AsyncSession, job_deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import paperbull.worker.tasks as tasks
+
+    async def ingested(session: AsyncSession, deps: JobDeps, day: date) -> str:
+        return "ingested"
+
+    async def broken(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("migration fault")
+
+    monkeypatch.setattr(tasks, "eod_ingest", ingested)
+    monkeypatch.setattr(tasks, "apply_due_successions", broken)
+    monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=True))
+
+    assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested migrated=failed"
+
+
 async def test_a_holiday_run_is_recorded_as_skipped_through_the_runner(
     settings: Settings, db_session: AsyncSession
 ) -> None:

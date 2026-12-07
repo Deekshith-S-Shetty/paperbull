@@ -78,3 +78,30 @@ async def test_an_index_cannot_be_watched(db_session) -> None:
     with pytest.raises(InstrumentNotWatchable):
         await watchlist.add(db_session, FakeClock(NOW), user_id=user_id, instrument_id=index.id)
     assert await watchlist.list_for(db_session, user_id) == []
+
+
+async def test_moving_a_watch_follows_the_listing_once_and_is_idempotent(db_session) -> None:
+    """ISIN-successions S-E: every watch on the old listing moves to the new one.
+
+    `both` already watches the new listing, so it keeps exactly one row there,
+    with its original instrument order intact; `one` gains it. Two rows are
+    removed from the old listing, and a second call removes none.
+    """
+    one = await make_user(db_session, "move-one@example.com")
+    both = await make_user(db_session, "move-both@example.com")
+    old = await make_instrument(db_session, symbol="OLDISIN", isin="INE0M0A01026")
+    new = await make_instrument(db_session, symbol="OLDISIN", isin="INE0M0A01034")
+    clock = FakeClock(NOW)
+    for user_id, instrument_id in ((one, old.id), (both, old.id), (both, new.id)):
+        await watchlist.add(db_session, clock, user_id=user_id, instrument_id=instrument_id)
+
+    moved = await watchlist.move(
+        db_session, clock, from_instrument_id=old.id, to_instrument_id=new.id
+    )
+    again = await watchlist.move(
+        db_session, clock, from_instrument_id=old.id, to_instrument_id=new.id
+    )
+
+    assert (moved, again) == (2, 0)
+    assert await watchlist.list_for(db_session, one) == [(new.id, new.symbol, new.name)]
+    assert await watchlist.list_for(db_session, both) == [(new.id, new.symbol, new.name)]

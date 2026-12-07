@@ -107,6 +107,22 @@ def test_an_order_on_an_index_is_refused() -> None:
         validate(buy(), context(instrument=index))
 
 
+def test_an_order_on_a_superseded_listing_is_refused_on_either_side() -> None:
+    """ISIN-successions S-E: the listing's company now trades under another
+    ISIN. Refused before every check but the index rule -- here a sell of
+    more than is held, which would otherwise be the reported problem."""
+    ctx = context(successor_isin="INE002A01034")
+    expected = "RELIANCE now trades under ISIN INE002A01034; trade the current listing."
+    for request in (buy(), buy(side=OrderSide.SELL, qty=Decimal("5"))):
+        with pytest.raises(OrderRejected) as refused:
+            validate(request, ctx)
+        assert str(refused.value) == expected
+
+
+def test_a_live_listing_carries_no_successor_and_is_not_refused() -> None:
+    assert validate(buy(), context(successor_isin=None)) == []
+
+
 def test_selling_more_than_held_is_rejected() -> None:
     sell = buy(side=OrderSide.SELL, qty=Decimal("10"))
     with pytest.raises(OrderRejected, match="hold"):

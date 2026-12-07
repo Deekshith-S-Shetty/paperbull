@@ -2704,32 +2704,30 @@ async def test_a_dividend_is_not_credited_or_recorded_for_an_archived_portfolio(
     assert await _applied_at(db_session, action) is not None
 
 
-async def test_a_model_portfolios_holding_and_order_are_both_excluded(
+async def test_a_model_portfolios_holding_and_order_are_both_swept(
     db_session, redis_client
 ) -> None:
-    """§4.6 `kind = model` portfolios are out of M2e's scope (blocked on
-    §5's Strategy Arena). The selection excludes them explicitly -- see
-    `_candidate_portfolios` -- rather than leaving `apply_to_portfolio`
-    (which carries no kind check of its own) to start adjusting them
-    silently the day §5 ships one.
+    """ISIN-successions S-G: §4.6 model portfolios use the same engine, so a
+    split reaches them on **both** of the selection's arms.
 
-    **The pending limit order is why this test has two assertions where it
-    used to have one.** The selection grew a second arm for F1 (a portfolio
-    with a pending limit order on the instrument and no holding at all), and
-    `kind = user` has to hold on *both* arms or the exclusion is half an
-    exclusion. Measured: with the order arm's copy of that filter deleted and
-    this test holding-only, the whole file stayed green -- so the order below
-    is the only thing standing between a model portfolio and the engine
-    cancelling its orders.
+    Until that milestone this test was
+    `test_a_model_portfolios_holding_and_order_are_both_excluded` and pinned
+    the opposite. Two model portfolios, because the arms are separate
+    statements and a `kind` filter left on either one would be half an
+    exclusion: `holder` holds 100 @ 1,250 (scaled to 500 @ 250 by the 0.2),
+    and `order_only` holds nothing and has a pending limit buy, which is
+    cancelled and its ₹100,500.00 released (a model portfolio's ledger here
+    holds only that reservation, so the release brings it back to 0.00).
     """
     clock = FakeClock(NOW)
-    model_portfolio = await _make_model_portfolio(db_session)
+    holder = await _make_model_portfolio(db_session)
+    order_only = await _make_model_portfolio(db_session)
     instrument = await make_instrument(db_session, symbol="MODEL1", isin="INEMODEL1ABC")
-    holding = await make_holding(db_session, model_portfolio.id, instrument.id)
+    holding = await make_holding(db_session, holder.id, instrument.id)
     order = await _pending_order(
         db_session,
         clock,
-        portfolio_id=model_portfolio.id,
+        portfolio_id=order_only.id,
         instrument_id=instrument.id,
         order_type=OrderType.LIMIT,
     )
@@ -2743,15 +2741,37 @@ async def test_a_model_portfolios_holding_and_order_are_both_excluded(
 
     claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
 
-    assert claimed == 0
-    assert await _stored(db_session, holding) == (Decimal("100.00000000"), Decimal("1250.0000"))
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
     assert (
         await db_session.scalar(select(Order.status).where(Order.id == order.id))
-        == OrderStatus.PENDING
+        == OrderStatus.CANCELLED
     )
-    assert await _applications(db_session, action) == []
-    # Still completes: a model portfolio is never a candidate, not a failure.
-    assert await _applied_at(db_session, action) is not None
+    assert await ledger.balance(db_session, order_only.id) == Decimal("0.00")
+    assert claimed == 2
+    assert await _applications(db_session, action) == sorted([holder.id, order_only.id])
+    assert await _applied_at(db_session, action) == clock.now()
+
+
+async def test_a_model_portfolio_is_credited_a_dividend(db_session, redis_client) -> None:
+    """S-G's other §3.4 row: 100 shares x ₹12.50 = ₹1,250.00, to a book with
+    no user behind it (`user_id` NULL)."""
+    clock = FakeClock(NOW)
+    model = await _make_model_portfolio(db_session)
+    instrument = await make_instrument(db_session, symbol="MODELDIV", isin="INEMODELDIV1")
+    await make_holding(db_session, model.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=Decimal("12.5000"),
+    )
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert await _dividend_credit(db_session, model.id) == Decimal("1250.00")
+    assert claimed == 1
+    assert await _applications(db_session, action) == [model.id]
 
 
 async def test_a_future_ex_date_is_not_swept_yet(db_session, redis_client) -> None:

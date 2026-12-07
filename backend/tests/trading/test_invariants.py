@@ -249,7 +249,7 @@ from uuid import uuid4
 import pytest
 from hypothesis import HealthCheck, example, given, settings, target
 from hypothesis import strategies as st
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from paperbull.market_data.calendar.domain import TradingCalendar
 from paperbull.market_data.candles.models import CandleDaily, CandleMinute
@@ -2552,3 +2552,403 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
     # stored one. All three must round identically; that is the real property.
     stored = await db_session.scalar(select(Holding.qty).where(Holding.id == holding.id))
     assert stored == Decimal("125.00000003")
+
+
+# --- ISIN-successions Task 4: §4.7 through a succession ----------------------
+#
+# A separate property rather than a new action kind in the sequence above, and
+# that is deliberate: every weight in `action` was set against a measurement of
+# how often the two cash guards are reached, and a new branch shifts the whole
+# draw stream (M2e's own note above `_PINNED_ROUTES` records what that cost
+# last time). A succession is also not something that happens *between* two
+# orders on one day: it is a listing that stops trading on one session and
+# continues on the next. So this property has the shape of the real event --
+# trade the old listing on Friday, run Monday's 08:45 job (sweep, migrate,
+# sweep), trade on Monday -- and draws what can vary inside it: the trades,
+# how the switch's factor arrives (S-F), and the factor.
+#
+# Invariant 2 needs one change to say anything here: the holding's fills are
+# split across two instrument ids. `_qty_through_a_succession` folds both
+# listings' fills, the portfolio's applied actions on either, and the
+# migration, in time order. The migration's factors are the spec's, stated
+# here from the drawn arrival (S-F), not read from the engine's record:
+# a reviewed factor or a successor-filed action is applied by the migration;
+# a predecessor-filed action was applied before it, and a continuous switch
+# has none.
+
+_FRIDAY_OPEN = datetime(2026, 9, 25, 5, 0, tzinfo=UTC)  # 10:30 IST, the old listing's last session
+_MONDAY_0845 = datetime(2026, 9, 28, 3, 15, tzinfo=UTC)  # the 08:45 job on the first new session
+_OLD_PRICE = Decimal("1250.00")
+_NEW_PRICE = Decimal("250.00")
+_ARRIVALS = ("reviewed", "predecessor_action", "successor_action", "continuous")
+_SUCCESSION_FACTORS = [factor for factor, _, _ in ACTION_FACTORS]
+# Examples whose migration actually carried a position, per arrival: the
+# property is vacuous for an example that sold out on Friday.
+SUCCESSION_REACH: Counter[str] = Counter()
+
+_friday = st.lists(
+    st.tuples(st.sampled_from(["buy", "buy", "sell", "limit"]), st.integers(1, 100)),
+    min_size=1,
+    max_size=6,
+)
+_monday = st.lists(
+    st.tuples(st.sampled_from(["buy_old", "sell_old", "buy_new", "sell_new"]), st.integers(1, 100)),
+    max_size=6,
+)
+
+
+async def _qty_through_a_succession(
+    db_session,
+    *,
+    portfolio_id: int,
+    old_id: int,
+    new_id: int,
+    migration_factors: tuple[Decimal, ...],
+) -> tuple[Decimal, Decimal]:
+    """Invariant 2 across two listings: (old qty, new qty), rebuilt from the logs.
+
+    Never reads `holdings`. Folds, in time order: every fill on either
+    listing (through its order's side), every factor-bearing action applied
+    to this portfolio on either listing, and the migration recorded for this
+    portfolio, which carries the old quantity over through
+    `migration_factors` with `holdings.qty`'s 8dp `ROUND_HALF_UP` per step.
+    """
+    from paperbull.trading.models import InstrumentSuccessionApplication
+
+    events: list[tuple[datetime, int, int, Decimal]] = []
+    for at, instrument_id, side, qty in (
+        await db_session.execute(
+            select(Fill.filled_at, Order.instrument_id, Order.side, Fill.qty)
+            .join(Fill, Fill.order_id == Order.id)
+            .where(Order.portfolio_id == portfolio_id, Order.instrument_id.in_([old_id, new_id]))
+        )
+    ).all():
+        events.append((at, 0, instrument_id, qty if side == OrderSide.BUY else -qty))
+    for at, instrument_id, factor in (
+        await db_session.execute(
+            select(
+                CorporateActionApplication.applied_at,
+                CorporateAction.instrument_id,
+                CorporateAction.price_factor,
+            )
+            .join(
+                CorporateAction,
+                CorporateAction.id == CorporateActionApplication.corporate_action_id,
+            )
+            .where(
+                CorporateActionApplication.portfolio_id == portfolio_id,
+                CorporateAction.instrument_id.in_([old_id, new_id]),
+                CorporateAction.price_factor.is_not(None),
+            )
+        )
+    ).all():
+        events.append((at, 1, instrument_id, factor))
+    for (at,) in (
+        await db_session.execute(
+            select(InstrumentSuccessionApplication.applied_at).where(
+                InstrumentSuccessionApplication.predecessor_id == old_id,
+                InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+            )
+        )
+    ).all():
+        events.append((at, 2, old_id, Decimal(0)))
+    events.sort(key=lambda event: (event[0], event[1]))
+
+    held = {old_id: Decimal(0), new_id: Decimal(0)}
+    for _, kind, instrument_id, value in events:
+        if kind == 0:
+            held[instrument_id] += value
+        elif kind == 1:
+            held[instrument_id] = (held[instrument_id] / value).quantize(
+                _QTY_SCALE, rounding=ROUND_HALF_UP
+            )
+        else:
+            carried = held[old_id]
+            for factor in migration_factors:
+                carried = (carried / factor).quantize(_QTY_SCALE, rounding=ROUND_HALF_UP)
+            held[new_id] += carried
+            held[old_id] = Decimal(0)
+    return held[old_id], held[new_id]
+
+
+@pytest.mark.timeout(300)
+@settings(
+    deadline=None,
+    max_examples=40,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    friday=_friday,
+    arrival=st.sampled_from(_ARRIVALS),
+    factor=st.sampled_from(_SUCCESSION_FACTORS),
+    monday=_monday,
+)
+# Each arrival pinned once with a position held through the switch, so every
+# branch of S-F is reached on every run, not only when generation finds it.
+# 1/3 is the factor whose quotient does not terminate at 8dp.
+@example(
+    friday=[("buy", 50), ("sell", 30), ("limit", 20)],
+    arrival="reviewed",
+    factor=Decimal("0.3333333333"),
+    monday=[("buy_new", 10), ("sell_old", 50), ("sell_new", 50)],
+)
+@example(
+    friday=[("buy", 40)],
+    arrival="predecessor_action",
+    factor=Decimal("0.2"),
+    monday=[("buy_new", 10), ("sell_new", 30)],
+)
+@example(
+    friday=[("buy", 40), ("limit", 30)],
+    arrival="successor_action",
+    factor=Decimal("0.75"),
+    monday=[("buy_old", 10), ("buy_new", 10), ("sell_new", 60)],
+)
+@example(friday=[("buy", 40)], arrival="continuous", factor=Decimal("0.5"), monday=[])
+async def test_invariants_hold_through_a_succession(
+    db_session,
+    redis_client,
+    friday: list[tuple[str, int]],
+    arrival: str,
+    factor: Decimal,
+    monday: list[tuple[str, int]],
+) -> None:
+    from paperbull.market_data.instruments.models import InstrumentSuccession
+    from paperbull.trading.corporate_actions import (
+        apply_due_corporate_actions,
+        apply_due_successions,
+    )
+
+    unique = uuid4().hex[:8]
+    portfolio = await make_portfolio(db_session, f"succ-{unique}@example.com")
+    old = await make_instrument(db_session, symbol=f"SUC{unique}", isin=f"INE{unique}P")
+    new = await make_instrument(db_session, symbol=f"SUC{unique}", isin=f"INE{unique}S")
+    ids = {"old": old.id, "new": new.id}
+    portfolio_id = portfolio.id
+    for instrument_id, day, price in (
+        (ids["old"], date(2026, 9, 25), _OLD_PRICE),
+        (
+            ids["new"],
+            TODAY,
+            _NEW_PRICE,
+        ),
+    ):
+        db_session.add(
+            CandleDaily(
+                instrument_id=instrument_id,
+                trade_date=day,
+                open=price,
+                high=price,
+                low=price,
+                close=price,
+                prev_close=price,
+                volume=1_000_000,
+                turnover=price * 1_000_000,
+                source="nse_bhavcopy",
+            )
+        )
+    # How the switch's factor arrives (S-F). Every action is dated the switch
+    # day, inside the window `(09-25, 09-28]`, and unapplied.
+    if arrival in ("predecessor_action", "successor_action"):
+        linked = old if arrival == "predecessor_action" else new
+        db_session.add(
+            CorporateAction(
+                instrument_id=linked.id,
+                isin=linked.isin,
+                symbol=linked.symbol,
+                ex_date=TODAY,
+                record_date=None,
+                kind=ActionKind.SPLIT.value,
+                price_factor=factor,
+                dividend_amount=None,
+                subject=f"Split {unique}",
+                created_at=_FRIDAY_OPEN,
+                applied_at=None,
+            )
+        )
+    await db_session.commit()
+    sessions = NseSessions(TradingCalendar([]))
+
+    async def trade(clock: FakeClock, store: TickStore, kind: str, pct: int, which: str) -> None:
+        instrument_id = ids[which]
+        price = _OLD_PRICE if which == "old" else _NEW_PRICE
+        available = await ledger.balance(db_session, portfolio_id)
+        if kind == "sell":
+            held = await holding_qty(
+                db_session, portfolio_id=portfolio_id, instrument_id=instrument_id
+            )
+            request = OrderRequest(
+                instrument_id=instrument_id,
+                side=OrderSide.SELL,
+                type=OrderType.MARKET,
+                qty=_sell_qty(pct, held),
+                limit_price=None,
+                validity=Validity.DAY,
+            )
+        elif kind == "limit":
+            request = OrderRequest(
+                instrument_id=instrument_id,
+                side=OrderSide.BUY,
+                type=OrderType.LIMIT,
+                qty=_buy_qty(pct, available, Decimal("1000.00")),
+                limit_price=Decimal("1000.00"),
+                validity=Validity.GTC,
+            )
+        else:
+            request = OrderRequest(
+                instrument_id=instrument_id,
+                side=OrderSide.BUY,
+                type=OrderType.MARKET,
+                qty=_buy_qty(pct, available, price),
+                limit_price=None,
+                validity=Validity.DAY,
+            )
+        with contextlib.suppress(OrderRejected):
+            await place_order(
+                db_session,
+                clock,
+                store,
+                portfolio=portfolio,
+                request=request,
+                sessions=sessions,
+            )
+        # Invariant 1, after every action.
+        assert await ledger.balance(db_session, portfolio_id) >= 0
+
+    # Friday: the old listing's last session.
+    friday_clock = FakeClock(_FRIDAY_OPEN)
+    friday_store = TickStore(redis_client, friday_clock)
+    await friday_store.publish(
+        [
+            Quote(
+                instrument_id=ids["old"],
+                last_price=_OLD_PRICE,
+                close_price=_OLD_PRICE,
+                volume=None,
+                ts=_FRIDAY_OPEN,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+    for kind, pct in friday:
+        await trade(friday_clock, friday_store, kind, pct, "old")
+
+    # The switch is detected, and Monday's 08:45 job runs: sweep, migrate,
+    # sweep (worker/tasks.py), a second apart so the fold can order them.
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=ids["old"],
+            successor_id=ids["new"],
+            effective_date=TODAY,
+            rule="manual" if arrival == "reviewed" else "auto",
+            status="active",
+            price_factor=factor if arrival == "reviewed" else None,
+            evidence="property fixture",
+            detected_at=_MONDAY_0845,
+        )
+    )
+    await db_session.commit()
+    job_clock = FakeClock(_MONDAY_0845)
+    await apply_due_corporate_actions(
+        db_session, job_clock, redis=redis_client, successions_live=True
+    )
+    job_clock.advance(timedelta(seconds=1))
+    await apply_due_successions(db_session, job_clock, redis=redis_client)
+    job_clock.advance(timedelta(seconds=1))
+    await apply_due_corporate_actions(
+        db_session, job_clock, redis=redis_client, successions_live=True
+    )
+
+    # Monday: the new listing trades; the old one is refused.
+    monday_clock = FakeClock(OPEN)
+    monday_store = TickStore(redis_client, monday_clock)
+    await monday_store.publish(
+        [
+            Quote(
+                instrument_id=ids["new"],
+                last_price=_NEW_PRICE,
+                close_price=_NEW_PRICE,
+                volume=None,
+                ts=OPEN,
+                source="upstox_ws",
+                mode="live",
+            )
+        ]
+    )
+    for kind, pct in monday:
+        verb, which = kind.split("_")
+        before = await db_session.scalar(
+            select(func.count()).select_from(Order).where(Order.instrument_id == ids["old"])
+        )
+        await trade(monday_clock, monday_store, verb, pct, which)
+        if which == "old":
+            # Refused before any write: no order row on the superseded listing.
+            after = await db_session.scalar(
+                select(func.count()).select_from(Order).where(Order.instrument_id == ids["old"])
+            )
+            assert after == before
+
+    from paperbull.trading.models import InstrumentSuccessionApplication
+
+    detail = await db_session.scalar(
+        select(InstrumentSuccessionApplication.detail).where(
+            InstrumentSuccessionApplication.predecessor_id == ids["old"],
+            InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+        )
+    )
+    if detail is not None and detail["mode"] in ("moved", "merged"):
+        SUCCESSION_REACH[arrival] += 1
+
+    # Invariant 2, through the succession.
+    migration_factors = (factor,) if arrival in ("reviewed", "successor_action") else ()
+    expected_old, expected_new = await _qty_through_a_succession(
+        db_session,
+        portfolio_id=portfolio_id,
+        old_id=ids["old"],
+        new_id=ids["new"],
+        migration_factors=migration_factors,
+    )
+    held_old = await holding_qty(db_session, portfolio_id=portfolio_id, instrument_id=ids["old"])
+    held_new = await holding_qty(db_session, portfolio_id=portfolio_id, instrument_id=ids["new"])
+    assert (held_old, held_new) == (expected_old, expected_new)
+    assert held_old == 0
+    # Invariant 3: a migration moves no cash, and its cancellations release
+    # exactly what was reserved.
+    assert await ledger.balance(db_session, portfolio_id) == await _cash_rebuilt_from_fills(
+        db_session, portfolio_id
+    )
+    # Invariant 4, and nothing pending is left on the dead listing.
+    fill_order_ids = (
+        await db_session.scalars(
+            select(Fill.order_id)
+            .join(Order, Order.id == Fill.order_id)
+            .where(Order.portfolio_id == portfolio_id)
+        )
+    ).all()
+    assert len(fill_order_ids) == len(set(fill_order_ids))
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(Order)
+            .where(Order.instrument_id == ids["old"], Order.status == OrderStatus.PENDING)
+        )
+        == 0
+    )
+
+    portfolio.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+
+
+def test_every_arrival_of_a_switch_factor_carried_a_held_position() -> None:
+    """Each of S-F's four arrivals migrated a real position at least once.
+
+    The four `@example`s each hold a position through the switch, so this is
+    guaranteed by the pinned half; generation adds breadth. Without it,
+    invariant 2 through a succession would pass for an example that sold out
+    on Friday under any statement of the migration's factor.
+    """
+    if not SUCCESSION_REACH:
+        pytest.skip("the succession property test did not run in this session")
+    print(f"\nsuccession reach by arrival: {dict(sorted(SUCCESSION_REACH.items()))}")
+    assert set(SUCCESSION_REACH) == set(_ARRIVALS)

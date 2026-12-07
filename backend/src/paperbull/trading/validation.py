@@ -42,6 +42,10 @@ class OrderContext:
     estimated_price: Decimal
     estimated_charges: Decimal
     adv_20d: int | None
+    # The ISIN this listing now trades under, when an active succession
+    # (ISIN-successions Task 4) has superseded it; `None` for a live listing.
+    # Resolved by `quote_order` through `market_data`'s `successor_of`.
+    successor_isin: str | None = None
 
 
 def _equity_quantity_problem(qty: Decimal) -> str | None:
@@ -95,6 +99,18 @@ def validate(request: OrderRequest, ctx: OrderContext) -> list[str]:
         # engine reads them -- the same place the "not sellable" rule for a
         # suspended instrument lives, a few lines below.
         raise OrderRejected(f"{instrument.symbol} cannot be traded: it is an index.")
+
+    if ctx.successor_isin is not None:
+        # A superseded listing (ISIN-successions S-E): NSE moved the company to
+        # a new ISIN and this one will never print again, so an order here
+        # could only rest on a dead price. Both sides are refused -- a holder
+        # is moved to the current listing by the engine, and sells there.
+        # Checked before everything but the index rule, because nothing else
+        # about the order matters once the listing itself is gone.
+        raise OrderRejected(
+            f"{instrument.symbol} now trades under ISIN {ctx.successor_isin}; "
+            "trade the current listing."
+        )
 
     quantity_rule = _QUANTITY_RULES.get(instrument.asset_class)
     if quantity_rule is None:

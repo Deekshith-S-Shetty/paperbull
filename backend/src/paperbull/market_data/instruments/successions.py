@@ -1396,6 +1396,43 @@ async def active_successions(session: AsyncSession) -> list[ActiveSuccession]:
     ]
 
 
+async def successions_into(session: AsyncSession, successor_id: int) -> list[ActiveSuccession]:
+    """Every succession continued by `successor_id`, **whatever its status**.
+
+    For `trading`'s RULING 1 guard (ISIN-successions Task 4): a portfolio that
+    migrated across a switch keeps owning that switch's window even if the
+    succession is later demoted to `needs_factor`, because the holding already
+    moved. `active_successions` would hide a demoted row, so this does not
+    filter by status. A successor has at most one predecessor
+    (`uq_instrument_successions_successor`), so the list has at most one row.
+    """
+    return [
+        ActiveSuccession(pred, succ, effective, factor)
+        for pred, succ, effective, factor in (
+            await session.execute(
+                select(
+                    InstrumentSuccession.predecessor_id,
+                    InstrumentSuccession.successor_id,
+                    InstrumentSuccession.effective_date,
+                    InstrumentSuccession.price_factor,
+                ).where(InstrumentSuccession.successor_id == successor_id)
+            )
+        ).tuples()
+    ]
+
+
+async def last_session(session: AsyncSession, instrument_id: int) -> date | None:
+    """The date of `instrument_id`'s last daily bar, or None. One primary-key range read.
+
+    A switch's window is `(last_session(predecessor), effective_date]`, the
+    same window `_stale_factors` and the scan's coverage use.
+    """
+    last: date | None = await session.scalar(
+        select(func.max(CandleDaily.trade_date)).where(CandleDaily.instrument_id == instrument_id)
+    )
+    return last
+
+
 # --- the command -------------------------------------------------------------
 
 

@@ -20,10 +20,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.queries import average_daily_traded
 from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.instruments.successions import successor_of
 from paperbull.market_data.live.store import TickStore
 from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST, Clock
@@ -150,6 +152,13 @@ async def quote_order(
         -(turnover + charges.total) if request.side == OrderSide.BUY else turnover - charges.total
     )
 
+    successor_id = await successor_of(session, instrument.id, on=as_of)
+    successor_isin = (
+        None
+        if successor_id is None
+        else await session.scalar(select(Instrument.isin).where(Instrument.id == successor_id))
+    )
+
     warnings = validate(
         request,
         OrderContext(
@@ -160,6 +169,7 @@ async def quote_order(
             estimated_price=worst_case_price,
             estimated_charges=charges.total,
             adv_20d=adv,
+            successor_isin=successor_isin,
         ),
     )
 

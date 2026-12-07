@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
+from paperbull.config import get_settings
 from paperbull.market_data.flow_history import flow_gap_fill
 from paperbull.market_data.jobs import (
     JobDeps,
@@ -25,7 +26,10 @@ from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST
 from paperbull.platform.jobs.runner import SkipJob
 from paperbull.sentiment.mood.jobs import market_mood_sync
-from paperbull.trading.corporate_actions import apply_due_corporate_actions
+from paperbull.trading.corporate_actions import (
+    apply_due_corporate_actions,
+    apply_due_successions,
+)
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
@@ -131,8 +135,47 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     or firing falsely on the ordinary, successful "nothing was due" day.
     """
     assert deps.redis is not None  # run_scheduled always supplies one
-    claimed = await apply_due_corporate_actions(session, deps.clock, redis=deps.redis)
-    return f"claimed={claimed} pairs"
+    live = get_settings().successions_live
+    claimed = await apply_due_corporate_actions(
+        session, deps.clock, redis=deps.redis, successions_live=live
+    )
+    if not live:
+        return f"claimed={claimed} pairs"
+    # ISIN-successions S-F, in three steps once `successions_live` is on:
+    # actions (a predecessor's own, applied to the holders still on it; a
+    # successor's wait while any predecessor holder has not migrated), then
+    # the migrations, then actions again (the successor's, now reaching the
+    # migrated holders too). See `apply_due_corporate_actions`.
+    migrated = await apply_due_successions(session, deps.clock, redis=deps.redis)
+    claimed += await apply_due_corporate_actions(
+        session, deps.clock, redis=deps.redis, successions_live=live
+    )
+    return f"claimed={claimed} pairs migrated={migrated}"
+
+
+async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
+    """`eod_ingest`, then the succession migration once `successions_live` is on (S-E).
+
+    A switch is detectable only once the successor's first bar exists, which
+    is tonight's ingest (`market_data/jobs.py`, I-2), so a holder moves the
+    same evening rather than at tomorrow's 08:45. The ingest is committed
+    first, so a migration fault can never cost the day's candles or turn the
+    ingest red: it is logged and named in the detail, and the 08:45 job
+    retries the migration. A predecessor still owed an unswept action waits
+    for that job (`SwitchPlan.blocked`), so running here never reorders S-F.
+    """
+    detail = await eod_ingest(session, deps, day)
+    if not get_settings().successions_live:
+        return detail
+    await session.commit()
+    assert deps.redis is not None  # run_scheduled always supplies one
+    try:
+        migrated = await apply_due_successions(session, deps.clock, redis=deps.redis)
+    except Exception:
+        await session.rollback()
+        log.warning("eod_ingest: the succession migration failed", exc_info=True)
+        return f"{detail} migrated=failed"
+    return f"{detail} migrated={migrated}"
 
 
 async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -312,7 +355,7 @@ JOBS: dict[str, MarketJob] = {
     "corporate_actions_apply": _corporate_actions_apply,
     "instruments_sync": sync_instruments,
     "instrument_details_sync": sync_instrument_details,
-    "eod_ingest": eod_ingest,
+    "eod_ingest": _eod_ingest,
     "delivery_backfill": delivery_backfill,
     "purge_sessions": _purge_sessions,
     "market_series_sync": sync_market_series,

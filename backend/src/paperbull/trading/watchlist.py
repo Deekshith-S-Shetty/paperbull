@@ -7,7 +7,7 @@ not change which stocks you are following.
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import DateTime, Integer, delete, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,3 +61,34 @@ async def list_for(session: AsyncSession, user_id: UUID) -> list[tuple[int, str,
         .order_by(Instrument.symbol)
     )
     return [(row[0], row[1], row[2]) for row in rows]
+
+
+async def move(
+    session: AsyncSession, clock: Clock, *, from_instrument_id: int, to_instrument_id: int
+) -> int:
+    """Move every user's watch of one listing to another. Returns the rows removed.
+
+    For an ISIN succession (ISIN-successions Task 4, S-E): the predecessor
+    will never print again, so a watch left on it watches nothing. Insert
+    (user, successor) for every user watching the predecessor, `ON CONFLICT
+    DO NOTHING` so a user already watching the successor keeps one row and
+    its original `added_at`, then delete the predecessor's rows. Idempotent:
+    a second call finds nothing to move. Does not commit.
+    """
+    watchers = select(
+        WatchlistEntry.user_id,
+        literal(to_instrument_id, type_=Integer()).label("instrument_id"),
+        literal(clock.now(), type_=DateTime(timezone=True)).label("added_at"),
+    ).where(WatchlistEntry.instrument_id == from_instrument_id)
+    await session.execute(
+        insert(WatchlistEntry)
+        .from_select(["user_id", "instrument_id", "added_at"], watchers)
+        .on_conflict_do_nothing(index_elements=["user_id", "instrument_id"])
+    )
+    result = cast(
+        "CursorResult[Any]",
+        await session.execute(
+            delete(WatchlistEntry).where(WatchlistEntry.instrument_id == from_instrument_id)
+        ),
+    )
+    return int(result.rowcount)

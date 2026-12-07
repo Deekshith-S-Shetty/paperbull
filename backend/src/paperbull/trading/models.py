@@ -198,6 +198,32 @@ class CorporateActionApplication(Base):
     applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class InstrumentSuccessionApplication(Base):
+    """One succession, applied once to one portfolio (alembic `0022`).
+
+    The once-only gate for ISIN-successions Task 4's migration, on
+    `CorporateActionApplication`'s pattern: a row's existence survives the
+    commit that `cancel_order` forces, where a lock would not. Keyed by the
+    predecessor, because `instrument_successions` holds one row per
+    predecessor. `detail` records what the migration did (the factor applied,
+    the quantities before and after, a deleted exit plan's figures), which
+    the latecomer fence and the RULING 1 guard read back.
+    """
+
+    __tablename__ = "instrument_succession_applications"
+
+    predecessor_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("instrument_successions.predecessor_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    portfolio_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("portfolios.id", ondelete="CASCADE"), primary_key=True
+    )
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    detail: Mapped[dict[str, object]] = mapped_column(JSONB)
+
+
 class PortfolioSnapshot(Base):
     __tablename__ = "portfolio_snapshots"
 
