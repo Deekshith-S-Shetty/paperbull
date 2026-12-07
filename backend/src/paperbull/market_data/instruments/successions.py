@@ -86,6 +86,9 @@ factor came from review: `rule` says how the *pair* was accepted, and
 functions (spec §2.2, S-J): `successor_of` and `chain_members` for one chain,
 and `active_successions`, the whole active table in one query, for research's
 bulk reads (ISIN-successions T3-R1). All three see `active` successions only.
+`trading`'s migration (Task 4) also reads `successions_into`, which sees every
+status (a migrated holding keeps its guards if its succession is later
+demoted), and `last_session`, the predecessor's edge of a switch window.
 
 `python -m paperbull.market_data.instruments.successions [--write]`, or
 `make successions [WRITE=1]`. **The dry run is the default, inside `SET

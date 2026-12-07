@@ -570,3 +570,144 @@ are in, and TECHM's 2026-11-30 bonus is linked to its live listing. The
 successions dry run then showed every one of the 49 reviewed-factor clashes
 refused, because a real action now covers that switch. The nightly ETF/SME
 fetch stays off (`extended_actions_live`) until the milestone's last step.
+
+## Task 4 — the engine follows successions, and admits model portfolios
+
+Live state, re-verified read-only on 2026-12-07 10:30 IST (`BEGIN READ ONLY`):
+3 active user portfolios, 0 model; 0 holdings, 0 fills, 0 pending orders
+(2 orders in total), 0 watchlist rows, 0 exit plans, 0 successions, 0
+succession applications. So nothing in this task reaches a live position, and
+`instrument_successions` is empty, so the migration, the refusal and the
+sweep's new guards are all inert until Task 5's write. Everything that moves
+a holding is also behind `successions_live` (R8).
+
+**What a user sees.** On the first 08:45 (or evening) run after a switch is
+detected, an open holding on the old ISIN reappears under the new one, same
+row, same opened date, same realised P&L, same exit plan, with the share
+count and prices rescaled by the switch's factor when there is one. If they
+also held the new listing, the two rows merge. Pending orders on the old ISIN
+are cancelled with the corporate-action reason and their cash returned.
+Watchlist entries move. Orders, fills, the ledger and snapshots keep the old
+ISIN: they are the record of what happened to it. A new order on the old ISIN
+is refused: "`<symbol>` now trades under ISIN `<new>`; trade the current
+listing."
+
+- **T4-R1. The switch's factor has exactly one source** (S-F made concrete).
+  The window is `(last bar of the predecessor, effective_date]`, the scan's
+  own. In order: factor-bearing actions linked to the *successor* in the
+  window are applied by the migration (the sweep never offers them to a
+  holder still on the predecessor); else actions linked to the *predecessor*
+  in the window, already applied by the sweep before the migration, so the
+  migration applies nothing; else the reviewed `price_factor`; else nothing.
+  A reviewed factor is never applied beside a linked action, which also
+  covers the window before `store` clears a stale factor (RULING 1). *Cost if
+  wrong:* the same split filed once under each ISIN would be scaled twice.
+  Measured on `paperbull`: 0 such pairs. The 4 same-symbol, same-ex-date,
+  cross-ISIN factor pairs are all a bonus and a split on the same day (SME
+  record numbers: CLOUD, COOLCAPS, GOLDSTAR, ISHAN), two real events linked
+  to one listing.
+- **T4-R2. A pending order on the predecessor is cancelled and notified, not
+  migrated.** Every pending order, limit and market, buy and sell, through
+  `cancel_order(reason=CancelReason.CORPORATE_ACTION)`: reservation released,
+  `order_update` published. Migrating would mean rescaling a limit price and
+  quantity the trader chose against the old share count and re-reserving
+  cash, and a market order on a listing that never prints again would hold
+  its reservation until expiry (30 days for GTC). The existing reason is
+  reused, so no enum, API type or screen changes. *Cost if wrong:* the trader
+  re-places by hand, and the stored reason cannot tell a succession's
+  cancellation from a split's.
+- **T4-R3. S-F's order is enforced, not scheduled.** The migration of a
+  succession waits while any action linked to the predecessor is due and
+  unswept (`SwitchPlan.blocked`). With `successions_live`, the sweep holds
+  back every action on a successor while any predecessor holder has not
+  migrated, so a dividend on the new listing is not stamped before the old
+  listing's holders arrive. The 08:45 job runs sweep, migrate, sweep. *Cost if
+  wrong:* an action on the predecessor that can never complete (both a factor
+  and a dividend set) blocks that migration, and through the hold-back the
+  successor's actions, until a human fixes the row; both are logged daily.
+- **T4-R4. A merge moves realised P&L and zeroes it on the predecessor row.**
+  A snapshot sums `realised_pnl` over every row, so leaving it on both would
+  count it twice. The predecessor row is left at qty 0 and `avg_cost`
+  0.0000, as `fills.py` leaves a closed position. Its old figures are in the
+  application's `detail`. *Cost if wrong:* the old row no longer shows what was
+  realised under that ISIN; the detail does.
+- **T4-R5. A merge keeps the successor's exit plan; with none, the
+  predecessor's plan moves to the successor row** (scaled and tick-aligned if
+  a factor applied). The plan said "the successor's plan wins", which says
+  nothing when there is none, and deleting the user's only stop would be the
+  surprising outcome. A losing plan's figures are recorded in `detail`.
+  *Cost if wrong:* none known.
+- **T4-R6. RULING 1's engine half: the migration owns its switch window.** A
+  split or bonus linked to a successor with an ex-date in the window skips
+  every portfolio that has an application row for that succession. The
+  migration accounted for the switch through one of T4-R1's sources, and a
+  portfolio holding the successor natively bought it on or after its first
+  session, so it was never entitled either. Dividends are not skipped (the
+  migration credits nothing). Witnessed by
+  `test_a_reviewed_switch_is_not_rescaled_by_an_action_linked_after_the_migration`.
+  *Cost if wrong:* a genuinely separate second split dated inside a switch
+  window, on the successor, would not reach migrated holders. None is known.
+- **T4-R7. A migrated holding is dated by its predecessor's fills (Task 3b's
+  hole).** The latecomer fence reads the fills of every listing the
+  portfolio's holding migrated from (`_lineage`, from the application rows),
+  converted into successor shares through the factors that migration applied,
+  with the same per-step 8dp `ROUND_HALF_UP`, so a whole position bought after
+  an ex-date compares equal to the holding. A factor applied to any of those
+  listings inside the window suspends the exclusion, as before. Witnessed by
+  `test_a_migrated_holding_stays_fenced_against_an_action_before_its_purchase`.
+  *Cost if wrong:* a late-linked historical action on a successor would scale
+  a migrated holding bought after its ex-date.
+- **T4-R8. Who is a candidate.** An open holding or a pending order on the
+  predecessor, in any portfolio of any kind and status. A closed holding is
+  not a candidate and gets no application row; a portfolio with only orders
+  gets one (`mode = orders_only`). Each pair is recorded once
+  (`ON CONFLICT DO NOTHING` on the primary key), and a re-run is a no-op.
+- **T4-R9. The order refusal is data-driven, not behind `successions_live`.**
+  `quote_order` asks `successor_of(instrument, on=today)`, so it follows
+  `active` successions effective by the order's date and refuses both sides.
+  A `needs_factor` predecessor is not refused (it is not followed); in
+  practice NSE drops the old ISIN from the equity master and the 08:00 sync
+  suspends it. *Cost if wrong:* between Task 5's `WRITE=1` and the flag flip,
+  a holder cannot sell an old listing that the master sync would normally
+  have suspended anyway.
+- **T4-R10. Task 4 adds no path that demotes or removes a succession**, so
+  T3b-R4's re-check is not triggered here. A succession demoted after a
+  migration leaves the moved holdings where they are, and the window guard
+  and the fence lineage read the table through a new `successions_into`
+  (every status), so they still hold. A factor changed after a migration is
+  never re-applied: `detail` records what was. *Cost if wrong:* a reviewed
+  factor corrected after a migration leaves those holdings on the old
+  factor, which needs a hand-written correction.
+- **T4-R11. The evening migration never fails the ingest.** `eod_ingest`
+  commits first, then migrates; a migration fault is logged and named in the
+  detail (`migrated=failed`), and the 08:45 job retries it. *Cost if wrong:* a
+  persistent migration fault shows green on `eod_ingest`'s status light.
+- **T4-R12. §4.7 through a succession is its own property test**, not a new
+  action kind in `test_invariants_hold_for_any_sequence_of_orders`, whose
+  weights are tuned against measured cash-guard reach. It trades the old
+  listing on Friday, runs Monday's sweep/migrate/sweep, trades on Monday, and
+  draws the trades, how the factor arrives and the factor; each arrival is
+  pinned once with a held position. *Cost:* no succession interleaved with
+  session-open fills or trigger fires.
+- **T4-R13. A chain whose two links both become due in one run migrates one
+  link per run**, because candidates are read once per run. *Cost:* one day.
+
+**Interface drift.** `instrument_succession_applications` had no ORM model
+(added in `trading/models.py`). Trading needed two more `market_data` reads
+than S-J named: `successions_into` (any status) and `last_session`.
+`dry_run_successions` takes `today`. `apply_due_corporate_actions` takes
+`successions_live`. `SweepReach` gained `migrated`. The watchlist is keyed by
+user, not portfolio, so entries move once per succession, not per
+(succession, portfolio).
+
+**Model portfolios (S-G).** `_candidate_portfolios` no longer filters
+`kind = user`; its docstring paragraph is rewritten in place. A model
+portfolio now gets splits on both selection arms and dividends, and it
+migrates.
+
+**Sabotage, 2026-12-07** (in a scratchpad copy, against commit `453fb5b`):
+the plan's eight mutations and fifteen more, 23 in all. Every one fired a
+named test; none is unwitnessed. One finding: removing the migration's wait
+for the predecessor's sweep (T4-R3) fails only the hand-built fixture, not the
+§4.7 property, because the property's job always sweeps before it migrates.
+The full table is in the task report.
