@@ -847,3 +847,77 @@ switch. T4-R14 and T4-R16 are corrected in place above. The rounding of a
 follower's spread cost is now pinned by a quotient that does not terminate:
 `test_a_follower_bonus_rounds_the_spread_cost_half_up` gives 1,050 @
 131.4286 against 131.4285 under rounding down.
+
+## Task 5 — the real-DB dry run, the writes, and the exit measurement
+
+**The writes, 2026-12-07 (19:31-19:33 IST), each after a saved read-only dry run.**
+
+Live state before the writes:
+- 3 active user portfolios, 0 model;
+- 0 holdings, 0 fills, 0 pending orders, 0 watchlist rows, 0 exit plans;
+- 0 successions.
+
+The writes:
+- **Stored the successions** (`make successions WRITE=1`): inserted **450**.
+  - active/auto 404;
+  - active/manual 44, one with a factor (CCAVENUE 10);
+  - needs_factor/auto 2 (JSLL, GICL).
+
+  49 reviewed factors were refused as covered by an ingested action, and 0 were rejected. Exactly as the dry run said.
+- **Re-linked through pass 2, once, by hand**: **1,568** actions.
+  - 16 from NULL and 1,552 re-pointed;
+  - bonus 51, dividend 1,169, other 319, split 29;
+  - 19 unapplied, 41 post-go-live.
+
+  A re-run finds 0. `successions_live` was not turned on.
+- **Migrations: none.** `dry_run_successions` plans 0. `sweep_reach` over the 3,280 actions due at the next 08:45 reaches 0 portfolios, with 0 followers.
+
+Both `successions_live` and `extended_actions_live` remain OFF: the owner's decision.
+
+- **T5-R1. Pass 2 was run directly** (`_relink_candidates` plus `link_instruments`' own `UPDATE`), because `link_instruments` has no forced path for pass 2: it is gated on the setting, with no override. *Cost if wrong:* a hand loop could drift from the service. It is the same function and statement, and it converged to 0.
+- **T5-R2. `apply_due_successions` was not run by hand** (the plan's Step 2). The dry run proves it would claim 0, and running it would bypass the flag the jobs apply. *Cost if wrong:* none; the first flag-on run does it.
+- **T5-R3 (R10(b), the PCJEWELLER refinement, adopted).** A one-day adjusted move above 35 % is exempt when both bars are the **same listing** and NSE's raw `prev_close` equals that listing's previous raw close. **A switch day is never exempt**: a successor's first `prev_close` always equals the old raw close (Pre-flight 1, 420/420), so it carries no information about a factor. *Cost if wrong:* a genuine move on a switch day fails the gate visibly. None occurred.
+- **T5-R4. That exemption cannot separate a demerger from a real move.** Four exempt days are NSE-recorded demergers or schemes on that exact day, all held by `midcap150_mom50`:
+  - BSOFT 2019-01-24, −40.5 % ("Composite Scheme Of Arrangement");
+  - ABREL 2019-10-11, −55.4 %;
+  - SUVEN 2020-01-21, −94.7 %;
+  - RAYMOND 2024-07-11, −36.6 %.
+
+  They are classified S-I: reported, not failed, as R10 treats mergers. The real moves are PCJEWELLER (2018-05-04 and 05-07) and CCAVENUE/Infibeam (2018-09-28, −70.8 %), none with a record. **Later gates should also require no `other` action that day.** *Cost:* the demergers' spun-off value is booked as a loss inside a passing gate, which understates `midcap150_mom50`.
+- **T5-R5. The plan's original "frozen ≤ 1 %" is measured, not gated** (R10 superseded it). It fails only on mergers with no successor: `lowvol50` 3.1-3.5 % and `clenow_momentum` 2.6 %. RELINFRA (0.27-0.48 %) is the decline rule's false positive: it trades to the end, and its stale share is 0.
+- **T5-R6. T3b-R4's re-check on demotion is still unbuilt.** This write demoted nothing (450 inserts, 0 changes). `store`'s `change` can still move an active row to `needs_factor` and leave its links in place. For the deferred note.
+- **T5-R7.** Backtests price at `rates_for(end)`, the engine's current rates.
+- **T5-R8.** The controller authorised the writes in the dispatch, each after a saved dry run. Every dry run matched the stated expectation (450 / 49 / 1,568 / 0), so there was no further stop. The owner reads them afterwards.
+
+**Exit measurement** (read-only, stored tables, no overlay, end 2026-12-07; `run_simulation` per entrant, `score_curve` for `nifty50_bh`):
+
+| entrant | window | CAGR | max DD | Sharpe | trades | frozen (plan) | stale | R10(a) fail | R10(b) fail |
+|---|---|---|---|---|---|---|---|---|---|
+| nifty200_mom30 | 2016-11-25 → | 0.1390 | 0.3870 | 0.738 | 364 | 0.478 % (RELINFRA, false +) | 0 | 0 | 0 (PCJEWELLER ×2 exempt) |
+| nifty200_mom30 | 2018-01-01 → | 0.1576 | 0.3870 | 0.783 | 364 | 0.478 % | 0 | 0 | 0 (same) |
+| nifty200_mom30 | 2022-01-03 → | 0.1067 | 0.3427 | 0.563 | 205 | 0.475 % | 0 | 0 | 0 |
+| midcap150_mom50 | 2016-11-25 → | 0.1260 | 0.4618 | 0.738 | 587 | 0.606 % | 0.335 % (GSKCONS) | 0 | 0 (4 demergers, S-I) |
+| midcap150_mom50 | 2018-01-01 → | 0.1428 | 0.4618 | 0.783 | 587 | 0.606 % | 0.335 % | 0 | 0 (4 demergers, S-I) |
+| midcap150_mom50 | 2022-01-03 → | 0.1506 | 0.2873 | 0.825 | 336 | 0.271 % | 0 | 0 | 0 (RAYMOND demerger) |
+| lowvol50 | 2016-11-25 → | 0.0992 | 0.2512 | 0.976 | 391 | 3.511 % | 3.511 % | 0 | 0 |
+| lowvol50 | 2018-01-01 → | 0.1122 | 0.2512 | 1.036 | 391 | 3.511 % | 3.511 % | 0 | 0 |
+| lowvol50 | 2022-01-03 → | 0.1049 | 0.1463 | 1.090 | 174 | 3.117 % | 3.117 % | 0 | 0 |
+| clenow_momentum | 2016-11-25 → | 0.0478 | 0.2227 | 0.595 | 1467 | 2.632 % | 2.632 % | 0 | 0 (CCAVENUE exempt) |
+| clenow_momentum | 2018-01-01 → | 0.0405 | 0.2224 | 0.497 | 1426 | 2.626 % | 2.626 % | 0 | 0 (same) |
+| clenow_momentum | 2022-01-03 → | 0.0419 | 0.1650 | 0.512 | 757 | 2.633 % | 2.633 % | 0 | 0 |
+| dual_momentum | 2016-11-25 → | 0.1360 | 0.3198 | 0.818 | 16 | 0 | 0 | 0 | 0 |
+| dual_momentum | 2018-01-01 → | 0.1511 | 0.3198 | 0.854 | 16 | 0 | 0 | 0 | 0 |
+| dual_momentum | 2022-01-03 → | 0.1465 | 0.3192 | 0.763 | 10 | 0 | 0 | 0 | 0 |
+| nifty50_bh | 2016-11-25 → | 0.1255 | 0.3844 | 0.786 | – | – | – | – | – |
+| nifty50_bh | 2018-01-01 → | 0.1097 | 0.3844 | 0.681 | – | – | – | – | – |
+| nifty50_bh | 2022-01-03 → | 0.0834 | 0.1647 | 0.598 | – | – | – | – | – |
+
+**Gate (R10 as refined): PASS** in every window. No stale holding has an accepted successor, and every move above 35 % is either real (NSE `prev_close` continuous, no record) or a recorded demerger (S-I).
+
+**Reported, not failed:** merged or delisted names with no successor.
+- JSLHISAR: merger into JSL, last bar 2023-03-08;
+- GSKCONS: merger into HUL, 2020-04-15;
+- HDFC: merger into HDFCBANK, 2023-07-12;
+- JBCHEPHARM `INE572A01036`: last bar 2026-07-16; no successor listing; unverified against an NSE record.
+
+The stored tables reproduce Task 3b's overlay figures (`nifty200_mom30` 0.1577, `lowvol50` 0.1114, `dual_momentum` 0.1510 to 12-04). **These are the clean figures for M3e's ranking window.** Pre-flight 3's figures were all contaminated. The 2018 window, for example, went from `nifty200_mom30` 0.1197 / 0.4190 to 0.1576 / 0.3870, and `clenow_momentum` from 0.0227 to 0.0405.
