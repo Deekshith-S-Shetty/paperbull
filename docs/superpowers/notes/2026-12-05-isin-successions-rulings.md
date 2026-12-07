@@ -388,7 +388,12 @@ plan file: the controller added this task.
   symbol names one company at a time, and the session fixes the time. The
   stability evidence is thin (two records, a day apart), so a re-sent record
   under a new number keeps the stored number when symbol, ex-date and
-  subject match (`_keep_record_numbers`). *Cost if wrong:* without the
+  subject match (`_keep_record_numbers`). **Fix round (review finding 1):**
+  the same record can also arrive twice in *one* response under two numbers
+  (HECPROJECT, ex 2018-09-19: 287057 and 287122), which a stored-number
+  lookup cannot see. `normalise_records` now keeps one row per (symbol,
+  ex-date, subject) for a numbered record, the smallest number, so the dry
+  run counts it once too. *Cost if wrong:* without the
   guard, a renumbered re-send would insert a second split and apply it
   twice, both in research and to a holder. With it, two genuinely distinct
   SME actions sharing a symbol, an ex-date and a subject would merge into
@@ -424,23 +429,43 @@ plan file: the controller added this task.
   every pass-2 link back to NULL each morning until 08:00, and with pass 3
   gated off it would have undone the reviewed write's TECHM link at the next
   sync, because TECHM's bonus is inside NSE's re-send window. *Cost if
-  wrong:* a re-send can no longer withdraw a link. Nothing relied on that:
-  passes 2 and 3 re-derive their links from the same row on every run.
+  wrong:* a re-send can no longer withdraw a link, **so every non-exact link
+  is now permanent** (corrected in the fix round, review finding 2; the
+  earlier "nothing relied on that" was wrong). The morning reset was the only
+  path that withdrew a pass-2 link once its succession was demoted. Pass 3
+  reads only NULL rows and never revisits its own links, and pass 2 revisits
+  only predecessor links and dead same-issuer links. A link therefore stays
+  when its inputs change later: a succession demoted after pass 2 linked
+  through it, or a future-dated pass-3 link (T3b-R11) where a second
+  qualifying listing appears before the ex-date. Measured: 0 non-exact links
+  exist today. **For Task 5:** demoting or removing an accepted succession
+  must re-validate the actions linked to its members, for example by
+  resetting non-exact links on those members to NULL in `store`, so the
+  next link run re-derives them.
 - **T3b-R5. Pass 3 links every kind of action, not only splits and
   bonuses.** TECHM's two orphan dividends (₹36 ex 2026-07-03, ₹15 ex
   2026-10-23) have the bonus's exact shape, and a holder is owed them. On
-  real data that is 2,169 stored rows (bonus 49, split 15, dividend 1,635,
-  other 470), plus 561 new SME rows. *Cost if wrong:* the first 08:45 sweep
-  after the write processes about 2,800 newly due historical actions. Each
-  is fenced by `_opened_after_the_ex_date` (see the apply-path note below).
+  real data that is **2,166** stored rows plus **1,020** new SME rows: 3,186
+  links (bonus 175, split 34, dividend 1,924, other 1,053; the review's
+  full-feed dry run, 2026-12-06). *Cost if wrong:* the first 08:45 sweep
+  after the write processes **3,262** newly due actions on 699 instruments
+  (2,166 stored orphans, 1,019 new SME rows and 77 new exact ETF rows; 273
+  carry a factor). Each is fenced by `_opened_after_the_ex_date` (see the
+  apply-path note below). The review measured the selection at 0.8 ms an
+  action, with 0 portfolios reached, then one stamp and commit each. (The
+  first version of this ruling said 2,169 + 561 and "about 2,800", from
+  saved feeds that lacked SME 2016-2022 and `mf` 2016.)
 - **T3b-R6. The split pattern's unit is optional** ("Per Share", "Per
   Unit" or none). Every stored subject (22,529) re-parses to the same kind
   and factor. *Cost if wrong:* a non-split subject reading "From Rs X To Rs
   Y" would be stored as a split. None exists today, and capital reductions
   and buybacks are refused before the split pattern is tried.
-- **T3b-R7. A failed `mf` or `sme` fetch does not fail the nightly job.**
+- **T3b-R7. A failed `mf` or `sme` *fetch* does not fail the nightly job.**
   Equities is the feed the 08:45 applier has always depended on, and the
-  job's detail names the failure (`mf=failed`). *Cost if wrong:* a
+  job's detail names the failure (`mf=failed`). Only the fetch is non-fatal
+  (narrowed in the fix round, review finding 9): a database error while
+  storing the `mf` or `sme` rows still fails the job, and rolls back that
+  morning's equities in the same transaction. *Cost if wrong:* a
   persistent outage of the new feeds shows green on `/system/status`, read
   only in the detail. The next day's window overlaps by 119 days.
 - **T3b-R8. `make backfill` fetches all three feeds per yearly window**, so
@@ -464,6 +489,13 @@ plan file: the controller added this task.
   converge) or set them to null, citing the action. *Cost if wrong:* if a
   factor were nulled and the action row later deleted, the switch would be
   unscaled. Nothing deletes `corporate_actions` rows.
+  **R5 no longer applies once the actions are stored** (fix round, review
+  finding 3). The feed's own HDFCMID150 and HDFCNEXT50 records divide their
+  two-decimal face values, giving 0.099956878 and 0.0999808695. They replace
+  the reviewed 0.1 that R5 chose precisely to avoid those values, so research
+  scales those two 2023 switches by about 0.09996, about 0.04 % off. Nothing
+  holds them. Accepted, because the record is the authority, and overriding a
+  stored action's factor has M2e's replay hazard.
 - **T3b-R11. For a future ex-date, pass 3's "session before" is the last
   known session**, as in pass 2. An action announced ahead links to the
   listing trading now. *Cost if wrong:* none in practice. That listing is
@@ -517,6 +549,15 @@ uses.
 **Deferred, found here.** Four equity subjects combine a bonus and a split
 ("Bonus 1:5/Face Value Split ... From Rs 10/- To Rs 2/-": BEARDSELL 2017,
 HINDCOMPOS 2017, AVANTIFEED 2018, SUNILHITEC 2016). They are stored as
-bonuses only, so the split's factor is lost. **Owner:** whoever next touches
-`parser.py`. Correcting a stored factor has M2e's replay hazard (see
-`upsert_from_nse`).
+bonuses only, so the split's factor is lost. Two more shapes, from the new
+feeds (fix round, review finding 6):
+- **TOUCHWOOD "BONUS 1.5:1"** (SME record 306225, ex 2019-08-22): `_BONUS` reads integers
+  only, so it is stored as `other` and research keeps an unadjusted bonus
+  jump;
+- **KKVAPOW "BONUS 1:4/DIVIDEND- RE 1 PER SHARE"** (SME record 281365, ex 2018-07-19): the
+  bonus is kept and the dividend is lost, the same class as the combined
+  subjects above.
+
+**Owner for all six:** whoever next touches `parser.py`, before Task 5's
+R10 gate is final (each can surface there as a held jump). Correcting a
+stored factor has M2e's replay hazard (see `upsert_from_nse`).
