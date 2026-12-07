@@ -561,3 +561,12 @@ feeds (fix round, review finding 6):
 **Owner for all six:** whoever next touches `parser.py`, before Task 5's
 R10 gate is final (each can surface there as a held jump). Correcting a
 stored factor has M2e's replay hazard (see `upsert_from_nse`).
+
+**Run 2026-12-07: the corporate-action history write.** The dry run first
+showed 0 rejected and 0 due actions on any portfolio. The write inserted
+2,933 ETF and SME rows and linked 3,263 actions (77 exactly, 3,186 by issuer
+prefix and symbol). Verified: NIFTYBEES 10:1 and GOLDBEES 100:1 (2019-12-19)
+are in, and TECHM's 2026-11-30 bonus is linked to its live listing. The
+successions dry run then showed every one of the 49 reviewed-factor clashes
+refused, because a real action now covers that switch. The nightly ETF/SME
+fetch stays off (`extended_actions_live`) until the milestone's last step.
