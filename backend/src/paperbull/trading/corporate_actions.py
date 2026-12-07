@@ -2886,10 +2886,17 @@ async def apply_through_migration(
 
     * **A dividend** is credited on the predecessor quantity the portfolio
       carried off (`detail.before.qty`): the quantity it held on the old
-      listing, which could not be traded between the ex-date and the switch
-      had any trading changed it after the ex-date, the fence would have
-      excluded the whole pair. Selling the successor since does not undo an
-      entitlement fixed at the ex-date.
+      listing at the migration, which is what the sweep would have met had
+      the action been swept just before it. **That is not always the
+      quantity held at the ex-date.** The old listing trades until its last
+      session, and the fence excludes only a pair whose *whole* carried
+      quantity was bought since the ex-date. So a holder who sold part
+      between the ex-date and the switch is credited on what it carried off
+      (held 100, sold 40: ₹420 of the ₹700 owed), and one who added is
+      credited on the larger quantity -- M2e's current-quantity limitation on
+      the late path, in both directions (T4-R14). Selling the successor
+      *since* the migration does not undo an entitlement fixed at the
+      ex-date.
     * **A split or bonus** adds the shares the carried quantity would have
       gained: the carried quantity re-run through the migration's own
       factors with and without this one (`_carried`), the difference

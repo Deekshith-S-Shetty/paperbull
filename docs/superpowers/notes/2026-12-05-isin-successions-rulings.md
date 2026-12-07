@@ -747,9 +747,14 @@ in lieu; M-2 to be made visible and narrower.
     the migration from the predecessor's side too, so the closed row a merge
     leaves behind is no longer even visited.
 
-  *Cost if wrong:* a holder who added to the old listing between the ex-date
-  and the switch is credited or scaled on the whole carried quantity. That is
-  M2e's partial-position limitation, unchanged.
+  *Cost if wrong:* the carried quantity is the quantity at the migration, not
+  at the ex-date, because the old listing trades until its last session. A
+  holder who **added** to it between the ex-date and the switch is credited or
+  scaled on the larger quantity. A holder who **sold part** is credited only
+  on what it carried off: the re-review measured ₹420.00 of ₹700.00 owed, for
+  100 held at the ex-date and 40 sold before the switch. Both are M2e's
+  current-quantity limitation on the late path, unchanged; neither is a
+  regression (re-review R-1).
 - **T4-R15. Such an action is stamped only once every follower has it.** A
   failing follower leaves it unstamped, as a failing holder does. The only
   pairs that end with nothing are a latecomer follower and an archived
@@ -764,8 +769,11 @@ in lieu; M-2 to be made visible and narrower.
   since gets the shares at zero cost. *Cost if wrong:* a plan carried
   unchanged from before the ex-date stays at its pre-action levels (if it is
   still live, those prices did not fire it). A reopened position's earlier
-  sale is not re-costed, so its realised P&L stays overstated by the missed
-  shares.
+  sale is not re-costed, so its realised P&L is **understated** and its
+  unrealised P&L overstated by the same amount; total P&L is right. Carried
+  100 @ 1,250, sold after the switch at 625, then a late 1:1 bonus: recorded
+  realised −62,500 against a true 0 (corrected in the re-review, R-2; an
+  earlier wording said "overstated").
 - **T4-R17. A consolidation at a switch floors the holding and pays the
   fraction in cash** (M-1). This is Indian practice for a fractional
   entitlement: the company sells the consolidated fractions and pays each
@@ -832,3 +840,10 @@ in lieu; M-2 to be made visible and narrower.
   shares, not 1,100.
 
 Each fires under the reviewer's mutation (see the task report).
+
+**Re-review follow-ups (R-1 to R-3).** `apply_through_migration`'s docstring
+no longer claims the old listing cannot trade between the ex-date and the
+switch. T4-R14 and T4-R16 are corrected in place above. The rounding of a
+follower's spread cost is now pinned by a quotient that does not terminate:
+`test_a_follower_bonus_rounds_the_spread_cost_half_up` gives 1,050 @
+131.4286 against 131.4285 under rounding down.

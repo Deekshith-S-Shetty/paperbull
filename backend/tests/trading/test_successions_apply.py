@@ -1202,6 +1202,64 @@ async def test_a_predecessor_bonus_linked_after_the_migration_scales_the_migrate
     assert await _applied_at(db_session, action) == MORNING_AFTER
 
 
+async def test_a_follower_bonus_rounds_the_spread_cost_half_up(db_session, redis_client) -> None:
+    """Re-review R-3: a follower's cost whose division does not terminate.
+
+    A reviewed 0.2 switch merges the 100 carried shares (500 @ 250.0000) into
+    50 @ 260.0000 bought natively: 550 @ (13,000 + 125,000) / 550 = 250.9091.
+    A late 1:1 bonus, ex 09-15, on the old listing: the carried 100 would have
+    been 200, which is 1,000 successor shares, so 500 shares are added at no
+    cost. 550 x 250.9091 / 1,050 = 138,000.005 / 1,050 = 131.428576...:
+    `ROUND_HALF_UP` gives **131.4286**, where rounding down would give
+    131.4285.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    portfolio = await make_portfolio(db_session, "follow-rounding@example.com")
+    pred, succ = await _listings(db_session)
+    await _switch(db_session, pred, succ, factor="0.2")
+    await _holding(db_session, portfolio.id, pred.id)
+    merged_row = await _holding(
+        db_session, portfolio.id, succ.id, qty="50", avg_cost="260.0000", opened_at=EFFECTIVE_AT
+    )
+    await _filled_buy(
+        db_session,
+        portfolio_id=portfolio.id,
+        instrument_id=pred.id,
+        at=datetime(2026, 9, 1, 5, 0, tzinfo=UTC),
+    )
+    await _filled_buy(
+        db_session,
+        portfolio_id=portfolio.id,
+        instrument_id=succ.id,
+        at=FIRST_SUCCESSOR_SESSION,
+        qty=Decimal("50"),
+        price=Decimal("260.0000"),
+    )
+    await db_session.commit()
+    assert await apply_due_successions(db_session, clock, redis=redis_client) == 1
+    assert (await _row(db_session, merged_row.id))[1:3] == (
+        Decimal("550.00000000"),
+        Decimal("250.9091"),
+    )
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+        ex_date=date(2026, 9, 15),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert (await _row(db_session, merged_row.id))[1:3] == (
+        Decimal("1050.00000000"),
+        Decimal("131.4286"),
+    )
+    assert claimed == 1
+
+
 # --- fix round M-1: a consolidation's fraction is paid in cash ---------------
 
 
