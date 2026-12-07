@@ -28,6 +28,20 @@ describe("SystemStatusPage", () => {
     expect(within(failedRow).getByText(/NseBlocked/)).toBeInTheDocument();
   });
 
+  it("flags a job whose detail reports holdings waiting on a superseded listing", async () => {
+    const jobs = [
+      { ...status.jobs[0], job_name: "corporate_actions_apply", detail: "claimed=0 pairs migrated=0 waiting=2 on=3783" },
+      { ...status.jobs[0], job_name: "eod_ingest", detail: "written=2650 migrated=1 waiting=0" },
+    ];
+    mockFetch({ "GET /api/v1/system/status": () => ({ status: 200, body: { ...status, jobs } }) });
+    renderWithProviders(<SystemStatusPage />);
+    const table = await screen.findByRole("table", { name: "Background jobs" });
+    const stuck = within(table).getByRole("row", { name: /corporate_actions_apply/ });
+    expect(within(stuck).getByText("2 holdings waiting")).toBeInTheDocument();
+    const clear = within(table).getByRole("row", { name: /eod_ingest/ });
+    expect(within(clear).queryByText(/waiting$/)).not.toBeInTheDocument();
+  });
+
   it("shows empty states", async () => {
     mockFetch({
       "GET /api/v1/system/status": () => ({

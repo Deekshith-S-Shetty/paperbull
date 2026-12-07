@@ -40,6 +40,10 @@ class LedgerType:
     RESERVE = "reserve"
     RELEASE = "release"
     RESET = "reset"
+    # The fractional share a consolidation leaves at an ISIN succession, paid
+    # out in cash (ISIN-successions fix round, M-1). 12 characters, within
+    # `cash_ledger.type`'s String(16).
+    CASH_IN_LIEU = "cash_in_lieu"
 
 
 class DataQuality:

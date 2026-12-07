@@ -142,9 +142,9 @@ module rounds. The deviation is accepted, not eliminated, because at the
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from redis.asyncio import Redis
@@ -155,12 +155,14 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.successions import (
     ActiveSuccession,
     active_successions,
     last_session,
+    succession_out_of,
     successions_into,
 )
 from paperbull.platform.clock import IST, Clock
@@ -1085,11 +1087,14 @@ async def _credit_dividend(
     portfolio_id: int,
     holding: Holding | None,
     amount_per_share: Decimal,
+    qty: Decimal | None = None,
 ) -> Application:
     """§3.4 row 2: `amount per share x qty held at ex-date`, as a `dividend`
     entry in `cash_ledger` and nothing else.
 
     `LedgerType.DIVIDEND` has existed since M2a with no writer; this is it.
+    `qty`, when given, overrides the holding's: `apply_through_migration`
+    credits the predecessor quantity a migrated holder carried off.
     Cash is derived by summing `cash_ledger` and is never stored, so this row
     *is* the credit -- there is no balance column to agree with it.
 
@@ -1136,7 +1141,8 @@ async def _credit_dividend(
     writer of that table (a manual correction, a second ingest source) would
     not inherit it.
     """
-    qty = holding.qty if holding is not None else Decimal("0")
+    if qty is None:
+        qty = holding.qty if holding is not None else Decimal("0")
     credit = _quantize(amount_per_share * qty, _PAISE)
     if credit <= 0:
         return Application()
@@ -1332,7 +1338,11 @@ async def _candidate_portfolios(
     rows initially showed an efficient plan driven from `portfolios` -- a
     result of there being almost nothing to scan either side, not of a
     real access path. Re-run against 2,000 portfolios and ~6,000 holdings
-    spread over 20 instruments (50 of them on the target one), the plan is:
+    spread over 20 instruments (50 of them on the target one), the plan was
+    the one below. **It is the M2e-era measurement**: its `kind = 'user'`
+    term is the filter ISIN-successions S-G removed, leaving `status` as the
+    only per-row filter on `portfolios`. That changes no access path, so it
+    was not re-measured.
 
         Nested Loop
           ->  Index Only Scan using uq_holdings_portfolio_instrument on holdings
@@ -1540,10 +1550,6 @@ async def _opened_after_the_ex_date(
     wave's F3 was about. Covered by
     `test_a_late_action_with_no_candidates_at_all_still_completes`.
     """
-    lineage = await _lineage(session, instrument_id=instrument_id, portfolio_ids=portfolio_ids)
-    members = {instrument_id} | {
-        member for ancestors in lineage.values() for member, _ in ancestors
-    }
     held: dict[int, Decimal] = {
         portfolio_id: qty
         for portfolio_id, qty in (
@@ -1560,6 +1566,29 @@ async def _opened_after_the_ex_date(
                 )
             )
         ).tuples()
+    }
+    return await _bought_entirely_since(
+        session, instrument_id=instrument_id, held=held, boundary=boundary
+    )
+
+
+async def _bought_entirely_since(
+    session: AsyncSession,
+    *,
+    instrument_id: int,
+    held: dict[int, Decimal],
+    boundary: datetime,
+) -> set[int]:
+    """Of `held` (portfolio -> a positive quantity of `instrument_id`), those whose
+    fills since `boundary`, on this listing and every listing it migrated
+    from, account for all of it. `_opened_after_the_ex_date`'s test, shared
+    with `_followers` (fix round, I-1), which asks it of the quantity a
+    portfolio carried off a predecessor rather than of a current holding.
+    """
+    portfolio_ids = list(held)
+    lineage = await _lineage(session, instrument_id=instrument_id, portfolio_ids=portfolio_ids)
+    members = {instrument_id} | {
+        member for ancestors in lineage.values() for member, _ in ancestors
     }
     # One signed sum per (candidate, listing), over fills from the ex-date
     # boundary on. `Order.side` is where a fill's direction lives -- `fills`
@@ -1726,12 +1755,16 @@ class SweepReach:
 
     `latecomers` hold nothing they owned at the ex-date; `migrated` crossed
     this action's switch through a succession that already accounted for it
-    (`_switch_owned_by_migration`, ISIN-successions Task 4).
+    (`_switch_owned_by_migration`, ISIN-successions Task 4). `followers`
+    migrated *off* this action's listing before the action reached them, and
+    are applied through their migration (`apply_through_migration`, fix
+    round I-1); a follower that bought after the ex-date is a latecomer.
     """
 
     visited: tuple[int, ...]
     latecomers: tuple[int, ...]
     migrated: tuple[int, ...] = ()
+    followers: tuple[int, ...] = ()
 
 
 async def sweep_reach(
@@ -1765,30 +1798,108 @@ async def sweep_reach(
         # wants neither.
         include_pending_limit_orders=price_factor is not None,
     )
-    migrated: tuple[int, ...] = ()
+    owned: set[int] = set()
     if price_factor is not None:
         owned = await _switch_owned_by_migration(
             session, instrument_id=instrument_id, ex_date=ex_date, portfolio_ids=candidates
         )
-        migrated = tuple(sorted(owned))
-        candidates = [p for p in candidates if p not in owned]
+    carried_off, owned_off = await _migrated_off(
+        session, instrument_id=instrument_id, ex_date=ex_date, price_factor=price_factor
+    )
+    if price_factor is None and carried_off:
+        # Ruling 19 for a follower too: a dividend credits no archived book.
+        active = set(
+            await session.scalars(
+                select(Portfolio.id).where(
+                    Portfolio.id.in_(list(carried_off)),
+                    Portfolio.status == PortfolioStatus.ACTIVE,
+                )
+            )
+        )
+        carried_off = {p: q for p, q in carried_off.items() if p in active}
+    owned |= owned_off
+    migrated = tuple(sorted(owned))
+    # A follower's old row (at qty 0 after a merge) must not be visited as an
+    # ordinary holder: that visit would claim the gate row and credit zero.
+    candidates = [p for p in candidates if p not in owned and p not in carried_off]
     if ex_date >= today:
-        return SweepReach(tuple(candidates), (), migrated)
+        return SweepReach(tuple(candidates), (), migrated, tuple(sorted(carried_off)))
     # The retry path, and only it. For `ex_date == today` the 08:45
     # schedule already makes `holdings.qty` the quantity held at the
     # ex-date (no fill can have landed: the market has not opened), so
     # this costs nothing on the ordinary path and changes nothing about
     # it. See `_opened_after_the_ex_date` for what it excludes and why
     # the fence belongs here rather than inside the applier.
+    boundary = _ex_date_boundary(ex_date)
     latecomers = await _opened_after_the_ex_date(
+        session, instrument_id=instrument_id, portfolio_ids=candidates, boundary=boundary
+    )
+    # A follower is dated by the shares it carried off this listing, in this
+    # listing's own units: everything it carried, it bought since the ex-date?
+    late_followers = await _bought_entirely_since(
         session,
         instrument_id=instrument_id,
-        portfolio_ids=candidates,
-        boundary=_ex_date_boundary(ex_date),
+        held={p: q for p, q in carried_off.items() if q > 0},
+        boundary=boundary,
     )
     return SweepReach(
-        tuple(p for p in candidates if p not in latecomers), tuple(sorted(latecomers)), migrated
+        tuple(p for p in candidates if p not in latecomers),
+        tuple(sorted(latecomers | late_followers)),
+        migrated,
+        tuple(sorted(p for p in carried_off if p not in late_followers)),
     )
+
+
+async def _migrated_off(
+    session: AsyncSession, *, instrument_id: int, ex_date: date, price_factor: Decimal | None
+) -> tuple[dict[int, Decimal], set[int]]:
+    """For an action on a listing its holders have migrated *off*: (followers, owned).
+
+    **Fix round I-1.** An action on a predecessor that is linked or ingested
+    after the migration used to reach nobody: the holding had left, and the
+    sweep found no failure and stamped `applied_at`, so a dividend was lost
+    or a bonus never applied, permanently. Now:
+
+    * a portfolio whose migration off this listing moved a holding (`moved`
+      or `merged`) **follows** the action, with the predecessor quantity it
+      carried off (`detail.before.qty`) -- the quantity the action would have
+      met had it been swept before the migration, since the old listing
+      cannot be traded after its switch;
+    * except a split or bonus **inside the switch window**
+      `(last_session, effective_date]`, which is the switch itself and is
+      **owned** by the migration (T4-R6, from the predecessor's side): those
+      portfolios are skipped, so the closed row a merge leaves is not even
+      visited.
+
+    Only an action dated on or before the switch follows: one dated after it
+    belongs to the successor, where pass 2 re-links it.
+    """
+    link = await succession_out_of(session, instrument_id)
+    if link is None or ex_date > link.effective_date:
+        return {}, set()
+    rows = list(
+        (
+            await session.execute(
+                select(
+                    InstrumentSuccessionApplication.portfolio_id,
+                    InstrumentSuccessionApplication.detail,
+                ).where(InstrumentSuccessionApplication.predecessor_id == instrument_id)
+            )
+        ).tuples()
+    )
+    if not rows:
+        return {}, set()
+    last = await last_session(session, instrument_id)
+    if price_factor is not None and (last is None or ex_date > last):
+        return {}, {portfolio_id for portfolio_id, _ in rows}
+    followers: dict[int, Decimal] = {}
+    for portfolio_id, detail in rows:
+        if detail.get("mode") not in (_MOVED, _MERGED):
+            continue
+        before = detail.get("before")
+        assert isinstance(before, dict)
+        followers[portfolio_id] = Decimal(str(before["qty"]))
+    return followers, set()
 
 
 async def apply_due_corporate_actions(
@@ -1918,16 +2029,19 @@ async def apply_due_corporate_actions(
     own trigger pass re-fetches by id inside its loop rather than holding the
     plan across a prior iteration's rollback.
 
-    **With `successions_live`, an action on a successor waits for its
-    migration** (ISIN-successions Task 4, S-F). While any portfolio still
-    holds the predecessor of an effective succession without having migrated,
-    every action linked to the successor is left unapplied and unstamped,
-    exactly like an unlinked one: swept now, it would reach the successor's
-    holders but not the predecessor's, who are economically the same holders
-    and would never be offered it again once `applied_at` is stamped. The
-    08:45 job therefore runs this sweep, then `apply_due_successions`, then
-    this sweep again. Off (the default, and `successions_live` is off until
-    the milestone's last step), nothing waits and the sweep is what it was.
+    **With `successions_live`, an action on a successor waits for the
+    holders still on its predecessor** (ISIN-successions Task 4, S-F; narrowed
+    in the fix round, M-2). Those portfolios are skipped and the action is
+    left unstamped; every other holder of the successor gets it now. Stamped
+    before they migrate, it would never be offered to them: they are
+    economically the same holders. The 08:45 job therefore runs this sweep,
+    then the migrations, then this sweep again. Off (the default, and
+    `successions_live` is off until the milestone's last step), nothing waits.
+
+    **An action on a listing its holders have migrated off follows them**
+    (fix round I-1): `sweep_reach.followers`, applied by
+    `apply_through_migration` to the holding now on the successor. It is
+    stamped only once every follower that held it at the ex-date has it.
 
     **Suspended instruments are not filtered anywhere in this call chain.**
     `apply_to_portfolio` already says why: a split does not stop because
@@ -2038,20 +2152,11 @@ async def apply_due_corporate_actions(
             )
         )
     )
-    awaiting = (
-        await successors_awaiting_migration(session, today=today) if successions_live else set()
-    )
+    awaiting = await successors_awaiting_migration(session, today=today) if successions_live else {}
     claimed = 0
     for action_id, instrument_id, price_factor, ex_date in due:
         assert instrument_id is not None  # `due` filters IS NOT NULL
-        if instrument_id in awaiting:
-            log.info(
-                "apply_due_corporate_actions: action %s waits: instrument %s is a successor "
-                "whose predecessor's holders have not migrated yet",
-                action_id,
-                instrument_id,
-            )
-            continue
+        waiting = awaiting.get(instrument_id, set())
         reach = await sweep_reach(
             session,
             instrument_id=instrument_id,
@@ -2075,9 +2180,25 @@ async def apply_due_corporate_actions(
                 ex_date,
                 list(reach.latecomers),
             )
-        candidates = list(reach.visited)
         completed = True
-        for portfolio_id in candidates:
+        if waiting:
+            # Fix round M-2: only the portfolios still holding the
+            # predecessor wait; every other holder of the successor gets the
+            # action now. The action stays unstamped, so the next sweep after
+            # the migration offers it to the waiting ones (the gate declines
+            # everyone already done).
+            log.info(
+                "apply_due_corporate_actions: action %s on successor %s waits for portfolios "
+                "%s, which still hold its predecessor; the others proceed",
+                action_id,
+                instrument_id,
+                sorted(waiting),
+            )
+            completed = False
+        candidates = [(p, False) for p in reach.visited if p not in waiting] + [
+            (p, True) for p in reach.followers if p not in waiting
+        ]
+        for portfolio_id, follows in candidates:
             action = await session.get(CorporateAction, action_id)
             # Nothing in this codebase deletes a `corporate_actions` row, and
             # this is the same transaction that selected it moments ago --
@@ -2085,7 +2206,7 @@ async def apply_due_corporate_actions(
             # own `assert instrument is not None` a few functions up.
             assert action is not None
             try:
-                application = await apply_to_portfolio(
+                application = await (apply_through_migration if follows else apply_to_portfolio)(
                     session, clock, action=action, portfolio_id=portfolio_id, redis=redis
                 )
             except (ValueError, DomainError, SQLAlchemyError):
@@ -2146,6 +2267,69 @@ async def apply_due_corporate_actions(
 _MOVED = "moved"
 _MERGED = "merged"
 _ORDERS_ONLY = "orders_only"
+# `cash_ledger.ref_type` for a cash-in-lieu credit; `ref_id` is the
+# predecessor's instrument id, the succession's primary key.
+_SUCCESSION_REF = "succession"
+
+
+@dataclass(frozen=True)
+class _Lieu:
+    whole: Decimal
+    fraction: Decimal
+    price: Decimal
+    price_basis: str
+    amount: Decimal
+
+
+async def _cash_in_lieu(
+    session: AsyncSession, *, plan: "SwitchPlan", carried: AdjustedPosition, active: bool
+) -> _Lieu | None:
+    """A consolidation's fractional share, floored off and priced for cash (fix round M-1).
+
+    **Indian market practice for a fractional entitlement**: the company
+    consolidates the fractions, sells them in the market and pays each holder
+    the proceeds pro rata. So a migration whose factors include one above 1
+    (a consolidation: CCAVENUE's 10:1 is the one real case) keeps the whole
+    shares and pays the fraction in cash, `LedgerType.CASH_IN_LIEU`.
+
+    **Price basis: the successor's first close** (its bar on
+    `effective_date`), the market's own first price for the new shares and
+    the nearest the engine has to what the fractions were sold at. The
+    carried cost was rejected: it would make the payment P&L-neutral by
+    construction and pay what the holder paid, not what the market gave.
+    With no bar on that day (a reviewed gap, RULING 3), the carried cost is
+    used and named in `price_basis`.
+
+    Only for an active portfolio: an archived book is read-only (§4.5, Ruling
+    19) and keeps the fraction. A factor below 1 never comes here: its
+    8-place residue (1/3 stored to ten places) is a representation artefact,
+    not an entitlement, and stays as M2e left it.
+    """
+    if not active or not any(f > 1 for f in plan.factors):
+        return None
+    whole = carried.qty.to_integral_value(rounding=ROUND_FLOOR)
+    fraction = carried.qty - whole
+    if fraction == 0:
+        return None
+    close = await session.scalar(
+        select(CandleDaily.close).where(
+            CandleDaily.instrument_id == plan.successor_id,
+            CandleDaily.trade_date == plan.effective_date,
+        )
+    )
+    price, basis = (
+        (close, "successor_first_close")
+        if close is not None
+        else (carried.avg_cost, "carried_cost")
+    )
+    return _Lieu(
+        whole=whole,
+        fraction=fraction,
+        price=price,
+        price_basis=basis,
+        amount=_quantize(fraction * price, _PAISE),
+    )
+
 
 # Where a migration's factor came from (S-B, S-F). Exactly one source applies.
 _FROM_SUCCESSOR_ACTIONS = "successor_actions"
@@ -2446,10 +2630,10 @@ async def migrate_portfolio(
     DP charge, the ledger and invariant 3 are untouched. Commits only through
     `cancel_order`; the caller commits per portfolio.
     """
-    locked = await session.scalar(
-        select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+    status = await session.scalar(
+        select(Portfolio.status).where(Portfolio.id == portfolio_id).with_for_update()
     )
-    if locked is None:
+    if status is None:
         return Migration(portfolio_id=portfolio_id, attempted=False)
     now = clock.now()
     rows = list(
@@ -2508,6 +2692,17 @@ async def migrate_portfolio(
             stop_loss=None if predecessor_plan is None else predecessor_plan.stop_loss,
             target=None if predecessor_plan is None else predecessor_plan.target,
         )
+        lieu = await _cash_in_lieu(
+            session, plan=plan, carried=carried, active=status == PortfolioStatus.ACTIVE
+        )
+        if lieu is not None:
+            carried = replace(carried, qty=lieu.whole)
+            detail["cash_in_lieu"] = {
+                "fraction": str(lieu.fraction),
+                "price": str(lieu.price),
+                "price_basis": lieu.price_basis,
+                "amount": str(lieu.amount),
+            }
         detail.update(
             mode=_MOVED if successor is None else _MERGED,
             holding_id=predecessor.id if successor is None else successor.id,
@@ -2586,6 +2781,30 @@ async def migrate_portfolio(
                     await session.delete(predecessor_plan)
                 moved_plan = None
             mode = _MERGED
+        if lieu is not None:
+            # The fraction is sold for cash at `lieu.price`; its gain or loss
+            # against the carried cost is realised, like any sale's.
+            target_holding.realised_pnl = _quantize(
+                target_holding.realised_pnl + (lieu.price - carried.avg_cost) * lieu.fraction,
+                _PAISE,
+            )
+            if lieu.amount > 0:
+                await ledger.append(
+                    session,
+                    portfolio_id=portfolio_id,
+                    amount=lieu.amount,
+                    kind=LedgerType.CASH_IN_LIEU,
+                    clock=clock,
+                    ref_type=_SUCCESSION_REF,
+                    ref_id=plan.predecessor_id,
+                )
+            if target_holding.qty == 0:
+                # Everything held was the fraction: the position is closed,
+                # as `fills.py` closes one, and a closed position has no plan.
+                target_holding.avg_cost = Decimal("0.0000")
+                if moved_plan is not None:
+                    await session.delete(moved_plan)
+                    moved_plan = None
         if moved_plan is not None:
             if plan.factors:
                 instrument = await session.get(Instrument, plan.successor_id)
@@ -2615,6 +2834,144 @@ async def migrate_portfolio(
         cancelled_order_ids=cancelled,
         plan_on_successor=plan_on_successor,
         already_applied=not claim.first,
+    )
+
+
+async def _follow_forward(
+    session: AsyncSession, *, detail: dict[str, Any], portfolio_id: int
+) -> tuple[int, tuple[Decimal, ...]]:
+    """The holding a migration's shares live in now, and the factors of any later migration.
+
+    A holding that migrated A -> B can migrate again B -> C: in place (same
+    row) or merged (the C row). Followed one recorded migration at a time.
+    """
+    holding_id = int(detail["holding_id"])
+    current = int(detail["successor_id"])
+    later: tuple[Decimal, ...] = ()
+    seen = {current}
+    while True:
+        link = await succession_out_of(session, current)
+        if link is None:
+            return holding_id, later
+        nxt: dict[str, Any] | None = await session.scalar(
+            select(InstrumentSuccessionApplication.detail).where(
+                InstrumentSuccessionApplication.predecessor_id == current,
+                InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+            )
+        )
+        if nxt is None or nxt.get("mode") not in (_MOVED, _MERGED):
+            return holding_id, later
+        holding_id = int(nxt["holding_id"])
+        later += tuple(Decimal(str(f)) for f in nxt.get("factors") or [])
+        current = link.successor_id
+        if current in seen:  # pragma: no cover - the table's constraints forbid a cycle
+            raise RuntimeError(f"instrument_successions has a cycle through {current}")
+        seen.add(current)
+
+
+async def apply_through_migration(
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    action: CorporateAction,
+    portfolio_id: int,
+    redis: Redis,
+) -> Application:
+    """Apply an action filed on a listing this portfolio has migrated off (fix round I-1).
+
+    The sweep selects the pair (`sweep_reach.followers`), having already
+    excluded a portfolio that bought everything it carried off after the
+    ex-date. The same once-only gate as `apply_to_portfolio`
+    (`corporate_action_applications`, one row per action and portfolio).
+
+    * **A dividend** is credited on the predecessor quantity the portfolio
+      carried off (`detail.before.qty`): the quantity it held on the old
+      listing, which could not be traded between the ex-date and the switch
+      had any trading changed it after the ex-date, the fence would have
+      excluded the whole pair. Selling the successor since does not undo an
+      entitlement fixed at the ex-date.
+    * **A split or bonus** adds the shares the carried quantity would have
+      gained: the carried quantity re-run through the migration's own
+      factors with and without this one (`_carried`), the difference
+      converted through any later migration. Those shares join the holding
+      at no added cost, so `avg_cost` becomes the holding's unchanged cost
+      over the new quantity -- the cost-preserving shape `adjust()` has. A
+      position since closed gets them at zero cost (T4-R16).
+    * **The exit plan is not moved** (T4-R16): every price the holder has
+      seen since the switch was already adjusted for an action dated before
+      it, so a plan set since is right as it stands, and a plan carried from
+      before the ex-date has already met those prices.
+    * Nothing is cancelled: no order can be pending on a superseded listing
+      once its holders have migrated, and the successor's prices are already
+      adjusted for this action.
+    """
+    if action.price_factor is None and action.dividend_amount is None:
+        return Application(attempted=False)
+    if action.price_factor is not None and action.dividend_amount is not None:
+        raise ValueError(
+            f"corporate action {action.id} carries both a price_factor and a dividend_amount, "
+            "so which §3.4 row applies is undefined"
+        )
+    locked = await session.scalar(
+        select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+    )
+    if locked is None:
+        return Application(attempted=False)
+    detail: dict[str, Any] | None = await session.scalar(
+        select(InstrumentSuccessionApplication.detail).where(
+            InstrumentSuccessionApplication.predecessor_id == action.instrument_id,
+            InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+        )
+    )
+    if detail is None or detail.get("mode") not in (_MOVED, _MERGED):
+        raise ValueError(
+            f"portfolio {portfolio_id} has no migration off instrument {action.instrument_id} "
+            f"for corporate action {action.id} to follow"
+        )
+    before = detail["before"]
+    carried_off = Decimal(str(before["qty"]))
+    claim = await _record_application(
+        session, clock, corporate_action_id=action.id, portfolio_id=portfolio_id
+    )
+    if not claim.first:
+        return Application(already_applied=True)
+    if action.dividend_amount is not None:
+        return await _credit_dividend(
+            session,
+            clock,
+            action=action,
+            portfolio_id=portfolio_id,
+            holding=None,
+            amount_per_share=action.dividend_amount,
+            qty=carried_off,
+        )
+    factor = action.price_factor
+    assert factor is not None
+    own = tuple(Decimal(str(f)) for f in detail.get("factors") or [])
+    holding_id, later = await _follow_forward(session, detail=detail, portfolio_id=portfolio_id)
+    without = _carried(qty=carried_off, avg_cost=Decimal(0), factors=own).qty
+    with_action = _carried(
+        qty=_quantize(carried_off / factor, _QTY_SCALE), avg_cost=Decimal(0), factors=own
+    ).qty
+    extra = _in_successor_shares(with_action, later) - _in_successor_shares(without, later)
+    holding = (
+        await session.scalars(
+            select(Holding)
+            .where(Holding.id == holding_id, Holding.portfolio_id == portfolio_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).one()
+    qty = holding.qty + extra
+    avg_cost = (
+        _quantize(holding.qty * holding.avg_cost / qty, _MONEY_SCALE)
+        if qty > 0
+        else holding.avg_cost
+    )
+    holding.qty, holding.avg_cost, holding.updated_at = qty, avg_cost, clock.now()
+    await session.flush()
+    return Application(
+        adjusted=AdjustedPosition(qty=qty, avg_cost=avg_cost, stop_loss=None, target=None)
     )
 
 
@@ -2654,16 +3011,11 @@ async def _migration_candidates(
     return out
 
 
-async def successors_awaiting_migration(session: AsyncSession, *, today: date) -> set[int]:
-    """Successors whose effective predecessor is still held open by a portfolio not yet migrated.
-
-    `apply_due_corporate_actions` holds back every action on these (with
-    `successions_live`), so a successor's action reaches its predecessor's
-    holders too.
-    """
+async def _unmigrated(session: AsyncSession, *, today: date) -> list[tuple[int, int, int]]:
+    """(predecessor, successor, portfolio): every open holding still on an effective predecessor."""
     switches = await _due_switches(session, today)
     if not switches:
-        return set()
+        return []
     successor_of_ = {s.predecessor_id: s.successor_id for s in switches}
     applied = set(
         (
@@ -2675,8 +3027,8 @@ async def successors_awaiting_migration(session: AsyncSession, *, today: date) -
             )
         ).tuples()
     )
-    return {
-        successor_of_[instrument_id]
+    return sorted(
+        (instrument_id, successor_of_[instrument_id], portfolio_id)
         for instrument_id, portfolio_id in (
             await session.execute(
                 select(Holding.instrument_id, Holding.portfolio_id).where(
@@ -2685,11 +3037,56 @@ async def successors_awaiting_migration(session: AsyncSession, *, today: date) -
             )
         ).tuples()
         if (instrument_id, portfolio_id) not in applied
-    }
+    )
+
+
+async def successors_awaiting_migration(
+    session: AsyncSession, *, today: date
+) -> dict[int, set[int]]:
+    """successor -> the portfolios still holding its effective predecessor, not yet migrated.
+
+    `apply_due_corporate_actions` holds back a successor's actions for these
+    portfolios only (with `successions_live`; fix round M-2 narrowed it from
+    every holder), so a successor's action reaches its predecessor's holders
+    too, once they arrive.
+    """
+    out: dict[int, set[int]] = {}
+    for _, successor_id, portfolio_id in await _unmigrated(session, today=today):
+        out.setdefault(successor_id, set()).add(portfolio_id)
+    return out
+
+
+@dataclass(frozen=True)
+class SuccessionRun:
+    """One `run_due_successions`: pairs claimed, and the holders still waiting after it.
+
+    `waiting` is every (predecessor, portfolio) whose open holding is still
+    on an effective predecessor once the run is over -- held back by an
+    unswept action (`SwitchPlan.blocked`) or by a failed migration. The jobs
+    put its size in their detail (`waiting=N`), which the status page flags
+    (fix round M-2): it is the only state in which a holder is stuck on a
+    listing that never prints again.
+    """
+
+    claimed: int
+    waiting: tuple[tuple[int, int], ...]
+
+    def detail(self) -> str:
+        if not self.waiting:
+            return f"migrated={self.claimed} waiting=0"
+        predecessors = ",".join(str(p) for p in sorted({p for p, _ in self.waiting}))
+        return f"migrated={self.claimed} waiting={len(self.waiting)} on={predecessors}"
 
 
 async def apply_due_successions(session: AsyncSession, clock: Clock, *, redis: Redis) -> int:
-    """Migrate every portfolio off every superseded listing. Returns the pairs claimed.
+    """`run_due_successions`, returning only the pairs claimed."""
+    return (await run_due_successions(session, clock, redis=redis)).claimed
+
+
+async def run_due_successions(
+    session: AsyncSession, clock: Clock, *, redis: Redis
+) -> SuccessionRun:
+    """Migrate every portfolio off every superseded listing.
 
     S-E's sweep, on `apply_due_corporate_actions`'s shape: per-portfolio
     commit (`cancel_order` commits), per-portfolio rollback on failure so a
@@ -2700,7 +3097,10 @@ async def apply_due_successions(session: AsyncSession, clock: Clock, *, redis: R
 
     Only `active` successions effective by today are followed; a
     `needs_factor` succession is never applied (S-B). A succession whose
-    predecessor still has a due, unswept action waits (`SwitchPlan.blocked`).
+    predecessor still has a due, unswept action waits (`SwitchPlan.blocked`),
+    but its pending orders are cancelled anyway (fix round M-2, T4-R19):
+    nothing on a superseded listing can fill well, so the wait must not hold
+    a reservation for up to 30 days.
     Watchlist entries move whether or not the holdings wait: a watchlist
     carries no quantity for an action to be owed against.
 
@@ -2711,7 +3111,7 @@ async def apply_due_successions(session: AsyncSession, clock: Clock, *, redis: R
     today = clock.now().astimezone(IST).date()
     switches = await _due_switches(session, today)
     if not switches:
-        return 0
+        return SuccessionRun(claimed=0, waiting=())
     predecessor_ids = [s.predecessor_id for s in switches]
     candidates = await _migration_candidates(session, predecessor_ids)
     watched = set(
@@ -2734,6 +3134,25 @@ async def apply_due_successions(session: AsyncSession, clock: Clock, *, redis: R
                     len(portfolios),
                     plan.blocked,
                 )
+                for portfolio_id in portfolios:
+                    try:
+                        await _cancel_while_waiting(
+                            session,
+                            clock,
+                            portfolio_id=portfolio_id,
+                            instrument_id=switch.predecessor_id,
+                            redis=redis,
+                        )
+                    except (DomainError, SQLAlchemyError):
+                        await session.rollback()
+                        log.warning(
+                            "apply_due_successions: cancelling portfolio %s's orders on %s failed",
+                            portfolio_id,
+                            switch.predecessor_id,
+                            exc_info=True,
+                        )
+                        continue
+                    await session.commit()
             else:
                 for portfolio_id in portfolios:
                     try:
@@ -2764,7 +3183,35 @@ async def apply_due_successions(session: AsyncSession, clock: Clock, *, redis: R
                 to_instrument_id=switch.successor_id,
             )
             await session.commit()
-    return claimed
+    waiting = tuple(
+        (predecessor_id, portfolio_id)
+        for predecessor_id, _, portfolio_id in await _unmigrated(session, today=today)
+    )
+    return SuccessionRun(claimed=claimed, waiting=waiting)
+
+
+async def _cancel_while_waiting(
+    session: AsyncSession, clock: Clock, *, portfolio_id: int, instrument_id: int, redis: Redis
+) -> None:
+    """Cancel a waiting portfolio's pending orders on a superseded listing, without the gate.
+
+    Portfolio lock first, as everywhere; no application row, because nothing
+    has migrated. Fenced at now, so an order placed after this run (which the
+    refusal forbids anyway) is not touched.
+    """
+    locked = await session.scalar(
+        select(Portfolio.id).where(Portfolio.id == portfolio_id).with_for_update()
+    )
+    if locked is None:
+        return
+    await _cancel_pending_orders_on(
+        session,
+        clock,
+        portfolio_id=portfolio_id,
+        instrument_id=instrument_id,
+        applied_at=clock.now(),
+        redis=redis,
+    )
 
 
 async def _settle_watch_after_migration(
@@ -2816,6 +3263,8 @@ class PlannedMigration:
     pending_order_ids: tuple[int, ...]
     already_applied: bool
     blocked: str | None
+    #: A consolidation's fraction, paid in cash (M-1); `qty_after` is then whole.
+    cash_in_lieu: Decimal | None = None
 
 
 async def dry_run_successions(session: AsyncSession, *, today: date) -> list[PlannedMigration]:
@@ -2869,11 +3318,21 @@ async def dry_run_successions(session: AsyncSession, *, today: date) -> list[Pla
             )
             qty_after: Decimal | None = None
             avg_after: Decimal | None = None
+            lieu_amount: Decimal | None = None
             mode = _ORDERS_ONLY
             if predecessor is not None and predecessor.qty > 0:
                 carried = _carried(
                     qty=predecessor.qty, avg_cost=predecessor.avg_cost, factors=plan.factors
                 )
+                status = await session.scalar(
+                    select(Portfolio.status).where(Portfolio.id == portfolio_id)
+                )
+                lieu = await _cash_in_lieu(
+                    session, plan=plan, carried=carried, active=status == PortfolioStatus.ACTIVE
+                )
+                if lieu is not None:
+                    carried = replace(carried, qty=lieu.whole)
+                    lieu_amount = lieu.amount
                 if successor is None:
                     mode, qty_after, avg_after = _MOVED, carried.qty, carried.avg_cost
                 else:
@@ -2900,6 +3359,7 @@ async def dry_run_successions(session: AsyncSession, *, today: date) -> list[Pla
                     pending_order_ids=pending,
                     already_applied=portfolio_id in applied,
                     blocked=plan.blocked,
+                    cash_in_lieu=lieu_amount,
                 )
             )
     return out

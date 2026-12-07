@@ -621,7 +621,7 @@ async def test_corporate_actions_apply_migrates_between_two_sweeps_once_successi
 
     detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
 
-    assert detail == "claimed=1 pairs migrated=1"
+    assert detail == "claimed=1 pairs migrated=1 waiting=0"
     assert await _holding_instrument(db_session, holding.id) == succ.id
     from paperbull.trading import ledger
 
@@ -664,26 +664,40 @@ async def test_eod_ingest_migrates_after_the_ingest_once_successions_are_live(
     assert await _holding_instrument(db_session, holding.id) == pred.id
 
     monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=True))
-    assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested migrated=1"
+    assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested migrated=1 waiting=0"
     assert await _holding_instrument(db_session, holding.id) == succ.id
 
 
-async def test_a_failed_post_eod_migration_does_not_fail_the_ingest(
+async def test_a_failed_post_eod_migration_does_not_fail_or_undo_the_ingest(
     db_session: AsyncSession, job_deps: JobDeps, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """T4-R11, witnessed (fix round M-3): the ingest is committed before the
+    migration runs, so a migration fault neither fails the job nor rolls the
+    day's work back. The stubbed ingest writes a row -- standing in for the
+    day's candles -- and the row survives the fault's rollback. Without the
+    commit, the rollback would take it with the failed migration while the
+    detail still read green.
+    """
     import paperbull.worker.tasks as tasks
 
     async def ingested(session: AsyncSession, deps: JobDeps, day: date) -> str:
+        await make_instrument(session, symbol="EODROW", isin="INE0EODROW01")
         return "ingested"
 
-    async def broken(*args: object, **kwargs: object) -> int:
+    async def broken(*args: object, **kwargs: object) -> object:
         raise RuntimeError("migration fault")
 
     monkeypatch.setattr(tasks, "eod_ingest", ingested)
-    monkeypatch.setattr(tasks, "apply_due_successions", broken)
+    monkeypatch.setattr(tasks, "run_due_successions", broken)
     monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=True))
 
     assert await JOBS["eod_ingest"](db_session, job_deps, DAY) == "ingested migrated=failed"
+    assert (
+        await db_session.scalar(
+            select(func.count()).select_from(Instrument).where(Instrument.symbol == "EODROW")
+        )
+        == 1
+    )
 
 
 async def test_a_holiday_run_is_recorded_as_skipped_through_the_runner(

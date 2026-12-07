@@ -28,7 +28,7 @@ from paperbull.platform.jobs.runner import SkipJob
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
-    apply_due_successions,
+    run_due_successions,
 )
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Portfolio
@@ -146,11 +146,13 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     # successor's wait while any predecessor holder has not migrated), then
     # the migrations, then actions again (the successor's, now reaching the
     # migrated holders too). See `apply_due_corporate_actions`.
-    migrated = await apply_due_successions(session, deps.clock, redis=deps.redis)
+    # `waiting=N` (fix round M-2) counts holders still stuck on a superseded
+    # listing after the run; the status page flags any N above zero.
+    run = await run_due_successions(session, deps.clock, redis=deps.redis)
     claimed += await apply_due_corporate_actions(
         session, deps.clock, redis=deps.redis, successions_live=live
     )
-    return f"claimed={claimed} pairs migrated={migrated}"
+    return f"claimed={claimed} pairs {run.detail()}"
 
 
 async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -170,12 +172,12 @@ async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
     await session.commit()
     assert deps.redis is not None  # run_scheduled always supplies one
     try:
-        migrated = await apply_due_successions(session, deps.clock, redis=deps.redis)
+        run = await run_due_successions(session, deps.clock, redis=deps.redis)
     except Exception:
         await session.rollback()
         log.warning("eod_ingest: the succession migration failed", exc_info=True)
         return f"{detail} migrated=failed"
-    return f"{detail} migrated={migrated}"
+    return f"{detail} {run.detail()}"
 
 
 async def _session_open_fills(session: AsyncSession, deps: JobDeps, day: date) -> str:

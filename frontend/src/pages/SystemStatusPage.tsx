@@ -25,13 +25,29 @@ function Card({ label, value, sub }: { label: string; value: string; sub?: strin
   );
 }
 
+// A job reports holdings stuck on a superseded listing as `waiting=N` in its
+// detail (the corporate-actions and EOD jobs, ISIN successions). The run can
+// succeed while some holders cannot move, so the status colour alone would
+// read green; any N above zero is flagged here. Reading a count out of a
+// detail string is display only -- no money is computed.
+export function waitingCount(detail: string): number {
+  const match = /\bwaiting=(\d+)/.exec(detail);
+  return match ? Number(match[1]) : 0;
+}
+
 function JobRow({ job }: { job: JobRun }) {
+  const waiting = waitingCount(job.detail);
   return (
     <tr className="border-t border-slate-100 align-top">
       <td className="px-3 py-2 font-mono text-xs">{job.job_name}</td>
       <td className="px-3 py-2">{job.trading_date}</td>
       <td className="px-3 py-2">
         <span className={`rounded px-2 py-0.5 text-xs ${STATUS_STYLE[job.status] ?? "bg-slate-100"}`}>{job.status}</span>
+        {waiting > 0 && (
+          <span role="status" className="ml-2 rounded bg-amber-50 px-2 py-0.5 text-xs text-amber-800">
+            {waiting} {waiting === 1 ? "holding" : "holdings"} waiting
+          </span>
+        )}
       </td>
       <td className="px-3 py-2">{job.attempts}</td>
       <td className="px-3 py-2 whitespace-nowrap">{formatTime(job.finished_at)}</td>

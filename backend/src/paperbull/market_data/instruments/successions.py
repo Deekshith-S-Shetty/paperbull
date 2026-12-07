@@ -1424,6 +1424,27 @@ async def successions_into(session: AsyncSession, successor_id: int) -> list[Act
     ]
 
 
+async def succession_out_of(session: AsyncSession, predecessor_id: int) -> ActiveSuccession | None:
+    """The succession that continues `predecessor_id`, **whatever its status**, or None.
+
+    For `trading` (ISIN-successions Task 4 fix round, I-1): an action filed on
+    a listing its holders have already migrated off must follow them, and a
+    demoted succession does not move the holding back. The primary key is the
+    predecessor, so there is at most one row.
+    """
+    row = (
+        await session.execute(
+            select(
+                InstrumentSuccession.predecessor_id,
+                InstrumentSuccession.successor_id,
+                InstrumentSuccession.effective_date,
+                InstrumentSuccession.price_factor,
+            ).where(InstrumentSuccession.predecessor_id == predecessor_id)
+        )
+    ).first()
+    return None if row is None else ActiveSuccession(row[0], row[1], row[2], row[3])
+
+
 async def last_session(session: AsyncSession, instrument_id: int) -> date | None:
     """The date of `instrument_id`'s last daily bar, or None. One primary-key range read.
 

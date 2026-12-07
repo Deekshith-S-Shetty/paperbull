@@ -33,10 +33,12 @@ from paperbull.trading.corporate_actions import (
     merged_avg_cost,
     migrate_portfolio,
     plan_switch,
+    run_due_successions,
     sweep_reach,
 )
 from paperbull.trading.enums import (
     CancelReason,
+    LedgerType,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -78,6 +80,7 @@ MORNING_AFTER = datetime(2026, 9, 24, 3, 15, tzinfo=UTC)  # Thursday 08:45 IST
 SWITCH_MORNING = datetime(2026, 9, 23, 3, 15, tzinfo=UTC)  # Wednesday 08:45 IST
 LONG_AGO = datetime(2026, 9, 1, 4, 0, tzinfo=UTC)
 FIRST_SUCCESSOR_SESSION = datetime(2026, 9, 23, 5, 0, tzinfo=UTC)  # Wed 10:30 IST
+EFFECTIVE_AT = FIRST_SUCCESSOR_SESSION
 _SPLIT = "From Rs 10/- Per Share To Rs 2/- Per Share"
 
 
@@ -99,12 +102,14 @@ async def _bar(db_session, instrument, day: date, close: str) -> None:
     await db_session.flush()
 
 
-async def _listings(db_session, tag: str = "A"):
+async def _listings(
+    db_session, tag: str = "A", *, last_close: str = "1250.00", first_close: str = "250.00"
+):
     """A predecessor and its successor, one symbol, two ISINs, with their edge bars."""
     pred = await make_instrument(db_session, symbol=f"SPLT{tag}", isin=f"INE0{tag}0A01026")
     succ = await make_instrument(db_session, symbol=f"SPLT{tag}", isin=f"INE0{tag}0A01034")
-    await _bar(db_session, pred, PRED_LAST, "1250.00")
-    await _bar(db_session, succ, EFFECTIVE, "250.00")
+    await _bar(db_session, pred, PRED_LAST, last_close)
+    await _bar(db_session, succ, EFFECTIVE, first_close)
     return pred, succ
 
 
@@ -1081,3 +1086,333 @@ async def test_the_dry_run_reports_each_portfolio_and_writes_nothing(
         await db_session.scalar(select(func.count()).select_from(InstrumentSuccessionApplication))
         == 0
     )
+
+
+# --- fix round I-1: an old-listing action linked after the migration ---------
+
+
+async def test_a_predecessor_dividend_linked_after_the_migration_reaches_the_migrated_holder(
+    db_session, redis_client
+) -> None:
+    """The reviewer's first probe. `holder` bought 100 of the old listing on
+    09-01 and held it through a ₹7 dividend, ex 09-15; the switch on 09-23
+    moved the holding (continuous, so 100 shares). The dividend is linked to
+    the old listing only on 09-24, after the migration. It is credited on the
+    100 shares carried off: 100 x 7 = ₹700.00, and the action is stamped.
+    `newcomer` bought its 100 on 09-16, after the ex-date: a follower, but a
+    latecomer, so nothing. Before the fix the sweep found no holder of the old
+    listing, credited nobody and stamped the action, permanently.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    holder = await make_portfolio(db_session, "follow-div@example.com")
+    newcomer = await make_portfolio(db_session, "follow-div-late@example.com")
+    pred, succ = await _listings(db_session)
+    await _switch(db_session, pred, succ)
+    for portfolio, bought in (
+        (holder, datetime(2026, 9, 1, 5, 0, tzinfo=UTC)),
+        (newcomer, datetime(2026, 9, 16, 5, 0, tzinfo=UTC)),
+    ):
+        await _holding(db_session, portfolio.id, pred.id)
+        await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=bought)
+    await db_session.commit()
+    assert await apply_due_successions(db_session, clock, redis=redis_client) == 2
+    action = await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 7 Per Share",
+        dividend_amount=Decimal("7.0000"),
+        ex_date=date(2026, 9, 15),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert await _dividend_credit(db_session, holder.id) == Decimal("700.00")
+    assert await _dividend_credit(db_session, newcomer.id) is None
+    assert claimed == 1
+    assert await _applications(db_session, action) == [holder.id]
+    assert await _applied_at(db_session, action) == MORNING_AFTER
+
+
+async def test_a_predecessor_bonus_linked_after_the_migration_scales_the_migrated_shares(
+    db_session, redis_client
+) -> None:
+    """The reviewer's second probe, and its merged shape. A 1:1 bonus, ex
+    09-15, linked to the old listing after a continuous switch.
+
+    * `moved` carried 100 @ 1,250.0000 in place: 100 -> **200**, cost
+      100 x 1,250 / 200 = **625.0000**.
+    * `merged` carried the same 100 into 50 @ 260.0000 it bought natively on
+      09-23, so it holds 150 @ (13,000 + 125,000) / 150 = 920.0000. Only the
+      carried 100 gain 100 shares: 250, at 150 x 920 / 250 = **552.0000**.
+      The native 50 were bought after the ex-date and gain nothing.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    moved = await make_portfolio(db_session, "follow-bonus@example.com")
+    merged = await make_portfolio(db_session, "follow-bonus-merged@example.com")
+    pred, succ = await _listings(db_session)
+    await _switch(db_session, pred, succ)
+    moved_row = await _holding(db_session, moved.id, pred.id)
+    await _holding(db_session, merged.id, pred.id)
+    merged_row = await _holding(
+        db_session, merged.id, succ.id, qty="50", avg_cost="260.0000", opened_at=EFFECTIVE_AT
+    )
+    for portfolio in (moved, merged):
+        await _filled_buy(
+            db_session,
+            portfolio_id=portfolio.id,
+            instrument_id=pred.id,
+            at=datetime(2026, 9, 1, 5, 0, tzinfo=UTC),
+        )
+    await _filled_buy(
+        db_session,
+        portfolio_id=merged.id,
+        instrument_id=succ.id,
+        at=FIRST_SUCCESSOR_SESSION,
+        qty=Decimal("50"),
+        price=Decimal("260.0000"),
+    )
+    await db_session.commit()
+    assert await apply_due_successions(db_session, clock, redis=redis_client) == 2
+    action = await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+        ex_date=date(2026, 9, 15),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert (await _row(db_session, moved_row.id))[:3] == (
+        succ.id,
+        Decimal("200.00000000"),
+        Decimal("625.0000"),
+    )
+    assert (await _row(db_session, merged_row.id))[:3] == (
+        succ.id,
+        Decimal("250.00000000"),
+        Decimal("552.0000"),
+    )
+    assert claimed == 2
+    assert await _applications(db_session, action) == sorted([moved.id, merged.id])
+    assert await _applied_at(db_session, action) == MORNING_AFTER
+
+
+# --- fix round M-1: a consolidation's fraction is paid in cash ---------------
+
+
+async def test_a_consolidation_floors_the_holding_and_pays_the_fraction_in_cash(
+    db_session, redis_client
+) -> None:
+    """CCAVENUE's shape: a reviewed 10:1 consolidation (factor 10). The old
+    listing's last close is ₹50.00, the new one's first close ₹520.00.
+
+    `active` holds 25 @ 50.0000 (stop 45, target 60): carried 25 / 10 = 2.5
+    @ 500.0000, stop 450.00, target 600.00. The whole 2 shares stay; the half
+    share is paid at the successor's first close, 0.5 x 520.00 = **₹260.00**
+    (`cash_in_lieu`), and its gain over the carried cost is realised:
+    (520.00 - 500.0000) x 0.5 = **₹10.00**. `archived` holds the same 25 and
+    keeps 2.5: a read-only book gets no ledger entry (Ruling 19).
+    """
+    clock = FakeClock(MORNING_AFTER)
+    active = await make_portfolio(db_session, "lieu@example.com")
+    archived = await make_portfolio(db_session, "lieu-archived@example.com")
+    pred, succ = await _listings(db_session, last_close="50.00", first_close="520.00")
+    await _switch(db_session, pred, succ, factor="10")
+    active_row = await _holding(db_session, active.id, pred.id, qty="25", avg_cost="50.0000")
+    plan = await _plan_on(
+        db_session, active_row, stop_loss=Decimal("45.00"), target=Decimal("60.00")
+    )
+    archived_row = await _holding(db_session, archived.id, pred.id, qty="25", avg_cost="50.0000")
+    archived.status = PortfolioStatus.ARCHIVED
+    await db_session.commit()
+    # Plain ints: the dry run's rollback below expires every ORM object.
+    active_id, archived_id, succ_id = active.id, archived.id, succ.id
+    active_row_id, archived_row_id, plan_id = active_row.id, archived_row.id, plan.id
+    before = await ledger.balance(db_session, active_id)
+
+    await db_session.execute(text("SET TRANSACTION READ ONLY"))
+    planned = {
+        p.portfolio_id: (p.qty_after, p.cash_in_lieu)
+        for p in await dry_run_successions(db_session, today=date(2026, 9, 24))
+    }
+    await db_session.rollback()
+    claimed = await apply_due_successions(db_session, clock, redis=redis_client)
+
+    assert (await _row(db_session, active_row_id))[:4] == (
+        succ_id,
+        Decimal("2.00000000"),
+        Decimal("500.0000"),
+        Decimal("10.00"),
+    )
+    assert await _plan_row(db_session, plan_id) == (
+        active_row_id,
+        Decimal("450.0000"),
+        Decimal("600.0000"),
+        None,
+    )
+    assert await ledger.balance(db_session, active_id) - before == Decimal("260.00")
+    assert await db_session.scalar(
+        select(CashLedgerEntry.amount).where(
+            CashLedgerEntry.portfolio_id == active_id,
+            CashLedgerEntry.type == LedgerType.CASH_IN_LIEU,
+        )
+    ) == Decimal("260.00")
+    assert (await _row(db_session, archived_row_id))[1] == Decimal("2.50000000")
+    assert claimed == 2
+    assert planned == {
+        active_id: (Decimal("2"), Decimal("260.00")),
+        archived_id: (Decimal("2.50000000"), None),
+    }
+
+
+# --- fix round M-3: witnesses -------------------------------------------------
+
+
+async def test_a_moved_plan_is_aligned_to_the_successors_tick(db_session, redis_client) -> None:
+    """Different ticks: the old listing trades in 5 paise, the new in 10.
+
+    Factor 0.2: stop 1,100.75 x 0.2 = 220.15, target 1,500.25 x 0.2 = 300.05.
+    On the new 10-paise tick the stop goes *down* to **220.10** and the target
+    *up* to **300.10**. On the old 5-paise tick both would have stayed put
+    (220.15, 300.05), which is how aligning to the wrong listing shows.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    portfolio = await make_portfolio(db_session, "ticks@example.com")
+    pred, succ = await _listings(db_session)
+    succ.tick_size_paise = 10
+    await _switch(db_session, pred, succ, factor="0.2")
+    holding = await _holding(db_session, portfolio.id, pred.id)
+    plan = await _plan_on(
+        db_session, holding, stop_loss=Decimal("1100.75"), target=Decimal("1500.25")
+    )
+    await db_session.commit()
+
+    await apply_due_successions(db_session, clock, redis=redis_client)
+
+    assert await _plan_row(db_session, plan.id) == (
+        holding.id,
+        Decimal("220.1000"),
+        Decimal("300.1000"),
+        None,
+    )
+
+
+async def test_a_merged_holding_stays_fenced_through_its_predecessor_fills(
+    db_session, redis_client
+) -> None:
+    """The fence's lineage through a **merge**. The portfolio bought 100 of
+    the old listing on 09-10 and 50 of the new one at its first session; the
+    reviewed 0.2 merges them into 50 + 500 = 550 @ (50 x 250 + 500 x 250) /
+    550 = 250.0000. A historical 1:1 bonus, ex 09-01, then lands on the new
+    listing. Every share was bought after it: 50 native plus 100 / 0.2 = 500
+    carried is all 550, so the holding is a latecomer and stays at 550.
+    Read through `moved` migrations only, the carried 500 would be undated and
+    the holding scaled to 1,100.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    portfolio = await make_portfolio(db_session, "fence-merged@example.com")
+    pred, succ = await _listings(db_session)
+    await _switch(db_session, pred, succ, factor="0.2")
+    await _holding(db_session, portfolio.id, pred.id)
+    merged_row = await _holding(
+        db_session, portfolio.id, succ.id, qty="50", avg_cost="250.0000", opened_at=EFFECTIVE_AT
+    )
+    await _filled_buy(
+        db_session,
+        portfolio_id=portfolio.id,
+        instrument_id=pred.id,
+        at=datetime(2026, 9, 10, 5, 0, tzinfo=UTC),
+    )
+    await _filled_buy(
+        db_session,
+        portfolio_id=portfolio.id,
+        instrument_id=succ.id,
+        at=FIRST_SUCCESSOR_SESSION,
+        qty=Decimal("50"),
+        price=Decimal("250.0000"),
+    )
+    await db_session.commit()
+    assert await apply_due_successions(db_session, clock, redis=redis_client) == 1
+    await _seed_action(
+        db_session,
+        succ,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+        ex_date=date(2026, 9, 1),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(db_session, clock, redis=redis_client)
+
+    assert (await _row(db_session, merged_row.id))[1:3] == (
+        Decimal("550.00000000"),
+        Decimal("250.0000"),
+    )
+    assert claimed == 0
+
+
+# --- fix round M-2: a stuck migration is visible, and narrow ----------------
+
+
+async def test_a_stuck_migration_holds_back_only_its_own_holder_and_is_counted(
+    db_session, redis_client
+) -> None:
+    """An action on the old listing that can never complete (it carries both
+    a factor and a dividend, so every application raises) blocks `stuck`'s
+    migration. With the hold-back narrowed, a ₹5 dividend on the new listing
+    still pays `native` 100 x 5 = ₹500.00 now; only `stuck` waits, so the
+    dividend stays unstamped. `stuck`'s pending order on the old listing is
+    cancelled anyway, its ₹100,500.00 released. The run reports one holder
+    waiting, on the old listing.
+    """
+    clock = FakeClock(MORNING_AFTER)
+    stuck = await make_portfolio(db_session, "stuck@example.com")
+    native = await make_portfolio(db_session, "stuck-native@example.com")
+    pred, succ = await _listings(db_session)
+    await _switch(db_session, pred, succ)
+    stuck_row = await _holding(db_session, stuck.id, pred.id)
+    order = await _pending_order(
+        db_session, clock, portfolio_id=stuck.id, instrument_id=pred.id, order_type="limit"
+    )
+    await _holding(db_session, native.id, succ.id, avg_cost="250.0000")
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.BONUS,
+        subject="Malformed",
+        price_factor=Decimal("0.5"),
+        dividend_amount=Decimal("1.0000"),
+        ex_date=date(2026, 9, 15),
+    )
+    dividend = await _seed_action(
+        db_session,
+        succ,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 5 Per Share",
+        dividend_amount=Decimal("5.0000"),
+        ex_date=date(2026, 9, 24),
+    )
+    await db_session.commit()
+    # Plain ints: a failed application rolls back and expires every ORM object.
+    ids = {"stuck": stuck.id, "native": native.id, "pred": pred.id}
+    stuck_row_id, order_id = stuck_row.id, order.id
+
+    await apply_due_corporate_actions(db_session, clock, redis=redis_client, successions_live=True)
+    run = await run_due_successions(db_session, clock, redis=redis_client)
+    await apply_due_corporate_actions(db_session, clock, redis=redis_client, successions_live=True)
+
+    assert await _dividend_credit(db_session, ids["native"]) == Decimal("500.00")
+    assert await _dividend_credit(db_session, ids["stuck"]) is None
+    assert await _applied_at(db_session, dividend) is None
+    assert (await _row(db_session, stuck_row_id))[0] == ids["pred"]
+    assert await db_session.scalar(select(Order.status).where(Order.id == order_id)) == (
+        OrderStatus.CANCELLED
+    )
+    assert await ledger.balance(db_session, ids["stuck"]) == STARTING_CAPITAL
+    assert run.detail() == f"migrated=0 waiting=1 on={ids['pred']}"
