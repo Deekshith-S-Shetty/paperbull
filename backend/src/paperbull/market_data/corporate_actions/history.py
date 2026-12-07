@@ -49,6 +49,7 @@ from paperbull.market_data.corporate_actions.service import (
     LinkReport,
     LoneLink,
     PendingAction,
+    _optional_date,
     lone_links,
     normalise_records,
 )
@@ -117,6 +118,8 @@ class Exposure:
 class HistoryReport:
     fetched: dict[str, int]
     rows: dict[str, list[dict[str, Any]]]
+    #: Records NSE sent with no ex-date (redemptions, meetings): never stored.
+    undated: dict[str, int] = field(default_factory=dict)
     new: int = 0
     existing: int = 0
     exact: int = 0
@@ -126,6 +129,13 @@ class HistoryReport:
     exposure: list[Exposure] = field(default_factory=list)
     stored: int | None = None
     linked: LinkReport | None = None
+
+
+def _undated(fetched: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, int]:
+    return {
+        index: sum(1 for record in records if _optional_date(record.get("exDate")) is None)
+        for index, records in fetched.items()
+    }
 
 
 def _extra(rows: Sequence[Mapping[str, Any]]) -> list[sx.ExtraAction]:
@@ -206,7 +216,9 @@ async def _preview(
     today = now.astimezone(IST).date()
     rows = {index: normalise_records(records, now) for index, records in fetched.items()}
     report = HistoryReport(
-        fetched={index: len(records) for index, records in fetched.items()}, rows=rows
+        fetched={index: len(records) for index, records in fetched.items()},
+        rows=rows,
+        undated=_undated(fetched),
     )
     stored = {
         (isin, ex_date, subject): (aid, factor, applied)
@@ -308,6 +320,7 @@ async def write(
     report = HistoryReport(
         fetched={index: len(records) for index, records in fetched.items()},
         rows={index: normalise_records(records, clock.now()) for index, records in fetched.items()},
+        undated=_undated(fetched),
     )
     service = CorporateActionsService(session, clock)
     try:
@@ -335,8 +348,9 @@ def render(report: HistoryReport) -> list[str]:
     for index, rows in report.rows.items():
         kinds = Counter(row["kind"] for row in rows)
         lines.append(
-            f"{index}: {report.fetched[index]} records, {len(rows)} with an ex-date "
-            f"({', '.join(f'{k} {kinds[k]}' for k in sorted(kinds))})"
+            f"{index}: {report.fetched[index]} records, {len(rows)} stored after "
+            f"de-duplication ({report.undated.get(index, 0)} without an ex-date; "
+            f"{', '.join(f'{k} {kinds[k]}' for k in sorted(kinds))})"
         )
         for row in sorted(rows, key=lambda r: (r["ex_date"], r["symbol"])):
             if row["kind"] in _FACTOR_KINDS:

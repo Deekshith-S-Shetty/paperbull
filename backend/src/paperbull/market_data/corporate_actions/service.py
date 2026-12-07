@@ -589,7 +589,23 @@ def normalise_records(records: Sequence[Mapping[str, Any]], now: datetime) -> li
     deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
     for value in values:
         deduped[(value["isin"], value["ex_date"], value["subject"])] = value
-    return list(deduped.values())
+    # One SME record can arrive twice in one response under two record
+    # numbers (HECPROJECT, ex 2018-09-19: 287057 and 287122, measured in the
+    # Task 3b review). The key above sees two rows, and a split would be
+    # stored, and applied, twice. A numbered record is one record per
+    # (symbol, ex-date, subject): the smallest number is kept, so a re-fetch
+    # picks the same one. `_keep_record_numbers` then prefers a stored number.
+    kept: list[dict[str, Any]] = []
+    numbered: dict[tuple[str, date, str], dict[str, Any]] = {}
+    for value in deduped.values():
+        if not is_record_number(value["isin"]):
+            kept.append(value)
+            continue
+        key = (value["symbol"], value["ex_date"], value["subject"])
+        held = numbered.get(key)
+        if held is None or int(value["isin"]) < int(held["isin"]):
+            numbered[key] = value
+    return kept + list(numbered.values())
 
 
 class CorporateActionsService:
@@ -683,7 +699,9 @@ class CorporateActionsService:
         would insert a second row and the split would be applied twice, to
         research's prices and to a holder. So a numbered record matching a
         stored numbered row by symbol, ex-date and subject takes that row's
-        number. One query, bounded by the batch's own symbols.
+        number. One query, bounded by the batch's own symbols. Two numbers for
+        one record *within* a batch are already one row by here
+        (`normalise_records`).
         """
         numbered = [v for v in values if is_record_number(v["isin"])]
         if not numbered:
@@ -706,7 +724,7 @@ class CorporateActionsService:
             value["isin"] = stored.get(
                 (value["symbol"], value["ex_date"], value["subject"]), value["isin"]
             )
-        # Two numbers for one record in a single batch now share a key.
+        # A batch number mapped onto a stored one may now share its key.
         return list({(v["isin"], v["ex_date"], v["subject"]): v for v in values}.values())
 
     async def link_instruments(self, *, lone: bool | None = None) -> LinkReport:

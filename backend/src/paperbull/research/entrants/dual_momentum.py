@@ -45,16 +45,20 @@ reviewed succession back to the listing that traded on `as_of`, so before
 in cash for every month before 2020 (pre-flight 3 of the ISIN-successions
 plan).
 
-**The old listings' in-series unit splits are not in `corporate_actions`.**
+**The old listings' in-series unit splits come from NSE's ETF feed.**
 NIFTYBEES split 10:1 and GOLDBEES 100:1 on 2019-12-19, the old listings' last
-session, and NSE files ETF actions under `index=mf`, which is not ingested
-(ISIN-successions Task 1 report). Their candles therefore fall 90 % and 99 %
-on that day, unadjusted. **Both the mark and the signal are wrong.** A
-position held through the day is marked down by the same (measured: the book
-held GOLDBEES and fell 96.5 %). And the gold leg is scored from GOLDBEES's own
-candles, so the false 99 % fall sits inside gold's 12-month return for the
-next 252 sessions and gold cannot win during 2020. Until those actions are
-ingested, a figure for this entrant that spans 2019-12-19 is wrong.
+session. NSE files ETF actions under `index=mf`, which `corporate_actions`
+holds only once `make corporate-actions-history WRITE=1` has run
+(ISIN-successions Task 3b); the nightly job keeps it current after
+`extended_actions_live` is on. Both actions are filed under the old listings'
+own ISINs (`INF732E01011`, `INF732E01102`), so they link exactly, with factors
+0.1 and 0.01. **On a database where that write has not run, both the mark and
+the signal are wrong:** the candles fall 90 % and 99 % that day unadjusted, a
+position held through it is marked down by the same (measured: the book held
+GOLDBEES and fell 96.5 %), and the false 99 % fall sits inside gold's 12-month
+return for the next 252 sessions, so gold cannot win during 2020. Measured
+with the actions overlaid (Task 3b, 2018-01-01 to 2026-12-04): CAGR 0.1510,
+max drawdown 0.3198, against -0.2220 / 0.9719 without them.
 
 **Signal and execution use different series on purpose, and the rule is
 uniform.** Each leg is scored from the most direct price series of its
@@ -94,11 +98,13 @@ equity signal stale, never early, so there is no look-ahead. Requiring an
 index point on `as_of` was rejected: on a day the series lags the candles,
 it would drop both equity legs and hand the decision to gold or cash.
 
-**One unmeasured risk on the gold leg.** `data.candles` adjusts for
-corporate actions, and `corporate_actions` records none for GOLDBEES
-(measured). If GOLDBEES had a historical unit split that was never recorded,
-its unadjusted candles would show a false 12-month crash for a year. Check
-this before trusting a long backfill's gold decisions.
+**The gold leg depends on the ETF feed being ingested.** `data.candles`
+adjusts for corporate actions. Before the Task 3b write, `corporate_actions`
+recorded none for GOLDBEES, and its 100:1 split was exactly the unrecorded
+unit split this paragraph once warned of. After the write, NSE's `index=mf`
+history from 2016-11 is in the table, and the R10 audit (no held one-day move
+above 35 %) reads 0 for this entrant over 2018-2026. A unit split NSE never
+published in that feed would still go unrecorded.
 
 **The liquid half of "liquid/gold" is excluded, for a measured reason.**
 LIQUIDBEES pays its yield as daily dividend units. Its close sits at about

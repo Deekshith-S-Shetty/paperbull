@@ -34,6 +34,7 @@ from paperbull.market_data.corporate_actions.service import (
     LoneLink,
     PendingAction,
     lone_links,
+    normalise_records,
     plan_link,
 )
 from paperbull.market_data.instruments import successions as sx
@@ -238,6 +239,19 @@ async def test_the_issuer_prefix_without_the_symbol_is_never_linked(
     assert found == []
 
 
+async def test_another_security_type_of_the_same_issuer_is_never_linked(
+    db_session: AsyncSession,
+) -> None:
+    """The prefix is nine characters: issuer `INE669C` *and* security type
+    `01`. A listing of the same issuer under security type `20` (a rights
+    entitlement's shape) carrying the same symbol is another security."""
+    await _market(db_session)
+    await _bars(db_session, await _inst(db_session, "INE669C20019", "TECHM"), SESSIONS)
+
+    found = await lone_links(db_session, [PendingAction(1, TECHM_FILED, "TECHM", NOV[30], "bonus")])
+    assert found == []
+
+
 async def test_two_listings_trading_on_the_session_before_are_ambiguous(
     db_session: AsyncSession,
 ) -> None:
@@ -381,6 +395,48 @@ async def test_an_sme_record_resent_under_a_new_number_updates_the_stored_row(
 
     rows = (await db_session.execute(select(CorporateAction.isin, CorporateAction.symbol))).all()
     assert [tuple(row) for row in rows] == [("386040", "GOLDSTAR")]
+
+
+HECPROJECT_AGM = "ANNUAL GENERAL MEETING/DIVIDEND RE 1 PER SHARE"
+HECPROJECT_SPLIT = "FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE"
+
+
+async def test_an_sme_record_sent_twice_in_one_batch_is_one_row(db_session: AsyncSession) -> None:
+    """HECPROJECT, ex 2018-09-19: one `sme` response carried the same record as
+    287057 and 287122. Neither is stored yet, so only the batch can collapse it."""
+    service = CorporateActionsService(db_session, CLOCK)
+    stored = await service.upsert_from_nse(
+        [
+            _nse("287122", "HECPROJECT", "19-Sep-2018", HECPROJECT_AGM),
+            _nse("287057", "HECPROJECT", "19-Sep-2018", HECPROJECT_AGM),
+        ]
+    )
+
+    assert stored == 1
+    rows = (await db_session.execute(select(CorporateAction.isin, CorporateAction.kind))).all()
+    assert [tuple(row) for row in rows] == [("287057", "dividend")]
+
+
+async def test_a_split_sent_twice_in_one_batch_is_applied_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same shape with a split subject: two rows would be two 0.2 factors
+    on one ex-date, a 0.04 scaling."""
+    _settings(monkeypatch)
+    await _market(db_session)
+    hec = await _inst(db_session, "INE00RV01015", "HECPROJECT")
+    await _bars(db_session, hec, SESSIONS)
+    service = CorporateActionsService(db_session, CLOCK)
+    records = [
+        _nse("287122", "HECPROJECT", "25-Nov-2026", HECPROJECT_SPLIT),
+        _nse("287057", "HECPROJECT", "25-Nov-2026", HECPROJECT_SPLIT),
+    ]
+    assert len(normalise_records(records, CLOCK.now())) == 1
+
+    await service.upsert_from_nse(records)
+    await service.link_instruments(lone=True)
+
+    assert await service.price_factors(hec) == [(NOV[25], Decimal("0.2000000000"))]
 
 
 async def test_another_sme_record_of_the_same_symbol_is_its_own_row(
@@ -699,6 +755,7 @@ async def test_the_history_dry_run_previews_every_pass_and_writes_nothing(
     assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 1
     assert await _linked_to(db_session, action) is None
     lines = history.render(report)
+    assert "mf: 2 records, 1 stored after de-duplication (0 without an ex-date; split 1)" in lines
     assert "would insert 2 new rows; 0 already stored" in lines
     assert "would link to a lone listing (pass 3): 2" in lines
     assert "-- due actions the next 08:45 sweep would apply to a portfolio: 1" in lines
