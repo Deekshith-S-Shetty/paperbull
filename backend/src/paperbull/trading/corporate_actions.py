@@ -143,7 +143,7 @@ module rounds. The deviation is accepted, not eliminated, because at the
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
@@ -164,6 +164,7 @@ from paperbull.market_data.instruments.successions import (
     last_session,
     succession_out_of,
     successions_into,
+    successor_of,
 )
 from paperbull.platform.clock import IST, Clock
 from paperbull.platform.errors import DomainError
@@ -1872,7 +1873,8 @@ async def _migrated_off(
       visited.
 
     Only an action dated on or before the switch follows: one dated after it
-    belongs to the successor, where pass 2 re-links it.
+    belongs to the successor, where pass 2 re-links it. Until it does, the
+    sweep leaves it unstamped (`_misfiled_after_switch`, fix wave W-R3).
     """
     link = await succession_out_of(session, instrument_id)
     if link is None or ex_date > link.effective_date:
@@ -1900,6 +1902,25 @@ async def _migrated_off(
         assert isinstance(before, dict)
         followers[portfolio_id] = Decimal(str(before["qty"]))
     return followers, set()
+
+
+async def _misfiled_after_switch(
+    session: AsyncSession, *, instrument_id: int, ex_date: date
+) -> bool:
+    """Whether an action on `instrument_id` is dated after an active switch off it (W-R3).
+
+    Such an action belongs to the successor (`_migrated_off` gives it no
+    followers), and a superseded listing has no holders left to meet it. Swept
+    as it stands it reaches nobody, `completed` stays `True` and `applied_at`
+    is stamped, and once pass 2 re-links it the successor's holders never get
+    it: the whole-branch review's I-1, measured as a lost ₹2,500 dividend
+    when the 08:00 job was missed. `successor_of(on=ex_date - 1 day)` is an
+    active succession effective strictly **before** `ex_date`: a split dated
+    the switch itself (`ex_date == effective_date`) is the predecessor's own
+    in-window action, which the sweep must apply before the migration
+    (T4-R1, T4-R3).
+    """
+    return await successor_of(session, instrument_id, on=ex_date - timedelta(days=1)) is not None
 
 
 async def apply_due_corporate_actions(
@@ -2043,6 +2064,10 @@ async def apply_due_corporate_actions(
     `apply_through_migration` to the holding now on the successor. It is
     stamped only once every follower that held it at the ex-date has it.
 
+    **An action linked to a superseded listing but dated after its switch is
+    skipped and left unstamped** (fix wave W-R3, `_misfiled_after_switch`):
+    it belongs to the successor, and stamped here it would reach nobody.
+
     **Suspended instruments are not filtered anywhere in this call chain.**
     `apply_to_portfolio` already says why: a split does not stop because
     trading did, and `is_suspended` governs whether a position can be
@@ -2156,6 +2181,18 @@ async def apply_due_corporate_actions(
     claimed = 0
     for action_id, instrument_id, price_factor, ex_date in due:
         assert instrument_id is not None  # `due` filters IS NOT NULL
+        if await _misfiled_after_switch(session, instrument_id=instrument_id, ex_date=ex_date):
+            # Fix wave W-R3: never stamped here. Pass 2 moves it to the
+            # listing its holders hold, and the next sweep applies it there.
+            log.warning(
+                "apply_due_corporate_actions: action %s (ex_date %s) is linked to superseded "
+                "listing %s but dated after its switch; leaving it unstamped until pass 2 "
+                "re-links it to the listing its holders hold",
+                action_id,
+                ex_date,
+                instrument_id,
+            )
+            continue
         waiting = awaiting.get(instrument_id, set())
         reach = await sweep_reach(
             session,

@@ -623,6 +623,7 @@ class CorporateActionsService:
         for value in values:
             inst = known.get(value["isin"])
             value["instrument_id"] = inst.id if inst else None
+        await self._keep_chain_links(values)
         stmt = insert(CorporateAction).values(values)
         # `applied_at` is deliberately absent from this SET: re-ingesting an
         # action must never un-apply it, and NSE's window re-sends every row
@@ -673,7 +674,11 @@ class CorporateActionsService:
         # the 07:30 sync set every pass-2 or pass-3 link back to NULL each
         # morning until the 08:00 link run restored it. With pass 3 gated
         # off, a link made by the reviewed first write would have been lost
-        # for good on the next morning's sync.
+        # for good on the next morning's sync. One exception is decided
+        # before the statement, in `_keep_chain_links`: an exact match to a
+        # superseded predecessor does not displace pass 2's chain link
+        # (fix wave W-R1), so `excluded.instrument_id` already carries the
+        # stored link for those rows.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_corporate_actions_isin_ex_subject",
             set_={
@@ -689,6 +694,67 @@ class CorporateActionsService:
         )
         await self._db.execute(stmt)
         return len(values)
+
+    async def _keep_chain_links(self, values: list[dict[str, Any]]) -> None:
+        """A re-send's exact match to a superseded listing keeps pass 2's chain link (W-R1).
+
+        **The whole-branch review's I-1.** A company that keeps filing under
+        its predecessor's ISIN after a switch gets an exact match to that
+        predecessor on every re-send. NSE re-sends each row daily for its
+        30-days-back, 90-days-ahead window. With the plain `COALESCE` the
+        07:30 sync pointed every such row back at the predecessor each
+        morning, and pass 2 pointed it forward again at 08:00. If the 08:00
+        job failed (it did on 2026-11-27), the 08:45 sweep met a due action
+        on a listing nobody holds, found no candidate and stamped it, and
+        the dividend or split was lost.
+
+        So when the stored link is a member of an accepted chain and the
+        exact match is an accepted succession's **predecessor**, the stored
+        link stays. An exact link to a predecessor is exactly the link pass 2
+        reconsiders (`_relink_candidates`' second arm), so pass 2 is the
+        authority on it, and the stored chain link is pass 2's answer.
+        Every other exact match still wins as before: one naming a live
+        member is pass 1's own domain, and one naming a listing outside
+        every chain is T3b-R4's rule. A row with no stored link, or no exact
+        match, is untouched here.
+
+        Two bounded reads: the active successions (about 450 rows) and the
+        stored links of this batch's own ISINs, from `corporate_actions` (a
+        plain table, never `candles_daily`).
+        """
+        pairs = (
+            (
+                await self._db.execute(
+                    select(
+                        InstrumentSuccession.predecessor_id, InstrumentSuccession.successor_id
+                    ).where(InstrumentSuccession.status == ACTIVE)
+                )
+            )
+            .tuples()
+            .all()
+        )
+        predecessors = {p for p, _ in pairs}
+        exposed = [v for v in values if v["instrument_id"] in predecessors]
+        if not exposed:
+            return
+        members = predecessors | {s for _, s in pairs}
+        stored = {
+            (isin, ex_date, subject): instrument_id
+            for isin, ex_date, subject, instrument_id in (
+                await self._db.execute(
+                    select(
+                        CorporateAction.isin,
+                        CorporateAction.ex_date,
+                        CorporateAction.subject,
+                        CorporateAction.instrument_id,
+                    ).where(CorporateAction.isin.in_({v["isin"] for v in exposed}))
+                )
+            ).tuples()
+        }
+        for value in exposed:
+            link = stored.get((value["isin"], value["ex_date"], value["subject"]))
+            if link is not None and link in members:
+                value["instrument_id"] = link
 
     async def _keep_record_numbers(self, values: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """An SME record re-sent under a new record number keeps the stored one (Task 3b).

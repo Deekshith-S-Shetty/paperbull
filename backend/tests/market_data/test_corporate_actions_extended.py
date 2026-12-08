@@ -627,7 +627,7 @@ async def test_the_nightly_sync_fetches_etf_and_sme_once_live(
 
     detail = await sync_corporate_actions(db_session, deps, JOB_DAY)
 
-    assert detail == "actions=0 mf=1 sme=1"
+    assert detail == "actions=0 mf=1 sme=1 relinked=0"
     assert calls == ["equities", "mf", "sme"]
     assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 2
 
@@ -647,7 +647,7 @@ async def test_a_failed_etf_feed_keeps_the_equities(
 
     detail = await sync_corporate_actions(db_session, deps, JOB_DAY)
 
-    assert detail == "actions=1 mf=failed sme=0"
+    assert detail == "actions=1 mf=failed sme=0 relinked=0"
     assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 1
 
 
@@ -664,7 +664,9 @@ async def test_the_nightly_sync_asks_only_for_equities_until_live(
         return_value=httpx.Response(200, json=[])
     )
 
-    assert await sync_corporate_actions(db_session, deps, JOB_DAY) == "actions=0 mf=off sme=off"
+    assert await sync_corporate_actions(db_session, deps, JOB_DAY) == (
+        "actions=0 mf=off sme=off relinked=0"
+    )
     assert (equities.call_count, extended.call_count) == (1, 0)
 
 

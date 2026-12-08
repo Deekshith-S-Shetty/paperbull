@@ -159,6 +159,11 @@ async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date
     must not hold it back. The failure is logged and named in the job's
     detail (`mf=failed`), and the next morning's window, which overlaps this
     one by 119 days, fetches it again.
+
+    **It ends by running `link_instruments`** (fix wave W-R2), so every row
+    it stored is linked as the 08:00 job would link it, before 08:45, even
+    when the 08:00 job fails. The detail ends `relinked=N`: pass 2's work,
+    which is now only what arrived new, not the daily re-sends.
     """
     start, end = day - timedelta(days=30), day + timedelta(days=90)
     service = CorporateActionsService(session, deps.clock)
@@ -180,6 +185,13 @@ async def sync_corporate_actions(session: AsyncSession, deps: JobDeps, day: date
             parts.append(f"{index}=failed")
             continue
         parts.append(f"{index}={await service.upsert_from_nse(extra)}")
+    # Fix wave W-R2: link in the same transaction as the upserts. A row that
+    # arrives today filed under a superseded predecessor's ISIN is exactly
+    # linked to that predecessor by the upsert; pass 2 moves it to the
+    # listing a holder holds. Left to the 08:00 `instruments_sync`, the 08:45
+    # sweep depended on that job having run, and on 2026-11-27 it had not.
+    linked = await service.link_instruments()
+    parts.append(f"relinked={linked.relinked}")
     return " ".join(parts)
 
 

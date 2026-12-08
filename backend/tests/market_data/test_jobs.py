@@ -55,6 +55,8 @@ from paperbull.market_data.yf.adapter import YFinanceAdapter
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.runner import JobStatus, SkipJob, run_job
 
+from .test_corporate_actions import OLD_ISIN, D, _chain, _nse_record, _stored_link
+
 BACKEND = Path(__file__).resolve().parents[2]
 DEMO = BACKEND / "data" / "demo"
 FIX = BACKEND / "tests" / "fixtures" / "nse"
@@ -276,9 +278,40 @@ async def test_sync_corporate_actions_uses_window(db_session: AsyncSession, deps
     )
     # `mf=off sme=off`: the ETF and SME feeds wait for `extended_actions_live`
     # (Task 3b); `test_corporate_actions_extended.py` covers them.
-    assert await sync_corporate_actions(db_session, deps, DAY) == "actions=5 mf=off sme=off"
+    assert await sync_corporate_actions(db_session, deps, DAY) == (
+        "actions=5 mf=off sme=off relinked=0"
+    )
     assert route.called
     assert await db_session.scalar(select(func.count()).select_from(CorporateAction)) == 5
+
+
+@respx.mock
+async def test_sync_corporate_actions_links_what_it_stored_before_the_08_00_job(
+    db_session: AsyncSession, deps: JobDeps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix wave W-R2 (the whole-branch review's I-1). A ₹5 dividend arrives
+    filed under a superseded predecessor's ISIN, ex 16 Jan, a week after the
+    9 Jan switch. The upsert links it exactly to the predecessor, which no
+    holder holds. The 07:30 job itself now runs the linker, so pass 2 moves
+    it to the successor (which traded on the 15th) in the same transaction:
+    the 08:45 sweep no longer depends on the 08:00 `instruments_sync`.
+    """
+    live = Settings(successions_live=True)
+    monkeypatch.setattr("paperbull.market_data.jobs.get_settings", lambda: live)
+    monkeypatch.setattr(
+        "paperbull.market_data.corporate_actions.service.get_settings", lambda: live
+    )
+    old, new = await _chain(db_session)
+    record = _nse_record(OLD_ISIN, D[16], "Dividend - Rs 5 Per Share")
+    respx.get(corporate_actions_url(date(2026, 8, 12), date(2026, 12, 10))).mock(
+        return_value=httpx.Response(200, json=[record])
+    )
+
+    detail = await sync_corporate_actions(db_session, deps, DAY)
+
+    assert detail == "actions=1 mf=off sme=off relinked=1"
+    assert await _stored_link(db_session, OLD_ISIN) == new
+    assert old != new
 
 
 async def test_eod_ingest_skips_non_trading_day(db_session: AsyncSession, deps: JobDeps) -> None:

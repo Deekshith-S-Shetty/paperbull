@@ -12,18 +12,27 @@ The fixture switch, used throughout: the predecessor's last bar is Tuesday
 after, so an action dated 09-23 is on the late path (`ex_date < today`).
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
+import httpx
 import pytest
+import respx
 from sqlalchemy import func, select, text
 
+from paperbull.config import Settings
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
+from paperbull.market_data.corporate_actions.service import CorporateActionsService
 from paperbull.market_data.instruments.models import InstrumentSuccession
 from paperbull.market_data.instruments.successions import active_successions
+from paperbull.market_data.jobs import JobDeps, sync_corporate_actions
 from paperbull.market_data.live.store import TickStore
-from paperbull.platform.clock import FakeClock
+from paperbull.market_data.nse.http import NseHttp
+from paperbull.market_data.nse.urls import corporate_actions_url
+from paperbull.platform.clock import IST, FakeClock
 from paperbull.trading import exit_plans, ledger
 from paperbull.trading.corporate_actions import (
     PlannedMigration,
@@ -1474,3 +1483,175 @@ async def test_a_stuck_migration_holds_back_only_its_own_holder_and_is_counted(
     )
     assert await ledger.balance(db_session, ids["stuck"]) == STARTING_CAPITAL
     assert run.detail() == f"migrated=0 waiting=1 on={ids['pred']}"
+
+
+# --- fix wave: the whole-branch review's I-1, I-2 and I-3 -------------------
+#
+# Dates beyond the module's fixture switch (Tue 09-22 -> Wed 09-23):
+# the successor also trades Thu 09-24, so pass 2 links an action ex Fri 09-25
+# to it (the session before is 09-24, which only the successor traded).
+
+THU = date(2026, 9, 24)
+FRI = date(2026, 9, 25)
+THU_0730 = datetime(2026, 9, 24, 2, 0, tzinfo=UTC)
+FRI_0730 = datetime(2026, 9, 25, 2, 0, tzinfo=UTC)
+FRI_0845 = datetime(2026, 9, 25, 3, 15, tzinfo=UTC)
+MON_0845 = datetime(2026, 9, 28, 3, 15, tzinfo=UTC)
+
+
+def _live_linker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both switches the owner turned on, for the job and for pass 2."""
+    live = Settings(successions_live=True)
+    monkeypatch.setattr("paperbull.market_data.jobs.get_settings", lambda: live)
+    monkeypatch.setattr(
+        "paperbull.market_data.corporate_actions.service.get_settings", lambda: live
+    )
+
+
+async def _job_0845(db_session, at: datetime, redis_client) -> None:
+    """The worker's 08:45 sequence: sweep, migrate, sweep."""
+    clock = FakeClock(at)
+    await apply_due_corporate_actions(db_session, clock, redis=redis_client, successions_live=True)
+    await run_due_successions(db_session, clock, redis=redis_client)
+    await apply_due_corporate_actions(db_session, clock, redis=redis_client, successions_live=True)
+
+
+async def _job_0730(db_session, tmp_path: Path, at: datetime, records: list[dict]) -> str:
+    """The real 07:30 `corporate_actions_sync`, NSE answered by `records`."""
+    day = at.astimezone(IST).date()
+    with respx.mock:
+        respx.get(corporate_actions_url(day - timedelta(days=30), day + timedelta(days=90))).mock(
+            return_value=httpx.Response(200, json=records)
+        )
+        async with NseHttp(tmp_path / str(day), min_interval=0.0) as http:
+            deps = JobDeps(http=http, clock=FakeClock(at), assets=http)
+            detail = await sync_corporate_actions(db_session, deps, day)
+    await db_session.commit()
+    return detail
+
+
+async def _link(db_session, at: datetime) -> None:
+    """What the 08:00 `instruments_sync` (or the evening ingest) does to links."""
+    await CorporateActionsService(db_session, FakeClock(at)).link_instruments()
+    await db_session.commit()
+
+
+async def test_a_post_switch_dividend_under_the_old_isin_is_paid_when_the_08_00_job_is_missed(
+    db_session, redis_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole-branch review's I-1 fixture, through the real 07:30 job.
+
+    100 shares bought on the old listing; a 1:5 split goes ex on the switch
+    day (Wed 09-23) on the old listing, so Wednesday's 08:45 job splits them
+    to 500 and migrates them to the new listing. A ₹5 dividend, ex Fri 09-25,
+    is filed under the **old** ISIN. It arrives Thursday and the 08:00 job
+    links it to the new listing. Friday 07:30 re-sends it; Friday's 08:00 job
+    fails; 08:45 sweeps; the link runs again later; Monday 08:45 sweeps.
+
+    Owed: 500 x 5 = **₹2,500.00**. Before the fix wave, Friday's re-send put
+    the row back on the old listing, the 08:45 sweep found no holder there
+    and stamped it, and nothing was ever credited.
+    """
+    _live_linker(monkeypatch)
+    portfolio = await make_portfolio(db_session, "missed-0800@example.com")
+    pred, succ = await _listings(db_session, "W")
+    await _bar(db_session, succ, THU, "252.00")
+    await _switch(db_session, pred, succ)
+    await _holding(db_session, portfolio.id, pred.id)
+    await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=LONG_AGO)
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.SPLIT,
+        subject=_SPLIT,
+        price_factor=Decimal("0.2"),
+        ex_date=EFFECTIVE,
+    )
+    await db_session.commit()
+    portfolio_id, pred_isin, succ_id = portfolio.id, pred.isin, succ.id
+    record = {
+        "symbol": "SPLTW",
+        "series": "EQ",
+        "isin": pred_isin,
+        "subject": "Dividend - Rs 5 Per Share",
+        "exDate": "25-Sep-2026",
+        "recDate": "25-Sep-2026",
+    }
+
+    await _job_0845(db_session, SWITCH_MORNING, redis_client)
+    await _job_0730(db_session, tmp_path, THU_0730, [record])
+    await _link(db_session, THU_0730)
+    await _job_0730(db_session, tmp_path, FRI_0730, [record])
+    await _job_0845(db_session, FRI_0845, redis_client)
+    await _link(db_session, FRI_0845)
+    await _job_0845(db_session, MON_0845, redis_client)
+
+    dividend = await db_session.scalar(
+        select(CorporateAction).where(
+            CorporateAction.isin == pred_isin, CorporateAction.kind == ActionKind.DIVIDEND.value
+        )
+    )
+    assert dividend is not None
+    assert dividend.instrument_id == succ_id
+    assert await _dividend_credit(db_session, portfolio_id) == Decimal("2500.00")
+    assert await _applications(db_session, dividend) == [portfolio_id]
+    assert await _applied_at(db_session, dividend) is not None
+
+
+async def test_an_action_misfiled_on_a_superseded_listing_after_its_switch_is_not_stamped(
+    db_session, redis_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W-R3, the sweep's own guard, without the linker's help. A continuous
+    switch moved 100 shares on Thursday. A ₹5 dividend ex Fri 09-25 is linked
+    to the **old** listing (as a re-send left it before W-R1). Friday's sweep
+    must not stamp it: nobody holds the old listing, and a stamp would be
+    final. Once pass 2 moves it, Monday's sweep pays 100 x 5 = **₹500.00**.
+
+    `on_switch_day`, a split dated the switch itself on the old listing, is
+    the predecessor's own in-window action and is still swept (500 shares
+    are not the point here; the stamp is): the guard is strictly *after*.
+    """
+    _live_linker(monkeypatch)
+    portfolio = await make_portfolio(db_session, "misfiled@example.com")
+    pred, succ = await _listings(db_session, "X")
+    await _bar(db_session, succ, THU, "252.00")
+    await _switch(db_session, pred, succ)
+    await _holding(db_session, portfolio.id, pred.id)
+    await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=LONG_AGO)
+    await db_session.commit()
+    assert await apply_due_successions(db_session, FakeClock(MORNING_AFTER), redis=redis_client)
+    dividend = await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 5 Per Share",
+        dividend_amount=Decimal("5.0000"),
+        ex_date=FRI,
+    )
+    on_switch_day = await _seed_action(
+        db_session, pred, kind=ActionKind.OTHER, subject="Annual General Meeting", ex_date=EFFECTIVE
+    )
+    await db_session.commit()
+    portfolio_id, succ_id = portfolio.id, succ.id
+
+    await apply_due_corporate_actions(
+        db_session, FakeClock(FRI_0845), redis=redis_client, successions_live=True
+    )
+
+    assert await _applied_at(db_session, dividend) is None
+    assert await _applied_at(db_session, on_switch_day) == FRI_0845
+    assert await _dividend_credit(db_session, portfolio_id) is None
+
+    await _link(db_session, FRI_0845)
+    await apply_due_corporate_actions(
+        db_session, FakeClock(MON_0845), redis=redis_client, successions_live=True
+    )
+
+    assert (
+        await db_session.scalar(
+            select(CorporateAction.instrument_id).where(CorporateAction.id == dividend.id)
+        )
+        == succ_id
+    )
+    assert await _dividend_credit(db_session, portfolio_id) == Decimal("500.00")
+    assert await _applied_at(db_session, dividend) == MON_0845

@@ -745,3 +745,96 @@ async def test_an_action_on_a_live_listing_of_the_same_issuer_stays_put(
     action = await db_session.get(CorporateAction, action_id)
     assert action is not None
     assert action.instrument_id == live_sibling
+
+
+# --- fix wave W-R1: a re-send does not undo pass 2 ----------------------------
+#
+# The whole-branch review's I-1. NSE re-sends every row in its window daily.
+# A row filed under a superseded predecessor's ISIN is exactly matched to that
+# predecessor on every re-send; before W-R1 the upsert's `COALESCE` let that
+# exact match overwrite pass 2's link each morning at 07:30.
+
+
+def _nse_record(isin: str, ex_date: date, subject: str, symbol: str = "HDFCBANK") -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "series": "EQ",
+        "isin": isin,
+        "subject": subject,
+        "exDate": ex_date.strftime("%d-%b-%Y"),
+        "recDate": ex_date.strftime("%d-%b-%Y"),
+    }
+
+
+async def _stored_link(db: AsyncSession, isin: str) -> int | None:
+    """The row's link as Postgres holds it, never the ORM object."""
+    link: int | None = await db.scalar(
+        select(CorporateAction.instrument_id).where(CorporateAction.isin == isin)
+    )
+    return link
+
+
+async def test_a_resend_under_the_predecessors_isin_keeps_pass_2s_link(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ₹5 dividend filed under `OLD`'s ISIN, ex 16 Jan, after the 9 Jan
+    switch. The first upsert links it exactly to `OLD`; pass 2 moves it to
+    `NEW`, which traded on the 15th. The next morning's re-send matches `OLD`
+    exactly again, and the row must stay on `NEW`. Before W-R1 it went back
+    to `OLD` until the next pass 2.
+    """
+    _live(monkeypatch)
+    old, new = await _chain(db_session)
+    service = CorporateActionsService(db_session, CLOCK)
+    record = _nse_record(OLD_ISIN, D[16], "Dividend - Rs 5 Per Share")
+    await service.upsert_from_nse([record])
+    assert await _stored_link(db_session, OLD_ISIN) == old
+    assert (await service.link_instruments()).relinked == 1
+    assert await _stored_link(db_session, OLD_ISIN) == new
+
+    await service.upsert_from_nse([record])
+
+    assert await _stored_link(db_session, OLD_ISIN) == new
+
+
+async def test_a_resend_with_an_exact_match_to_a_live_member_still_wins(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exception is narrow. A row filed under `NEW`'s own ISIN but
+    stored on `OLD` (as when `NEW` was not yet an instrument at the first
+    ingest) is moved to `NEW` by the re-send: `NEW` is no predecessor, so an
+    exact match to it is pass 1's domain, which pass 2 never contests.
+    """
+    _live(monkeypatch)
+    old, new = await _chain(db_session)
+    await _ca(db_session, isin=NEW_ISIN, symbol="HDFCBANK", ex_date=D[16], instrument_id=old)
+    record = _nse_record(
+        NEW_ISIN,
+        D[16],
+        "Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 5/- Per Share",
+    )
+
+    await CorporateActionsService(db_session, CLOCK).upsert_from_nse([record])
+
+    assert await _stored_link(db_session, NEW_ISIN) == new
+
+
+async def test_a_resend_with_an_exact_match_outside_every_chain_still_wins(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3b-R4's rule, unchanged by W-R1: a row stored on a chain member whose
+    ISIN now names a listing outside every chain moves to that listing. Only
+    an exact match to a *predecessor* defers to the chain link."""
+    _live(monkeypatch)
+    _old, new = await _chain(db_session)
+    outside = await _inst(db_session, "INE999Z01011", "HDFCBANK")
+    await _ca(db_session, isin="INE999Z01011", symbol="HDFCBANK", ex_date=D[16], instrument_id=new)
+    record = _nse_record(
+        "INE999Z01011",
+        D[16],
+        "Face Value Split (Sub-Division) - From Rs 10/- Per Share To Rs 5/- Per Share",
+    )
+
+    await CorporateActionsService(db_session, CLOCK).upsert_from_nse([record])
+
+    assert await _stored_link(db_session, "INE999Z01011") == outside
