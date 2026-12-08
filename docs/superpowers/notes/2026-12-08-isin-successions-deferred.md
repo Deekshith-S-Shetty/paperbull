@@ -395,3 +395,23 @@ only by the index feed, or a data error), which is exactly the day the
   with an ex-date after its switch, all already stamped by the 2026-12-08
   historical sweep (0 holders then); 0 are due and unstamped. **Owner:** whoever is on call
   when that log line first appears.
+
+## From the whole-branch re-review (2026-12-09), non-blocking
+
+Each has a named owner: whoever next touches `corporate_actions/service.py` or the 08:45 job.
+
+- **The 08:45 held-back count is not in the job detail.** An action linked to a
+  superseded listing after its switch is left unstamped (W-R3), so it can stay
+  that way if no listing in its chain traded the session before its ex-date.
+  Each sweep costs one lookup and a worker-log warning. The only visible sign
+  is `waiting=N`, and only if it also blocks a migration. Add `held_back=N` to
+  the detail.
+- **The upsert guard (W-R1) checks "some chain", not "the matched listing's
+  own chain".** Measured: all 3,467 affected actions link within their own
+  chain, and none crosses chains. Tighten the guard anyway.
+- **The 7 actions** the W-R3 docs attribute to the 2026-12-08 sweep were in
+  fact stamped on 2026-11-26 at 15:10 IST.
+- **`paperbull_e2e` holds 61 old test portfolios with doubling RELIANCE
+  positions.** The largest is 1,677,721,600 shares and will overflow its
+  column in about 3 more Playwright runs. Dropping `paperbull_e2e` once
+  clears it, and Playwright recreates it. The owner decides.
