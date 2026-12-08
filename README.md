@@ -819,22 +819,26 @@ fund-house transfer, a consolidation -- about five times a month, and
 `instruments` is keyed by ISIN.** Before this milestone, that cut every
 affected company's price history in two: the backtester carried a held
 name at its pre-switch close forever, and the live engine would have done
-the same to a real holding. Measured on 2018-2026 real-data runs, frozen
-positions reached **58.6 % of `nifty200_mom30`'s final equity and 75.3 % of
-`clenow_momentum`'s** before the repair -- every multi-year figure this
-project had published was contaminated by it. **The clean, post-repair
-figures for every M3c entrant, in every measured window, are in
+the same to a real holding. Measured before the repair on 2018-2026
+real-data runs, the plan's pre-flight put frozen positions at **58.6 % of
+`nifty200_mom30`'s final equity and 75.3 % of `clenow_momentum`'s**, valued
+at their raw last closes. At the backtest's own adjusted mark -- the value
+the book actually carried -- `nifty200_mom30`'s was **18.42 %** (no adjusted
+figure was recorded for `clenow_momentum`). Either way, every multi-year
+figure this project had published was contaminated by it. **The clean,
+post-repair figures for every M3c entrant, in every measured window, are in
 `docs/superpowers/notes/2026-12-05-isin-successions-rulings.md`** (Task 5's
 exit measurement), not reproduced here because a quoted figure goes stale
 the moment someone re-runs the backfill.
 
-**What changed for a holder.** On the first corporate-action run after NSE
-moves a listing, a succession is detected (by rule -- same issuer, adjacent
-trading sessions, the same 9-character ISIN prefix -- never by a price
-move, because a crash, a demerger and a split all look alike at the price
-alone) and, once reviewed where the rule alone cannot decide (a cross-prefix
+**What changed for a holder.** At the first 08:00 instruments sync or
+evening ingest after NSE moves a listing, a succession is detected (by
+rule -- same issuer, adjacent trading sessions, the same 9-character ISIN
+prefix -- never by a price move, because a crash, a demerger and a split
+all look alike at the price alone) and, once reviewed where the rule alone cannot decide (a cross-prefix
 fund-house transfer, or a jump with no covering split/bonus), the live
-engine migrates every portfolio that holds it:
+engine migrates every portfolio that holds it, at the 08:45 corporate-action
+run or straight after the evening ingest:
 
 - **An open holding moves to the new ISIN in place** -- same row, same
   `opened_at`, same realised P&L, same exit plan, with quantity and prices
@@ -880,11 +884,17 @@ environment since 2026-12-08 06:53 IST (owner approved):
 
 | setting | env var | gates |
 |---|---|---|
-| successions live | `PAPERBULL_SUCCESSIONS_LIVE` | nightly succession detection, the corporate-action linker's second pass, the 08:45 and post-ingest engine migration, the superseded-listing order refusal |
+| successions live | `PAPERBULL_SUCCESSIONS_LIVE` | nightly succession detection, the corporate-action linker's second pass, the 08:45 and post-ingest engine migration |
 | extended actions live | `PAPERBULL_EXTENDED_ACTIONS_LIVE` | the nightly ETF (`mf`) and SME corporate-action feeds, and the linker's third pass (an orphaned action linked by issuer prefix, symbol and session) |
 
 Both are `lru_cache`d, so turning either on for a running worker needs the
 container recreated, not just the environment variable changed.
+
+**The superseded-listing order refusal is behind neither setting.** It is
+data-driven: `quote_order` follows any `active` succession effective by the
+order's date (ruling T4-R9), so it has refused orders on an old listing since
+the successions were first stored, 2026-12-07 19:32 IST, before either switch
+was turned on.
 
 The decisions this milestone took against its own plan and the spec, what a
 holder sees at a switch in full, and the clean post-repair backtest figures

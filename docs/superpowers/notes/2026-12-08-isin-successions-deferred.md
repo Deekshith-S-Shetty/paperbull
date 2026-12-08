@@ -58,11 +58,18 @@ already gives a merger.
 succession to `needs_factor` (a "demotion") when the scan no longer
 reproduces it as it was stored — for example if a reviewed entry is later
 removed from `successions_reviewed.yaml`, or a factor's sanity check starts
-failing against a newly-ingested action. T3b-R4 made every non-exact
-corporate-action link **permanent**: a re-send from NSE can no longer clear
-one, which is exactly what protects a reviewed write from being undone by
-the next morning's sync — but it also means nothing re-derives a link once
-the succession that justified it is demoted. Building the re-check (reset
+failing against a newly-ingested action. T3b-R4 stopped a re-send from NSE
+clearing a non-exact corporate-action link to NULL, which is exactly what
+protects a reviewed write from being undone by the next morning's sync —
+but it also means nothing re-derives a link once the succession that
+justified it is demoted. (This item first called every non-exact link
+**permanent**. That was false, and the whole-branch review's I-1 showed
+why: a re-send *with* an exact match still replaced the link, so the 1,548
+pass-2 links on actions filed under a predecessor's own ISIN were reset
+every morning until the fix wave's W-R1. Since W-R1 a re-send keeps a chain
+link against an exact match to an `active` predecessor. After a demotion
+that predecessor is no longer `active`, so a re-send inside NSE's window
+would restore the exact link; a link outside the window stays.) Building the re-check (reset
 the demoted succession's members' non-exact links to `NULL` in `store`, so
 the next `link_instruments` pass re-derives them) was explicitly out of
 scope for Task 4 and Task 5 (T4-R10, T5-R6).
@@ -360,14 +367,6 @@ only by the index feed, or a data error), which is exactly the day the
   window to the succession's own `(old.last, new.first]` range instead of
   a bar-on-previous-session test — which touches `scan`'s coverage
   semantics, not only the linker.
-- **The aliveness guard's own test witness (Task 2 fix round).** Removing
-  only the "dead" half of pass 2's third-arm guard (leaving the
-  issuer-prefix check) fires no test: no fixture builds a *live*,
-  same-issuer-prefix, non-chain instrument — the shape that half of the
-  guard alone defends against (a demerger spin-off is the realistic
-  example). Not engineered around, per the sabotage protocol. **Owner:**
-  whoever next touches pass 2's third arm, ideally alongside a real demerger
-  fixture once §3.4 models demergers (same owner as the mergers item above).
 - **A position partly bought before an action's ex-date is scaled whole**
   (pre-existing M2e limitation, re-confirmed by Task 3b's apply-path
   safety check; unchanged by this milestone). **Owner:** M2e's own deferred
@@ -379,3 +378,20 @@ only by the index feed, or a data error), which is exactly the day the
   corporate-action path, not a regression this milestone introduced.
   **Owner:** whoever next revisits the late-path's quantity basis
   (M2e's module), the same limitation named in its own deferred note.
+  *The other direction is fixed* (fix wave W-R5, the whole-branch review's
+  I-3): a late dividend dated before a split the sweep applied on the old
+  listing was credited on the post-split quantity (₹5,000.00 for ₹1,000.00
+  owed); it is now taken back through that split. What W-R5 does not reach:
+  a late split or bonus on the old listing dated **before** the dividend
+  and applied as a follower in the same sweep is not in `before.qty`, so the
+  dividend is credited on fewer shares than were held. Same owner.
+- **An action held back by the 08:45 guard waits for pass 2** (fix wave
+  W-R3). An action linked to a superseded listing and dated after its
+  switch is never stamped by the sweep; it is logged daily
+  (`... linked to superseded listing ... leaving it unstamped`) until pass 2
+  re-links it. If pass 2 cannot place it (no chain member traded on the
+  session before its ex-date), it waits until a human links it. Measured
+  read-only on 2026-12-09: 7 actions are linked to an `active` predecessor
+  with an ex-date after its switch, all already stamped by the 2026-12-08
+  historical sweep (0 holders then); 0 are due and unstamped. **Owner:** whoever is on call
+  when that log line first appears.

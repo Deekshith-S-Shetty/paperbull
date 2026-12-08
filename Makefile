@@ -91,9 +91,14 @@ mood-history:
 # ISIN successions (market_data/instruments/successions.py): which listings
 # continue which. Dry run by default, inside a READ ONLY transaction, printing
 # the auto/needs_factor/review counts, the factor proposals and a paste-ready
-# UNREVIEWED block for successions_reviewed.yaml. WRITE=1 stores, insert-only.
-# Not gated on `up`, for the same reason as mood-history. WRITE=1 needs
-# alembic 0022 applied; the dry run does not read that table.
+# UNREVIEWED block for successions_reviewed.yaml. Once alembic 0022 exists the
+# dry run also reads instrument_successions, to preview what WRITE=1 would
+# insert, promote, clear or change (plan_store) and what the linker's pass 2
+# would re-point (plan_link). WRITE=1 reconciles the table, not insert-only
+# (RULING 1): it inserts, promotes a needs_factor row, clears a reviewed factor
+# an ingested action now covers, and changes a row the scan no longer
+# reproduces. It never deletes a row and never re-links corporate actions.
+# Not gated on `up`, for the same reason as mood-history. Needs alembic 0022.
 successions:
 	cd backend && uv run python -m paperbull.market_data.instruments.successions \
 	  $(if $(WRITE),--write)

@@ -3,10 +3,10 @@
 > **Closed, Task 6, 2026-12-08.** This milestone is complete on branch
 > `isin-successions`, pending the owner's merge. Every ruling in the
 > git-ignored ledger (`.superpowers/sdd/2026-12-05-isin-successions/progress.md`)
-> and in every task report has been enumerated against this file: **80
+> and in every task report has been enumerated against this file: **91
 > numbered rulings and findings** — the plan's own S-A to S-J (above, with
-> every amendment), 70 task-prefixed rulings (T1-R1..R14, T2-R1..R7,
-> T3-R1..R10, T3b-R1..R11, T4-R1..R20, T5-R1..R8), Task 1's fix-round
+> every amendment), 71 task-prefixed rulings (T1-R1..R14, T2-R1..R7,
+> T3-R1..R10, T3b-R1..R11, T4-R1..R20, T5-R1..R8, T6-R1), Task 1's fix-round
 > RULING 1–7, and three controller rulings (R8, R9, R10) — plus the two
 > incidents (the Postgres OOM, the printed Upstox token) and the F1–F3/N-1
 > findings folded into the rulings they informed. None were found missing
@@ -14,6 +14,11 @@
 > task found and closed. The owner's two decisions (migration `0022`
 > approved 2026-12-05; both live flags turned on 2026-12-08 06:53 IST) are
 > recorded where they happened, below.
+>
+> *Corrected by the fix wave, 2026-12-09:* this header first said **80**.
+> The whole-branch review recounted by grep: S 10 + T1 14 + T2 7 + T3 10 +
+> T3b 11 + T4 20 + T5 8 + RULING 7 + R8–R10 3 = 90, plus T6-R1 = **91**.
+> The fix wave after that review adds **W-R1 to W-R7** (last section).
 
 ## Why this milestone exists
 
@@ -21,8 +26,11 @@ A face-value split usually gives an NSE company a new ISIN, and `instruments`
 is keyed by ISIN, so each split cuts a price series in two: 420 pairs, e.g.
 HDFCBANK `INE040A01026` ending 2019-09-19 and `INE040A01034` starting the next
 day. A held name then freezes at its pre-split close. In M3c's multi-year
-backtests, frozen value was 59–75 % of final equity, and the live engine has
-the same defect. The owner chose to ship the repair as its own milestone
+backtests, frozen value was 59–75 % of final equity at raw last closes (the
+pre-flight's measure; 58.6 % for `nifty200_mom30`, 75.3 % for
+`clenow_momentum`), and **18.42 %** for `nifty200_mom30` at the backtest's
+own adjusted mark, the value the book carried (F2, R10); no adjusted figure
+was recorded for `clenow_momentum`. The live engine has the same defect. The owner chose to ship the repair as its own milestone
 before M3e (2026-12-05).
 
 ## The plan's own rulings (S-A to S-J), and what each task amended
@@ -31,7 +39,7 @@ The full text is in the plan (`docs/superpowers/plans/2026-12-05-isin-succession
 
 - **S-A — a succession is accepted by rule, never by price; cross-prefix only from the reviewed file.** Unamended in substance. Widened in practice: fix-round R7 lists fund-house re-issues the first round missed, and Task 3b's `make corporate-actions-history` found no new successions, only orphaned actions.
 - **S-B — a factor at the switch comes from a linked action or the reviewed file, never a guess.** Amended three times: RULING 3 lets a *reviewed* entry span up to 5 no-trade sessions and carry a factor above 1 (a consolidation); RULING 4 adds the `[0.75, 4/3]` sanity band against the price jump; **T3b-R10** found that once the ETF/SME feeds were ingested, 49 of the file's 50 reviewed factors became redundant (an ingested action now covers the same switch), and `store`'s reconciliation (RULING 1) clears them rather than double-scaling.
-- **S-C — corporate actions are linked to the chain member a holder held on the ex-date.** Amended twice: **T2-R5** (fix round I-1) widens pass 2's candidate rule to the full union the plan's S-C text implies (unlinked, linked to a predecessor, or linked to a dead same-issuer non-chain instrument); **T3b-R2** adds an entirely new pass 3 for orphaned ETF/SME actions the exact-ISIN and chain passes cannot reach by any accepted succession. **T3b-R4** found a load-bearing side-effect: once a re-send can no longer clear a non-exact link (needed so TECHM's bonus survives the next morning's sync), *every* non-exact link becomes permanent — which is why demoting a succession needs a links re-check that this milestone never built (T3b-R4/T5-R6, deferred).
+- **S-C — corporate actions are linked to the chain member a holder held on the ex-date.** Amended twice: **T2-R5** (fix round I-1) widens pass 2's candidate rule to the full union the plan's S-C text implies (unlinked, linked to a predecessor, or linked to a dead same-issuer non-chain instrument); **T3b-R2** adds an entirely new pass 3 for orphaned ETF/SME actions the exact-ISIN and chain passes cannot reach by any accepted succession. **T3b-R4** found a load-bearing side-effect: once a re-send can no longer clear a non-exact link (needed so TECHM's bonus survives the next morning's sync), nothing re-derives a pass-2 or pass-3 link when its inputs change — which is why demoting a succession needs a links re-check that this milestone never built (T3b-R4/T5-R6, deferred). *Corrected by the fix wave:* T3b-R4's own wording, "every non-exact link is now permanent", was false. A re-send with an exact match still replaced a link, so the 1,548 pass-2 re-points filed under a predecessor's own ISIN went back to the predecessor at every 07:30 re-send until 08:00 (the whole-branch review's I-1). **W-R1** keeps pass 2's link against an exact match to a predecessor, and **W-R2** runs the linker at the end of the 07:30 job.
 - **S-D — research reads chains, fenced at `as_of`; the backtester names positions by the chain head as of `end`.** Amended: **T3-R5** admits one deliberate, accepted departure from the no-lookahead property (`listing()` is identity-only hindsight, never a price); **T3-R7**'s cost was corrected in the fix round (every fill *before* a switch pays base slippage only, not just a buy days after one); **T3-R8** admits a successor from its `effective_date` regardless of a stale `listing_date`.
 - **S-E — the live engine migrates every portfolio on a succession: user and model, active and archived.** The most-amended ruling. Task 4's **T4-R1 through T4-R20** fill in what S-E's table left implicit: one factor source (T4-R1, amended again at T4-R20 to cover duplicate filings outside the switch window); pending orders cancelled, not migrated (T4-R2); the migration waits for the predecessor's sweep (T4-R3); realised P&L and exit-plan handling at a merge (T4-R4, T4-R5); an old-listing action linked *after* the migration now follows the migrated holders as a "follower" (T4-R14 to T4-R16, the review's I-1); a consolidation pays its fraction in cash (T4-R17); a stuck migration is now visible and narrower (T4-R18, T4-R19).
 - **S-F — ordering, and "a factor applies once".** Amended by **T4-R1** (fix round M-4/T4-R20): the single-scaling guarantee holds not only inside the switch window but against any duplicate filing of the same action under both ISINs — measured as 0 such pairs on real data, but the guard is general, not window-scoped.
@@ -261,11 +269,14 @@ prove what `link_instruments` will do once Task 5 stores this chain.
   stale" — false for a predecessor's own pre-switch actions, which are
   correctly linked there and pass 2 leaves as a no-op. Both corrected in
   place; no behaviour changed.
-- **A gap found, not fixed: the aliveness guard's own witness.** Removing
-  only the "dead" check in T2-R5's third arm (leaving the issuer-prefix
-  check) fired no test. No fixture builds a *live*, same-issuer-prefix,
-  non-chain instrument — the shape that guard alone defends against. Not
-  engineered around; recorded for whoever next touches this arm.
+- **A gap found here, closed by `9dd4750`: the aliveness guard's own
+  witness.** At this fix round, removing only the "dead" check in T2-R5's
+  third arm (leaving the issuer-prefix check) fired no test: no fixture built
+  a *live*, same-issuer-prefix, non-chain instrument. Commit `9dd4750` added
+  `test_an_action_on_a_live_listing_of_the_same_issuer_stays_put`, and the
+  mutation (`if await _has_bar(session, effective_old, ...)` -> `if False:`)
+  now fails it: measured by the whole-branch review and again by the fix
+  wave, 2026-12-09.
 
 **Real-data measurement, 2026-12-06 (read-only, `make successions` and a
 scratchpad `plan_link` probe, both rolled back):** auto 406 (404 active, 2
@@ -499,16 +510,24 @@ plan file: the controller added this task.
   every pass-2 link back to NULL each morning until 08:00, and with pass 3
   gated off it would have undone the reviewed write's TECHM link at the next
   sync, because TECHM's bonus is inside NSE's re-send window. *Cost if
-  wrong:* a re-send can no longer withdraw a link, **so every non-exact link
-  is now permanent** (corrected in the fix round, review finding 2; the
-  earlier "nothing relied on that" was wrong). The morning reset was the only
-  path that withdrew a pass-2 link once its succession was demoted. Pass 3
-  reads only NULL rows and never revisits its own links, and pass 2 revisits
-  only predecessor links and dead same-issuer links. A link therefore stays
-  when its inputs change later: a succession demoted after pass 2 linked
-  through it, or a future-dated pass-3 link (T3b-R11) where a second
-  qualifying listing appears before the ex-date. Measured: 0 non-exact links
-  exist today. **For Task 5:** demoting or removing an accepted succession
+  wrong:* a re-send can no longer withdraw a link to NULL (corrected in the
+  fix round, review finding 2; the earlier "nothing relied on that" was
+  wrong). The morning reset was the only path that withdrew a pass-2 link
+  once its succession was demoted. Pass 3 reads only NULL rows and never
+  revisits its own links, and pass 2 revisits only predecessor links and
+  dead same-issuer links. A link therefore stays when its inputs change
+  later: a succession demoted after pass 2 linked through it, or a
+  future-dated pass-3 link (T3b-R11) where a second qualifying listing
+  appears before the ex-date. Measured: 0 non-exact links existed when this
+  ruling was written, before Task 5 created 1,552.
+  **Corrected by the fix wave (the whole-branch review's I-1 and D-2).** This
+  ruling first said "every non-exact link is now permanent". That was false:
+  a re-send **with** an exact match still replaced the link. Every action
+  filed under a superseded predecessor's own ISIN (1,548 of Task 5's
+  re-points) was matched to that predecessor at each 07:30 re-send and moved
+  back by pass 2 at 08:00; the 21 re-links in the first live 08:05 run were
+  exactly that. An 08:45 sweep after a failed 08:00 job stamped such an
+  action with no recipient. **W-R1 to W-R3** close it. **For Task 5:** demoting or removing an accepted succession
   must re-validate the actions linked to its members, for example by
   resetting non-exact links on those members to NULL in `store`, so the
   next link run re-derives them.
@@ -996,7 +1015,7 @@ The stored tables reproduce Task 3b's overlay figures (`nifty200_mom30` 0.1577, 
 
 `PAPERBULL_SUCCESSIONS_LIVE=true` and `PAPERBULL_EXTENDED_ACTIONS_LIVE=true` were appended to the root `.env` (git-ignored), and the worker and beat containers were recreated (`docker compose ... up -d --no-deps worker beat`) because both settings are `lru_cache`d — a running container does not pick up an `.env` change without a restart. Verified in the worker, by reading only the two flag names (never a full `Settings()` dump, per the never-print-environment rule): both `True`. The first live runs are the 07:30 corporate-action sync, the 08:00 instruments sync, and the 08:45 apply; a background watch was set on them.
 
-Everything this ruling log describes as "inert until `successions_live`" or "until the setting is turned on" is, from this timestamp, live: the nightly detection and re-link passes, the 08:45 sweep→migrate→sweep sequence, the evening post-`eod_ingest` migration, the order refusal on a superseded listing, and the ETF/SME feed plus pass 3. With 0 holdings, 0 pending orders and 0 watchlist rows on any superseded instrument at the time of Task 5's write (and no new ones created since — read-only checks before this task's gate confirm the same), the first live runs claimed 0 migrations, exactly as `dry_run_successions` predicted. The next switch on a genuinely held position is the first real test of S-E's table outside a fixture.
+Everything this ruling log describes as "inert until `successions_live`" or "until the setting is turned on" is, from this timestamp, live: the nightly detection and re-link passes, the 08:45 sweep→migrate→sweep sequence, the evening post-`eod_ingest` migration, and the ETF/SME feed plus pass 3. **The order refusal on a superseded listing is not in that list** (corrected by the fix wave, D-1): it is data-driven, behind neither setting (T4-R9), and has been live since Task 5 stored the successions, 2026-12-07 19:32 IST. With 0 holdings, 0 pending orders and 0 watchlist rows on any superseded instrument at the time of Task 5's write (and no new ones created since — read-only checks before this task's gate confirm the same), `dry_run_successions` predicted that the first live runs would claim 0 migrations. *This paragraph was committed at 07:21 IST, before those runs, and first stated the result as observed.* The runs then bore it out: `job_runs` 9997 (`corporate_actions_apply`, 09:39 IST, `claimed=0 pairs migrated=0 waiting=0`) and 10008 (`eod_ingest`, 19:26 IST, `migrated=0 waiting=0`). The next switch on a genuinely held position is the first real test of S-E's table outside a fixture.
 
 ## Task 6 — the ruling log, the deferred note, docs, and the gate
 
@@ -1012,9 +1031,11 @@ This task's own work: enumerated every ruling above against the ledger and every
   both assertions (`is False`) fail. Confirmed by isolating the cause:
   prefixing the run with `PAPERBULL_SUCCESSIONS_LIVE=false
   PAPERBULL_EXTENDED_ACTIONS_LIVE=false` (an OS-level override, which *does*
-  take precedence over the `.env` file) brings the suite to **1,660 passed,
+  take precedence over the `.env` file) brings the suite to **1,662 passed,
   0 failed**; without it, the same suite is **1,660 passed, 2 failed**,
-  every other test unaffected. *Cost if wrong (i.e., if this explanation
+  every other test unaffected. (This ruling first read "1,660 passed, 0
+  failed" for the prefixed run; the suite had 1,662 tests, corrected by the
+  whole-branch review, D-5.) *Cost if wrong (i.e., if this explanation
   were wrong):* a real regression would be masked as an environment
   artifact. Ruled out here by isolating exactly which two tests fail, why
   (`delenv` cannot reach a `.env`-file value), and reproducing both the
@@ -1025,3 +1046,105 @@ This task's own work: enumerated every ruling above against the ledger and every
   ambient `.env`. **Owner:** whoever next touches either test file, or
   reviews this milestone's final gate. Added to `constraints.md` so a future
   session does not re-diagnose this from scratch.
+  **Closed by `6d35358`** (2026-12-08 07:26 IST, after this ruling was
+  written). `tests/conftest.py` pins `PAPERBULL_SUCCESSIONS_LIVE` and
+  `PAPERBULL_EXTENDED_ACTIONS_LIVE` to `false` in the OS environment for the
+  whole session (environment variables beat the env file), and the two
+  default tests build `Settings(_env_file=None)`. A plain
+  `cd backend && uv run pytest` with no prefix passed **1,662** at the
+  whole-branch review's gate, and **1,674** at the fix wave's; the review
+  measured, in a copy with a planted live `.env`, that the pin holds and that
+  flipping either default to `True` fails its named test. `constraints.md`
+  now states the rule, not the failure.
+
+## Fix wave after the whole-branch review (2026-12-09) — W-R1 to W-R7
+
+The review (`whole-branch-review.md` in the ledger, 2026-12-08 23:30 IST)
+found three engine defects (I-1 live-fed, I-2 and I-3 latent), ten
+documentation errors (D-1 to D-10, corrected in place above, each marked) and
+a Playwright failure M2e left behind. Each defect has a fixture test that
+fails on the pre-wave code (measured: the reviewer's ₹2,500 dividend is
+`None`; the dual filing gives 2,500 @ 50.0260; the late dividend pays
+₹5,000.00) and passes after, and every mutation below fired a named test in
+a scratch copy. Commits: `2e115ed` (I-1), `684f3ba` (I-2), `302b917` and
+`8a12e76` (I-3), `5cb57ea` (Playwright).
+
+- **W-R1. A re-send does not displace pass 2's link with an exact match to a
+  predecessor** (I-1). `upsert_from_nse` (`_keep_chain_links`) keeps a stored
+  link to a member of an accepted chain when the exact match is an `active`
+  succession's predecessor — exactly the link pass 2 itself reconsiders, so
+  pass 2's answer stands. Every other exact match still wins: one naming a
+  live member is pass 1's domain, one naming a listing outside every chain is
+  T3b-R4's rule. *Cost if wrong:* a row put on a chain member by something
+  other than pass 2 is no longer corrected by a re-send; nothing but pass 2
+  (and Task 5's hand loop of the same function) writes such links. **Not
+  covered:** pass 2's third arm (a row exactly matched to a dead same-issuer
+  listing outside every chain, SUMEETINDS's shape) still oscillates at each
+  re-send inside NSE's window; W-R2 puts it back in the same transaction.
+- **W-R2. The 07:30 `corporate_actions_sync` ends with `link_instruments()`**,
+  in the same transaction (I-1). A new arrival filed under a predecessor's
+  ISIN is on the listing its holders hold before 08:45, whether or not 08:00
+  runs. The detail gains `relinked=N`, now only new work rather than the
+  daily ~21 re-sends. *Cost if wrong:* the 07:30 job now also loads the
+  session calendar (one `GROUP BY` over `candles_daily`, as the 08:00 job
+  does) and runs passes 2 and 3; an error there fails the 07:30 job and rolls
+  back that morning's upserts, which the 08:00 link and the next morning's
+  overlapping window recover.
+- **W-R3. The 08:45 sweep never stamps an action linked to a superseded
+  listing and dated strictly after its switch** (I-1, defence in depth).
+  `_misfiled_after_switch` asks `successor_of(instrument, on=ex_date - 1 day)`:
+  an `active` succession effective strictly before the ex-date. The action is
+  logged and left unstamped; the next sweep after pass 2 re-links it applies
+  it. A split dated the switch itself stays the predecessor's in-window action
+  and is swept as before (the `on=ex_date` mutation fails five tests). *Cost
+  if wrong:* an action pass 2 cannot place waits, logged daily, instead of
+  being stamped with no recipient; measured 2026-12-09: 0 such rows are due.
+- **W-R4. Inside a switch window one action counts per (kind, factor,
+  ex-date) across the two listings** (I-2). `plan_switch` drops a successor
+  copy the predecessor's side carries (and a repeat on the successor); the
+  sweep has already applied the predecessor's copy. `research/pit.py`'s
+  `_price_factors` applies the same rule through a new
+  `CorporateActionsService.price_factor_actions`, so research and the engine
+  still value a chain identically. The kind is in the key: a same-day split
+  on one listing and bonus on the other are two events and both apply
+  (witnessed, 400 @ 312.6625). *Cost if wrong:* two genuinely different
+  actions of one kind, factor and ex-date, one per listing, inside one switch
+  window, would be counted once. Measured by the review: 0 of 448 switches
+  have in-window actions on both sides. Outside the window both copies still
+  apply in both readers (T4-R20, unchanged).
+- **W-R5. A late follower dividend is credited on the quantity held at its
+  ex-date** (I-3). `before.qty` is taken back through every factor-bearing
+  action on the predecessor this portfolio was applied at or before its
+  migration and that went ex on or after the dividend's ex-date (the same day
+  too: the sweep pays a dividend before a same-day split, so it was declared
+  on the pre-split count), latest first, at 8 places half-up. The sabotage
+  round found both conditions unwitnessed and the first version's strict
+  `>` wrong (₹5,000.00 for ₹1,000.00 on a same-day split); `8a12e76` fixed it
+  and added both witnesses. *Cost if wrong:* a ten-place factor (1/3) leaves
+  a 1e-8 share residue, absorbed by the ledger's paise; an "orders only"
+  application (no shares held at the split) would still be taken back; a
+  late follower split dated before the dividend and applied in the same
+  sweep is not in `before.qty`, so that dividend is under-credited (deferred
+  note).
+- **W-R6. Task 5's measurement script is committed** as
+  `backend/scripts/successions_exit_measure.py` (D-4), with a docstring for
+  its usage, safety and what it measures; phases.md points to it. *Cost if
+  wrong:* it reaches into `backtest`'s private `_Simulation`, `_bars` and
+  `_last_close`, and `mypy` does not cover `scripts/`, so a refactor there
+  breaks it silently; it was import-checked, not re-run, in this wave.
+- **W-R7. The M2e corporate-actions Playwright spec deletes what it created**
+  (its two `corporate_actions` rows by its unique marker, and its own
+  portfolio, everything else cascading), and the 23 accumulated
+  `Bonus 1:1 (e2e-…)` RELIANCE rows were deleted from `paperbull_e2e` (never
+  `paperbull`; the database confirmed from `playwright.config.ts`, the delete
+  guarded on `current_database()` and an exact count of 23, 1,053
+  applications cascading). Two consecutive runs then passed 9/9 and left no
+  new e2e row. *Cost if wrong / residue:* 61 older e2e portfolios still hold
+  RELIANCE with no fills, scaled by the old bonuses (the largest at
+  838,860,800 shares after this wave's two runs), and each run's bonus
+  doubles them again during its sweep before the teardown deletes it. In
+  about four more runs the largest exceeds `holdings.qty`'s
+  `NUMERIC(18,8)`; that portfolio's application then fails with a logged
+  warning, which the sweep catches and the spec does not assert. 23 old
+  INFY e2e dividend rows remain, stamped and inert. Dropping `paperbull_e2e`
+  once (the web server recreates it) clears both; that is the owner's call.
