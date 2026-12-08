@@ -165,6 +165,7 @@ from paperbull.market_data.instruments.successions import (
     ActiveSuccession,
     ChainLink,
     active_successions,
+    last_session,
 )
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
@@ -466,6 +467,44 @@ class PointInTimeData:
             for row in reversed(rows)
         ]
 
+    async def _not_filed_twice(
+        self,
+        chain: Sequence[ChainLink],
+        link: ChainLink,
+        actions: dict[int, list[tuple[date, str, Decimal]]],
+    ) -> list[tuple[date, str, Decimal]]:
+        """`link`'s own actions, less copies of one its predecessor carries in the switch window.
+
+        **Fix wave W-R4, the engine's `_not_filed_twice` read the same way.**
+        One split can be filed under both ISINs of a switch. Inside the window
+        `(last session of the predecessor, link.effective_date]` one action
+        counts per (kind, factor, ex-date): a successor row whose key the
+        predecessor carries there is dropped, and so is a second successor
+        row of one key. Outside the window both rows stay, as the engine
+        applies both (T4-R20). The predecessor's last session is at most
+        `effective_date`, which `chain_at` has fenced at `as_of`.
+        """
+        own = actions[link.instrument_id]
+        position = next(i for i, member in enumerate(chain) if member is link)
+        if position == 0 or link.effective_date is None:
+            return own
+        predecessor = chain[position - 1].instrument_id
+        last = await last_session(self._session, predecessor)
+
+        def in_window(ex_date: date) -> bool:
+            assert link.effective_date is not None
+            return (last is None or ex_date > last) and ex_date <= link.effective_date
+
+        seen = {(k, f, d) for d, k, f in actions[predecessor] if in_window(d)}
+        kept: list[tuple[date, str, Decimal]] = []
+        for ex_date, kind, factor in own:
+            if in_window(ex_date):
+                if (kind, factor, ex_date) in seen:
+                    continue
+                seen.add((kind, factor, ex_date))
+            kept.append((ex_date, kind, factor))
+        return kept
+
     async def _price_factors(self, chain: Sequence[ChainLink]) -> list[tuple[date, Decimal]]:
         """Split, bonus and succession factors in force by `as_of`, oldest first.
 
@@ -482,7 +521,8 @@ class PointInTimeData:
         asked about.** A split at an ISIN change is filed under either
         listing (MCX's is linked to the old one, a later dividend to the new
         one), and it scales the whole history before its ex-date wherever it
-        is filed. A reviewed succession factor (S-B) is a split dated the
+        is filed. Filed under **both**, it scales it once
+        (`_not_filed_twice`, fix wave W-R4). A reviewed succession factor (S-B) is a split dated the
         switch: `price_factor` at `effective_date`. It is non-NULL only when
         no linked action covers the switch (Task 1's RULING 1), so the two
         never scale one switch twice. A succession factor carries its own
@@ -493,11 +533,18 @@ class PointInTimeData:
         (`test_a_succession_factor_is_fenced_in_pit_itself`).
         """
         service = CorporateActionsService(self._session, _AsOfClock(self._as_of))
+        actions = {
+            link.instrument_id: [
+                (ex_date, kind, factor)
+                for ex_date, kind, factor in await service.price_factor_actions(link.instrument_id)
+                if ex_date <= self._as_of
+            ]
+            for link in chain
+        }
         factors = [
             (ex_date, factor)
             for link in chain
-            for ex_date, factor in await service.price_factors(link.instrument_id)
-            if ex_date <= self._as_of
+            for ex_date, _, factor in await self._not_filed_twice(chain, link, actions)
         ]
         factors.extend(
             (link.effective_date, link.price_factor)

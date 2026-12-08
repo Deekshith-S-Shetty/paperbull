@@ -862,13 +862,26 @@ class CorporateActionsService:
         )
 
     async def price_factors(self, instrument_id: int) -> list[tuple[date, Decimal]]:
+        return [
+            (ex_date, factor)
+            for ex_date, _, factor in await self.price_factor_actions(instrument_id)
+        ]
+
+    async def price_factor_actions(self, instrument_id: int) -> list[tuple[date, str, Decimal]]:
+        """`price_factors` with each row's kind: `(ex_date, kind, factor)`, by `ex_date`, then id.
+
+        The kind is what tells one split filed under two ISINs from a split
+        and a bonus on the same day (fix wave W-R4, `research/pit.py`).
+        """
         rows = await self._db.execute(
-            select(CorporateAction.ex_date, CorporateAction.price_factor)
+            select(CorporateAction.ex_date, CorporateAction.kind, CorporateAction.price_factor)
             .where(
                 CorporateAction.instrument_id == instrument_id,
                 CorporateAction.kind.in_([ActionKind.SPLIT.value, ActionKind.BONUS.value]),
                 CorporateAction.price_factor.is_not(None),
             )
-            .order_by(CorporateAction.ex_date)
+            .order_by(CorporateAction.ex_date, CorporateAction.id)
         )
-        return [(ex_date, factor) for ex_date, factor in rows.tuples() if factor is not None]
+        return [
+            (ex_date, kind, factor) for ex_date, kind, factor in rows.tuples() if factor is not None
+        ]

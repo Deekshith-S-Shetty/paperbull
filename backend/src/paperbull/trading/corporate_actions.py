@@ -2368,7 +2368,7 @@ async def _cash_in_lieu(
     )
 
 
-# Where a migration's factor came from (S-B, S-F). Exactly one source applies.
+# Where a migration's factor came from (S-B, S-F). One source is named per switch.
 _FROM_SUCCESSOR_ACTIONS = "successor_actions"
 _FROM_PREDECESSOR_ACTIONS = "predecessor_actions"
 _FROM_REVIEWED = "reviewed"
@@ -2379,15 +2379,22 @@ _FROM_NOTHING = "none"
 class SwitchPlan:
     """What one succession does to every portfolio it reaches. The same for all of them.
 
-    **The switch's factor is applied exactly once, from exactly one source**
-    (S-F). The window is `(predecessor_last_session, effective_date]`, the
-    window the scan's coverage and `_stale_factors` use. In order:
+    **Each event at the switch is applied once** (S-F). The window is
+    `(predecessor_last_session, effective_date]`, the window the scan's
+    coverage and `_stale_factors` use, and inside it one action counts per
+    (kind, factor, ex-date) across the two listings (`_not_filed_twice`,
+    fix wave W-R4): the same split filed under both ISINs is one split. In
+    order:
 
-    1. factor-bearing actions linked to the **successor** inside the window:
-       the migration applies them, in `(ex_date, id)` order, because the sweep
-       never offered them to a holder still on the predecessor
+    1. factor-bearing actions linked to the **successor** inside the window,
+       less any the predecessor's side also carries: the migration applies
+       them, in `(ex_date, id)` order, because the sweep never offered them
+       to a holder still on the predecessor
        (`factor_source = "successor_actions"`), and
-       `_switch_owned_by_migration` keeps the sweep from applying them again;
+       `_switch_owned_by_migration` keeps the sweep from applying them again.
+       Any predecessor-side action in the window was already applied by the
+       sweep, so a same-day split on one side and bonus on the other are
+       each applied once, by different paths;
     2. else actions linked to the **predecessor** inside the window: the
        08:45 sweep has already applied them to the predecessor holding (the
        migration waits for it, see `blocked`), so the migration applies
@@ -2415,11 +2422,29 @@ class SwitchPlan:
     blocked: str | None
 
 
+@dataclass(frozen=True)
+class _WindowAction:
+    id: int
+    kind: str
+    ex_date: date
+    factor: Decimal
+
+    @property
+    def key(self) -> tuple[str, Decimal, date]:
+        """One corporate event: the same split filed under both ISINs shares this (W-R4)."""
+        return (self.kind, self.factor, self.ex_date)
+
+
 async def _window_actions(
     session: AsyncSession, *, instrument_id: int, after: date | None, through: date
-) -> list[tuple[int, Decimal]]:
+) -> list[_WindowAction]:
     """Factor-bearing actions linked to `instrument_id` with `after < ex_date <= through`."""
-    statement = select(CorporateAction.id, CorporateAction.price_factor).where(
+    statement = select(
+        CorporateAction.id,
+        CorporateAction.kind,
+        CorporateAction.ex_date,
+        CorporateAction.price_factor,
+    ).where(
         CorporateAction.instrument_id == instrument_id,
         CorporateAction.price_factor.is_not(None),
         CorporateAction.ex_date <= through,
@@ -2429,7 +2454,37 @@ async def _window_actions(
     rows = await session.execute(
         statement.order_by(CorporateAction.ex_date.asc(), CorporateAction.id.asc())
     )
-    return [(action_id, factor) for action_id, factor in rows.tuples() if factor is not None]
+    return [
+        _WindowAction(action_id, kind, ex_date, factor)
+        for action_id, kind, ex_date, factor in rows.tuples()
+        if factor is not None
+    ]
+
+
+def _not_filed_twice(
+    on_successor: Sequence[_WindowAction], on_predecessor: Sequence[_WindowAction]
+) -> list[_WindowAction]:
+    """The successor's in-window actions, less any the predecessor's side already carries.
+
+    **Fix wave W-R4 (the whole-branch review's I-2).** One split can be filed
+    under both ISINs. Both copies fall in the switch window, the 08:45 sweep
+    applies the predecessor's copy to the holding still there, and the
+    successor's copy has no holder yet, so it is stamped. Taking the
+    successor's copy at the migration as well scaled the switch twice
+    (2,500 @ 50.0260 for 500 @ 250.1300). So the window counts one action
+    per (kind, factor, ex-date) across the chain: a successor copy whose key
+    the predecessor's side carries is dropped, and so is a second successor
+    copy of one key. A same-day split *and* bonus differ in kind and both
+    stay, as do two different factors on one day.
+    """
+    seen = {action.key for action in on_predecessor}
+    kept: list[_WindowAction] = []
+    for action in on_successor:
+        if action.key in seen:
+            continue
+        seen.add(action.key)
+        kept.append(action)
+    return kept
 
 
 async def plan_switch(
@@ -2437,11 +2492,14 @@ async def plan_switch(
 ) -> SwitchPlan:
     """The factor and the wait for one succession. Read-only; see `SwitchPlan`."""
     last = await last_session(session, switch.predecessor_id)
-    on_successor = await _window_actions(
-        session, instrument_id=switch.successor_id, after=last, through=switch.effective_date
-    )
     on_predecessor = await _window_actions(
         session, instrument_id=switch.predecessor_id, after=last, through=switch.effective_date
+    )
+    on_successor = _not_filed_twice(
+        await _window_actions(
+            session, instrument_id=switch.successor_id, after=last, through=switch.effective_date
+        ),
+        on_predecessor,
     )
     unswept = await session.scalar(
         select(CorporateAction.id)
@@ -2459,11 +2517,11 @@ async def plan_switch(
         else f"corporate action {unswept} on the predecessor is due and not yet swept"
     )
     if on_successor:
-        factors = tuple(factor for _, factor in on_successor)
-        source, ids = _FROM_SUCCESSOR_ACTIONS, tuple(action_id for action_id, _ in on_successor)
+        factors = tuple(action.factor for action in on_successor)
+        source, ids = _FROM_SUCCESSOR_ACTIONS, tuple(action.id for action in on_successor)
     elif on_predecessor:
         factors, source = (), _FROM_PREDECESSOR_ACTIONS
-        ids = tuple(action_id for action_id, _ in on_predecessor)
+        ids = tuple(action.id for action in on_predecessor)
     elif switch.price_factor is not None:
         factors, source, ids = (switch.price_factor,), _FROM_REVIEWED, ()
     else:

@@ -1497,6 +1497,7 @@ THU_0730 = datetime(2026, 9, 24, 2, 0, tzinfo=UTC)
 FRI_0730 = datetime(2026, 9, 25, 2, 0, tzinfo=UTC)
 FRI_0845 = datetime(2026, 9, 25, 3, 15, tzinfo=UTC)
 MON_0845 = datetime(2026, 9, 28, 3, 15, tzinfo=UTC)
+WED_1900 = datetime(2026, 9, 23, 13, 30, tzinfo=UTC)
 
 
 def _live_linker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1655,3 +1656,92 @@ async def test_an_action_misfiled_on_a_superseded_listing_after_its_switch_is_no
     )
     assert await _dividend_credit(db_session, portfolio_id) == Decimal("500.00")
     assert await _applied_at(db_session, dividend) == MON_0845
+
+
+async def _dual_filed(db_session, redis_client, tag: str, pred_copy: tuple, succ_copy: tuple):
+    """The whole-branch review's I-2 shape. One holder of 100 @ 1,250.6500 on
+    the old listing, and one in-window action on each listing, ex the switch
+    day, both present before Wednesday's 08:45 sweep. The succession is
+    stored only that evening (the 19:00 detection), and migrates then.
+    Returns the holding id and the predecessor's migration detail."""
+    portfolio = await make_portfolio(db_session, f"dual-{tag}@example.com")
+    pred, succ = await _listings(db_session, tag)
+    holding = await _holding(db_session, portfolio.id, pred.id, avg_cost="1250.6500")
+    for listing, (kind, subject, factor) in ((pred, pred_copy), (succ, succ_copy)):
+        await _seed_action(
+            db_session,
+            listing,
+            kind=kind,
+            subject=subject,
+            price_factor=Decimal(factor),
+            ex_date=EFFECTIVE,
+        )
+    await db_session.commit()
+    holding_id, portfolio_id = holding.id, portfolio.id
+
+    await apply_due_corporate_actions(
+        db_session, FakeClock(SWITCH_MORNING), redis=redis_client, successions_live=True
+    )
+    await _switch(db_session, pred, succ)
+    await db_session.commit()
+    await run_due_successions(db_session, FakeClock(WED_1900), redis=redis_client)
+
+    return holding_id, succ.id, await _detail(db_session, pred, portfolio_id)
+
+
+async def test_a_switch_split_filed_under_both_isins_is_applied_once(
+    db_session, redis_client
+) -> None:
+    """W-R4. The same 1:5 split filed under both ISINs. Wednesday's sweep
+    applies the old listing's copy to the holder: 100 / 0.2 = 500 @
+    1,250.65 x 0.2 = **250.1300**. The new listing's copy has no holder at
+    08:45 and is stamped. At the evening migration it is the same event, so
+    nothing more applies: 500 @ 250.1300, from `predecessor_actions`. Before
+    the fix the migration took the new listing's copy as well: 2,500 @
+    50.0260.
+    """
+    holding_id, succ_id, detail = await _dual_filed(
+        db_session,
+        redis_client,
+        "Y",
+        (ActionKind.SPLIT, _SPLIT, "0.2"),
+        (ActionKind.SPLIT, _SPLIT, "0.2"),
+    )
+
+    assert (await _row(db_session, holding_id))[:3] == (
+        succ_id,
+        Decimal("500.00000000"),
+        Decimal("250.1300"),
+    )
+    assert detail is not None
+    assert (detail["factor_source"], detail["factors"]) == ("predecessor_actions", [])
+
+
+async def test_a_same_day_split_and_bonus_on_the_two_listings_both_apply(
+    db_session, redis_client
+) -> None:
+    """W-R4's key includes the kind. A 1:2 split (0.5) on the old listing
+    and a 1:1 bonus (0.5) on the new one, the same day, are two events: the
+    sweep splits 100 @ 1,250.65 to 200 @ 1,250.65 x 0.5 = 625.3250, and
+    the migration applies the bonus: **400 @ 312.6625**. Keyed on factor and
+    date alone, the bonus would be dropped and the holder left at 200 @
+    625.3250.
+    """
+    holding_id, succ_id, detail = await _dual_filed(
+        db_session,
+        redis_client,
+        "Z",
+        (ActionKind.SPLIT, "From Rs 10/- Per Share To Rs 5/- Per Share", "0.5"),
+        (ActionKind.BONUS, "Bonus 1:1", "0.5"),
+    )
+
+    assert (await _row(db_session, holding_id))[:3] == (
+        succ_id,
+        Decimal("400.00000000"),
+        Decimal("312.6625"),
+    )
+    assert detail is not None
+    assert (detail["factor_source"], detail["factors"]) == (
+        "successor_actions",
+        ["0.5000000000"],
+    )

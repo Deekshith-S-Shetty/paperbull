@@ -223,6 +223,24 @@ async def test_a_split_at_the_switch_reads_as_one_continuous_series(
     assert since == out[3:]
 
 
+async def test_a_switch_split_filed_under_both_isins_scales_the_history_once(
+    db_session: AsyncSession,
+) -> None:
+    """Fix wave W-R4: the jump shape, with the same 1:5 split filed a second
+    time under the new ISIN, ex the switch day. One event: the old bars read
+    `100 + i`, the ramp. Taking both rows, as before the fix, they read
+    `500 + 5i` x 0.04 = `20 + i/5`, and the engine's migration agrees with
+    research only if both count it once.
+    """
+    _old, new = await jump_at_switch(db_session, "DUALCO")
+    await make_action(db_session, new, SWITCH, "0.2")
+    await db_session.commit()
+
+    out = await PointInTimeData(db_session, DAYS[14]).candles(new.id, 50)
+
+    assert closes(out) == RAMP
+
+
 async def test_a_stitched_series_equals_one_listing_that_never_changed_isin(
     db_session: AsyncSession,
 ) -> None:
