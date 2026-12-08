@@ -148,6 +148,36 @@ function seedFixtures(portfolioId: number, marker: string): void {
   });
 }
 
+// Deletes every row this spec created, so a run leaves `paperbull_e2e` as it
+// found it. That database persists between runs, and before this teardown
+// existed (ISIN-successions fix wave, W-R7) every run left one more
+// "Bonus 1:1" on RELIANCE behind: RELIANCE's candles are adjusted by every
+// bonus ever linked to it, so after 23 runs its adjusted volume
+// (12,152,819 / 0.5^23 = 1.02e14) overflowed the chart library's limit and
+// every spec that opens RELIANCE's stock page failed.
+//  - The two `corporate_actions` rows, found by this run's unique `marker`;
+//    their `corporate_action_applications` rows go with them (ON DELETE
+//    CASCADE).
+//  - This run's own portfolio, and with it (all ON DELETE CASCADE) the
+//    seeded holdings, order and reservation, and everything the sweep wrote
+//    to it. Left behind, its RELIANCE and INFY holdings -- which have no
+//    fills, so the late path's fence can never date them -- would be scaled
+//    and credited again by every later run's actions.
+// The signed-up user stays, as every other spec's does.
+function deleteFixtures(portfolioId: number, marker: string): void {
+  const sql = `
+    BEGIN;
+    DELETE FROM corporate_actions
+      WHERE isin IN ('${RELIANCE_ISIN}', '${INFY_ISIN}') AND subject LIKE '% (${marker})';
+    DELETE FROM portfolios WHERE id = ${portfolioId};
+    COMMIT;
+  `;
+  execFileSync("psql", [E2E_PSQL_URL, "--no-psqlrc", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
 // Calls the real sweep -- Task 6's `apply_due_corporate_actions`, the same
 // function Task 7's 08:45 IST beat entry calls -- against this suite's own
 // database and Redis. Not a Celery dispatch: this suite runs no worker and
@@ -215,6 +245,14 @@ test("a corporate-action sweep adjusts a holding, cancels a stale order and cred
 
   const marker = `e2e-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   seedFixtures(portfolioId, marker);
+  try {
+    await assertTheSweep(page);
+  } finally {
+    deleteFixtures(portfolioId, marker);
+  }
+});
+
+async function assertTheSweep(page: Page): Promise<void> {
   await page.reload();
 
   // Established before the sweep runs, so what changes below is known to be
@@ -280,4 +318,4 @@ test("a corporate-action sweep adjusts a holding, cancels a stale order and cred
   // The reservation returned to cash, and the dividend credited besides --
   // both cash movements this spec's own order never caused.
   await expect(cash(page)).toHaveText(CASH_AFTER_SWEEP);
-});
+}
