@@ -1032,7 +1032,7 @@ def test_succession_detection_defaults_to_off(monkeypatch: pytest.MonkeyPatch) -
     """The default itself is the guard: a fresh deployment, or a worker that
     reloads Task 2's wiring, must not start writing successions by accident."""
     monkeypatch.delenv("PAPERBULL_SUCCESSIONS_LIVE", raising=False)
-    assert Settings().successions_live is False
+    assert Settings(_env_file=None).successions_live is False
 
 
 @respx.mock

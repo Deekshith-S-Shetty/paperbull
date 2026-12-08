@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 
@@ -9,8 +10,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
-from paperbull.config import Settings
+from paperbull.config import Settings, get_settings
 from paperbull.platform.db import make_engine, make_sessionmaker, run_migrations
+
+# Live-behaviour switches the owner turns on in the repo-root `.env`. The
+# suite must never inherit them: `Settings()` falls back to that file, so a
+# developer's flipped switch silently changes which branch a job test takes
+# (seen 2026-12-08, the day both were turned on). Environment variables beat
+# the env file in pydantic-settings, so pinning them here makes every test
+# see the class default unless it opts in explicitly (tests that need a
+# switch on pass `Settings(successions_live=True)` themselves).
+_PINNED_OFF = ("PAPERBULL_SUCCESSIONS_LIVE", "PAPERBULL_EXTENDED_ACTIONS_LIVE")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    for name in _PINNED_OFF:
+        os.environ[name] = "false"
+    get_settings.cache_clear()
 
 
 @dataclass(frozen=True)

@@ -182,7 +182,7 @@ def test_extended_actions_live_defaults_to_off(monkeypatch: pytest.MonkeyPatch) 
     """The default is the guard: the worker reloads this tree, and the first
     mf/sme fetch and pass-3 link must wait for the reviewed `WRITE=1`."""
     monkeypatch.delenv("PAPERBULL_EXTENDED_ACTIONS_LIVE", raising=False)
-    assert Settings().extended_actions_live is False
+    assert Settings(_env_file=None).extended_actions_live is False
 
 
 async def test_an_etf_action_never_links_by_its_fund_house_prefix(
