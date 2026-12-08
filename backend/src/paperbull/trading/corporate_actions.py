@@ -2982,8 +2982,10 @@ async def _carried_at_ex_date(
     held at the ex-date, split 1:5 at the switch, ₹10 a share, against the
     ₹1,000 owed. So the carried quantity is taken back through each
     factor-bearing action on the predecessor that this portfolio was applied
-    **at or before its migration** and that went ex **after** `ex_date`,
-    latest first, multiplying by the factor `adjust()` divided by, quantized
+    **at or before its migration** and that went ex **on or after**
+    `ex_date` (on the same day too, because the sweep applies a dividend
+    before a split or bonus sharing its ex-date: it was declared on the
+    pre-split count), latest first, multiplying by the factor `adjust()` divided by, quantized
     to `holdings.qty`'s 8 places, `ROUND_HALF_UP`. A factor stored to ten
     places (1/3) can leave a 1e-8 share residue, which the ledger's paise
     rounding absorbs. An application after the migration is a follower's
@@ -3006,7 +3008,7 @@ async def _carried_at_ex_date(
                 CorporateActionApplication.applied_at <= migrated_at,
                 CorporateAction.instrument_id == predecessor_id,
                 CorporateAction.price_factor.is_not(None),
-                CorporateAction.ex_date > ex_date,
+                CorporateAction.ex_date >= ex_date,
             )
             .order_by(CorporateAction.ex_date.desc(), CorporateAction.id.desc())
         )

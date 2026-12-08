@@ -1793,3 +1793,88 @@ async def test_a_pre_switch_dividend_linked_after_the_split_and_migration_pays_o
     assert await _dividend_credit(db_session, portfolio_id) == Decimal("1000.00")
     assert claimed == 1
     assert await _applications(db_session, dividend) == [portfolio_id]
+
+
+async def test_a_late_dividend_on_the_split_day_pays_on_the_pre_split_shares(
+    db_session, redis_client
+) -> None:
+    """W-R5's boundary. The ₹10 dividend goes ex the switch day itself, the
+    day the 1:5 split goes ex on the old listing. The sweep pays a same-day
+    dividend before the split (it was declared on the pre-split count), so
+    a late one is owed on the 100 shares too: **₹1,000.00**. Undoing only
+    splits dated strictly after the dividend would pay 500 x 10 = ₹5,000.00.
+    """
+    portfolio = await make_portfolio(db_session, "late-div-same-day@example.com")
+    pred, succ = await _listings(db_session, "U")
+    await _switch(db_session, pred, succ)
+    await _holding(db_session, portfolio.id, pred.id)
+    await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=LONG_AGO)
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.SPLIT,
+        subject=_SPLIT,
+        price_factor=Decimal("0.2"),
+        ex_date=EFFECTIVE,
+    )
+    await db_session.commit()
+    await apply_due_corporate_actions(db_session, FakeClock(SWITCH_MORNING), redis=redis_client)
+    assert await apply_due_successions(db_session, FakeClock(WED_1900), redis=redis_client) == 1
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 10 Per Share",
+        dividend_amount=Decimal("10.0000"),
+        ex_date=EFFECTIVE,
+    )
+    await db_session.commit()
+    portfolio_id = portfolio.id
+
+    await apply_due_corporate_actions(db_session, FakeClock(MORNING_AFTER), redis=redis_client)
+
+    assert await _dividend_credit(db_session, portfolio_id) == Decimal("1000.00")
+
+
+async def test_a_late_dividend_is_not_taken_back_through_a_bonus_applied_after_the_migration(
+    db_session, redis_client
+) -> None:
+    """W-R5 undoes only what the sweep applied **before** the migration,
+    which is all `before.qty` reflects. A continuous switch carries 100
+    shares on Thursday. A 1:1 bonus ex 09-18 on the old listing is linked
+    Friday and follows them (100 -> 200); a ₹10 dividend ex 09-15 is linked
+    Monday. At 09-15 the holder had 100: **₹1,000.00**. Taking the carried
+    100 back through the follower bonus as well would pay on 50: ₹500.00.
+    """
+    portfolio = await make_portfolio(db_session, "late-div-after-bonus@example.com")
+    pred, succ = await _listings(db_session, "T", first_close="1250.00")
+    await _switch(db_session, pred, succ)
+    holding = await _holding(db_session, portfolio.id, pred.id)
+    await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=LONG_AGO)
+    await db_session.commit()
+    holding_id, portfolio_id = holding.id, portfolio.id
+    assert await apply_due_successions(db_session, FakeClock(MORNING_AFTER), redis=redis_client)
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+        ex_date=date(2026, 9, 18),
+    )
+    await db_session.commit()
+    await apply_due_corporate_actions(db_session, FakeClock(FRI_0845), redis=redis_client)
+    assert (await _row(db_session, holding_id))[1] == Decimal("200.00000000")
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 10 Per Share",
+        dividend_amount=Decimal("10.0000"),
+        ex_date=date(2026, 9, 15),
+    )
+    await db_session.commit()
+
+    await apply_due_corporate_actions(db_session, FakeClock(MON_0845), redis=redis_client)
+
+    assert await _dividend_credit(db_session, portfolio_id) == Decimal("1000.00")
