@@ -1745,3 +1745,51 @@ async def test_a_same_day_split_and_bonus_on_the_two_listings_both_apply(
         "successor_actions",
         ["0.5000000000"],
     )
+
+
+async def test_a_pre_switch_dividend_linked_after_the_split_and_migration_pays_on_the_shares_then(
+    db_session, redis_client
+) -> None:
+    """W-R5 (the whole-branch review's I-3), with its figures. 100 shares
+    held on the old listing; a ₹10 dividend goes ex Thu 09-17. Wednesday's
+    sweep splits them 1:5 on the old listing (500), and that evening they
+    migrate. The dividend is linked only on Thursday 09-24, after both.
+
+    Owed: 100 x 10 = **₹1,000.00**, the shares held at the ex-date. The
+    carried 500 are taken back through the split the sweep applied after
+    the ex-date: 500 x 0.2 = 100. Before the fix: 500 x 10 = ₹5,000.00.
+    """
+    portfolio = await make_portfolio(db_session, "late-div-split@example.com")
+    pred, succ = await _listings(db_session, "V")
+    await _switch(db_session, pred, succ)
+    await _holding(db_session, portfolio.id, pred.id)
+    await _filled_buy(db_session, portfolio_id=portfolio.id, instrument_id=pred.id, at=LONG_AGO)
+    await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.SPLIT,
+        subject=_SPLIT,
+        price_factor=Decimal("0.2"),
+        ex_date=EFFECTIVE,
+    )
+    await db_session.commit()
+    await apply_due_corporate_actions(db_session, FakeClock(SWITCH_MORNING), redis=redis_client)
+    assert await apply_due_successions(db_session, FakeClock(WED_1900), redis=redis_client) == 1
+    dividend = await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 10 Per Share",
+        dividend_amount=Decimal("10.0000"),
+        ex_date=date(2026, 9, 17),
+    )
+    await db_session.commit()
+    portfolio_id = portfolio.id
+
+    claimed = await apply_due_corporate_actions(
+        db_session, FakeClock(MORNING_AFTER), redis=redis_client
+    )
+
+    assert await _dividend_credit(db_session, portfolio_id) == Decimal("1000.00")
+    assert claimed == 1
+    assert await _applications(db_session, dividend) == [portfolio_id]

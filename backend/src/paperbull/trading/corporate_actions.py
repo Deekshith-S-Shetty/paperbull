@@ -2964,6 +2964,60 @@ async def _follow_forward(
         seen.add(current)
 
 
+async def _carried_at_ex_date(
+    session: AsyncSession,
+    *,
+    predecessor_id: int,
+    portfolio_id: int,
+    carried_off: Decimal,
+    ex_date: date,
+    migrated_at: datetime,
+) -> Decimal:
+    """The carried-off quantity in the units held at `ex_date` (fix wave W-R5).
+
+    **The whole-branch review's I-3.** `detail.before.qty` is the predecessor
+    quantity at the migration, *after* every split or bonus the sweep applied
+    to it there. A dividend dated before such a split, linked only after the
+    migration, was credited on the post-split count: ₹5,000 for 100 shares
+    held at the ex-date, split 1:5 at the switch, ₹10 a share, against the
+    ₹1,000 owed. So the carried quantity is taken back through each
+    factor-bearing action on the predecessor that this portfolio was applied
+    **at or before its migration** and that went ex **after** `ex_date`,
+    latest first, multiplying by the factor `adjust()` divided by, quantized
+    to `holdings.qty`'s 8 places, `ROUND_HALF_UP`. A factor stored to ten
+    places (1/3) can leave a 1e-8 share residue, which the ledger's paise
+    rounding absorbs. An application after the migration is a follower's
+    (`apply_through_migration`), which never touched `before.qty`.
+
+    *Not reached:* a follower split or bonus dated before `ex_date` that is
+    applied in the same sweep. `before.qty` lacks its shares, so the dividend
+    is credited on fewer shares than were held; T4-R14's current-quantity
+    limitation, unchanged.
+    """
+    factors = (
+        await session.scalars(
+            select(CorporateAction.price_factor)
+            .join(
+                CorporateActionApplication,
+                CorporateActionApplication.corporate_action_id == CorporateAction.id,
+            )
+            .where(
+                CorporateActionApplication.portfolio_id == portfolio_id,
+                CorporateActionApplication.applied_at <= migrated_at,
+                CorporateAction.instrument_id == predecessor_id,
+                CorporateAction.price_factor.is_not(None),
+                CorporateAction.ex_date > ex_date,
+            )
+            .order_by(CorporateAction.ex_date.desc(), CorporateAction.id.desc())
+        )
+    ).all()
+    qty = carried_off
+    for factor in factors:
+        assert factor is not None  # the WHERE clause
+        qty = _quantize(qty * factor, _QTY_SCALE)
+    return qty
+
+
 async def apply_through_migration(
     session: AsyncSession,
     clock: Clock,
@@ -2980,9 +3034,12 @@ async def apply_through_migration(
     (`corporate_action_applications`, one row per action and portfolio).
 
     * **A dividend** is credited on the predecessor quantity the portfolio
-      carried off (`detail.before.qty`): the quantity it held on the old
-      listing at the migration, which is what the sweep would have met had
-      the action been swept just before it. **That is not always the
+      carried off (`detail.before.qty`), taken back through any split or
+      bonus the sweep applied to it on the old listing after the dividend's
+      ex-date (`_carried_at_ex_date`, fix wave W-R5): the quantity it held on
+      the old listing at the migration, in the units of the ex-date, which
+      is what the sweep would have met had the action been swept on time.
+      **That is not always the
       quantity held at the ex-date.** The old listing trades until its last
       session, and the fence excludes only a pair whose *whole* carried
       quantity was bought since the ex-date. So a holder who sold part
@@ -3019,17 +3076,24 @@ async def apply_through_migration(
     )
     if locked is None:
         return Application(attempted=False)
-    detail: dict[str, Any] | None = await session.scalar(
-        select(InstrumentSuccessionApplication.detail).where(
-            InstrumentSuccessionApplication.predecessor_id == action.instrument_id,
-            InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+    migration = (
+        await session.execute(
+            select(
+                InstrumentSuccessionApplication.detail, InstrumentSuccessionApplication.applied_at
+            ).where(
+                InstrumentSuccessionApplication.predecessor_id == action.instrument_id,
+                InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+            )
         )
-    )
-    if detail is None or detail.get("mode") not in (_MOVED, _MERGED):
+    ).one_or_none()
+    detail: dict[str, Any] | None = None if migration is None else migration[0]
+    if migration is None or detail is None or detail.get("mode") not in (_MOVED, _MERGED):
         raise ValueError(
             f"portfolio {portfolio_id} has no migration off instrument {action.instrument_id} "
             f"for corporate action {action.id} to follow"
         )
+    predecessor_id = action.instrument_id
+    assert predecessor_id is not None  # the migration row above was found by it
     before = detail["before"]
     carried_off = Decimal(str(before["qty"]))
     claim = await _record_application(
@@ -3045,7 +3109,14 @@ async def apply_through_migration(
             portfolio_id=portfolio_id,
             holding=None,
             amount_per_share=action.dividend_amount,
-            qty=carried_off,
+            qty=await _carried_at_ex_date(
+                session,
+                predecessor_id=predecessor_id,
+                portfolio_id=portfolio_id,
+                carried_off=carried_off,
+                ex_date=action.ex_date,
+                migrated_at=migration[1],
+            ),
         )
     factor = action.price_factor
     assert factor is not None
