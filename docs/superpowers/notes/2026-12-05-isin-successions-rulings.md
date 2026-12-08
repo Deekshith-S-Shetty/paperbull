@@ -1,7 +1,19 @@
 # ISIN successions — rulings
 
-> Written incrementally as each task closes; the ledger is git-ignored. The
-> plan's own rulings live in `docs/superpowers/plans/2026-12-05-isin-successions.md`.
+> **Closed, Task 6, 2026-12-08.** This milestone is complete on branch
+> `isin-successions`, pending the owner's merge. Every ruling in the
+> git-ignored ledger (`.superpowers/sdd/2026-12-05-isin-successions/progress.md`)
+> and in every task report has been enumerated against this file: **80
+> numbered rulings and findings** — the plan's own S-A to S-J (above, with
+> every amendment), 70 task-prefixed rulings (T1-R1..R14, T2-R1..R7,
+> T3-R1..R10, T3b-R1..R11, T4-R1..R20, T5-R1..R8), Task 1's fix-round
+> RULING 1–7, and three controller rulings (R8, R9, R10) — plus the two
+> incidents (the Postgres OOM, the printed Upstox token) and the F1–F3/N-1
+> findings folded into the rulings they informed. None were found missing
+> on this pass; T1-R1..R14 and fix-round RULING 6–7 were the one gap this
+> task found and closed. The owner's two decisions (migration `0022`
+> approved 2026-12-05; both live flags turned on 2026-12-08 06:53 IST) are
+> recorded where they happened, below.
 
 ## Why this milestone exists
 
@@ -13,7 +25,44 @@ backtests, frozen value was 59–75 % of final equity, and the live engine has
 the same defect. The owner chose to ship the repair as its own milestone
 before M3e (2026-12-05).
 
+## The plan's own rulings (S-A to S-J), and what each task amended
+
+The full text is in the plan (`docs/superpowers/plans/2026-12-05-isin-successions.md`, "Rulings this plan makes"). This is the one-line form plus every amendment a task made, so a reader does not have to cross-reference two files to know whether a rule still holds as written.
+
+- **S-A — a succession is accepted by rule, never by price; cross-prefix only from the reviewed file.** Unamended in substance. Widened in practice: fix-round R7 lists fund-house re-issues the first round missed, and Task 3b's `make corporate-actions-history` found no new successions, only orphaned actions.
+- **S-B — a factor at the switch comes from a linked action or the reviewed file, never a guess.** Amended three times: RULING 3 lets a *reviewed* entry span up to 5 no-trade sessions and carry a factor above 1 (a consolidation); RULING 4 adds the `[0.75, 4/3]` sanity band against the price jump; **T3b-R10** found that once the ETF/SME feeds were ingested, 49 of the file's 50 reviewed factors became redundant (an ingested action now covers the same switch), and `store`'s reconciliation (RULING 1) clears them rather than double-scaling.
+- **S-C — corporate actions are linked to the chain member a holder held on the ex-date.** Amended twice: **T2-R5** (fix round I-1) widens pass 2's candidate rule to the full union the plan's S-C text implies (unlinked, linked to a predecessor, or linked to a dead same-issuer non-chain instrument); **T3b-R2** adds an entirely new pass 3 for orphaned ETF/SME actions the exact-ISIN and chain passes cannot reach by any accepted succession. **T3b-R4** found a load-bearing side-effect: once a re-send can no longer clear a non-exact link (needed so TECHM's bonus survives the next morning's sync), *every* non-exact link becomes permanent — which is why demoting a succession needs a links re-check that this milestone never built (T3b-R4/T5-R6, deferred).
+- **S-D — research reads chains, fenced at `as_of`; the backtester names positions by the chain head as of `end`.** Amended: **T3-R5** admits one deliberate, accepted departure from the no-lookahead property (`listing()` is identity-only hindsight, never a price); **T3-R7**'s cost was corrected in the fix round (every fill *before* a switch pays base slippage only, not just a buy days after one); **T3-R8** admits a successor from its `effective_date` regardless of a stale `listing_date`.
+- **S-E — the live engine migrates every portfolio on a succession: user and model, active and archived.** The most-amended ruling. Task 4's **T4-R1 through T4-R20** fill in what S-E's table left implicit: one factor source (T4-R1, amended again at T4-R20 to cover duplicate filings outside the switch window); pending orders cancelled, not migrated (T4-R2); the migration waits for the predecessor's sweep (T4-R3); realised P&L and exit-plan handling at a merge (T4-R4, T4-R5); an old-listing action linked *after* the migration now follows the migrated holders as a "follower" (T4-R14 to T4-R16, the review's I-1); a consolidation pays its fraction in cash (T4-R17); a stuck migration is now visible and narrower (T4-R18, T4-R19).
+- **S-F — ordering, and "a factor applies once".** Amended by **T4-R1** (fix round M-4/T4-R20): the single-scaling guarantee holds not only inside the switch window but against any duplicate filing of the same action under both ISINs — measured as 0 such pairs on real data, but the guard is general, not window-scoped.
+- **S-G — model portfolios are admitted to corporate actions and successions now.** Unamended; confirmed by fixtures only (no model portfolio exists yet), cost "none known" stands.
+- **S-H — breadth is not re-stitched, and its stored history is not rewritten.** Unamended. Still owned by "whoever next refits the mood score" (deferred note).
+- **S-I — demergers and missing continuous-switch actions are out of scope, priced, and owned.** Unamended in scope, but its residue grew with measurement: Task 3's exit run found JSLHISAR (merger, no successor); Task 5's found GSKCONS, HDFC and JBCHEPHARM (mergers, no successor) and, separately, **T5-R4** found that the R10(b) `prev_close`-continuity exemption cannot distinguish a demerger from a real price move — 4 of 7 exempt days are NSE-recorded demergers (BSOFT, ABREL, SUVEN, RAYMOND), all understating `midcap150_mom50`'s CAGR under S-I's own cost.
+- **S-J — where the code lives; `trading` reads `instrument_successions` only through a `market_data` service function.** Amended by addition, never violated: research needed `active_successions` beyond the named `successor_of`/`chain_members` (T3-R1); trading needed `successions_into` (any status) and `last_session` beyond those same two (Task 4 interface drift). The one-way read edge itself was never crossed.
+
 ## Task 1 — successions, migration 0022, the reviewed file, the dry run
+
+### First round — interface drift and rulings (T1-R1 to T1-R14)
+
+Commit `18898d3`. The plan's signatures and scope drifted from the implementation in fourteen places, each recorded as a ruling rather than silently reconciled.
+
+- **T1-R1, signature drift.** The plan writes `store(session, scan, reviewed, *, clock)` and `load_reviewed(path)` that "checks both ISINs exist, adjacency holds" — a check only the database can run. The tree splits this: `load_reviewed(path)` is sync and static (fields, factor range, the `UNREVIEWED` marker refused, no duplicates); `scan(session, reviewed=(), *, strict=True)` runs every data check (ISIN known, `nse_equity`, has bars, adjacency, `effective_date`, the symbol if given); `store(session, scan, *, clock)` takes no separate `reviewed` argument, because `scan` already consumed it. `SuccessionScan` also gains `manual`, `conflicts` and `rejected_reviewed`. *Cost if wrong:* Tasks 2 and 5 call the tree's signatures, not the plan's — and did.
+- **T1-R2, the issuer clause.** "Same symbol or issuer through `instrument_symbol_changes`" is implemented as: the two instruments' symbol sets (current symbol plus every old/new name in history) intersect. Adds 3 auto pairs on real data (406, not 403): PHILIPCARB→PCBL (2018-04-20), LAL→MONTEIL (2024-03-28), HEG→HEGAM (2024-10-18). *Cost if wrong:* a pair whose symbols met only at different times could be accepted, but adjacency and prefix still have to hold on top, so it would still be the same issuer on adjacent sessions.
+- **T1-R3, what reaches review.** A candidate is an ordered pair sharing a symbol or prefix that fails **exactly one** clause. A pair failing two or more clauses is neither stored nor listed — a reused symbol after a gap by another issuer is invisible to the dry run by design, not an oversight. A candidate whose end an accepted pair already claims is dropped (keeps a chain's A→C off the list). *Cost if wrong:* a true succession failing two clauses (a rename across a suspension gap) never surfaces for a human to add.
+- **T1-R4, the coverage predicate — load-bearing for Task 2.** "Linkable by Task 2's rule" is `action_matches_chain`: an action's ISIN equals a member's ISIN, or its symbol is any of the pair's symbols, or it shares a 9-character prefix **with an `INE` member only** — an `INF` prefix alone never matches, because it names the fund house, not the issuer. **Task 2's pass 2 calls this same predicate**, so the scan and the linker can never disagree about what covers a switch; disagreement there is exactly how a reviewed factor could double-scale (S-F). Real data: 0 conflicts between a reviewed factor and a covering action. *Cost if wrong:* a double or a missing scaling at the switch.
+- **T1-R5, a reviewed `factor: null` resolves a jump.** The plan says only "a reviewed factor promotes". A `factor: null` entry also promotes `needs_factor` to `active` with `price_factor NULL`, for a switch whose jump is the split itself going ex on the predecessor's last session (APOLSINHOT, PTL, ABSLNN50ET, BSLNIFTY). *Cost if wrong:* a null on a real switch-day split leaves it unscaled; the evidence for each is quoted in the file.
+- **T1-R6, HDFCNEXT50/HDFCMID150's first factor (superseded).** The record reads "418.18 → 41.81" / "115.95 → 11.59", giving 0.0999808695 / 0.0999568780 at face value, probably a truncated 1:10. **Superseded by fix-round RULING 5**, which sets both to `"0.1"` outright.
+- **T1-R7, the reviewed file's scope.** The plan's first content was 17 cross-prefix ETF pairs; the shipped file also holds 39 same-prefix `needs_factor` pairs (26 ETF, 13 equity) from records already in hand, so a second round of NSE requests was not needed. *Cost if wrong:* a bad record gives a bad factor; every record is quoted so it can be audited line by line.
+- **T1-R8, `rule` stays `auto` when the factor comes from review.** `rule` records *how the pair was accepted*, not where the factor came from; the factor's provenance is appended to `evidence` ("; reviewed: …"). *Cost:* a reader filtering `rule = 'manual'` to find every reviewed factor misses these — filter on `evidence` instead.
+- **T1-R9, a reviewed entry overrides an auto pair sharing an end.** The auto pair is dropped and listed under `conflicts`. Real data: 0 such conflicts.
+- **T1-R10, applications ORM and index.** Task 1 ships 0022's `instrument_succession_applications` table with no ORM — Task 4 adds `InstrumentSuccessionApplication` to `trading/models.py`, with a named PK and `ix_instrument_succession_applications_portfolio` (every portfolio delete cascades here, the same reasoning as 0019). *Cost:* none.
+- **T1-R11, the nightly hook is lenient; the CLI is strict.** `detect_successions` runs `strict=False`: it logs and skips a reviewed entry the data cannot yet support, rather than raising. `run_successions` (the CLI, `make successions`) is strict. *Cost:* a broken reviewed entry is visible only in the worker log until the next dry run.
+- **T1-R12, the dry run cannot preview `store` (superseded).** Not reading `instrument_successions` lets the dry run run before O1, but it cannot say what `store` would insert, promote, clear or skip against existing rows. **Superseded by the fix round's RULING 1**, which adds `plan_store` once `0022` exists.
+- **T1-R13, only `active` successions are visible to research and trading.** `successor_of` and `chain_members` filter `status = 'active'`; a `needs_factor` link breaks the chain, which is the enforcement mechanism for S-B's "not stitched, not applied". `successor_of` returns the immediate successor, never the chain head. *Cost if wrong:* an uncovered switch would be stitched or applied before a human reviews its factor.
+- **T1-R14, the jump ratio's exact definition.** Ratio = successor's first open ÷ predecessor's last close, band **[0.9, 1.1] inclusive**. Pre-flight 1 found the new ISIN's first `prev_close` equals the old ISIN's raw last close in 420 of 420 pairs, so this is literally S-B's "open ÷ prior close". *Cost:* none; this is the definition every other ruling assumes.
+- **Database-rule note.** The `CLAUDE.md` on disk at the time said never write to `paperbull`; `dispatch-common` said writes were allowed. It did not matter for Task 1: every real-data touch was a read (`SET TRANSACTION READ ONLY` / `BEGIN READ ONLY`), and nothing was migrated until O1.
+
+### Fix round (opus review: approved, with findings) — RULING 1 to RULING 7
 
 - **R1. Storing reconciles; it does not only insert.** When a corporate
   action is ingested later and covers a switch that a reviewed factor
@@ -34,7 +83,28 @@ before M3e (2026-12-05).
   adjustment. That refuses any 2× or 10× typo; it does not catch 1:4 typed
   for 1:5.
 - **R5. HDFCNEXT50 and HDFCMID150 use a factor of 0.1.** The record's
-  two-decimal face values divide to 0.09998.
+  two-decimal face values divide to 0.09998. Supersedes T1-R6.
+- **R6. Tests for the two auto clauses the first round had not witnessed.**
+  `[security-type]` (the same issuer, a different security-type suffix,
+  `INE001A07012`) and `[old-asset_class]` (a predecessor that is an index).
+  Both mutations now fail a named test. *Cost if wrong:* a reused-ISIN
+  security-type suffix, or an index treated as a tradeable predecessor,
+  would have been silently accepted.
+- **R7. The dry run's "lists every candidate" claim is corrected, and the
+  list widened to fund-house re-issues.** It previously missed pairs
+  failing *both* `symbol` and `prefix` entirely (M3c's trap: two `INF` ETFs
+  of one fund house, adjacent). These are now listed, but **only when
+  NSE's `prev_close` states continuity** — otherwise they are noise (two
+  unrelated ETFs from the same house, adjacent by coincidence). Measured on
+  `paperbull`: 53 such pairs, exactly **7** continuous
+  (ICICIGOLD→GOLDIETF, NETFNV20→NV20BEES, HDFCMFGETF→HDFCGOLD,
+  HDFCNIFETF→HDFCNIFTY, GOLDSHARE→GOLDBETA, UTINEXT50→NEXT50BETA,
+  UTINIFTETF→NIFTYBETA), all 7 listed, the other 46 correctly excluded.
+  The module docstring now states what is *not* listed: any other pair
+  failing two clauses. *Cost if wrong:* a true fund-house transfer stays
+  invisible to the dry run (too narrow), or two unrelated ETFs get offered
+  as a candidate (too wide, a reviewer's time wasted, not a stored error —
+  review-list entries are never auto-accepted).
 - **No factor is ever inferred from a price ratio.** Every reviewed factor
   cites an NSE record. JSLL and GICL have none, so they stay `needs_factor`
   and are not stitched.
@@ -921,3 +991,37 @@ Both `successions_live` and `extended_actions_live` remain OFF: the owner's deci
 - JBCHEPHARM `INE572A01036`: last bar 2026-07-16; no successor listing; unverified against an NSE record.
 
 The stored tables reproduce Task 3b's overlay figures (`nifty200_mom30` 0.1577, `lowvol50` 0.1114, `dual_momentum` 0.1510 to 12-04). **These are the clean figures for M3e's ranking window.** Pre-flight 3's figures were all contaminated. The 2018 window, for example, went from `nifty200_mom30` 0.1197 / 0.4190 to 0.1576 / 0.3870, and `clenow_momentum` from 0.0227 to 0.0405.
+
+## Both flags turned on, 2026-12-08 06:53 IST (owner approved)
+
+`PAPERBULL_SUCCESSIONS_LIVE=true` and `PAPERBULL_EXTENDED_ACTIONS_LIVE=true` were appended to the root `.env` (git-ignored), and the worker and beat containers were recreated (`docker compose ... up -d --no-deps worker beat`) because both settings are `lru_cache`d — a running container does not pick up an `.env` change without a restart. Verified in the worker, by reading only the two flag names (never a full `Settings()` dump, per the never-print-environment rule): both `True`. The first live runs are the 07:30 corporate-action sync, the 08:00 instruments sync, and the 08:45 apply; a background watch was set on them.
+
+Everything this ruling log describes as "inert until `successions_live`" or "until the setting is turned on" is, from this timestamp, live: the nightly detection and re-link passes, the 08:45 sweep→migrate→sweep sequence, the evening post-`eod_ingest` migration, the order refusal on a superseded listing, and the ETF/SME feed plus pass 3. With 0 holdings, 0 pending orders and 0 watchlist rows on any superseded instrument at the time of Task 5's write (and no new ones created since — read-only checks before this task's gate confirm the same), the first live runs claimed 0 migrations, exactly as `dry_run_successions` predicted. The next switch on a genuinely held position is the first real test of S-E's table outside a fixture.
+
+## Task 6 — the ruling log, the deferred note, docs, and the gate
+
+This task's own work: enumerated every ruling above against the ledger and every task report (the count is in the closing header); found and closed the one real gap (Task 1's first-round T1-R1..R14 and fix-round RULING 6–7 were entirely absent); added the S-A–S-J summary with amendments; wrote the deferred note; added the README section; updated the four skill files the dispatch named. No code changed. The gate figures are reported in `.superpowers/sdd/2026-12-05-isin-successions/task-6-report.md`.
+
+- **T6-R1. The owner's own flag flip (06:53 IST) makes a plain gate run report 2 failures that are not a regression.** `config.py`'s `Settings` reads the repo-root `.env` as a fallback, and that file now sets `PAPERBULL_SUCCESSIONS_LIVE=true`/`PAPERBULL_EXTENDED_ACTIONS_LIVE=true` for the live worker. Two tests —
+  `test_extended_actions_live_defaults_to_off` and
+  `test_succession_detection_defaults_to_off` — probe the *compiled-in*
+  default by deleting the OS environment variable
+  (`monkeypatch.delenv(..., raising=False)`) and constructing a bare
+  `Settings()`. `delenv` clears only the OS-level override; pydantic-settings
+  still falls through to the `.env` file's value, which is now `true`, so
+  both assertions (`is False`) fail. Confirmed by isolating the cause:
+  prefixing the run with `PAPERBULL_SUCCESSIONS_LIVE=false
+  PAPERBULL_EXTENDED_ACTIONS_LIVE=false` (an OS-level override, which *does*
+  take precedence over the `.env` file) brings the suite to **1,660 passed,
+  0 failed**; without it, the same suite is **1,660 passed, 2 failed**,
+  every other test unaffected. *Cost if wrong (i.e., if this explanation
+  were wrong):* a real regression would be masked as an environment
+  artifact. Ruled out here by isolating exactly which two tests fail, why
+  (`delenv` cannot reach a `.env`-file value), and reproducing both the
+  failing and passing states on demand. **Not fixed in this task** (Task 6's
+  scope is docs and the gate, not a source change): the two tests' own
+  fixture should probe `Settings.model_fields[...].default` directly, or
+  construct `Settings(_env_file=None)`, neither of which depends on the
+  ambient `.env`. **Owner:** whoever next touches either test file, or
+  reviews this milestone's final gate. Added to `constraints.md` so a future
+  session does not re-diagnose this from scratch.

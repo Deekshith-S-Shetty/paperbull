@@ -1,6 +1,6 @@
 # Architecture: where things live
 
-Verified 2026-12-02. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async · Alembic · PostgreSQL + TimescaleDB · Redis · Celery + Beat (IST crontabs) · pytest + Hypothesis + testcontainers · ruff · `mypy --strict`. Frontend: React 19 · Vite · TS strict · TanStack Query 5 · Tailwind 4 · lightweight-charts · Vitest + RTL · Playwright.
+Verified 2026-12-08. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async · Alembic · PostgreSQL + TimescaleDB · Redis · Celery + Beat (IST crontabs) · pytest + Hypothesis + testcontainers · ruff · `mypy --strict`. Frontend: React 19 · Vite · TS strict · TanStack Query 5 · Tailwind 4 · lightweight-charts · Vitest + RTL · Playwright.
 
 ---
 
@@ -23,8 +23,8 @@ Verified 2026-12-02. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 |---|---|
 | `calendar/` | Trading calendar and holidays. |
 | `candles/` | `candles_daily`, `candles_1m`, and `queries.py` — `Candle`, `apply_price_factors`, `average_daily_traded`. |
-| `corporate_actions/` | Actions and `price_factors`. **Read its docstring before touching prices** — the factor is a reciprocal. |
-| `instruments/` | `Instrument`, symbol-change history. |
+| `corporate_actions/` | Actions and `price_factors`. **Read its docstring before touching prices** — the factor is a reciprocal. `service.py`'s `link_instruments` runs three passes: exact ISIN match; a succession-aware re-link to the chain member a holder actually held on the ex-date (ISIN successions, gated `successions_live`); a third pass linking an orphaned ETF/SME action by issuer prefix, symbol and session (gated `extended_actions_live`). `history.py` (ISIN successions Task 3b): ingests NSE's `mf` (ETF) and `sme` corporate-action feeds, which the nightly sync never fetched before. `make corporate-actions-history [WRITE=1]`. |
+| `instruments/` | `Instrument`, symbol-change history. `successions.py` (ISIN successions): the rule that decides which two listings are one company (same issuer, adjacent trading sessions, same 9-character ISIN prefix — never a price move), the reviewed file (`successions_reviewed.yaml`, the only route for a cross-prefix pair or an uncovered factor), `scan`/`store`/`detect_successions`, and the service functions `research` and `trading` read through (`successor_of`, `chain_members`, `active_successions`, `successions_into`). `make successions [WRITE=1]`. |
 | `series/` | `market_series` — index levels, India VIX, FII/DII flows, PCR, global cues. `keys.py` holds the canonical series keys. `repository.py` has `upsert_points` (an authoritative source, which overwrites) and `insert_missing_points` (a gap-filler, which never overwrites). |
 | `flow_history.py` | FII/DII history from Trendlyne's dated pages, insert-only with `source="trendlyne"`. It is both the one-off backfill (`make flow-history [START=… END=…] [WRITE=1]`) and the weekly gap-fill job `flow_gap_fill` (Saturday 10:30 IST), which refuses to write if Trendlyne and NSE stop agreeing. |
 | `breadth.py` (M3b) | Market breadth for the mood score (Ruling R-H): advance/decline fraction, % above the 50-/200-DMA, new-highs-minus-lows. Computes from `candles_daily` and writes into `market_series` under `breadth:*` keys (`source="computed"`; a recompute is authoritative). Compares **PIT-normalised** closes (`y_d = close_d / C(d)`, `C(d)` the product of split/bonus `price_factor`s with `ex_date <= d`), never the raw `prev_close` column, because 264 of 268 split/bonus ex-dates carry an unadjusted `prev_close` that would score every split as a decline. |
@@ -39,6 +39,8 @@ Verified 2026-12-02. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 
 Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchmark, watchlist, corporate-action application. Key files a researcher ends up reading: `charges.py` (`charge_breakdown`), `pricing.py` (`apply_slippage`, `align_to_tick`), `fills.py` (the quantization order the backtester must match), `enums.py` (`PortfolioKind`, `OrderSide`, `TriggerReason`), `sweeps.py` (scheduled trigger sweeps).
 
+**ISIN successions** extended `corporate_actions.py` with `apply_due_successions`/`migrate_portfolio`/`dry_run_successions`: every portfolio (user or model, active or archived) holding a superseded instrument is migrated to its successor in place — quantity and cost rescaled by the switch's factor when one applies, pending orders cancelled, a consolidation's fraction paid as cash in lieu, watchlist entries moved. `validation.py` refuses a new order on a superseded listing. `_candidate_portfolios` no longer filters `kind = user` — this is also what admits model portfolios to the corporate-action applier generally, ahead of M3e.
+
 ### `research/` — added by M3a, extended by M3c
 
 | module | responsibility |
@@ -46,7 +48,8 @@ Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchm
 | `numeric.py` | **The only `Decimal`↔`float` boundary.** `to_float`, `from_float`, and the scale constants. |
 | `universe.py` | `universe_at(session, as_of)` — the survivorship-free, point-in-time tradeable universe. Excludes indices. |
 | `index_universe.py` | `index_universe_at(...)` — point-in-time reconstruction of an index's membership, ranked by mean turnover over the **market's** last `lookback_days` sessions (the distinct `candles_daily.trade_date`s ≤ `as_of`), so a name that stopped trading drops out. One grouped query, not one per member. Does **not** use `average_daily_traded`, which the live engine shares. A declared approximation; see [phases.md](phases.md). |
-| `pit.py` | `PointInTimeData` — the lookahead-safe accessor. `candles`, `candles_since`, `universe`, `index_universe`, `index_series`, all `async`, all fenced at `as_of`. |
+| `pit.py` | `PointInTimeData` — the lookahead-safe accessor. `candles`, `candles_since`, `universe`, `index_universe`, `index_series`, all `async`, all fenced at `as_of`. Since ISIN successions, `candles`/`candles_since` stitch a chain's members (predecessor then successor) into one adjusted series, and `listing(isin)` resolves an ISIN to whichever chain member is trading at `as_of` — the one accessor that is deliberately hindsight-identity-only (never a price), because resolving "which listing did this ISIN mean" needs the reviewed file's later knowledge. |
+| `chains.py` (ISIN successions) | `chain_at(session, instrument_id, as_of)` and `canonical_ids(session, ids, *, end)` — every accessor in `research` reads a succession chain through here, never `instrument_successions` directly (§2.2). Fenced at `effective_date <= as_of`; `chain_at` delegates so the AST lookahead fence in `pit.py` cannot see it, and its docstring names the one behavioural (Hypothesis) test that is its only cover. The backtester names a position by the chain's **head as of `end`** — a fact known only at the simulation's own `end`-dated price path, never fed back into a strategy. |
 | `strategy.py` | §5.7's `Strategy` Protocol, `TargetPosition`, `Horizon`, `RebalanceSchedule`. Types only. |
 | `factors.py` | Scoring primitives the entrants share: `level_return` (the single return body, over bare levels — `dual_momentum` scores index series with it), `total_return` (delegates to it, over candles), `realised_volatility`, `risk_adjusted_momentum`, `regression_slope_r2`, `average_true_range`. |
 | `costs.py` | Bridges the engine's own `charge_breakdown` into a per-trade cost. **No rate tables of its own.** |

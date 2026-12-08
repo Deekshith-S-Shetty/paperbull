@@ -41,7 +41,7 @@ The full list, with the gate commands that *are* safe, is in [references/constra
 
 ## State at a glance
 
-Verified 2026-12-02. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
+Verified 2026-12-08. **Re-derive rather than trust this table** — `git log --oneline -15` and `ls docs/superpowers/notes/` are the current truth.
 
 | milestone | state |
 |---|---|
@@ -49,9 +49,10 @@ Verified 2026-12-02. **Re-derive rather than trust this table** — `git log --o
 | M1 Market data (M1a, M1b) | merged |
 | M2 Paper trading (M2a–M2e) | merged |
 | **M3a** Strategy interface, point-in-time data, costed backtester | **merged** |
-| **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`) |
+| **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`). Its multi-year real-data figures were contaminated by the ISIN-successions defect below; see phases.md |
 | **M3b** Market Mood Score | **merged** 2026-12-03 (fast-forward to `ba3e50c`). Migration `0021` applied, nightly job live, scored from 2022-01-03. Every fold since 2022 weights VIX alone. See phases.md |
-| M3c follow-on: model portfolios + Arena leaderboard | not started; **next buildable** (needs only M3c) — also the likely owner of `mom_regime`'s small remaining blocker now that M3b is done |
+| **ISIN successions** (price continuity across a listing's ISIN change) | **complete on branch `isin-successions`, pending the owner's merge to `main`.** Both live flags on since 2026-12-08 06:53 IST. See phases.md |
+| **M3e** model portfolios + Arena leaderboard | not started; **unblocked once ISIN successions merges** — it depends on that milestone (a model portfolio holding a stock through a split must not freeze), and is also the likely owner of `mom_regime`'s small remaining blocker |
 | M3d Recommendations | not started; **unblocked**, since M3b and M3c are both merged |
 | M4 ML models · M5 Sentiment · M6 AI explanations | not started |
 

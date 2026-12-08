@@ -721,6 +721,17 @@ The decisions this milestone took against its own plan and against the spec
 are in `docs/superpowers/notes/2026-11-22-m3c-rulings.md`; what it left undone
 is in `docs/superpowers/notes/2026-11-24-m3c-deferred.md`.
 
+**A note on real-data figures from this section's entrants.** Any multi-year
+CAGR, drawdown or frozen-position figure measured against real data for
+`nifty200_mom30`, `midcap150_mom50`, `lowvol50`, `clenow_momentum` or
+`dual_momentum` **before 2026-12-05 is contaminated** by the ISIN-successions
+defect described below: a held name that moved to a new ISIN mid-run froze
+at its pre-switch close instead of continuing. No such figure is quoted in
+this section (this project reports a real-data figure as a measurement,
+with its query, never baked into prose that would go stale), but if one is
+ever found quoted elsewhere dated before that fix, treat it as pre-repair.
+The clean figures are in "Price continuity across ISIN changes" below.
+
 ## Market Mood Score (M3b)
 
 **§6.2's Market Mood Score: every component as a rolling 3-year percentile,
@@ -800,3 +811,84 @@ warm up before that.
 The decisions this milestone took against its own plan and the spec are in
 `docs/superpowers/notes/2026-11-30-m3b-rulings.md`; what it left undone is in
 `docs/superpowers/notes/2026-12-02-m3b-deferred.md`.
+
+## Price continuity across ISIN changes (ISIN successions)
+
+**NSE routinely moves a listing to a new ISIN -- a face-value split, a
+fund-house transfer, a consolidation -- about five times a month, and
+`instruments` is keyed by ISIN.** Before this milestone, that cut every
+affected company's price history in two: the backtester carried a held
+name at its pre-switch close forever, and the live engine would have done
+the same to a real holding. Measured on 2018-2026 real-data runs, frozen
+positions reached **58.6 % of `nifty200_mom30`'s final equity and 75.3 % of
+`clenow_momentum`'s** before the repair -- every multi-year figure this
+project had published was contaminated by it. **The clean, post-repair
+figures for every M3c entrant, in every measured window, are in
+`docs/superpowers/notes/2026-12-05-isin-successions-rulings.md`** (Task 5's
+exit measurement), not reproduced here because a quoted figure goes stale
+the moment someone re-runs the backfill.
+
+**What changed for a holder.** On the first corporate-action run after NSE
+moves a listing, a succession is detected (by rule -- same issuer, adjacent
+trading sessions, the same 9-character ISIN prefix -- never by a price
+move, because a crash, a demerger and a split all look alike at the price
+alone) and, once reviewed where the rule alone cannot decide (a cross-prefix
+fund-house transfer, or a jump with no covering split/bonus), the live
+engine migrates every portfolio that holds it:
+
+- **An open holding moves to the new ISIN in place** -- same row, same
+  `opened_at`, same realised P&L, same exit plan, with quantity and prices
+  rescaled by the switch's factor when one applies. If the portfolio
+  already held the new listing too, the two rows merge (quantity summed,
+  cost weighted).
+- **Pending orders on the old listing are cancelled**, the same way a split
+  or bonus already cancelled a stale limit order, with their reserved cash
+  released. A new order on a superseded ISIN is refused outright: *"`<symbol>`
+  now trades under ISIN `<new>`; trade the current listing."*
+- **A consolidation (a factor above 1, such as a 10-for-1 share
+  consolidation) pays the fractional remainder in cash** at the new
+  listing's first close, rather than leaving an unsellable fractional
+  share.
+- **Watchlist entries move** to the new listing. **Orders, fills, the
+  ledger and snapshots stay on the old ISIN** -- they are the immutable
+  record of what happened to that listing, and the blotter still reads the
+  same symbol throughout.
+- **Model portfolios (`kind = 'model'`) are migrated too**, the same as a
+  user's -- this milestone is also what admits model portfolios to the
+  corporate-action applier generally, ahead of M3e.
+
+Research reads one continuous, adjusted price history across a succession:
+`universe_at` replaces a superseded listing with its successor rather than
+dropping it (a true delisting is unaffected -- it still stays, survivorship-free),
+and the backtester names a position by the chain's head, so a strategy
+holding a stock through a switch is never forced to sell it for lack of a
+price.
+
+**The commands:**
+
+```bash
+make successions [WRITE=1]                 # detect successions; dry run by default
+make corporate-actions-history [WRITE=1]    # ingest NSE's ETF and SME action feeds, link orphaned actions
+```
+
+Both are dry runs inside `SET TRANSACTION READ ONLY` unless `WRITE=1` is
+given, print what they would do before doing it, and are not gated on `up`
+(the same reasoning as `make mood-history`).
+
+**The two settings**, both environment-variable gated and both on in this
+environment since 2026-12-08 06:53 IST (owner approved):
+
+| setting | env var | gates |
+|---|---|---|
+| successions live | `PAPERBULL_SUCCESSIONS_LIVE` | nightly succession detection, the corporate-action linker's second pass, the 08:45 and post-ingest engine migration, the superseded-listing order refusal |
+| extended actions live | `PAPERBULL_EXTENDED_ACTIONS_LIVE` | the nightly ETF (`mf`) and SME corporate-action feeds, and the linker's third pass (an orphaned action linked by issuer prefix, symbol and session) |
+
+Both are `lru_cache`d, so turning either on for a running worker needs the
+container recreated, not just the environment variable changed.
+
+The decisions this milestone took against its own plan and the spec, what a
+holder sees at a switch in full, and the clean post-repair backtest figures
+are in `docs/superpowers/notes/2026-12-05-isin-successions-rulings.md`; what
+it left undone -- including four merged or delisted names with no successor,
+two unsourced `needs_factor` pairs, and a parser gap on two SME bonus
+subjects -- is in `docs/superpowers/notes/2026-12-08-isin-successions-deferred.md`.

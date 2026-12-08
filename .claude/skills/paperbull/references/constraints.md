@@ -12,6 +12,9 @@ Two kinds. **Environment constraints** protect the owner's running system and ar
 - **Never** touch ports **8000** (API) or **5173** (web).
 - **Never** run `make backfill`. It depends on `up`, runs for hours, and is the owner's call.
 - **Testcontainers are safe** and are how the test suite runs. Playwright run directly is isolated on ports 8001/5174 against `paperbull_e2e` and Redis db 2/3.
+- **Never send a large literal list or an unbounded join against `candles_daily` to `paperbull`.** `candles_daily` is a TimescaleDB hypertable. On 2026-12-05, a 918-pair `(instrument_id, trade_date) IN (...)` list sent to it inside a read-only dry run got the Postgres backend OOM-killed (the container is capped at 1.92 GiB); it restarted in 0.24 s with no data lost only because the transaction was `READ ONLY`. **Batch by primary key, or bound by date range and instrument, and try a query on a small slice first.** A session calendar or a factor table should be loaded once with a `GROUP BY`, never probed with one query per date.
+- **Never print a container's environment or a `Settings()` object.** A review step once printed the worker's live environment, including the Upstox access token, into its own tool output (2026-12-05/06) — not written to any committed file, but visible outside version control, and the token needed rotating. Check one flag by name (`get_settings().successions_live`, for example) if you must verify it is set; never dump the whole object or `env`/`printenv` the container.
+- **The root `.env` file backs `Settings()` for a local `pytest` run too, not only the containers.** `config.py` points `env_file` at the repo root `.env`, and pydantic-settings falls through to a `.env` value whenever the OS environment doesn't override it — including after `monkeypatch.delenv(...)`, which clears only the OS variable. Since 2026-12-08 06:53 IST the root `.env` sets `PAPERBULL_SUCCESSIONS_LIVE=true` and `PAPERBULL_EXTENDED_ACTIONS_LIVE=true` for the live worker, so a plain `cd backend && uv run pytest` now fails exactly `test_extended_actions_live_defaults_to_off` and `test_succession_detection_defaults_to_off` (both assert the compiled-in default via `delenv`, which the `.env` file still overrides). This is an environment artifact, not a regression — prefix the gate with `PAPERBULL_SUCCESSIONS_LIVE=false PAPERBULL_EXTENDED_ACTIONS_LIVE=false` to isolate a run from it, and do **not** edit the root `.env` to work around it (it backs the live worker and beat containers).
 
 ### The gate, as individual legs that are safe to run
 
@@ -57,6 +60,10 @@ cd frontend && npx playwright test   # isolated on 8001/5174
 ### Corporate actions
 
 **`price_factor` is the reciprocal** of §3.4's ratio: `qty ÷ factor`, `avg_cost × factor`. `Bonus 1:1` → `0.5` **doubles** a position; `Bonus 2:1` → `1/3` **triples**; a ₹10→₹2 split → `0.2` ×5. Reading §3.4's wording literally against the stored column **inverts every field**. `trading/corporate_actions.py`'s module docstring explains this at length — read it before touching prices.
+
+### ISIN successions
+
+**An `instrument_id` is a listing, not a company.** NSE moves a listing to a new ISIN — a face-value split, a fund-house transfer, a consolidation — about five times a month, and `instruments` is keyed by ISIN. Before this rule was enforced in code, a held or backtested position that crossed such a switch froze at its pre-switch close forever: measured on real data, that was **58.6–75.3 % of an M3c entrant's final equity**. **Always follow `instrument_successions` before treating two different ids as two different companies**, and never read or write it directly outside `market_data` — go through its service functions (`successor_of`, `chain_members`, `active_successions`, `successions_into`), the same one-way edge §2.2 draws around every other table. A succession is accepted **by rule** (same issuer, adjacent trading sessions, the same 9-character ISIN prefix) **or by a reviewed file**, never by a price move alone — a crash, a demerger and a split all look alike at the price.
 
 ### Trading
 

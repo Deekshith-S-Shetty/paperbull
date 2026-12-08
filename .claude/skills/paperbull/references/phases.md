@@ -1,6 +1,6 @@
 # Phases: what is built, what is next, what is blocked
 
-Verified 2026-12-02. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
+Verified 2026-12-08. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
 
 Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **ruling log** and usually a **deferred note** in `docs/superpowers/notes/`. Read the ruling log before touching a milestone's code — it is the only record of why the code departs from its own plan.
 
@@ -19,8 +19,9 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M2d** Snapshots and benchmark | `2026-10-17-m2d-snapshots-and-benchmark.md` | `2026-10-23-m2d-rulings.md`, `2026-10-17-m2d-deferred.md` |
 | **M2e** Corporate actions | `2026-10-30-m2e-corporate-actions.md` | `2026-10-30-m2e-rulings.md`, `2026-11-01-m2e-deferred.md` |
 | **M3a** Strategy interface, point-in-time data, costed backtester | `2026-11-03-m3a-strategy-backtester.md` | `2026-11-14-m3a-rulings.md`, `2026-11-14-m3a-deferred.md` |
-| **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md` |
+| **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md`. **Its multi-year real-data figures were measured again under ISIN successions and found contaminated — see that milestone's section below** |
 | **M3b** Market Mood Score (merged 2026-12-03) | `2026-11-29-m3b-market-mood.md` | `2026-11-30-m3b-rulings.md`, `2026-12-02-m3b-deferred.md`, `2026-11-25-m3b-preflight-decisions.md` |
+| **ISIN successions** — price continuity across a listing's ISIN change (complete on branch `isin-successions`, 2026-12-08; not yet merged) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md` (80 numbered rulings and findings), `2026-12-08-isin-successions-deferred.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
 
@@ -215,11 +216,41 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 
 ---
 
-## After M3c
+## ISIN successions: complete on branch `isin-successions`, 2026-12-08, not yet merged
+
+Plan `docs/superpowers/plans/2026-12-05-isin-successions.md`. Split out of the model-portfolio + leaderboard plan on 2026-12-05 (that plan's own pre-flight found this defect), and finished first because **M3e depends on it being merged**.
+
+**Why this exists.** `instruments` is keyed by ISIN, and NSE routinely moves a listing to a new ISIN — a face-value split, a fund-house transfer, a consolidation — about five times a month. Before this milestone, that cut a held company's price history in two: a backtested or live holding carried through such a switch froze at its pre-switch close forever, rather than continuing. Measured on 2018–2026 real-data runs, frozen positions reached **58.6 % of `nifty200_mom30`'s final equity and 75.3 % of `clenow_momentum`'s** — **every M3c multi-year real-data figure published before 2026-12-05 was contaminated by this.**
+
+| task | state |
+|---|---|
+| 1 successions: migration `0022`, the rule, the reviewed file, the dry run | complete, reviewed, fix round |
+| 2 the linker follows successions | complete, reviewed, fix round |
+| 3 research reads chains | complete, reviewed, fix round |
+| 3b (controller-added) ETF/SME corporate-action ingestion, a third link pass | complete, reviewed, fix round |
+| 4 the engine follows successions, admits model portfolios to the applier | complete, reviewed, fix round |
+| 5 the real-DB dry run, the writes, the exit measurement | complete |
+| 6 ruling log, deferred note, docs, gate | **complete** |
+
+**The real writes are done** (2026-12-07): 450 successions stored (404 auto, 44 manual/reviewed, 2 `needs_factor`, unsourced), 2,933 ETF/SME corporate-action rows ingested, 1,568 actions re-linked to the chain member a holder actually held. **Both live flags are on since 2026-12-08 06:53 IST** (owner approved): `PAPERBULL_SUCCESSIONS_LIVE` and `PAPERBULL_EXTENDED_ACTIONS_LIVE`. At the time of the write, no live portfolio held anything on a superseded instrument, so the first flag-on runs claimed 0 migrations — the next genuine switch on a held position is the first live test of this milestone's engine half outside a fixture.
+
+**The clean figures, and why M3c's are not quoted here.** Task 5's exit measurement re-ran every M3c entrant over three windows (ten years, from 2018, from 2022) against the repaired, stored tables. Frozen value fell from M3c's 58.6 %/75.3 % to under 0.5 % for every entrant except two names that merged into a different issuer with no successor listing (out of this milestone's scope by design — see its deferred note). **The actual clean numbers are measurements, not facts to copy into a reference page** — this project's own rule is to quote a figure with its query and date, never let it go stale in prose. Read `docs/superpowers/notes/2026-12-05-isin-successions-rulings.md`'s Task 5 section for the full table, or re-run `task-5-artifacts/measure.py` for a fresh one.
+
+**What a holder sees at a switch**, and the two new `make` commands and settings, are in the README's "Price continuity across ISIN changes" section — read it before touching anything that reads or writes a holding, an order or a corporate action.
+
+**New modules** (`architecture.md` has the full table): `market_data/instruments/successions.py` (the rule, detection, the reviewed file, `make successions`), `market_data/corporate_actions/history.py` (the ETF/SME feed ingest, `make corporate-actions-history`), `research/chains.py` (stitched point-in-time reads across a succession), plus extensions to `trading/corporate_actions.py` (the migration) and `trading/validation.py` (the superseded-listing refusal).
+
+**What this milestone deliberately does not fix**, each with an owner, is in `docs/superpowers/notes/2026-12-08-isin-successions-deferred.md`: mergers and demergers with no successor listing (JSLHISAR, GSKCONS, HDFC, JBCHEPHARM, and four demergers the exit gate's own exemption cannot distinguish from a real price move), two unsourced `needs_factor` pairs (JSLL, GICL), two SME parser gaps (TOUCHWOOD, KKVAPOW), and — unrelated to code — rotating the Upstox token a review transcript once printed.
+
+**Only the owner's merge to `main` remains.**
+
+---
+
+## After M3c (and after ISIN successions merges)
 
 In dependency order:
 
-1. **The model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves. Also the natural owner of `mom_regime`'s new, smaller blocker (the `PointInTimeData.mood()` accessor) now that M3b is done.
+1. **M3e, the model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves. **Depends on ISIN successions being merged**: a model portfolio holding a stock through a split must not freeze, the same defect this milestone fixed for user portfolios. Also the natural owner of `mom_regime`'s remaining blocker (the `PointInTimeData.mood()` accessor) now that M3b is done.
 2. **M3d**, which needs M3b and M3c. Both are merged, so it is unblocked.
 3. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface. Also owns sector mood (§5.2) and `factor_longterm` (§6.2 usage 4), both deferred from M3b.
 4. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
