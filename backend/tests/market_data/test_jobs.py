@@ -484,6 +484,13 @@ async def test_delivery_backfill_skips_non_trading_day(
         await delivery_backfill(db_session, deps, date(2026, 9, 12))  # Saturday
 
 
+def _index_file_for(day: date) -> bytes:
+    """The committed 2026-09-11 index close file, with its rows dated `day`."""
+    text = (FIXTURES / "ind_close_all_11092026.csv").read_text()
+    assert text.count("11-09-2026") == 4
+    return text.replace("11-09-2026", day.strftime("%d-%m-%Y")).encode()
+
+
 @respx.mock
 async def test_market_series_job_writes_indices_vix_and_pcr(
     db_session: AsyncSession, deps: JobDeps
@@ -520,10 +527,10 @@ async def test_market_series_job_fetches_legacy_fo_url_for_a_pre_seam_day(
     this test.
     """
     day = date(2023, 12, 29)
+    # The 2026-09-11 file, re-dated to `day`: a file for another day is
+    # refused row by row, and now fails the run (T2-R11).
     respx.get(index_close_url(day)).mock(
-        return_value=httpx.Response(
-            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
-        )
+        return_value=httpx.Response(200, content=_index_file_for(day))
     )
     legacy_route = respx.get(fo_bhavcopy_legacy_url(day)).mock(
         return_value=httpx.Response(200, content=zipped(FIX / "fo_legacy_20240102.csv"))
@@ -551,10 +558,10 @@ async def test_market_series_job_fetches_udiff_fo_url_on_the_seam_day(
     by coincidence.
     """
     day = date(2024, 1, 1)
+    # The 2026-09-11 file, re-dated to `day`: a file for another day is
+    # refused row by row, and now fails the run (T2-R11).
     respx.get(index_close_url(day)).mock(
-        return_value=httpx.Response(
-            200, content=(FIXTURES / "ind_close_all_11092026.csv").read_bytes()
-        )
+        return_value=httpx.Response(200, content=_index_file_for(day))
     )
     udiff_route = respx.get(fo_bhavcopy_url(day)).mock(
         return_value=httpx.Response(200, content=fo_zip_bytes())
@@ -1118,8 +1125,10 @@ async def test_a_month_first_index_file_is_stored_under_its_own_day(
 
     on_day = await load_series(db_session, [keys.NIFTY_50, keys.INDIA_VIX], day, day)
     assert on_day[keys.NIFTY_50][0].value == Decimal("17624.050000")
+    # VIX is the mood's only weighted input (review M5).
+    assert on_day[keys.INDIA_VIX][0].value == Decimal("12.270000")
     october = date(2023, 10, 4)
-    assert await load_series(db_session, [keys.NIFTY_50], october, october) == {}
+    assert await load_series(db_session, [keys.NIFTY_50, keys.INDIA_VIX], october, october) == {}
 
 
 @respx.mock
@@ -1127,15 +1136,59 @@ async def test_an_index_row_dated_for_another_day_is_refused(
     db_session: AsyncSession, deps: JobDeps
 ) -> None:
     """A row that is neither the file's day nor its day/month swap is not
-    stored under any date."""
+    stored under any date. Here every tracked row is such a row, so the run
+    fails retryably rather than recording the day as done (review M3,
+    T2-R11), and nothing is written under either date."""
     day = date(2026, 9, 11)
     text = (FIXTURES / "ind_close_all_11092026.csv").read_text().replace("11-09-2026", "12-09-2026")
     respx.get(index_close_url(day)).mock(return_value=httpx.Response(200, content=text.encode()))
-    respx.get(fo_bhavcopy_url_for(day)).mock(return_value=httpx.Response(404))
-
-    detail = await sync_market_series(db_session, deps, day)
-
-    assert "indices=0" in detail
-    assert (
-        await load_series(db_session, [keys.NIFTY_50], date(2026, 9, 12), date(2026, 9, 12)) == {}
+    respx.get(fo_bhavcopy_url_for(day)).mock(
+        return_value=httpx.Response(200, content=fo_zip_bytes())
     )
+
+    with pytest.raises(
+        RuntimeError, match=r"every tracked index row in the 2026-09-11 .* refused \(rejected=4\)"
+    ):
+        await sync_market_series(db_session, deps, day)
+
+    for stored_day in (day, date(2026, 9, 12)):
+        assert (
+            await load_series(
+                db_session, [keys.NIFTY_50, keys.INDIA_VIX, keys.PCR_NIFTY], stored_day, stored_day
+            )
+            == {}
+        )
+
+
+@respx.mock
+async def test_an_index_file_whose_every_level_is_non_positive_fails_retryably(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """The same rule for the other refusal: a file whose every tracked level
+    is refused never records success (T2-R11), and a level stored by an
+    earlier run is left exactly as it was."""
+    await upsert_points(
+        db_session,
+        [SeriesPoint(keys.NIFTY_50, DAY, Decimal("23358.900000"))],
+        source="nse",
+        clock=deps.clock,
+    )
+    text = (FIXTURES / "ind_close_all_11092026.csv").read_text()
+    lines = text.splitlines()
+    zeroed = [lines[0]]
+    for line in lines[1:]:
+        fields = line.split(",")
+        if len(fields) > 5:
+            fields[5] = "0.000000"
+        zeroed.append(",".join(fields))
+    respx.get(index_close_url(DAY)).mock(
+        return_value=httpx.Response(200, content=("\n".join(zeroed) + "\n").encode())
+    )
+    respx.get(fo_bhavcopy_url(DAY)).mock(return_value=httpx.Response(200, content=fo_zip_bytes()))
+
+    with pytest.raises(RuntimeError, match=r"every tracked index row .* refused"):
+        await sync_market_series(db_session, deps, DAY)
+
+    latest = await latest_points(db_session, [keys.NIFTY_50, keys.PCR_NIFTY])
+    assert latest[keys.NIFTY_50].value == Decimal("23358.900000")
+    assert keys.PCR_NIFTY not in latest

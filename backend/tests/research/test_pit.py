@@ -1332,3 +1332,50 @@ async def test_rewind_dates_an_accessor_at_the_first_session_since_and_never_lat
     assert same is not None and same.as_of == AS_OF
 
     assert await pit.rewind(Since(date(2026, 10, 2))) is None
+
+
+async def test_the_current_listing_follows_successions_effective_by_as_of_and_no_later(
+    db_session: AsyncSession,
+) -> None:
+    """`current_listing` delegates to `chain_at` and `member_on` and issues no
+    `select`, so the AST fence cannot see it (T2-R9). This is its cover.
+
+    OLD -> MID on 09-30 and MID -> NEW on 10-02, so on `as_of` (10-01) the
+    company trades as MID. NEW's switch is after `as_of` and before today, so
+    a fence handed `date.today()` or `as_of + 1` would answer NEW. 09-30 is
+    the boundary: a succession effective on `as_of` has happened.
+    """
+    old = await make_instrument(db_session, symbol="CHAINCO", isin="INECHAIN1011")
+    mid = await make_instrument(db_session, symbol="CHAINCO", isin="INECHAIN1029")
+    new = await make_instrument(db_session, symbol="CHAINCO", isin="INECHAIN1037")
+    alone = await make_instrument(db_session, symbol="ALONECO", isin="INEALONE0001")
+    for predecessor, successor, effective in (
+        (old, mid, date(2026, 9, 30)),
+        (mid, new, date(2026, 10, 2)),
+    ):
+        db_session.add(
+            InstrumentSuccession(
+                predecessor_id=predecessor.id,
+                successor_id=successor.id,
+                effective_date=effective,
+                rule="manual",
+                status="active",
+                price_factor=None,
+                evidence="fixture",
+                detected_at=datetime(2026, 11, 1, tzinfo=UTC),
+            )
+        )
+    await db_session.commit()
+    assert date(2026, 10, 2) < datetime.now(UTC).astimezone(IST).date()
+
+    on_as_of = PointInTimeData(db_session, AS_OF)
+    assert await on_as_of.current_listing(old.id) == mid.id
+    assert await on_as_of.current_listing(mid.id) == mid.id
+    assert await on_as_of.current_listing(alone.id) == alone.id
+
+    the_day_before = PointInTimeData(db_session, date(2026, 9, 29))
+    assert await the_day_before.current_listing(old.id) == old.id
+    on_the_switch = PointInTimeData(db_session, date(2026, 9, 30))
+    assert await on_the_switch.current_listing(old.id) == mid.id
+    after = PointInTimeData(db_session, date(2026, 10, 2))
+    assert await after.current_listing(old.id) == new.id

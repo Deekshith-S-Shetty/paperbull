@@ -27,6 +27,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
+from paperbull.market_data.instruments.models import InstrumentSuccession
 from paperbull.platform.clock import IST
 from paperbull.research.backtest import FillReason, run_simulation
 from paperbull.research.entrants.mom_regime import MOM_REGIME, MomRegime
@@ -270,10 +271,15 @@ async def test_risk_on_then_risk_off_then_risk_on_buys_sells_everything_and_buys
 
     The risk-off week sells each holding whole as a `REMOVAL` (Task 1's
     planner, `whole_position`), so the book is flat, not halved.
+
+    **The half-year's first session (07-01) is risk-off** (review M1). The
+    selection is dated there, but the regime is not: a read of the mood at
+    the rewound session would put every week in cash and change the list.
     """
     aaa = await _seed(db_session, symbol="AAA", isin="INEAAA00001", days=CALENDAR)
     bbb = await _seed(db_session, symbol="BBB", isin="INEBBB00001", days=CALENDAR)
     moods = {
+        BUCKET_FIRST: "risk_off",
         date(2026, 7, 3): "risk_off",
         date(2026, 7, 6): "risk_on",
         date(2026, 7, 7): "risk_off",
@@ -330,3 +336,76 @@ async def test_a_half_year_with_no_session_up_to_as_of_is_refused(
     with pytest.raises(ValueError, match="no market session between 2026-07-01 and 2026-07-01"):
         await MomRegime(inner=spy).select(data.as_of, data)
     assert spy.calls == []
+
+
+async def test_a_basket_company_that_changes_isin_mid_half_year_is_named_by_its_new_listing(
+    db_session: AsyncSession,
+) -> None:
+    """**Review I1, T2-R9.** The replica chose OLD at the half-year's first
+    session (07-01). OLD continues as NEW from Wed 07-15. `mom_regime` holds
+    the 07-01 basket all half-year, so without a mapping every week after
+    the switch would target OLD, a listing that no longer trades: the live
+    runner would decline it and sell the NEW holding the engine migrated.
+
+    Before the switch the target is OLD, on the switch day and after it NEW,
+    at the replica's weight.
+    """
+    switch = date(2026, 7, 15)
+    old = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1011")
+    new = await make_instrument(db_session, symbol="SPLITCO", isin="INESPLIT1029")
+    days = _weekdays(date(2026, 6, 29), date(2026, 7, 24))
+    for instrument, listed in (
+        (old, [d for d in days if d < switch]),
+        (new, [d for d in days if d >= switch]),
+    ):
+        for day in listed:
+            db_session.add(
+                CandleDaily(
+                    instrument_id=instrument.id,
+                    trade_date=day,
+                    open=Decimal("1000"),
+                    high=Decimal("1000"),
+                    low=Decimal("1000"),
+                    close=Decimal("1000"),
+                    prev_close=Decimal("1000"),
+                    volume=1000,
+                    turnover=Decimal("1000000"),
+                    source="test",
+                )
+            )
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=old.id,
+            successor_id=new.id,
+            effective_date=switch,
+            rule="manual",
+            status="active",
+            price_factor=None,
+            evidence="fixture",
+            detected_at=datetime(2026, 11, 1, tzinfo=IST),
+        )
+    )
+    mondays_and_switch = (date(2026, 7, 13), date(2026, 7, 14), switch, date(2026, 7, 20))
+    for day in mondays_and_switch:
+        await make_mood(db_session, day, "risk_on")
+    await db_session.commit()
+
+    class _ChoseOld(_Spy):
+        async def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]:
+            self.calls.append((data.as_of, data.held))
+            return [TargetPosition(instrument_id=old.id, weight=WEIGHT)]
+
+    spy = _ChoseOld()
+    entrant = MomRegime(inner=spy)
+    named = []
+    for day in mondays_and_switch:
+        data = PointInTimeData(db_session, day, held=frozenset())
+        named.append(await entrant.select(data.as_of, data))
+
+    assert named == [
+        [TargetPosition(instrument_id=old.id, weight=WEIGHT)],
+        [TargetPosition(instrument_id=old.id, weight=WEIGHT)],
+        [TargetPosition(instrument_id=new.id, weight=WEIGHT)],
+        [TargetPosition(instrument_id=new.id, weight=WEIGHT)],
+    ]
+    assert [as_of for as_of, _ in spy.calls] == [BUCKET_FIRST] * 4

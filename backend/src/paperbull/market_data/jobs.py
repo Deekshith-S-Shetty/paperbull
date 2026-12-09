@@ -389,12 +389,19 @@ async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) ->
     existing surface for exactly this, and `run_job` already records it
     against the run.
 
-    Zero *usable* levels is deliberately **not** a failure, unlike
-    `sync_calendar`'s and `sync_instruments`' zero-payload guards: those
-    exist because an empty payload clears or destroys stored data, while
-    `upsert_points` only ever writes what it has. A wholly unusable file
-    therefore leaves yesterday's levels intact and today's absent, which is
-    the honest outcome; `rejected=N` on the run is what surfaces it.
+    **A file whose tracked index rows are *all* refused fails, retryably**
+    (M3e Task 2 review, M3; T2-R11). It used to record success with
+    `indices=0 rejected=N`, and success is terminal: no evening tick
+    retried the day, and the 23:15 mood job then failed every night for want
+    of `index:nifty_50`, while this job's own record said the day was done.
+    It now raises before anything is written, like an unpublished file on a
+    trading day (RULING 14), so `run_job` records `failed` and the failure is
+    where the cause is. Nothing stored is touched: `upsert_points` is never
+    called. A file with *some* rows refused still writes the rest and
+    succeeds with `rejected=N`, because one unusable row is not a reason to
+    lose the day. A file with no tracked index rows at all (`rejected=0`) is
+    unchanged. The backfill path raises too: a file whose every row is
+    refused is a defect in the file, not a gap in the calendar.
     """
     return await _sync_market_series(session, deps, day, missing_is_skip=False)
 
@@ -437,6 +444,11 @@ async def _sync_market_series(
             )
             continue
         points.append(SeriesPoint(key, row_day, row.close, row.open, row.high, row.low))
+    if not points and rejected:
+        raise RuntimeError(
+            f"every tracked index row in the {day} index close file was refused "
+            f"(rejected={rejected}); nothing stored (retryable)"
+        )
 
     # "No F&O file published today" and "the file parsed, but no PCR came out
     # of it" used to both collapse into `pcr=unavailable` here -- so when

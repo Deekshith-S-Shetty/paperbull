@@ -185,7 +185,7 @@ from paperbull.market_data.instruments.successions import (
 from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.series.repository import SeriesPoint
 from paperbull.platform.clock import IST
-from paperbull.research.chains import chain_at, listing_at, stitch_windows
+from paperbull.research.chains import chain_at, listing_at, member_on, stitch_windows
 from paperbull.research.index_universe import index_universe_at
 from paperbull.research.universe import UniverseMember, universe_at
 from paperbull.sentiment.mood.repository import mood_on_or_before
@@ -555,6 +555,33 @@ class PointInTimeData:
             min_sessions=min_sessions,
             successions=await self._links(),
         )
+
+    async def current_listing(self, instrument_id: int) -> int:
+        """The listing that trades on `as_of` as the company `instrument_id`
+        is a listing of (M3e Task 2, T2-R9).
+
+        `instrument_id` itself, unless a succession effective on or before
+        `as_of` continues it, in which case the successor (followed to the
+        last member effective by `as_of`). A succession effective after
+        `as_of` is not followed: the chain is `chain_at`'s, fenced at
+        `as_of`, so the answer is always a listing already trading on
+        `as_of`, never one the company will move to.
+
+        For an entrant that holds an id chosen on an earlier date:
+        `mom_regime` keeps the half-year's first-session selection all
+        half-year, and a basket company can change ISIN in between. Without
+        this the entrant would name a listing that no longer trades, which
+        the live runner (Task 6) would decline while selling the holding the
+        engine migrated to the successor.
+
+        It issues no `select` of its own, so the AST fence cannot see it. Its
+        cover is behavioural: `test_the_current_listing_follows_successions_
+        effective_by_as_of_and_no_later`.
+        """
+        chain = await chain_at(
+            self._session, instrument_id, self._as_of, successions=await self._links()
+        )
+        return member_on(chain, self._as_of)
 
     async def listing(self, isin: str) -> int | None:
         """The instrument that trades, on `as_of`, as the company `isin` names today.

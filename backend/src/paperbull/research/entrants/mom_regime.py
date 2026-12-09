@@ -25,6 +25,14 @@ launch begins.
 The scoring is the replica's own: `select` calls `nifty200_mom30.select`.
 It is not a copy, so a change to the replica reaches this entrant too.
 
+**Each target is named by the listing trading on `as_of` (T2-R9).** A
+basket company can change ISIN after the half-year's first session. The
+replica's answer names the listing that traded then, so every id is mapped
+through the company's succession chain as of `as_of`
+(`PointInTimeData.current_listing`). Before a switch that is the old
+listing, and from the switch day the new one, matching the book the engine
+holds after migrating the position.
+
 **The timing rule.** The mood for day t is scored at 23:15 IST on t (retry
 23:45), from t's close. A rebalance signalled on t reads **t's** row:
 - the backtester signals at t's close and fills at t+1's open;
@@ -51,6 +59,7 @@ and keeps nothing between calls. It ignores `data.held`: going to cash does
 not depend on the book, and the replica does not read it either.
 """
 
+from dataclasses import replace
 from datetime import date, timedelta
 
 from paperbull.research.backtest import rebalance_bucket
@@ -109,7 +118,14 @@ class MomRegime:
                 f"no market session between {start} and {data.as_of}: the selection "
                 f"is taken at the bucket's first session"
             )
-        return await self._inner.select(view.as_of, view)
+        chosen = await self._inner.select(view.as_of, view)
+        # T2-R9: the basket was chosen at the half-year's first session; name
+        # each company by the listing trading on `as_of`, so an ISIN change
+        # since then never leaves a target on a listing that no longer trades.
+        return [
+            replace(target, instrument_id=await data.current_listing(target.instrument_id))
+            for target in chosen
+        ]
 
 
 MOM_REGIME: Strategy = MomRegime()
