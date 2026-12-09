@@ -32,6 +32,25 @@ carries neither. The `UNIQUE (portfolio_id, signal_date, instrument_id)`
 is what makes a replayed signal-writing step idempotent (R-I: "a replayed
 tick processes what is unprocessed").
 
+**`model_signals.order_id` is `ON DELETE RESTRICT`, not the plan's literal
+`ON DELETE SET NULL` (T4-R7, a fix-round departure from the DDL).** `SET
+NULL` can only ever produce a row `ck_model_signals_order_id` immediately
+rejects: that CHECK requires `order_id IS NOT NULL` whenever
+`status = 'filled'`, and a `filled` row is the only row ever holding an
+`order_id`. So the plan's clause was an obscure, CHECK-reported `RESTRICT`
+in practice; `RESTRICT` states the real behaviour plainly. Nothing in
+`src/paperbull` deletes an `Order` row today, so this changes no live
+path.
+
+**`strategy_champions.horizon` is CHECKed to `research.strategy.Horizon`'s
+three values** (`ck_strategy_champions_horizon`, T4-R8, a fix-round
+addition) -- **deliberately three, not the four `strategies.horizon`
+allows.** `'benchmark'` is `strategies`' own storage-layer slot for
+`nifty50_bh` (the paragraph above); no champion slot is ever named
+`'benchmark'`, because `nifty50_bh` is excluded from champion evaluation
+by code (R-F), never by a horizon value. A champion row carrying
+`horizon = 'benchmark'` would be silent nonsense this CHECK now refuses.
+
 **`strategy_champions` is a history table** (R-E: "re-evaluated... twice a
 year... and monthly"), one row per evaluation, never updated in place.
 `(strategy_code IS NULL) = (since IS NULL)` is Ruling 60's "a `None`
@@ -139,6 +158,9 @@ def upgrade() -> None:
         ),
         sa.Column("rationale", JSONB(), nullable=False),
         sa.CheckConstraint(
+            "horizon IN ('swing','positional','long_term')", name="ck_strategy_champions_horizon"
+        ),
+        sa.CheckConstraint(
             "ranking IN ('default','max_return')", name="ck_strategy_champions_ranking"
         ),
         sa.CheckConstraint(
@@ -185,7 +207,7 @@ def upgrade() -> None:
         sa.Column(
             "order_id",
             sa.BigInteger(),
-            sa.ForeignKey("orders.id", ondelete="SET NULL"),
+            sa.ForeignKey("orders.id", ondelete="RESTRICT"),
             nullable=True,
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

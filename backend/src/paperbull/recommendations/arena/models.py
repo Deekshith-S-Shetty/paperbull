@@ -87,9 +87,13 @@ class StrategyBacktest(Base):
     oos_end: Mapped[date] = mapped_column(Date)
     cagr: Mapped[Decimal] = mapped_column(Numeric(16, 10))
     max_drawdown: Mapped[Decimal] = mapped_column(Numeric(16, 10))
-    #: NULL means the maximum drawdown never recovered within the window
-    #: (R-K); `recovered` (below) is the explicit flag, not this column's
-    #: nullability alone.
+    #: R-K: days count even when the peak is never regained (`recovered`
+    #: below is `False`, and the days run to the window's end) -- NULL is
+    #: not "unrecovered", it is "no drawdown to measure in this window at
+    #: all" (a curve with no trough below a prior peak). `recovered` is
+    #: the explicit flag for the first case; this column's nullability is
+    #: only ever about the second. (Fixed, F4: this comment previously
+    #: said the opposite -- that NULL meant unrecovered.)
     recovery_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     recovered: Mapped[bool] = mapped_column(Boolean)
     volatility: Mapped[Decimal] = mapped_column(Numeric(16, 10))
@@ -122,6 +126,13 @@ class StrategyChampion(Base):
 
     __tablename__ = "strategy_champions"
     __table_args__ = (
+        # Deliberately three values, not `strategies.horizon`'s four: no
+        # champion slot is ever named `'benchmark'` (nifty50_bh is excluded
+        # from champion evaluation by code, R-F, never by a horizon value).
+        CheckConstraint(
+            "horizon IN ('swing','positional','long_term')",
+            name="ck_strategy_champions_horizon",
+        ),
         CheckConstraint(
             "ranking IN ('default','max_return')", name="ck_strategy_champions_ranking"
         ),
@@ -204,8 +215,11 @@ class ModelSignal(Base):
     status: Mapped[str] = mapped_column(String(10))
     decline_reason: Mapped[str | None] = mapped_column(String(24), nullable=True)
     held_at_decline: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+    # RESTRICT, not the plan's literal SET NULL (T4-R7, fix round): SET NULL
+    # can only ever produce a row ck_model_signals_order_id immediately
+    # rejects, since only a `filled` row carries an `order_id` at all.
     order_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True
+        BigInteger, ForeignKey("orders.id", ondelete="RESTRICT"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

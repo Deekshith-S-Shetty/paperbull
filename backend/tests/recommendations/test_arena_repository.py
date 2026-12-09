@@ -176,6 +176,12 @@ async def test_strategy_backtests_check_rejects_bad_window_kind(db_session: Asyn
 @pytest.mark.parametrize(
     ("column", "value", "constraint"),
     [
+        # 'benchmark' is deliberately chosen, not a nonsense string: it is
+        # a *valid* strategies.horizon value (R-L, nifty50_bh's slot) but
+        # never a valid champion slot (F7) -- the sabotage this test must
+        # catch is exactly "someone widened this CHECK to match
+        # strategies.horizon's four values instead of Horizon's three".
+        ("horizon", "'benchmark'", "ck_strategy_champions_horizon"),
         ("ranking", "'top'", "ck_strategy_champions_ranking"),
         ("basis", "'adhoc'", "ck_strategy_champions_basis"),
     ],
@@ -219,6 +225,31 @@ async def test_strategy_champions_check_rejects_a_code_with_no_since(
     await db_session.rollback()
 
 
+async def test_strategy_champions_check_rejects_a_since_with_no_code(
+    db_session: AsyncSession,
+) -> None:
+    """F1: the reverse direction of `ck_strategy_champions_code_since`.
+
+    The CHECK is an equality, `(strategy_code IS NULL) = (since IS NULL)`,
+    and the test above only ever witnesses "code set, since NULL". A
+    one-way weakening to `strategy_code IS NULL OR since IS NOT NULL`
+    still rejects that row (the `OR` is false either way) but admits this
+    one -- `since` set with no code, a champion row claiming a date with
+    no strategy behind it. The review's own sabotage proved this: all 22
+    tests passed with the CHECK weakened this way until this test existed.
+    """
+    with pytest.raises(IntegrityError, match="ck_strategy_champions_code_since"):
+        await db_session.execute(
+            text(
+                "INSERT INTO strategy_champions "
+                "(horizon, ranking, strategy_code, since, decided_at, basis, rationale) "
+                "VALUES ('positional', 'default', NULL, '2026-01-02', now(), "
+                " 'walk_forward', '{}'::jsonb)"
+            )
+        )
+    await db_session.rollback()
+
+
 async def _model_signal_values(db: AsyncSession) -> dict[str, str]:
     portfolio_id = await _portfolio(db)
     instrument_id = await _instrument(db, "INE000A01999", "ACME")
@@ -256,6 +287,172 @@ async def test_model_signals_check_rejects_its_bad_row(
     with pytest.raises(IntegrityError, match=constraint):
         await db_session.execute(text(sql))
     await db_session.rollback()
+
+
+async def test_model_signals_check_rejects_a_decline_reason_without_declined_status(
+    db_session: AsyncSession,
+) -> None:
+    """F1: the reverse direction of `ck_model_signals_decline_reason`.
+
+    The existing parametrized case only ever witnesses "status='declined',
+    decline_reason=NULL". A one-way weakening to
+    `status <> 'declined' OR decline_reason IS NOT NULL` still rejects
+    that row, but admits this one -- a `pending` row carrying a
+    `decline_reason` it was never declined with. The review's sabotage
+    (M1) proved all 22 prior tests passed with the CHECK weakened this way.
+    """
+    values = await _model_signal_values(db_session)
+    values = values | {"decline_reason": "'CASH'"}
+    sql = f"INSERT INTO model_signals ({', '.join(values)}) VALUES ({', '.join(values.values())})"
+    with pytest.raises(IntegrityError, match="ck_model_signals_decline_reason"):
+        await db_session.execute(text(sql))
+    await db_session.rollback()
+
+
+async def test_model_signals_check_rejects_an_order_id_without_filled_status(
+    db_session: AsyncSession,
+) -> None:
+    """F1: the reverse direction of `ck_model_signals_order_id`.
+
+    This is the direction the review called out as the one that matters
+    most: R-H's *"a declined signal never creates an `Order`"*, at the
+    database layer. A one-way weakening to
+    `status <> 'filled' OR order_id IS NOT NULL` admits a `pending` (or
+    `declined`) row carrying a real `order_id` -- exactly the shape a
+    runner bug that created an `Order` before it should have would write.
+    Needs a real `orders` row: `order_id` is still a enforced foreign key
+    even with the CHECK weakened.
+    """
+    values = await _model_signal_values(db_session)
+    order_id = await _order(db_session, int(values["portfolio_id"]), int(values["instrument_id"]))
+    await db_session.commit()
+    values = values | {"order_id": str(order_id)}
+    sql = f"INSERT INTO model_signals ({', '.join(values)}) VALUES ({', '.join(values.values())})"
+    with pytest.raises(IntegrityError, match="ck_model_signals_order_id"):
+        await db_session.execute(text(sql))
+    await db_session.rollback()
+
+
+async def test_deleting_a_referenced_order_is_refused(db_session: AsyncSession) -> None:
+    """F2 / T4-R7: `model_signals.order_id` is `ON DELETE RESTRICT`, not the
+
+    plan's literal `ON DELETE SET NULL`. `SET NULL` could only ever
+    produce a row `ck_model_signals_order_id` immediately rejects, since a
+    `filled` row's `order_id` may never be NULL -- so the plan's clause was
+    an obscure `RESTRICT` that reports a CHECK name instead of an FK name.
+    This pins the real, direct behaviour: deleting an `Order` a `filled`
+    signal still points to is refused by the foreign key itself.
+    """
+    portfolio_id = await _portfolio(db_session)
+    instrument_id = await _instrument(db_session, "INE000A01030", "EEE")
+    await db_session.commit()
+    order_id = await _order(db_session, portfolio_id, instrument_id)
+    await db_session.commit()
+
+    await insert_signals(
+        db_session,
+        [
+            ModelSignalRow(
+                portfolio_id=portfolio_id,
+                signal_date=date(2026, 12, 7),
+                fill_date=date(2026, 12, 8),
+                instrument_id=instrument_id,
+                side="buy",
+                qty=Decimal("10"),
+                whole_position=False,
+                reason="ENTRY",
+                status="pending",
+            )
+        ],
+        clock=CLOCK,
+    )
+    await db_session.commit()
+    [pending] = await pending_signals(db_session, portfolio_id, date(2026, 12, 8))
+    await resolve_signal(
+        db_session,
+        pending.id,
+        order_id=order_id,
+        resolved_at=datetime(2026, 12, 8, 9, 17, tzinfo=UTC),
+    )
+    await db_session.commit()
+
+    with pytest.raises(IntegrityError, match="model_signals_order_id_fkey"):
+        await db_session.execute(text("DELETE FROM orders WHERE id = :id"), {"id": order_id})
+    await db_session.rollback()
+
+
+async def test_pending_signals_orders_by_instrument_id_not_the_index_scan_order(
+    db_session: AsyncSession,
+) -> None:
+    """F5: `pending_signals`' ordering claim, with a fixture that genuinely
+
+    discriminates it.
+
+    A first attempt at this test inserted the *higher* `instrument_id`
+    first, expecting "insertion order" and "ascending `instrument_id`" to
+    disagree (test-discipline catalogue C's usual trap, a single-row
+    fixture where insertion order already equals id order). **That attempt
+    did not fire**, for a different, deeper reason than the usual one:
+    `EXPLAIN` on `pending_signals`' query shows Postgres chooses an Index
+    Scan on `uq_model_signals_portfolio_signal_instrument` for the
+    `portfolio_id` equality filter, and that index's own column order is
+    `(portfolio_id, signal_date, instrument_id)`. With one `signal_date`
+    shared by both rows, scanning that index for one `portfolio_id`
+    *incidentally* visits rows ascending by `instrument_id` too, and
+    removing the explicit `.order_by(ModelSignal.instrument_id)` changed
+    nothing (verified with a probe script against a testcontainer,
+    2026-12-09, kept in the session scratchpad).
+
+    **This fixture instead varies `signal_date`, which the index sorts on
+    *before* `instrument_id`.** The higher `instrument_id` gets the
+    *earlier* `signal_date`; both rows still fill on the same day (R-H
+    allows a pending signal's `signal_date` to predate `fill_date` by more
+    than one session -- a rescaled signal re-pointed across a succession,
+    for one). The index-scan order is then `(signal_date, instrument_id)`
+    ascending, i.e. the earlier-`signal_date`/higher-`instrument_id` row
+    first -- the opposite of the ascending-`instrument_id` order
+    `pending_signals` must return. Confirmed against the same probe:
+    without the `ORDER BY`, the returned order is `[high, low]`; with it,
+    `[low, high]`.
+    """
+    portfolio_id = await _portfolio(db_session)
+    low_iid = await _instrument(db_session, "INE000A01040", "FFF")
+    high_iid = await _instrument(db_session, "INE000A01041", "GGG")
+    await db_session.commit()
+    assert low_iid < high_iid
+
+    await insert_signals(
+        db_session,
+        [
+            ModelSignalRow(
+                portfolio_id=portfolio_id,
+                signal_date=date(2026, 12, 5),  # earlier signal_date
+                fill_date=date(2026, 12, 8),
+                instrument_id=high_iid,
+                side="buy",
+                qty=Decimal("5"),
+                whole_position=False,
+                reason="ENTRY",
+                status="pending",
+            ),
+            ModelSignalRow(
+                portfolio_id=portfolio_id,
+                signal_date=date(2026, 12, 7),  # later signal_date
+                fill_date=date(2026, 12, 8),
+                instrument_id=low_iid,
+                side="buy",
+                qty=Decimal("10"),
+                whole_position=False,
+                reason="ENTRY",
+                status="pending",
+            ),
+        ],
+        clock=CLOCK,
+    )
+    await db_session.commit()
+
+    pending = await pending_signals(db_session, portfolio_id, date(2026, 12, 8))
+    assert [p.instrument_id for p in pending] == [low_iid, high_iid]
 
 
 # --- the partial unique index on portfolios ----------------------------------

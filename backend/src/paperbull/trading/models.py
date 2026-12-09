@@ -8,12 +8,14 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Identity,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -23,6 +25,19 @@ from paperbull.platform.db import Base
 
 class Portfolio(Base):
     __tablename__ = "portfolios"
+    __table_args__ = (
+        # M3e R-G / recommendations/arena's `0023`: one **active** model
+        # portfolio per `strategy_code`. Declared here (fix round F3) so
+        # a future autogenerate does not propose dropping it -- `0023`
+        # itself is this index's only home before this fix, since no
+        # table it belongs to is `recommendations/arena`'s own.
+        Index(
+            "uq_portfolios_active_model",
+            "strategy_code",
+            unique=True,
+            postgresql_where=text("kind = 'model' AND status = 'active'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
     user_id: Mapped[UUID | None] = mapped_column(
