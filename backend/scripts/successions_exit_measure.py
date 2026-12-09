@@ -12,7 +12,7 @@ Usage, from `backend/` (one JSON object on stdout)::
     uv run python scripts/successions_exit_measure.py nifty200_mom30 2018-01-01 2026-12-07
 
 `<entrant>` is one of `nifty200_mom30`, `midcap150_mom50`, `lowvol50`,
-`clenow_momentum`, `dual_momentum`, or `nifty50_bh` (the benchmark, scored
+`clenow_momentum`, `dual_momentum`, `mom_regime`, or `nifty50_bh` (the benchmark, scored
 with `score_curve`). Task 5 ran 17 (entrant, start) pairs, two at a time; a
 ten-year `clenow_momentum` run takes several minutes.
 
@@ -60,6 +60,7 @@ from paperbull.research import backtest as bt
 from paperbull.research.entrants.clenow_momentum import CLENOW_MOMENTUM
 from paperbull.research.entrants.dual_momentum import DUAL_MOMENTUM
 from paperbull.research.entrants.lowvol50 import LOWVOL50
+from paperbull.research.entrants.mom_regime import MOM_REGIME
 from paperbull.research.entrants.momentum import MIDCAP150_MOM50, NIFTY200_MOM30
 from paperbull.research.entrants.nifty50_bh import SERIES_KEY
 from paperbull.research.pit import PointInTimeData
@@ -71,6 +72,7 @@ ENTRANTS = {
     "lowvol50": LOWVOL50,
     "clenow_momentum": CLENOW_MOMENTUM,
     "dual_momentum": DUAL_MOMENTUM,
+    "mom_regime": MOM_REGIME,
 }
 MOVE = Decimal("0.35")
 

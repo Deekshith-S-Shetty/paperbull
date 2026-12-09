@@ -308,3 +308,25 @@ async def test_risk_on_then_risk_off_then_risk_on_buys_sells_everything_and_buys
         (date(2026, 7, 21), aaa, OrderSide.BUY, Decimal(32), FillReason.ENTRY),
         (date(2026, 7, 21), bbb, OrderSide.BUY, Decimal(32), FillReason.ENTRY),
     ]
+
+
+async def test_a_half_year_with_no_session_up_to_as_of_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    """The selection is taken at the half-year's first session, so a call
+    before any session of the half-year has nothing to take it at. It raises
+    rather than reaching into the previous half-year."""
+    await _seed(
+        db_session,
+        symbol="AAA",
+        isin="INEAAA00001",
+        days=_weekdays(date(2026, 6, 1), date(2026, 6, 30)),
+    )
+    await make_mood(db_session, date(2026, 7, 1), "risk_on")
+    await db_session.commit()
+
+    spy = _Spy()
+    data = PointInTimeData(db_session, date(2026, 7, 1), held=frozenset())
+    with pytest.raises(ValueError, match="no market session between 2026-07-01 and 2026-07-01"):
+        await MomRegime(inner=spy).select(data.as_of, data)
+    assert spy.calls == []
