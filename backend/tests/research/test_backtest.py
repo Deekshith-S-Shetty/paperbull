@@ -3433,6 +3433,34 @@ async def test_the_book_names_the_listing_trading_on_the_rebalance_day_never_a_l
     ]
 
 
+async def test_on_the_switch_day_the_book_already_names_the_new_listing(
+    db_session: AsyncSession,
+) -> None:
+    """The boundary of the test above, which its weekly rebalances never land
+    on (the switch is a Wednesday). Daily, the book is OLD through Tuesday
+    01-20 and NEW from Wednesday 01-21, the switch day itself: a succession
+    effective on `as_of` has happened by `as_of`, the same fence as an
+    ex-date. A `<` in that fence would name OLD on 01-21, a listing that no
+    longer trades and that the universe no longer shows."""
+    old, new, _same = await _split_company(db_session, "EDGE")
+
+    def chain_pick(_index: int, day: date) -> list[TargetPosition]:
+        listing = old.id if day < SPLIT_SWITCH else new.id
+        return [TargetPosition(instrument_id=listing, weight=Decimal("0.5"))]
+
+    entrant = Entrant(chain_pick, rebalance=RebalanceSchedule.DAILY)
+    await run_simulation(db_session, entrant, start=SPLIT_DAYS[0], end=SPLIT_DAYS[-1], rates=RATES)
+
+    assert entrant.calls == SPLIT_DAYS
+    assert SPLIT_DAYS[11] == date(2026, 1, 20)
+    assert SPLIT_DAYS[12] == SPLIT_SWITCH == date(2026, 1, 21)
+    assert entrant.books == [
+        frozenset(),
+        *[frozenset({old.id})] * 11,
+        *[frozenset({new.id})] * (len(SPLIT_DAYS) - 12),
+    ]
+
+
 async def test_two_listings_of_one_company_in_one_selection_are_refused(
     db_session: AsyncSession,
 ) -> None:
