@@ -7,7 +7,7 @@
 > - Model portfolios launch once M3e is reviewed (R-G).
 > - `mom_regime` goes fully to cash in Risk-off (R-C).
 > - Of M3c's two beyond-spec champion rules, the worse-of-two drawdown gate is kept and "never traded → not champion" is reversed (R-F, Task 3).
-> - The ranking window stays an open owner decision (R-D).
+> - **The ranking window is 2022-01-03 (owner, 2026-12-09)**, chosen on the succession milestone's clean figures; see R-D.
 
 **Goal:** Every §5.7 entrant runs its own ₹10L model portfolio through the paper-trading engine (§4.6). Every entrant has a stored out-of-sample backtest. A champion is chosen and stored per horizon and ranking. The Track record page gains §8's Arena leaderboard: entrants ranked by CAGR after costs, with max drawdown, recovery time, cost drag, a constraint badge, the champion marker, the Default / Max-return toggle, and equity curves overlaid against Nifty 50. `mom_regime` joins as the seventh entrant.
 
@@ -159,7 +159,18 @@ M3c Ruling 57 and the M3b note both say `select()` cannot see holdings. That mak
 
 **Cost if wrong:** with 27 risk-off weeks in 2026, full cash is a large share of this year's figure. The owner has accepted that reading.
 
-### R-D — Out-of-sample, defined. **The ranking window is an open owner decision.**
+### R-D — Out-of-sample, defined. **The ranking window is 2022-01-03 (owner's decision, 2026-12-09).**
+
+> **Decided 2026-12-09.** `RANKING_WINDOW_START = 2022-01-03`. The owner chose
+> it on the succession milestone's clean figures (rulings note, Task 5). All
+> seven entrants, `mom_regime` included, compete on the same window. Projected
+> champions on those figures: Positional → `clenow_momentum` (4.2 %, the only
+> positional entrant within the 25 % drawdown), and Long-term → `lowvol50`
+> (10.5 %, 14.6 % drawdown). **Cost:** the window excludes 2018's mid-cap fall
+> and the 2020 crash, so drawdowns read milder than they can be. Under 2018
+> onward, `lowvol50` (25.1 %) would have missed the limit and Long-term would
+> have had no champion. The text below is kept as the reasoning that framed
+> the choice.
 
 No v1 entrant has a parameter fitted to data. The replicas follow published methodologies. `mom_regime`'s mood weights are fitted walk-forward by M3b, each fold effective only after its training window. So every session after an entrant's warm-up is out-of-sample, and §5.4's six-month test windows become the *cycle* at which the window extends (R-E). Two windows are stored per cycle (`strategy_backtests.window_kind`):
 
