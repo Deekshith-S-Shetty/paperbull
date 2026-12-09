@@ -148,9 +148,24 @@ before a switch the old listing reads exactly as it did before this milestone,
 and the new one reads empty. `research/chains.py` holds the chain logic. Its
 fence sits outside this file, where the AST test below cannot read it, and is
 covered behaviourally (`chain_at`'s docstring names the test).
+
+**The market mood (M3e Task 2, R-C).** `mood()` reads `market_mood_daily`
+for **exactly** `as_of`, scored, or answers `None`. It never falls back to an
+earlier row: the nightly runner signals at 23:50 IST, after the 23:15 job has
+scored the day, so "the row for `as_of`" is what a live signal reads, and a
+fallback would let a backtest and a live night disagree about which day's
+regime applied. It delegates, so the AST fence below cannot see it; its
+cover is behavioural (`test_mood_never_falls_back_to_yesterday`).
+
+**`rewind()` (M3e Task 2, T2-R1)** hands an entrant an accessor dated at an
+*earlier* session, for `mom_regime`, whose holdings are the
+`nifty200_mom30` selection of the half-year's first session. It takes a
+`Since`, and the session it lands on is read through a query fenced at
+`as_of`, so the new accessor's own `as_of` can never pass this one's.
 """
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import NewType
@@ -173,6 +188,8 @@ from paperbull.platform.clock import IST
 from paperbull.research.chains import chain_at, listing_at, stitch_windows
 from paperbull.research.index_universe import index_universe_at
 from paperbull.research.universe import UniverseMember, universe_at
+from paperbull.sentiment.mood.repository import mood_on_or_before
+from paperbull.sentiment.mood.score import Regime
 
 Since = NewType("Since", date)
 """A **lower** bound on a window whose far end is already `as_of`.
@@ -192,6 +209,32 @@ Passing a `since` later than `as_of` is legal and yields `[]`. It cannot do
 anything else: the upper bound is applied regardless, so the result is always
 a subset of what the unbounded read at `as_of` would return.
 """
+
+
+@dataclass(frozen=True)
+class MoodReading:
+    """One scored `market_mood_daily` row, as an entrant sees it (M3e R-C).
+
+    `score` is the stored `NUMERIC(5,2)` (0-100) and `regime` the label M3b
+    derived from that stored, rounded score (`sentiment.mood.score.regime_of`).
+    A NULL-score row never becomes a reading: `mood()` answers `None`.
+    """
+
+    trade_date: date
+    score: Decimal
+    regime: Regime
+
+
+class MoodUnavailable(LookupError):
+    """There is no scored mood for the day an entrant needed one (M3e R-C).
+
+    Raised by an entrant that needs the regime (`mom_regime`), never by
+    `mood()` itself, which answers `None`. **There is no stub and no
+    fallback**: a fabricated or borrowed regime would flow into a published
+    figure (the M3b deferred note). A backtest stops; the live runner stops
+    that one portfolio, retryably, until the 23:15/23:45 job has scored the
+    day (R-I).
+    """
 
 
 class _AsOfClock:
@@ -420,6 +463,62 @@ class PointInTimeData:
         if not candles:
             return []
         return apply_price_factors(candles, await self._price_factors(chain))
+
+    async def mood(self) -> MoodReading | None:
+        """The market mood scored for **exactly** `as_of`, or `None` (M3e R-C).
+
+        `None` when no `market_mood_daily` row exists for `as_of`, and when
+        the row exists with a NULL score (`warming_up`, `all_unweighted`).
+        **Never an earlier row.** `mood_on_or_before`, which this delegates
+        to, is the Dashboard's read: it shows the last row that exists. Here
+        that would be wrong, for a reason of timing:
+
+        - the mood for day t is scored at 23:15 IST on t (retry 23:45), from
+          t's close;
+        - a rebalance's signal is t's close: the backtester signals on t and
+          fills at t+1's open, and the live runner (R-I) signals at 23:50 on
+          t, after the mood job;
+        - so the regime a signal on t should read is t's row. A fallback
+          would read t-1's row whenever t's was late, and a live night would
+          then disagree with the backtest of the same night, silently.
+
+        It issues no `select` of its own, so the AST fence cannot see it. Its
+        cover is behavioural: `test_mood_is_the_row_for_exactly_as_of_and_
+        later_rows_change_nothing` and `test_mood_never_falls_back_to_
+        yesterday`.
+        """
+        row = await mood_on_or_before(self._session, self._as_of)
+        if row is None or row.trade_date != self._as_of or row.score is None:
+            return None
+        if row.regime is None:  # the schema ties the two; refused rather than guessed
+            raise ValueError(f"market_mood_daily {row.trade_date} has a score and no regime")
+        return MoodReading(trade_date=row.trade_date, score=row.score, regime=Regime(row.regime))
+
+    async def rewind(self, since: Since) -> "PointInTimeData | None":
+        """An accessor dated at the first market session in `[since, as_of]`,
+        or `None` if there is none (M3e Task 2, T2-R1).
+
+        A market session is a date with a daily candle, the same calendar the
+        backtester walks (`backtest._trading_days`), so a `since` on a
+        weekend or a holiday moves forward to the next session. The session
+        is read through the fenced query below, so the new accessor's `as_of`
+        is never after this one's: a rewind cannot look ahead, it can only
+        look back.
+
+        **The rewound accessor carries no book (`held is None`).** `held` is
+        what the entrant holds after `as_of`'s fills, which the earlier date
+        has not seen. An entrant that needs a book at the earlier date cannot
+        be served by this and raises, as `clenow_momentum` does on `None`.
+        """
+        session_day = await self._session.scalar(
+            select(CandleDaily.trade_date)
+            .where(CandleDaily.trade_date >= since, CandleDaily.trade_date <= self._as_of)
+            .order_by(CandleDaily.trade_date)
+            .limit(1)
+        )
+        if session_day is None:
+            return None
+        return PointInTimeData(self._session, session_day)
 
     async def universe(self) -> list[UniverseMember]:
         """The survivorship-free tradeable universe on `as_of` (Task 2)."""

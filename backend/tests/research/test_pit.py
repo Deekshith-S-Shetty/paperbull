@@ -31,7 +31,9 @@ from paperbull.market_data.series.models import MarketSeriesPoint
 from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import IST, Clock
 from paperbull.research import pit as pit_module
-from paperbull.research.pit import PointInTimeData, Since, _AsOfClock
+from paperbull.research.pit import MoodReading, PointInTimeData, Since, _AsOfClock
+from paperbull.sentiment.mood.models import MarketMoodDay
+from paperbull.sentiment.mood.score import Regime
 
 NOW = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 
@@ -917,6 +919,13 @@ def test_every_time_series_query_is_fenced_at_as_of() -> None:
       before the fenced `select` this walk does see: the fence on the chain
       is covered by `test_chains.py`'s
       `test_truncating_every_row_after_as_of_changes_no_read`, not here.
+
+      **A fifth (M3e Task 2): `mood()` delegates to `mood_on_or_before`**,
+      which reads `market_mood_daily` on or before a date, so the exact-date
+      check is in `mood()` and invisible here. Its covers are
+      `test_mood_is_the_row_for_exactly_as_of_and_later_rows_change_nothing`
+      and `test_mood_never_falls_back_to_yesterday`. `rewind()` issues its
+      own fenced `select(CandleDaily.trade_date)`, which this walk does see.
     """
     tree = ast.parse(Path(inspect.getfile(pit_module)).read_text())
     unfenced: list[str] = []
@@ -1188,3 +1197,138 @@ async def test_an_instrument_with_no_history_is_empty_not_an_error(
     await db_session.commit()
 
     assert await PointInTimeData(db_session, AS_OF).candles(inst.id, 10) == []
+
+
+# ---------------------------------------------------------------------------
+# `mood()` (M3e Task 2, R-C): the row for exactly `as_of`, never an earlier one
+# ---------------------------------------------------------------------------
+
+
+async def make_mood(
+    db_session: AsyncSession,
+    trade_date: date,
+    *,
+    score: str | None,
+    regime: str | None,
+    null_reason: str | None = None,
+) -> MarketMoodDay:
+    """A real `market_mood_daily` row, written as the 23:15 IST job writes it.
+
+    Never a stubbed reading (the M3b deferred note): the accessor under test
+    reads the table, so the fixture writes the table.
+    """
+    row = MarketMoodDay(
+        trade_date=trade_date,
+        score=None if score is None else Decimal(score),
+        regime=regime,
+        components=[],
+        weights_version=None,
+        null_reason=null_reason,
+        computed_at=datetime(trade_date.year, trade_date.month, trade_date.day, 23, 15, tzinfo=IST),
+    )
+    db_session.add(row)
+    await db_session.flush()
+    return row
+
+
+async def test_mood_is_the_row_for_exactly_as_of_and_later_rows_change_nothing(
+    db_session: AsyncSession,
+) -> None:
+    """`mood()` delegates to `mood_on_or_before` and issues no `select` of its
+    own, so the AST fence above cannot see it (the M3b deferred note). This is
+    its behavioural cover.
+
+    **The rows that make passing by luck impossible** sit on both sides of
+    `as_of`, each with a different regime: 09-30 risk-off, 10-01 risk-on,
+    10-02 neutral. 10-02 is after `as_of` and before today, so a delegation
+    handed `date.today()` or `as_of + 1` reads 10-02 (neutral, 50.00), and one
+    that dropped the exact-date check but kept `as_of` would still read
+    10-01 here -- that case is the next test's.
+    """
+    await make_mood(db_session, date(2026, 9, 30), score="20.00", regime="risk_off")
+    await make_mood(db_session, AS_OF, score="70.00", regime="risk_on")
+    await db_session.commit()
+
+    before = await PointInTimeData(db_session, AS_OF).mood()
+    assert before == MoodReading(
+        trade_date=date(2026, 10, 1), score=Decimal("70.00"), regime=Regime.RISK_ON
+    )
+
+    await make_mood(db_session, date(2026, 10, 2), score="50.00", regime="neutral")
+    await db_session.commit()
+    assert date(2026, 10, 2) < datetime.now(UTC).astimezone(IST).date(), (
+        "the later row must be in the wall clock's past, or a date.today() "
+        "substitution passes this test"
+    )
+
+    after = await PointInTimeData(db_session, AS_OF).mood()
+    assert after == before
+
+
+async def test_mood_never_falls_back_to_yesterday(db_session: AsyncSession) -> None:
+    """**The yesterday-only test (R-C).** A row for `as_of - 1` and none for
+    `as_of` is `None`, never yesterday's regime.
+
+    In the nightly runner a fallback would read yesterday's regime before
+    tonight's 23:15 job had run, while the backtest of the same night reads
+    tonight's: the two would diverge with nothing to say so. A row after
+    `as_of` (10-02) is present too, so neither neighbour can stand in.
+    """
+    await make_mood(db_session, date(2026, 9, 30), score="20.00", regime="risk_off")
+    await make_mood(db_session, date(2026, 10, 2), score="70.00", regime="risk_on")
+    await db_session.commit()
+
+    assert await PointInTimeData(db_session, AS_OF).mood() is None
+
+
+async def test_a_mood_row_with_no_score_reads_as_no_mood(db_session: AsyncSession) -> None:
+    """A NULL-score row (`warming_up`, `all_unweighted`, ...) is a day the
+    mood could not be computed: `None`, not a regime and not the scored row
+    the day before."""
+    await make_mood(db_session, date(2026, 9, 30), score="70.00", regime="risk_on")
+    await make_mood(db_session, AS_OF, score=None, regime=None, null_reason="all_unweighted")
+    await db_session.commit()
+
+    assert await PointInTimeData(db_session, AS_OF).mood() is None
+
+
+# ---------------------------------------------------------------------------
+# `rewind()` (M3e Task 2, T2-R1): an accessor dated at an earlier session
+# ---------------------------------------------------------------------------
+
+
+async def test_rewind_dates_an_accessor_at_the_first_session_since_and_never_later(
+    db_session: AsyncSession,
+) -> None:
+    """`rewind(Since(d))` is an accessor dated at the first market session in
+    `[d, as_of]`: a date that has a daily candle, as the backtester's own
+    calendar is (`_trading_days`).
+
+    - `since` on a day with no candle (09-26, a Saturday, and 09-28, a
+      fixture holiday) moves forward to the next session, 09-29;
+    - a candle **after** `as_of` (10-02) is never a session it can land on,
+      even when `since` is that day: `None`, not an accessor in the future;
+    - `since == as_of` is `as_of` itself;
+    - the rewound accessor carries **no book**. The book is what is held
+      after `as_of`'s fills, which an earlier date has not seen.
+    """
+    inst = await make_instrument(db_session, symbol="SESSCO", isin="INESESS0001")
+    for day in (date(2026, 9, 25), date(2026, 9, 29), date(2026, 9, 30), AS_OF, date(2026, 10, 2)):
+        await make_candle(db_session, inst.id, day, close="100.0000")
+    await db_session.commit()
+
+    pit = PointInTimeData(db_session, AS_OF, held=frozenset({inst.id}))
+
+    rewound = await pit.rewind(Since(date(2026, 9, 26)))
+    assert rewound is not None
+    assert rewound.as_of == date(2026, 9, 29)
+    assert rewound.held is None
+    assert [c.trade_date for c in await rewound.candles(inst.id, 10)] == [
+        date(2026, 9, 25),
+        date(2026, 9, 29),
+    ]
+
+    same = await pit.rewind(Since(AS_OF))
+    assert same is not None and same.as_of == AS_OF
+
+    assert await pit.rewind(Since(date(2026, 10, 2))) is None
