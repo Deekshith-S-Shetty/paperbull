@@ -104,6 +104,32 @@ def test_recovery_follows_the_deepest_drawdown_even_when_it_is_not_the_last() ->
     assert stats.recovery_days == 19  # 01-01 -> 01-20
 
 
+def test_two_drawdowns_off_two_different_peaks_recovery_reads_the_deeper_not_the_latest() -> None:
+    """Peak 100 (01-01) -> trough 40 (01-02), a 60% drawdown -- the window's
+    deepest. A new peak 200 (01-03) then dips to 190 (01-04..05), a shallow
+    5% drawdown that happens *last*. A reader of "the latest drawdown"
+    instead of "the deepest" would anchor recovery at the 200 peak (01-03)
+    and find no recovery by the window's end (190 never regains 200):
+    `recovered=False`. The deepest drawdown's own target (100) is regained
+    immediately when the curve reaches 200 on 01-03 -- 2 calendar days after
+    its 01-01 peak -- so the correct reading is `recovered=True`,
+    `recovery_days=2`. The two readings disagree on `recovered` itself, not
+    just on the day count, which is what makes this fixture discriminate
+    (the plan's own sabotage, "recovery from the latest drawdown", passed
+    every earlier two-drawdown fixture in this file because each one's two
+    troughs shared a single peak -- see the Task 5 report)."""
+    c = curve(
+        (D(2024, 1, 1), "100"),
+        (D(2024, 1, 2), "40"),
+        (D(2024, 1, 3), "200"),
+        (D(2024, 1, 4), "190"),
+        (D(2024, 1, 5), "190"),
+    )
+    stats = curve_statistics(c)
+    assert stats.recovered is True
+    assert stats.recovery_days == 2  # 01-01 -> 01-03
+
+
 # ------------------------------------------------------------- volatility --
 
 
