@@ -270,13 +270,20 @@ class PointInTimeData:
     function they are handed to applies `as_of` itself. A backtest builds a
     fresh accessor per rebalance, so the table is read once per rebalance
     rather than once per candle read.
+
+    `held` **is** a third input, and the only piece of caller state this class
+    carries (M3e R-B): the instrument ids the entrant's own book holds after
+    `as_of`'s fills. See the `held` property.
     """
 
-    __slots__ = ("_as_of", "_session", "_successions")
+    __slots__ = ("_as_of", "_held", "_session", "_successions")
 
-    def __init__(self, session: AsyncSession, as_of: date) -> None:
+    def __init__(
+        self, session: AsyncSession, as_of: date, *, held: frozenset[int] | None = None
+    ) -> None:
         self._session = session
         self._as_of = as_of
+        self._held = held
         self._successions: list[ActiveSuccession] | None = None
 
     async def _links(self) -> list[ActiveSuccession]:
@@ -288,6 +295,42 @@ class PointInTimeData:
     @property
     def as_of(self) -> date:
         return self._as_of
+
+    @property
+    def held(self) -> frozenset[int] | None:
+        """The ids the entrant's own book holds after `as_of`'s fills, or `None`.
+
+        **M3e R-B: `select` sees the book here, keeping §5.7's two-argument
+        signature.** `clenow_momentum`'s regime gate must block *entries*
+        without liquidating what is held, and before this it remembered its
+        own last answer (`self._held`, M3c Ruling 31), which was what it had
+        *asked for* rather than what had *filled* (Ruling 57). The caller
+        knows the book; the entrant now reads it.
+
+        - **`None` means "no book was given", never "nothing held".** An
+          entrant that needs the book raises on `None`; one that does not
+          (every other shipped entrant) ignores the attribute. A
+          `frozenset()` default would let a caller that forgot the book be
+          read as one holding nothing, and `clenow_momentum` with its gate
+          shut would then sell everything.
+        - **What the backtester passes**: the positions that *filled*, read
+          after the day's fills and before the day's rebalance, each named
+          by **the listing that trades on `as_of`** -- never the chain head
+          as of the window's `end` that the simulation keys positions by,
+          which before a switch is a listing that has not started trading
+          (`backtest.py`, Ruling 7). So every id here is one the universe on
+          `as_of` could have shown the entrant.
+        - **What the live runner passes** (M3e Task 6): open holdings, which
+          the engine migrates across a succession on its effective date.
+
+        **Not a lookahead channel.** It reports the entrant's own past fills,
+        all at or before `as_of`, and no price. The AST fence below cannot
+        see it because it is not a query; the backtester's hand-off is pinned
+        behaviourally (`test_select_sees_the_book_after_the_day_s_fills_not_
+        what_it_asked_for` and `test_the_book_names_the_listing_trading_on_
+        the_rebalance_day_never_a_later_one`, `test_backtest.py`).
+        """
+        return self._held
 
     async def candles(self, instrument_id: int, lookback: int) -> list[Candle]:
         """The most recent `lookback` daily candles at or before `as_of`,

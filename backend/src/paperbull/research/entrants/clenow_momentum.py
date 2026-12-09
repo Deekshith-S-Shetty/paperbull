@@ -99,53 +99,46 @@ consequence.** §5.7's "buy only when Nifty 50 > 200-DMA" reads as a
 constraint on entries; it says nothing about exits, and the real "Stocks on
 the Move" methodology holds existing winners through a temporary regime
 dip rather than panic-selling the whole book on the index alone. But
-`Strategy.select(as_of, data) -> list[TargetPosition]` carries no portfolio
-state -- `PointInTimeData` deliberately exposes prices, universe membership
-and index levels, never a current holding (`research/pit.py`'s own module
-docstring), and `research/strategy.py`'s documented rule is that an
-instrument **absent** from the returned list is removed at the next
-rebalance. A `select()` that returns `[]` whenever the gate is shut would
-therefore not merely stop buying -- it would sell everything, which is the
-opposite of the brief's stated reading. There is no `TargetPosition` shape
-that says "keep this without re-ranking it", so this class keeps a minimal
-piece of its own state instead: `self._held`, the instrument ids it
-returned last time it was called. When the gate is open, the natural
-top-`basket_size` ranking is sized and returned in full, new names
-included, and `self._held` is updated to match. When the gate is shut, the
-natural ranking is computed exactly the same way (so a name that has fallen
-out of the top `basket_size` on its own merits is still dropped -- the gate
-does not freeze the ranking, only new entries) and then filtered down to
-`{name in the natural ranking} ∩ self._held`: a name already returned and
-still ranked keeps being resized; a name not previously returned is refused
-as a new entry regardless of how well it now ranks.
+`research/strategy.py`'s documented rule is that an instrument **absent**
+from the returned list is removed at the next rebalance, so a `select()`
+that returns `[]` whenever the gate is shut would not merely stop buying --
+it would sell everything, the opposite of the brief's stated reading. There
+is no `TargetPosition` shape that says "keep this without re-ranking it", so
+the gate needs to know what the book holds.
 
-**Known limitation: `self._held` is what this entrant *asked for*, not what
-the book *holds*, and the gate leaks through the difference (Ruling 57).**
-If a gate-open week's entry is refused by the backtester -- `DONT_CHASE`,
-`CASH`, `NO_FILL_BAR` or `BELOW_ONE_SHARE` -- the name is in `self._held`
-regardless. If the gate then shuts while the name is still ranked, it passes
-the filter above, the backtester sees nothing held, and it issues an
-**entry** with the gate shut. So "no entries while the gate is shut" holds
-only for names whose last gate-open entry actually filled. Momentum names
-gap up at the open, so `DONT_CHASE` is the realistic trigger.
-`test_known_limitation_a_refused_entry_is_bought_after_the_gate_shuts` pins
-the current behaviour end to end so that a fix flips it deliberately. The
-fix cannot live here: `select()` has no view of holdings, so it needs either
-holdings in the `Strategy` protocol or an engine-side "resize if held, never
-open" marker on `TargetPosition` -- a protocol change, owned by the
-model-portfolio follow-on plan (`docs/superpowers/notes/2026-11-24-m3c-
-deferred.md`).
+**It reads the book from `data.held` (M3e R-B), and keeps no state of its
+own.** When the gate is open, the natural top-`basket_size` ranking is sized
+and returned in full, new names included. When the gate is shut, the natural
+ranking is computed exactly the same way (so a name that has fallen out of
+the top `basket_size` on its own merits is still dropped -- the gate does not
+freeze the ranking, only new entries) and then filtered down to
+`{name in the natural ranking} ∩ data.held`: a held name still ranked keeps
+being resized; a name not held is refused as a new entry regardless of how
+well it now ranks. `data.held is None` raises: "not told" is not "nothing
+held".
 
-**The cost of that design, stated rather than hidden: a `ClenowMomentum`
-instance is no longer safe to reuse, unmodified, across two unrelated or
-out-of-order backtest windows.** Every other entrant in this package is a
-stateless singleton; walk-forward harnesses that run this strategy over
-several disjoint periods must give each period its own fresh instance
-(`ClenowMomentum()`), the same way this module's own tests construct a
-fresh instance per test rather than share `CLENOW_MOMENTUM` -- except the
-one test that is deliberately about the statefulness itself,
-`test_existing_positions_are_held_when_the_gate_later_closes`, which calls
-one instance twice in order because that is the behaviour it is pinning.
+**What this replaced, and the two defects it closes.** Until M3e this class
+kept `self._held`, the ids it had *returned* last time, because
+`PointInTimeData` exposed no holdings. That was:
+
+- **Ruling 57's leak.** A gate-open entry refused at the open (`DONT_CHASE`,
+  the realistic trigger since momentum names gap up; or `CASH`,
+  `NO_FILL_BAR`, `BELOW_ONE_SHARE`) was in `self._held` anyway, so once the
+  gate shut it passed the filter and was **bought with the gate shut**. The
+  backtester now passes what *filled*, and
+  `test_a_refused_entry_is_not_bought_after_the_gate_shuts` (the old
+  known-limitation test, inverted) pins the fix.
+- **Ruling 31's unsafe singleton.** `self._held` leaked from one run into
+  the next on a shared instance. The class is now stateless, like every
+  sibling: `test_interleaved_runs_on_one_instance_give_identical_results`
+  runs the shipped `CLENOW_MOMENTUM` across two windows and back.
+
+Two further differences from the old filter, both corrections: a position
+whose removal was refused (`NO_FILL_BAR`) is still held, so it now counts as
+held; and a name held across an ISIN change is known by its new listing
+from the switch day (the backtester names the book by the listing trading
+on the rebalance day), where `self._held` still carried the old id and the
+gate dropped the company.
 
 **No `target`, `stop` or `exit_date`.** §5.7's own prose (§5.7, "How the
 champion drives the product") allows a rebalance strategy a stop-loss "per
@@ -224,7 +217,7 @@ class _Scored:
 
 class ClenowMomentum:
     """§5.7's `clenow_momentum`. See the module docstring for the ranking,
-    sizing, regime-gate and statefulness decisions.
+    sizing, regime-gate and book-reading decisions.
 
     `basket_size` is the number of names the ranking considers for sizing --
     not a promise that every rebalance holds exactly this many, since ATR
@@ -241,16 +234,25 @@ class ClenowMomentum:
     universe_size = 500
     basket_size = 20
 
-    def __init__(self) -> None:
-        self._held: frozenset[int] = frozenset()
-
     async def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]:
         """This week's ATR risk-parity basket, gated by the Nifty 50 regime.
 
         `as_of` is accepted to satisfy `Strategy` and never read directly --
         `data.as_of` is authoritative, exactly as every sibling entrant in
         this package treats the same parameter.
+
+        **`data.held` must be given** (M3e R-B): the gate keeps only names the
+        book holds, and `None` -- "no book was given" -- cannot be told from
+        an empty book, which with the gate shut would sell everything. So it
+        raises rather than guess.
         """
+        held = data.held
+        if held is None:
+            raise ValueError(
+                "clenow_momentum needs the book: build PointInTimeData with held=... "
+                "(frozenset() for an empty book). Its regime gate blocks entries, "
+                "not exits, so it must know what is held"
+            )
         gate_open = await self._regime_is_bullish(data)
         members = await data.index_universe(size=self.universe_size)
 
@@ -273,16 +275,14 @@ class ClenowMomentum:
         candidates = scored[: self.basket_size]
 
         if not gate_open:
-            # No entries: keep only names this instance already held.
-            # Ranking decay still applies on top of this -- a name that
-            # fell out of `candidates` on its own merits is filtered out
-            # here regardless of `self._held`, which is the module
-            # docstring's "the gate does not freeze the ranking" claim.
-            candidates = [c for c in candidates if c.instrument_id in self._held]
+            # No entries: keep only names the book holds. Ranking decay
+            # still applies on top of this -- a name that fell out of
+            # `candidates` on its own merits is filtered out here whether or
+            # not it is held, which is the module docstring's "the gate does
+            # not freeze the ranking" claim.
+            candidates = [c for c in candidates if c.instrument_id in held]
 
-        positions = self._size(candidates)
-        self._held = frozenset(p.instrument_id for p in positions)
-        return positions
+        return self._size(candidates)
 
     def _size(self, candidates: list[_Scored]) -> list[TargetPosition]:
         """Greedy ATR risk-parity fill, best-ranked first. See the module
@@ -314,10 +314,9 @@ class ClenowMomentum:
 
 
 CLENOW_MOMENTUM: Strategy = ClenowMomentum()
-"""The singleton entrant. **Unlike every sibling singleton in this
-package, this one carries state** (`self._held`) -- see the module
-docstring's cost paragraph. A caller running more than one backtest window
-against this strategy must construct a fresh `ClenowMomentum()` per window
-rather than reuse this constant; the `Strategy`-typed annotation remains a
-standing `mypy --strict` check that the class satisfies the `Protocol`
-regardless."""
+"""The singleton entrant. **Stateless since M3e Task 1, like every sibling
+singleton in this package**: the book arrives in `data.held`, so this
+constant is safe to share across windows, folds and the live runner (M3c
+Ruling 31's risk is gone; `test_interleaved_runs_on_one_instance_give_
+identical_results` pins it). The `Strategy`-typed annotation remains a
+standing `mypy --strict` check that the class satisfies the `Protocol`."""

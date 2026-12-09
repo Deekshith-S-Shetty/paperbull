@@ -49,7 +49,7 @@ from paperbull.research.backtest import (
     DeclineReason,
     Fill,
     FillReason,
-    _rebalance_bucket,
+    rebalance_bucket,
     run_backtest,
     run_simulation,
     score_curve,
@@ -199,11 +199,13 @@ class Entrant:
         self.rebalance = rebalance
         self._picks = picks
         self.calls: list[date] = []
+        self.books: list[frozenset[int] | None] = []
 
     async def select(self, as_of: date, data: PointInTimeData) -> list[TargetPosition]:
         assert data.as_of == as_of, "the harness must build both from one value"
         index = len(self.calls)
         self.calls.append(as_of)
+        self.books.append(data.held)  # the spy: what the harness said the book holds
         return list(self._picks(index, as_of))
 
 
@@ -532,6 +534,77 @@ async def test_a_semiannual_schedule_is_honoured_against_a_daily_changing_select
         (date(2026, 1, 6), ids[0], OrderSide.BUY),
         (date(2026, 7, 2), ids[0], OrderSide.SELL),
         (date(2026, 7, 2), ids[1], OrderSide.BUY),
+    ]
+
+
+# ------------------------------------ M3e R-B: the book handed to `select` --
+
+
+async def test_select_sees_the_book_after_the_day_s_fills_not_what_it_asked_for(
+    db_session: AsyncSession,
+) -> None:
+    """**`data.held` is what filled**, read after the day's fills and before
+    the day's rebalance -- the spy test (M3e Task 1).
+
+    A daily entrant over a flat ₹100 series:
+
+    - day 0 asks for A and B at 0.25 each; the book is empty;
+    - day 1: A fills, B gaps to ₹103 over the ₹102.00 limit and is declined
+      `DONT_CHASE`. It asks for B only;
+    - day 2: A is sold (removal) and B is bought. It asks for nothing;
+    - day 3: B is sold.
+
+    So the books `select` sees are `{}`, `{A}`, `{B}`, `{}`, ... Two wrong
+    hand-offs each give a different list: the ids `select` *returned* give
+    `{A, B}` on day 1 (M3c Ruling 57's leak, one layer down), and the book
+    *before* the day's fills gives `{}`, `{}`, `{A}`, `{B}`.
+    """
+    a = await make_instrument(db_session, symbol="SPYA", isin="INESPYA0001")
+    b = await make_instrument(db_session, symbol="SPYB", isin="INESPYB0001")
+    for day in FLAT_DAYS:
+        await make_candle(db_session, a.id, day, close="100")
+        gapped = day == FLAT_DAYS[1]
+        await make_candle(
+            db_session,
+            b.id,
+            day,
+            close="100",
+            open_="103" if gapped else None,
+            high="103" if gapped else None,
+        )
+    await db_session.flush()
+
+    def picks(index: int, _day: date) -> list[TargetPosition]:
+        if index == 0:
+            return [
+                TargetPosition(instrument_id=a.id, weight=Decimal("0.25")),
+                TargetPosition(instrument_id=b.id, weight=Decimal("0.25")),
+            ]
+        if index == 1:
+            return [TargetPosition(instrument_id=b.id, weight=Decimal("0.25"))]
+        return []
+
+    entrant = Entrant(picks, rebalance=RebalanceSchedule.DAILY)
+    run = await run_simulation(
+        db_session, entrant, start=FLAT_DAYS[0], end=FLAT_DAYS[-1], rates=RATES
+    )
+
+    # The fixture does what the docstring says, before the spy is read.
+    assert [(d.trade_date, d.instrument_id, d.reason) for d in run.declines] == [
+        (FLAT_DAYS[1], b.id, DeclineReason.DONT_CHASE)
+    ]
+    assert [(f.trade_date, f.instrument_id, f.side, f.reason) for f in run.fills] == [
+        (FLAT_DAYS[1], a.id, OrderSide.BUY, FillReason.ENTRY),
+        (FLAT_DAYS[2], a.id, OrderSide.SELL, FillReason.REMOVAL),
+        (FLAT_DAYS[2], b.id, OrderSide.BUY, FillReason.ENTRY),
+        (FLAT_DAYS[3], b.id, OrderSide.SELL, FillReason.REMOVAL),
+    ]
+    assert entrant.calls == FLAT_DAYS
+    assert entrant.books == [
+        frozenset(),
+        frozenset({a.id}),
+        frozenset({b.id}),
+        *[frozenset()] * (len(FLAT_DAYS) - 3),
     ]
 
 
@@ -2149,22 +2222,22 @@ def test_every_rebalance_schedule_buckets_its_own_period(
     quarterly), and `quarterly` exists at all only because Task 4's Ruling 7
     added it for `lowvol50` -- so an untested member is an untested entrant.
 
-    `_rebalance_bucket` is pure, so this needs no database and no simulation.
+    `rebalance_bucket` is pure, so this needs no database and no simulation.
     Each row asserts **both** directions: a date in the next period gets a
     different bucket (otherwise the schedule never rebalances), and a date
     inside the same period gets the same one (otherwise it rebalances every
     day and the schedule is decorative). One direction alone is satisfiable
     by a function that returns a constant, or by one that returns the day.
     """
-    assert _rebalance_bucket(day, schedule) != _rebalance_bucket(next_bucket, schedule)
-    assert _rebalance_bucket(day, schedule) == _rebalance_bucket(same_bucket, schedule)
+    assert rebalance_bucket(day, schedule) != rebalance_bucket(next_bucket, schedule)
+    assert rebalance_bucket(day, schedule) == rebalance_bucket(same_bucket, schedule)
 
 
 @pytest.mark.parametrize("schedule", ["daily", "weekly", "annual", ""])
 def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule: str) -> None:
     """A raw string is `==` a `StrEnum` member and `is` none of them.
 
-    `_rebalance_bucket` compares by identity, so `"daily"` matched no branch
+    `rebalance_bucket` compares by identity, so `"daily"` matched no branch
     and used to fall through to the semiannual return -- the **least
     frequent** cadence, and so the flattering direction: a weekly entrant
     silently rebalanced twice a year, reporting a CAGR, turnover and cost drag
@@ -2179,7 +2252,7 @@ def test_a_schedule_that_is_not_a_rebalance_schedule_member_is_refused(schedule:
     just the ones that look wrong.
     """
     with pytest.raises(ValueError, match="unknown rebalance schedule"):
-        _rebalance_bucket(date(2026, 1, 5), schedule)  # type: ignore[arg-type]
+        rebalance_bucket(date(2026, 1, 5), schedule)  # type: ignore[arg-type]
 
 
 # ---------------------- §5.6's "with reason": the decline record --
@@ -3313,6 +3386,51 @@ async def test_a_position_held_through_an_isin_change_is_never_stranded(
     ]
     assert run.equity_curve == reference.equity_curve
     assert run.result == reference.result
+
+
+async def test_the_book_names_the_listing_trading_on_the_rebalance_day_never_a_later_one(
+    db_session: AsyncSession,
+) -> None:
+    """The simulation keys a position by its chain's head **as of `end`**
+    (Ruling 7), a fact a strategy must never see: before the switch that id
+    is a listing with no bars, and handing it to `select` would tell the
+    entrant, in 2026-01-12, which ISIN the company will trade under from
+    2026-01-21. So `data.held` names each holding by the listing trading on
+    the rebalance day: OLD before the switch, NEW from it -- the same id the
+    universe gives the strategy on that day, which is what lets
+    `clenow_momentum`'s gate keep a held name across an ISIN change.
+
+    Weekly rebalances fall on Mondays 01-05, 01-12, 01-19, 01-26, 02-02 and
+    02-09; the switch is Wednesday 01-21.
+    """
+    old, new, _same = await _split_company(db_session, "BOOK")
+
+    def chain_pick(_index: int, day: date) -> list[TargetPosition]:
+        listing = old.id if day < SPLIT_SWITCH else new.id
+        return [TargetPosition(instrument_id=listing, weight=Decimal("0.5"))]
+
+    entrant = Entrant(chain_pick, rebalance=RebalanceSchedule.WEEKLY)
+    run = await run_simulation(
+        db_session, entrant, start=SPLIT_DAYS[0], end=SPLIT_DAYS[-1], rates=RATES
+    )
+
+    assert {fill.instrument_id for fill in run.fills} == {new.id}  # keyed by the head
+    assert entrant.calls == [
+        date(2026, 1, 5),
+        date(2026, 1, 12),
+        date(2026, 1, 19),
+        date(2026, 1, 26),
+        date(2026, 2, 2),
+        date(2026, 2, 9),
+    ]
+    assert entrant.books == [
+        frozenset(),
+        frozenset({old.id}),
+        frozenset({old.id}),
+        frozenset({new.id}),
+        frozenset({new.id}),
+        frozenset({new.id}),
+    ]
 
 
 async def test_two_listings_of_one_company_in_one_selection_are_refused(

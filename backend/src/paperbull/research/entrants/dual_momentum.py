@@ -131,8 +131,9 @@ separate work:
   the signal day is not sized.
 
   One consequence is named rather than prevented. A single missed print on the
-  winning leg's ETF hands the month to the runner-up, because `select` cannot
-  see current holdings and so cannot "keep what it holds". The same happens on
+  winning leg's ETF hands the month to the runner-up, because `select` does
+  not read the book (`data.held`, given since M3e Task 1, which left this
+  entrant's figures untouched) and so does not "keep what it holds". The same happens on
   a day with no equity bars that falls on a month's first session. One is
   stored: 2026-10-23 holds only a NIFTY 50 index candle, and the backtester's
   calendar still counts it as a session. Measured, the three ETFs have a bar
@@ -194,7 +195,7 @@ buffer is what makes the rotation fill at all.
 
 **Cadence is `RebalanceSchedule.MONTHLY`, enforced by the backtester.**
 `run_backtest` calls `select` on the window's first day and on the first
-trading day of each later month (`_rebalance_bucket`). A better leg that
+trading day of each later month (`rebalance_bucket`). A better leg that
 appears mid-month is not traded until the next one. The tests check this
 through a real `run_backtest`, not by reading the enum.
 

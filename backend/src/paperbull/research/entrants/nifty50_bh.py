@@ -49,7 +49,7 @@ not a derived fact.** `RebalanceSchedule` has no `"never"` member -- its five
 values (`daily`, `weekly`, `monthly`, `quarterly`, `semiannual`) are all real
 cadences -- so some real cadence has to be named here, and the choice is
 purely cosmetic: **the cadence is completely unobservable for this entrant.**
-`_rebalance_bucket` (`research/backtest.py`) decides which days are
+`rebalance_bucket` (`research/backtest.py`) decides which days are
 rebalance days for a given schedule; a rebalance day calls `_rebalance`,
 which calls `strategy.select`; `select` above always returns `[]`; so
 whatever `_rebalance` does with an empty selection, it does identically on

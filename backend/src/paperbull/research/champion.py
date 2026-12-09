@@ -14,8 +14,9 @@ cycle and monthly on live results**:
 
 **Pure functions over results, with no database and no I/O.** This module
 reads `BacktestResult`s, never a `Strategy`, so it never runs an entrant.
-Ruling 31 (the stateful `clenow_momentum` singleton) therefore cannot reach
-it: the caller that produced the results owns that hazard.
+Ruling 31 (the stateful `clenow_momentum` singleton, made stateless by M3e
+Task 1) therefore could not reach it: the caller that produced the results
+owns any such hazard.
 
 Rulings the spec leaves open, each stated where it bites:
 

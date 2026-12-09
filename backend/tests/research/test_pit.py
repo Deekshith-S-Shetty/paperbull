@@ -1129,6 +1129,33 @@ async def test_as_of_is_readable_and_cannot_be_reassigned(db_session: AsyncSessi
     )
 
 
+async def test_held_defaults_to_unknown_and_is_read_only(db_session: AsyncSession) -> None:
+    """`held` is the entrant's own book, handed in by the caller (M3e R-B).
+
+    **The default is `None`, "no book was given", never `frozenset()`, "the
+    book is empty".** The two are different claims: `clenow_momentum` reads
+    an empty book with its gate shut as "liquidate everything", so a caller
+    that forgot to pass the book must not be read as one that holds nothing.
+    That entrant raises on `None`
+    (`test_select_without_the_book_raises` in `test_clenow_momentum.py`).
+
+    Read-only through its public name, like `as_of`, and in `__slots__`.
+    """
+    unknown = PointInTimeData(db_session, AS_OF)
+    assert unknown.held is None
+
+    empty = PointInTimeData(db_session, AS_OF, held=frozenset())
+    assert empty.held == frozenset()
+    assert empty.held is not None
+
+    book = PointInTimeData(db_session, AS_OF, held=frozenset({7, 9}))
+    assert book.held == frozenset({7, 9})
+    with pytest.raises(AttributeError):
+        book.held = frozenset()  # type: ignore[misc]
+    assert book.held == frozenset({7, 9})
+    assert "_held" in PointInTimeData.__slots__
+
+
 @pytest.mark.parametrize("lookback", [0, -1, -400])
 async def test_a_non_positive_lookback_is_refused(db_session: AsyncSession, lookback: int) -> None:
     """A negative `LIMIT` is a database error and a zero one is a silent empty

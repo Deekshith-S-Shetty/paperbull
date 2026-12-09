@@ -272,10 +272,22 @@ async def listing_at(
     instrument_id = await session.scalar(select(Instrument.id).where(Instrument.isin == isin))
     if instrument_id is None:
         return None
-    chain = _walk(_index(await _rows(session, successions), None), instrument_id)
+    return member_on(_walk(_index(await _rows(session, successions), None), instrument_id), as_of)
+
+
+def member_on(chain: Sequence[ChainLink], day: date) -> int:
+    """The member of `chain` (root first) whose own window holds `day`.
+
+    The last member effective on or before `day`, or the root. Pure: the
+    caller chose how far the chain reaches. `listing_at` hands it the
+    unfenced chain; the backtester hands it a position's chain read at `end`
+    (M3e R-B), to name a held position to `select` by the listing that
+    trades on the rebalance day rather than by the head the simulation keys
+    it by. Either way the answer is a listing already trading on `day`.
+    """
     live = chain[0].instrument_id
     for link in chain[1:]:
-        if link.effective_date is not None and link.effective_date <= as_of:
+        if link.effective_date is not None and link.effective_date <= day:
             live = link.instrument_id
     return live
 

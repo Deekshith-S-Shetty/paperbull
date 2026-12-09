@@ -339,7 +339,7 @@ this module, including in a default argument.
 import math
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
@@ -351,9 +351,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.candles.queries import Candle
 from paperbull.market_data.instruments.models import Instrument
-from paperbull.market_data.instruments.successions import ActiveSuccession, active_successions
+from paperbull.market_data.instruments.successions import (
+    ActiveSuccession,
+    ChainLink,
+    active_successions,
+)
 from paperbull.market_data.sessions import AssetClass
-from paperbull.research.chains import average_turnover, canonical_ids, chain_at
+from paperbull.research.chains import average_turnover, canonical_ids, chain_at, member_on
 from paperbull.research.costs import slipped_price, trade_cost
 from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, to_float
 from paperbull.research.pit import PointInTimeData, Since
@@ -488,10 +492,10 @@ class DeclineReason:
 
     The six reasons, and where each is decided:
 
-    - `NO_SIGNAL_BAR` -- `_rebalance`: the instrument has no bar on the
+    - `NO_SIGNAL_BAR` -- `plan_rebalance`: the instrument has no bar on the
       rebalance day, so there is no price to size a target against. A new
       name is not entered; a held one keeps the quantity it has.
-    - `BELOW_ONE_SHARE` -- `_rebalance`: the target weight buys **zero whole
+    - `BELOW_ONE_SHARE` -- `plan_rebalance`: the target weight buys **zero whole
       shares** at that price. One share costs more than the weight allows,
       which is a real outcome for a small portfolio and is indistinguishable,
       in every other field, from an entrant that selected nothing.
@@ -579,7 +583,7 @@ class Decline:
     count answers nothing.
 
     `trade_date` is the day the refusal happened, which is the **rebalance**
-    day for the two reasons decided in `_rebalance` and the **fill** day for
+    day for the two reasons decided in `plan_rebalance` and the **fill** day for
     the three decided in `_execute` and the one in `_net_day_orders`. A
     declined entry therefore sits one trading day after the selection that
     wanted it, like the fill it did not become.
@@ -755,7 +759,7 @@ async def _trading_days(session: AsyncSession, start: date, end: date) -> list[d
     return list(rows)
 
 
-def _rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]:
+def rebalance_bucket(day: date, schedule: RebalanceSchedule) -> tuple[int, int]:
     """The period `day` belongs to under `schedule`.
 
     A day is a rebalance day when it is the first trading day of its bucket
@@ -825,6 +829,202 @@ def _check_exit_shape(position: TargetPosition) -> None:
 
 
 @dataclass(frozen=True)
+class PlannedOrder:
+    """One order a rebalance wants, before anything decides whether it fills.
+
+    `plan_rebalance` produces these; the backtester turns each into its
+    `_Order` for the next session's open, and the live model-portfolio runner
+    (M3e Task 6) into a pending signal. Neither may re-derive a quantity,
+    label or limit: that is the point of the one planner.
+
+    - `limit` is §5.5's don't-chase cap on a buy, `None` on a sell.
+    - `reference_close` is the signal-day close the order was sized against;
+      `None` on a removal, which is sized against the holding, not a price.
+    - `whole_position` is set on a **removal**: it sells whatever is held
+      when it fills. In the backtester nothing changes the holding between
+      signal and fill (a removal wins over a trigger, `_net_day_orders`), so
+      the quantity is the same either way; live, a split between signal and
+      fill does change it.
+    - `liquidates` is set on a RESIZE sell whose target is zero shares (M3c
+      Ruling 23: the entrant still selected the name, so it is not a
+      REMOVAL). `_net_day_orders` reads it.
+    - `target`/`stop`/`exit_date` ride only on an order that opens a
+      position (an ENTRY); a top-up keeps the plan the holding was entered
+      with. They are this type's addition to the plan's field list (M3e
+      Task 1 ruling T1-R3): the backtester needs them, and the live runner
+      refuses an order that carries them.
+    """
+
+    instrument_id: int
+    side: str
+    qty: Decimal
+    reason: str
+    limit: Decimal | None
+    reference_close: Decimal | None
+    whole_position: bool = False
+    liquidates: bool = False
+    target: Decimal | None = None
+    stop: Decimal | None = None
+    exit_date: date | None = None
+
+
+@dataclass(frozen=True)
+class RebalancePlan:
+    """`plan_rebalance`'s answer: the orders, and the two refusals decided at
+    signal time (`NO_SIGNAL_BAR`, `BELOW_ONE_SHARE`), each dated the rebalance
+    day. The other four `DeclineReason`s are decided when an order meets a
+    fill bar, which the planner never sees."""
+
+    orders: tuple[PlannedOrder, ...]
+    declines: tuple[Decline, ...]
+
+
+def plan_rebalance(
+    *,
+    day: date,
+    targets: Sequence[TargetPosition],
+    held: Mapping[int, Decimal],
+    closes: Mapping[int, Decimal | None],
+    equity: Decimal,
+) -> RebalancePlan:
+    """Turn one rebalance's selection into orders and signal-time declines. Pure.
+
+    **This is Ruling 1 after M3c reversed it, and the one place it lives**
+    (M3e Task 1 extracted it from `_Simulation._rebalance` so the backtester
+    and the live runner cannot drift):
+
+    - a held name absent from `targets` is a **REMOVAL** of the whole
+      holding, first, in `held`'s order;
+    - every target, in `targets`' order, is sized to
+      `_target_qty(equity, weight, close)` and the **difference** against
+      what is held becomes the order: an ENTRY if nothing is held, a RESIZE
+      buy (top-up) or sell (trim) otherwise, nothing at all if already at
+      target;
+    - no close (`closes[id] is None`) is `NO_SIGNAL_BAR` with `qty None`: a
+      new name is not entered and a held one keeps its quantity;
+    - a target of zero shares is `BELOW_ONE_SHARE` whether or not anything is
+      held, and a holding is then sold as a RESIZE that `liquidates`, never a
+      REMOVAL (M3c Ruling 23).
+
+    The caller names everything in one key space -- the backtester's chain
+    heads, the live book's instrument ids -- and owns the async checks this
+    function cannot make (`_refuse_if_index`, the one-company collision).
+    `closes` must carry every target, with `None` for "no bar"; `held` only
+    positive quantities. `equity` is the book's value after the day's fills
+    (sizing before them is the divergence M3e Task 6 names).
+    """
+    seen: set[int] = set()
+    for target in targets:
+        _check_exit_shape(target)
+        if target.instrument_id in seen:
+            raise ValueError(
+                f"instrument {target.instrument_id} is selected more than once in one "
+                f"rebalance: a selection names each position once"
+            )
+        seen.add(target.instrument_id)
+        if target.instrument_id not in closes:
+            raise ValueError(
+                f"instrument {target.instrument_id} has no close entry: pass None for "
+                f"'no bar on the signal day', never omit it"
+            )
+    for instrument_id, qty in held.items():
+        if qty <= 0:
+            raise ValueError(
+                f"instrument {instrument_id} is held at {qty}: a long-only book holds "
+                f"positive quantities only"
+            )
+
+    orders: list[PlannedOrder] = [
+        PlannedOrder(
+            instrument_id=instrument_id,
+            side=OrderSide.SELL,
+            qty=qty,
+            reason=FillReason.REMOVAL,
+            limit=None,  # the don't-chase cap is a buyer's rule
+            reference_close=None,
+            whole_position=True,
+        )
+        for instrument_id, qty in held.items()
+        if instrument_id not in seen
+    ]
+    declines: list[Decline] = []
+    for target in targets:
+        instrument_id = target.instrument_id
+        holding = held.get(instrument_id, Decimal(0))
+        close = closes[instrument_id]
+        if close is None:
+            # No price on the signal day: nothing to size against, so a new
+            # name is not entered and a held one keeps the quantity it has
+            # rather than being re-weighted against a stale price. The
+            # quantity wanted is not zero here, it is unknown.
+            declines.append(
+                Decline(
+                    trade_date=day,
+                    instrument_id=instrument_id,
+                    qty=None,
+                    held=holding,
+                    reason=DeclineReason.NO_SIGNAL_BAR,
+                )
+            )
+            continue
+        wanted_qty = _target_qty(equity, target.weight, close)
+        delta = wanted_qty - holding
+        if wanted_qty == 0:
+            # **The weight does not reach one whole share at this price, and
+            # that is one condition with two outcomes.** Nothing is held:
+            # nothing can be ordered. Something is held: it is sold below,
+            # because a target of zero shares is a target. Both are recorded,
+            # because in both the entrant asked for a position and the book
+            # ends without one -- `held` is what tells a reader which
+            # happened, and without the second the query "names this entrant
+            # selected and could not hold" misses every name it had already
+            # bought.
+            declines.append(
+                Decline(
+                    trade_date=day,
+                    instrument_id=instrument_id,
+                    qty=Decimal(0),
+                    held=holding,
+                    reason=DeclineReason.BELOW_ONE_SHARE,
+                )
+            )
+        if delta == 0:
+            continue  # already at target: a rebalance that trades nothing
+        if delta < 0:
+            orders.append(
+                PlannedOrder(
+                    instrument_id=instrument_id,
+                    side=OrderSide.SELL,
+                    qty=-delta,
+                    reason=FillReason.RESIZE,
+                    limit=None,  # the don't-chase cap is a buyer's rule
+                    reference_close=close,
+                    liquidates=wanted_qty == 0,
+                )
+            )
+            continue
+        opens = holding == 0
+        orders.append(
+            PlannedOrder(
+                instrument_id=instrument_id,
+                side=OrderSide.BUY,
+                qty=delta,
+                reason=FillReason.ENTRY if opens else FillReason.RESIZE,
+                # §5.5: the limit is +2% over the *reference close of t*.
+                limit=_dont_chase_limit(close),
+                reference_close=close,
+                # The exit triple rides only on an order that *opens* a
+                # position; a top-up into a held one keeps the plan it was
+                # entered with (see Ruling 1's last paragraph).
+                target=target.target if opens else None,
+                stop=target.stop if opens else None,
+                exit_date=target.exit_date if opens else None,
+            )
+        )
+    return RebalancePlan(orders=tuple(orders), declines=tuple(declines))
+
+
+@dataclass(frozen=True)
 class _Order:
     """One netted order, carrying its pre-slippage reference rather than a
     final price -- which is what lets the same order be priced twice, once
@@ -860,7 +1060,10 @@ class _Order:
     # it executes**. Every trigger sets it, because §4.2 and §4.3 close the
     # whole position rather than a stated quantity -- `qty` is still carried
     # so a reader of the order (and `_net_day_orders`' pairing arithmetic)
-    # sees the holding it was built against.
+    # sees the holding it was built against. A queued REMOVAL sets it too
+    # (`PlannedOrder.whole_position`, M3e Task 1), which changes no quantity
+    # here: a removal wins over a same-day trigger, so nothing alters the
+    # holding between its signal and its fill.
     #
     # **It changes nothing for a stop or a target and is required for an
     # exit date**, which is the whole reason it exists. Nothing can alter a
@@ -1079,6 +1282,7 @@ class _Simulation:
         self._prices = PointInTimeData(session, self._days[-1])
         self._since = Since(self._days[0])
         self._listings: dict[int, tuple[int, ...]] = {}
+        self._chains: dict[int, tuple[ChainLink, ...]] = {}
         # The active successions, read once per run (review finding 5).
         self._successions: list[ActiveSuccession] | None = None
         self._bars: dict[int, dict[date, Candle]] = {}
@@ -1122,7 +1326,7 @@ class _Simulation:
                     returns.append(closed)
             equity = self._equity(cash, positions, day)
             equity_curve.append((day, equity))
-            bucket = _rebalance_bucket(day, self._strategy.rebalance)
+            bucket = rebalance_bucket(day, self._strategy.rebalance)
             if bucket not in seen:
                 seen.add(bucket)
                 queued = await self._rebalance(day, positions, equity)
@@ -1178,14 +1382,22 @@ class _Simulation:
         two sources of "now" in §5.7's signature cannot drift (see
         `strategy.py`).
 
-        Every selected name is sized to `_target_qty(equity, weight, close)`
-        and the **difference** against what is held becomes the order, which
-        is Ruling 1 after M3c reversed it: a name that was not held is an
-        entry, one whose target rose is a top-up, one whose target fell is a
-        trim, one that is already at target is not an order at all, and one
-        that was dropped from the selection is a removal of its whole
-        quantity. All five shapes are one dict keyed by `instrument_id`, so a
-        name cannot be both removed and re-weighted on the same day.
+        **It is told the book (M3e R-B): `held` is `positions` as they stand
+        after `day`'s fills**, each named by the listing trading on `day`
+        (`_listing_on`), never by what `select` returned last time. That is
+        what closed M3c Ruling 57: an entry refused at the open never reaches
+        `positions`, so an entrant gating entries on the book cannot mistake
+        it for a holding.
+
+        `plan_rebalance` turns the selection into orders -- Ruling 1 after
+        M3c reversed it, in the one function the live runner shares: a name
+        that was not held is an entry, one whose target rose is a top-up, one
+        whose target fell is a trim, one that is already at target is not an
+        order at all, and one that was dropped from the selection is a removal
+        of its whole quantity. The orders come back as one dict keyed by
+        `instrument_id`, so a name cannot be both removed and re-weighted on
+        the same day. This method keeps what the planner cannot do: the
+        async index refusal, Ruling 7's chain-head naming, and the bar read.
 
         **A resize NEVER suppresses a stop or a target on the same bar --
         `_net_day_orders` decides that, and it decides the other way.** This
@@ -1214,7 +1426,8 @@ class _Simulation:
         `_net_day_orders`' docstring that states it, with the §4.3 table the
         split comes from.
         """
-        data = PointInTimeData(self._session, day)
+        book = frozenset([await self._listing_on(head, day) for head in positions])
+        data = PointInTimeData(self._session, day, held=book)
         targets = await self._strategy.select(data.as_of, data)
         for target in targets:
             _check_exit_shape(target)
@@ -1237,82 +1450,37 @@ class _Simulation:
                 )
             wanted[head] = target
 
-        orders: dict[int, _Order] = {}
-        for instrument_id in positions:
-            if instrument_id in wanted:
-                continue  # still selected: re-weighted below, not removed
-            orders[instrument_id] = _Order(
-                instrument_id=instrument_id,
-                side=OrderSide.SELL,
-                qty=positions[instrument_id].qty,
-                reference=None,  # fills at tomorrow's open
-                limit=None,  # the don't-chase cap is a buyer's rule
-                slips=True,
-                reason=FillReason.REMOVAL,
-            )
-        for instrument_id, target in wanted.items():
-            held = positions[instrument_id].qty if instrument_id in positions else Decimal(0)
+        # `bar.close` is the signal-day close, read from the single-`as_of`
+        # path; §5.5's limit is +2% over it.
+        closes: dict[int, Decimal | None] = {}
+        for instrument_id in wanted:
             bar = await self._bar(instrument_id, day)
-            if bar is None:
-                # No price on the signal day: nothing to size against, so a
-                # new name is not entered and a held one keeps the quantity
-                # it has rather than being re-weighted against a stale price.
-                # The quantity wanted is not zero here, it is unknown.
-                self._decline(
-                    day, instrument_id, qty=None, held=held, reason=DeclineReason.NO_SIGNAL_BAR
-                )
-                continue
-            wanted_qty = _target_qty(equity, target.weight, bar.close)
-            delta = wanted_qty - held
-            if wanted_qty == 0:
-                # **The weight does not reach one whole share at this price,
-                # and that is one condition with two outcomes.** Nothing is
-                # held: nothing can be ordered. Something is held: it is sold
-                # below, because a target of zero shares is a target. Both
-                # are recorded, because in both the entrant asked for a
-                # position and the book ends without one -- `held` is what
-                # tells a reader which happened, and without the second the
-                # query "names this entrant selected and could not hold"
-                # misses every name it had already bought.
-                self._decline(
-                    day,
-                    instrument_id,
-                    qty=Decimal(0),
-                    held=held,
-                    reason=DeclineReason.BELOW_ONE_SHARE,
-                )
-            if delta == 0:
-                continue  # already at target: a rebalance that trades nothing
-            if delta < 0:
-                orders[instrument_id] = _Order(
-                    instrument_id=instrument_id,
-                    side=OrderSide.SELL,
-                    qty=-delta,
-                    reference=None,  # fills at tomorrow's open
-                    limit=None,  # the don't-chase cap is a buyer's rule
-                    slips=True,
-                    reason=FillReason.RESIZE,
-                    liquidates=wanted_qty == 0,
-                )
-                continue
-            orders[instrument_id] = _Order(
-                instrument_id=instrument_id,
-                side=OrderSide.BUY,
-                qty=delta,
+            closes[instrument_id] = bar.close if bar is not None else None
+        plan = plan_rebalance(
+            day=day,
+            targets=[replace(target, instrument_id=head) for head, target in wanted.items()],
+            held={instrument_id: position.qty for instrument_id, position in positions.items()},
+            closes=closes,
+            equity=equity,
+        )
+        self._declines.extend(plan.declines)
+        return {
+            order.instrument_id: _Order(
+                instrument_id=order.instrument_id,
+                side=order.side,
+                qty=order.qty,
                 reference=None,  # fills at tomorrow's open
-                # §5.5: the limit is +2% over the *reference close of t*, and
-                # `bar.close` is that close read from the single-`as_of` path.
-                limit=_dont_chase_limit(bar.close),
+                limit=order.limit,
                 slips=True,
-                reason=FillReason.ENTRY if held == 0 else FillReason.RESIZE,
-                # The exit triple rides only on an order that *opens* a
-                # position; a top-up into a held one keeps the plan it was
-                # entered with (see Ruling 1's last paragraph).
-                target=target.target if held == 0 else None,
-                stop=target.stop if held == 0 else None,
-                exit_date=target.exit_date if held == 0 else None,
+                reason=order.reason,
+                target=order.target,
+                stop=order.stop,
+                exit_date=order.exit_date,
+                liquidates=order.liquidates,
+                whole_position=order.whole_position,
             )
-        return orders
+            for order in plan.orders
+        }
 
     async def _triggers(self, positions: Mapping[int, _Position], day: date) -> dict[int, _Order]:
         """Target / stop / time exits that fire on `day`'s bar.
@@ -1607,6 +1775,23 @@ class _Simulation:
         if self._successions is None:
             self._successions = await active_successions(self._session)
         return self._successions
+
+    async def _listing_on(self, head: int, day: date) -> int:
+        """The listing of `head`'s company that trades on `day`: what `select`
+        is told the book holds (M3e R-B).
+
+        A position is keyed by its chain head as of `end` (Ruling 7), which
+        before a switch is a listing that has not started trading. Handing
+        that id to a strategy would tell it which ISIN the company will move
+        to, so the book is named by the member whose window holds `day`
+        (`chains.member_on`). The chain is read at `end`, like the position
+        key, and cached per head.
+        """
+        if head not in self._chains:
+            self._chains[head] = await chain_at(
+                self._session, head, self._days[-1], successions=await self._links()
+            )
+        return member_on(self._chains[head], day)
 
     async def _instrument(self, instrument_id: int) -> Instrument | None:
         """The instrument row, for `asset_class` and `tick_size_rupees`.

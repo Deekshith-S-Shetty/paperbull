@@ -11,7 +11,7 @@ correctly declined to do:
    `docs/superpowers/notes/2026-11-19-r1-measurement.md`.
 
 2. **Close the cadence-wiring gap.** `select` never reads `self.rebalance`;
-   only `backtest.py`'s `_rebalance_bucket` does, and M3a pinned all five
+   only `backtest.py`'s `rebalance_bucket` does, and M3a pinned all five
    buckets generically from a test double's constructor argument. So each
    half was tested and the *composition* -- that a real entrant's own
    declared `.rebalance` is what the backtester reads for that entrant -- was
@@ -121,7 +121,7 @@ SERIES = _weekdays_before(WINDOW[0], TWELVE_MONTH_SESSIONS) + WINDOW
 
 SEMIANNUAL_REBALANCES = [date(2027, 1, 4), date(2027, 7, 1), date(2028, 1, 3), date(2028, 7, 3)]
 """The first trading day of each semi-annual bucket in `WINDOW`, as literals
-rather than derived with `_rebalance_bucket` -- deriving them from the code
+rather than derived with `rebalance_bucket` -- deriving them from the code
 under test would let a bucketing change relabel what this file expects."""
 
 SEMIANNUAL_FILL_DAYS = [date(2027, 1, 5), date(2027, 7, 2), date(2028, 1, 4), date(2028, 7, 4)]
@@ -507,7 +507,7 @@ async def test_the_backtester_acts_on_the_entrant_s_own_declared_cadence(
     """**The composition three entrants reported as a gap and none owned.**
 
     `select` never reads `self.rebalance`; only `backtest.py`'s
-    `_rebalance_bucket` does. M3a pinned all five buckets generically, from a
+    `rebalance_bucket` does. M3a pinned all five buckets generically, from a
     test double's constructor argument, and `test_both_entrants_report_the_
     spec_s_identity` pins that `NIFTY200_MOM30.rebalance is SEMIANNUAL`. Both
     halves, and nothing joining them: that the dates `run_simulation` acts on
@@ -517,7 +517,7 @@ async def test_the_backtester_acts_on_the_entrant_s_own_declared_cadence(
     watches them move** -- because an assertion that only ever sees one
     cadence cannot tell "the backtester read the entrant's `.rebalance`" from
     "the backtester is hard-wired semi-annual", and semi-annual is exactly the
-    value `_rebalance_bucket`'s own docstring records as the flattering
+    value `rebalance_bucket`'s own docstring records as the flattering
     fall-through a bug once produced.
 
     The cadence is changed on a **fresh instance**, the idiom

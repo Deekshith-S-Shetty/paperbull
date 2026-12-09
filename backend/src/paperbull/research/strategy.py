@@ -186,6 +186,12 @@ class Strategy(Protocol):
         `as_of` can reach this method, so a conforming `select` needs no
         fencing of its own to stay point-in-time correct.
 
+        **The entrant's own book arrives in `data.held`** (M3e R-B), keeping
+        this two-argument signature: the ids held after `as_of`'s fills, or
+        `None` when the caller gave no book. An entrant that needs it raises
+        on `None` (`clenow_momentum`); the others ignore it. An entrant keeps
+        no state between calls: the book is the caller's, not its memory.
+
         **`async`, where §5.7 writes a plain `def` -- the spec contradicts
         itself and the type it names is the half that wins.** §5.7 declares
         `def select(self, as_of: date, data: PointInTimeData)`, but every
