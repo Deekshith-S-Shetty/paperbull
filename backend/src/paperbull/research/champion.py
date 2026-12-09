@@ -27,10 +27,24 @@ Rulings the spec leaves open, each stated where it bites:
 - `Champion.constraint_met` describes the entrant, in both views. (Decision
   3; M3c Ruling 4.)
 - The benchmark is never champion. It is excluded by code, not by any
-  figure. See `BENCHMARK_CODES`.
-- An entrant must have **traded** to be champion, and that is read from
-  `turnover`, not from `trades`. See `has_traded`, which also states what
-  this costs in a bear window.
+  figure. See `BENCHMARK_CODES`. **That exclusion is now load-bearing**:
+  before the owner's reversal below, a benchmark scored with turnover 0
+  was also kept out by the activity filter, incidentally. With the filter
+  gone, `BENCHMARK_CODES` is the only thing keeping it out, in both views
+  and as an incumbent.
+- **REVERSED by the owner, 2026-12-05 (M3e Task 3, T3-R1 in
+  `2026-12-09-m3e-rulings.md`): an entrant need not have traded to be
+  champion.** M3c's Rulings 38/51/53 made `has_traded` an eligibility
+  filter: a backtest with `turnover == 0.0` could never win a slot, even
+  against a traded entrant with a negative CAGR. The owner read §5.7
+  literally instead -- the rule names only CAGR and drawdown, nothing
+  about activity -- so a cash-sitter is now eligible and can win on a CAGR
+  of 0.0. `has_traded` stays as a **reported fact**, `Champion.traded`,
+  never a filter. **Cost:** in a bear window a strategy that rightly sat
+  out the whole window beats one that lost money; the owner has accepted
+  that as the honest reading of a falling market. M3c's ruling log
+  (Rulings 38, 51, 53) carries a superseded-by note pointing here, per
+  this project's convention of never deleting a superseded ruling.
 - Thresholds are compared at `_PLACES` decimal places. See `_at_places`.
 - Once live counts, the drawdown gate reads the worse of the two views. See
   `effective_drawdown`.
@@ -160,6 +174,13 @@ class Champion:
     outcome**: the incumbent is champion although another entrant ranked
     higher. An incumbent that leads outright is champion on its figures,
     and the field is False.
+
+    `traded` is `has_traded` on the **winner's** backtest -- never the
+    leader's, when hysteresis retains a different entrant. It is reported
+    so a cash-sitting champion can be shown as one (R-F: "the champion
+    holds cash"), never used to decide eligibility. Before 2026-12-05 this
+    field did not exist and `has_traded` was a filter instead (M3c Rulings
+    38/51/53); the owner reversed that (see the module docstring).
     """
 
     code: str
@@ -168,6 +189,7 @@ class Champion:
     max_drawdown: float
     constraint_met: bool
     incumbent_retained: bool
+    traded: bool
 
 
 def _live_counts(entrant: Entrant) -> BacktestResult | None:
@@ -220,6 +242,13 @@ def effective_drawdown(entrant: Entrant) -> float:
 def has_traded(entrant: Entrant) -> bool:
     """Whether the entrant's backtest book ever traded: `turnover > 0`.
 
+    **REVERSED by the owner, 2026-12-05: this is no longer an eligibility
+    filter.** `choose_champion` reports it on the winner as `Champion.traded`
+    and does not read it to decide who wins. The reasoning below is kept
+    because it is the cost the owner accepted, not because the function
+    still enforces it -- see the module docstring and
+    `2026-12-09-m3e-rulings.md` (T3-R1).
+
     **Not `trades > 0`.** `BacktestResult.trades` counts **closed** round
     trips, and the backtester never forces an open position shut at the
     window's end. An entrant that bought once and held throughout reports
@@ -237,28 +266,31 @@ def has_traded(entrant: Entrant) -> bool:
     `turnover == 0.0`, but it is excluded by code (`BENCHMARK_CODES`), so
     that it stays excluded however it is scored.
 
-    **Why an entrant that never traded cannot be champion.** A full
-    out-of-sample window with zero fills is the absence of a test, not a
-    result: the strategy's selection rule was never exercised against a
-    price. And a champion drives the product (*"The Recommendations page for
-    a horizon shows the champion's current picks"*), but a book that never
-    filled has no picks to show.
+    **Why this used to disqualify an entrant, and why the owner overruled
+    it.** A full out-of-sample window with zero fills is the absence of a
+    test, not a result: the strategy's selection rule was never exercised
+    against a price. And a champion drives the product (*"The
+    Recommendations page for a horizon shows the champion's current
+    picks"*), but a book that never filled has no picks to show. That
+    argument is still true -- it is why M3d must show "the champion holds
+    cash" rather than an empty picks list (R-F) -- but the owner decided
+    §5.7's literal text wins anyway: the rule names only CAGR and
+    drawdown.
 
-    **Cost if wrong, and it is a real departure from a literal §5.7.** In a
-    bear window, an entrant that *rightly* stayed in cash throughout loses
-    the slot to one that lost money. Examples are `clenow_momentum` with its
-    Nifty > 200-DMA gate shut, `mom_regime` in Risk-off, and
-    `dual_momentum` with every leg negative. Such an entrant reports a CAGR
-    of 0.0 and a drawdown of 0.0, so §5.7 read literally would make it
-    champion over, say, a -8 % `nifty200_mom30`. This rule makes the -8 %
-    entrant champion instead. That is most likely in a short (6-month)
-    walk-forward window. The owner has been told.
+    **What flipping the filter off costs, restated as it now actually
+    happens.** In a bear window, an entrant that *rightly* stayed in cash
+    throughout now beats an entrant that lost money. Examples are
+    `clenow_momentum` with its Nifty > 200-DMA gate shut, `mom_regime` in
+    Risk-off, and `dual_momentum` with every leg negative. Such an entrant
+    reports a CAGR of 0.0 and a drawdown of 0.0, so it now wins the slot
+    over, say, a -8 % `nifty200_mom30` -- exactly the §5.7-literal outcome
+    the filter used to prevent. That is most likely in a short (6-month)
+    walk-forward window. The owner chose this with that cost stated.
 
-    **Read from the backtest only.** A live result scored from a portfolio
-    curve through `score_curve` has `turnover == 0.0` structurally, so
-    reading it there would disqualify every live entrant. **Cost if
-    wrong:** an entrant that never traded in its out-of-sample window but
-    has since traded live stays ineligible."""
+    **Still read from the backtest only, for `Champion.traded`'s sake.** A
+    live result scored from a portfolio curve through `score_curve` has
+    `turnover == 0.0` structurally, so reading it there would report every
+    live entrant as untraded regardless of its backtest."""
     return entrant.backtest.turnover > 0
 
 
@@ -287,10 +319,16 @@ def choose_champion(
     """§5.7's champion for `horizon` under one view, or `None`.
 
     1. **The slot.** Only entrants whose `horizon` is `horizon` compete, and
-       never one in `BENCHMARK_CODES`.
-    2. **Eligibility.** The entrant must have traded (`has_traded`). In the
-       default view its `effective_drawdown` must also be within
-       `DRAWDOWN_LIMIT`. The max-return view has *"no drawdown limit"*.
+       never one in `BENCHMARK_CODES`. **That exclusion is the only thing
+       keeping the benchmark out now** (see below).
+    2. **Eligibility.** In the default view the entrant's `effective_drawdown`
+       must be within `DRAWDOWN_LIMIT`. The max-return view has *"no
+       drawdown limit"*. **A cash-sitter is eligible** (owner, 2026-12-05,
+       R-F): `has_traded` is no longer read here, only reported on the
+       winner (`Champion.traded`). M3c Rulings 38/51/53 made it a filter;
+       `2026-11-22-m3c-rulings.md` carries a superseded-by note at those
+       rulings pointing to this module's docstring and
+       `2026-12-09-m3e-rulings.md` (T3-R1).
     3. **No eligible entrant gives `None`.** In the default view that is
        the constraint speaking, and it is not followed by a fall back to the
        max-return ranking: that would present a 40 %-drawdown entrant as
@@ -331,8 +369,7 @@ def choose_champion(
     eligible = [
         entrant
         for entrant in slot
-        if has_traded(entrant)
-        and (max_return or within_drawdown_limit(effective_drawdown(entrant)))
+        if max_return or within_drawdown_limit(effective_drawdown(entrant))
     ]
     if not eligible:
         return None
@@ -353,4 +390,5 @@ def choose_champion(
         max_drawdown=drawdown,
         constraint_met=within_drawdown_limit(drawdown),
         incumbent_retained=retained,
+        traded=has_traded(winner),
     )

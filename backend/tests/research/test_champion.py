@@ -19,6 +19,13 @@ Every test except the last is pure: `BacktestResult`s are built by hand. The
 last runs `dual_momentum` and `nifty50_bh` through the real backtester,
 because the activity criterion is a claim about what `run_backtest` reports,
 and a hand-built `BacktestResult` can only restate that claim.
+
+**M3e Task 3 (owner, 2026-12-05): `has_traded` is no longer an eligibility
+filter.** M3c Ruling 51's `test_an_entrant_that_never_traded_is_not_a_champion`
+is retired -- its own fixture now proves the opposite -- and replaced by
+`test_a_cash_sitter_wins_on_cagr` below. `has_traded` is still computed the
+same way (`turnover > 0`, read from the backtest only) and is now reported
+on the winner as `Champion.traded`, which several tests below pin.
 """
 
 from datetime import date
@@ -261,25 +268,54 @@ def test_a_slot_holding_only_the_benchmark_has_no_champion() -> None:
     assert choose_champion(entrants, horizon=LONG_TERM, max_return=True) is None
 
 
+def test_the_benchmark_is_excluded_by_code_alone_even_with_zero_turnover() -> None:
+    """**Ruling 50's `BENCHMARK_CODES` was, until M3e Task 3, shadowed by
+    `has_traded` for the benchmark's real shape.** `nifty50_bh` reports
+    `turnover == 0.0` through every scoring path. While `has_traded` was
+    still an eligibility filter, deleting `BENCHMARK_CODES` from
+    `choose_champion` would *still* have kept this exact fixture out, for
+    the wrong reason -- the activity filter would have caught it -- so that
+    sabotage could not have fired before this task (confirmed against the
+    pre-Task-3 code: both filters removed is the only way this fixture's
+    champion changes).
+
+    Now that `has_traded` no longer filters, `BENCHMARK_CODES` is the only
+    thing standing between this entrant and the title: it has the slot's
+    highest CAGR, a drawdown inside the limit, and zero turnover -- and it
+    still loses in both views and cannot defend as an incumbent."""
+    entrants = [
+        entrant("nifty50_bh", 0.30, 0.10, horizon=LONG_TERM, turnover=0.0, trades=0),
+        entrant("lowvol50", 0.12, 0.12, horizon=LONG_TERM),
+    ]
+
+    assert champion_of(entrants, horizon=LONG_TERM).code == "lowvol50"
+    assert champion_of(entrants, horizon=LONG_TERM, max_return=True).code == "lowvol50"
+    defended = champion_of(entrants, horizon=LONG_TERM, incumbent="nifty50_bh")
+    assert (defended.code, defended.incumbent_retained) == ("lowvol50", False)
+
+
 # ------------------------------------------------- has the entrant traded --
 
 
-def test_an_entrant_that_never_traded_is_not_a_champion() -> None:
-    """**Renamed from the brief's "no closed trades", because that criterion
-    is wrong** (see the next test). An entrant whose book never placed an
-    order has `turnover == 0.0`. A full window with no fill is the absence of
-    a test, and such a book has no picks for the Recommendations page. It is
-    given the slot's highest CAGR, so that if the filter went missing it
-    would win, instead of losing on its figures and hiding the gap
-    (catalogue A). This is a real entrant, not the benchmark, which is
-    excluded by code (see above)."""
+def test_a_cash_sitter_wins_on_cagr() -> None:
+    """**The owner's reversal (2026-12-05, R-F), and the inverse of M3c
+    Ruling 51's test** (then named
+    `test_an_entrant_that_never_traded_is_not_a_champion`; that name and
+    its assertion are retired, not kept alongside this one). `has_traded`
+    is no longer read by `choose_champion` -- only reported on the winner.
+    A cash-sitter (`turnover == 0.0`, CAGR 0.0, drawdown 0.0) now beats a
+    traded entrant that lost money, in both views, and `Champion.traded`
+    says so rather than hiding the fact behind an exclusion."""
     entrants = [
-        entrant("never_filled", 0.25, 0.10, turnover=0.0, trades=0),
-        entrant("traded", 0.12, 0.10),
+        entrant("cash_sitter", 0.0, 0.0, turnover=0.0, trades=0),
+        entrant("lost_money", -0.05, 0.10),
     ]
 
-    assert champion_of(entrants).code == "traded"
-    assert champion_of(entrants, max_return=True).code == "traded"
+    chosen = champion_of(entrants)
+    assert (chosen.code, chosen.traded) == ("cash_sitter", False)
+
+    chosen_mr = champion_of(entrants, max_return=True)
+    assert (chosen_mr.code, chosen_mr.traded) == ("cash_sitter", False)
 
 
 def test_a_held_book_with_no_closed_trade_is_eligible() -> None:
@@ -288,34 +324,71 @@ def test_a_held_book_with_no_closed_trade_is_eligible() -> None:
     once and held throughout -- `dual_momentum` through a long uptrend
     holding one ETF -- reports `trades == 0` with real turnover. It traded,
     and Ruling 32 moved `dual_momentum` onto `run_backtest` precisely so it
-    could be champion. Disqualifying it on `trades == 0` would be the silent
-    exclusion that ruling was written to prevent."""
+    could be champion. This test predates the owner's reversal and still
+    holds unchanged: a traded holder beats a traded entrant with a lower
+    CAGR regardless of whether `has_traded` filters anything."""
     entrants = [
         entrant("holder", 0.25, 0.10, turnover=0.98, trades=0),
         entrant("trader", 0.12, 0.10),
     ]
 
-    assert champion_of(entrants).code == "holder"
+    chosen = champion_of(entrants)
+    assert (chosen.code, chosen.traded) == ("holder", True)
 
 
 def test_any_positive_turnover_counts_as_traded() -> None:
     """Turnover is annualised, so one buy held over a long window is small:
-    about 0.05 over twenty years. That book traded. A "materiality"
-    threshold on turnover would quietly disqualify a long-window holder."""
+    about 0.05 over twenty years. That book traded, and `Champion.traded`
+    reports it, though -- since the owner's reversal -- nothing would have
+    changed here even at `turnover=0.0`."""
     entrants = [
         entrant("holder", 0.25, 0.10, turnover=0.05, trades=0),
         entrant("trader", 0.12, 0.10),
     ]
 
-    assert champion_of(entrants).code == "holder"
+    chosen = champion_of(entrants)
+    assert (chosen.code, chosen.traded) == ("holder", True)
+
+
+def test_two_cash_sitters_tie_at_zero_and_the_lower_code_wins() -> None:
+    """Ruling 48's tie-break reaches untraded entrants too, now that two of
+    them can both be champion-eligible at once."""
+    entrants = [
+        entrant("zulu_cash", 0.0, 0.0, turnover=0.0, trades=0),
+        entrant("alpha_cash", 0.0, 0.0, turnover=0.0, trades=0),
+    ]
+
+    chosen = champion_of(entrants)
+    assert (chosen.code, chosen.traded) == ("alpha_cash", False)
+
+
+def test_a_cash_sitting_incumbent_is_retained_and_traded_reads_the_winner() -> None:
+    """A cash-sitter is eligible as an incumbent too (drawdown 0.0, inside
+    the limit), and hysteresis can hold it against a traded challenger that
+    leads by less than a point. `Champion.traded` must then read the
+    **winner** -- the retained incumbent -- not the higher-ranked leader:
+    a sabotage that read the leader's `has_traded` instead would report
+    `True` here."""
+    entrants = [
+        entrant("incumbent_cash", 0.0, 0.0, turnover=0.0, trades=0),
+        entrant("leader", 0.006, 0.10),
+    ]
+
+    chosen = champion_of(entrants, incumbent="incumbent_cash")
+    assert (chosen.code, chosen.incumbent_retained, chosen.traded) == (
+        "incumbent_cash",
+        True,
+        False,
+    )
 
 
 def test_activity_is_read_from_the_backtest_not_from_live() -> None:
     """A live result scored from a portfolio curve through `score_curve` has
     `turnover == 0.0` structurally. That is the shape built here, at 12
-    months so live counts. The entrant traded in its backtest and stays
-    eligible. Reading activity from live would disqualify every live
-    entrant."""
+    months so live counts. `Champion.traded` reads the entrant's
+    **backtest** turnover, which is positive, not its live one, which is
+    0.0 -- reading activity from live would report every live-weighted
+    champion as untraded."""
     live_from_curve = scored(0.25, 0.10, turnover=0.0, trades=0)
     weighted = Entrant(
         code="weighted",
@@ -326,7 +399,8 @@ def test_activity_is_read_from_the_backtest_not_from_live() -> None:
     )
     entrants = [weighted, entrant("flat", 0.12)]
 
-    assert champion_of(entrants).code == "weighted"
+    chosen = champion_of(entrants)
+    assert (chosen.code, chosen.traded) == ("weighted", True)
 
 
 # ------------------------------------------------------------ hysteresis --
@@ -614,19 +688,23 @@ def test_duplicate_codes_are_refused() -> None:
 
 async def test_the_activity_criterion_holds_for_real_backtests(db_session: AsyncSession) -> None:
     """**The measurement behind the activity criterion, through
-    `run_backtest`.** `dual_momentum` buys NIFTYBEES on Jan 2 and holds it to
-    the window's end (the next monthly rebalance, Feb 2, is outside it), so
-    it reports `trades == 0` with real turnover. `nifty50_bh` never places an
-    order, so it reports `turnover == 0.0`.
+    `run_backtest`, re-pointed at the owner's reversal (M3e Task 3).**
+    `dual_momentum` buys NIFTYBEES on Jan 2 and holds it to the window's
+    end (the next monthly rebalance, Feb 2, is outside it), so it reports
+    `trades == 0` with real turnover. `nifty50_bh` never places an order,
+    so it reports `turnover == 0.0`.
 
     `nifty50_bh` is excluded by code whatever it reports. So its result is
     also entered under a second code, `stayed_in_cash`: it is exactly what
     `run_backtest` reports for **any** book that never filled, such as an
-    entrant that sat in cash all window. That entrant's CAGR is 0.0, and the
-    holder's is negative (it paid costs on a flat price), so on figures
-    alone the cash-sitter would win. The holder is champion only because the
-    criterion reads turnover > 0, not closed trades. This is the bear-window
-    cost `has_traded` names, measured."""
+    entrant that sat in cash all window. That entrant's CAGR is 0.0, and
+    the holder's is negative (it paid costs on a flat price). **Before
+    2026-12-05 the holder won anyway**, because `has_traded` excluded the
+    cash-sitter. **Since the reversal it does not, and the cash-sitter
+    wins on figures alone** -- the real-backtest instance of
+    `test_a_cash_sitter_wins_on_cagr` above, and the bear-window cost the
+    owner accepted, measured through the real backtester rather than a
+    hand-built fixture."""
     nifty = levels(272, at={i: "110" for i in range(261, 272)})  # +10% from Jan 1
     midcap = levels(272, at={i: "90" for i in range(261, 272)})  # -10%
     await seed_series(db_session, NIFTY, nifty)
@@ -660,5 +738,7 @@ async def test_the_activity_criterion_holds_for_real_backtests(db_session: Async
         Entrant(code=DUAL_MOMENTUM.code, horizon=DUAL_MOMENTUM.horizon, backtest=held.result),
     ]
 
-    assert champion_of(entrants, horizon=LONG_TERM).code == "dual_momentum"
-    assert champion_of(entrants, horizon=LONG_TERM, max_return=True).code == "dual_momentum"
+    chosen = champion_of(entrants, horizon=LONG_TERM)
+    assert (chosen.code, chosen.traded) == ("stayed_in_cash", False)
+    chosen_mr = champion_of(entrants, horizon=LONG_TERM, max_return=True)
+    assert (chosen_mr.code, chosen_mr.traded) == ("stayed_in_cash", False)
