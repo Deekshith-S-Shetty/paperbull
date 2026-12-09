@@ -313,6 +313,20 @@ async def test_jsonb_keeps_the_equity_curve_decimal_trailing_zeros(
 # --- the repository's own functions ------------------------------------------
 
 
+async def test_upsert_strategies_with_no_rows_is_a_noop(db_session: AsyncSession) -> None:
+    count = await upsert_strategies(db_session, [], clock=CLOCK)
+    assert count == 0
+    rows = (await db_session.execute(text("SELECT count(*) FROM strategies"))).scalar_one()
+    assert rows == 0
+
+
+async def test_insert_signals_with_no_rows_is_a_noop(db_session: AsyncSession) -> None:
+    count = await insert_signals(db_session, [], clock=CLOCK)
+    assert count == 0
+    rows = (await db_session.execute(text("SELECT count(*) FROM model_signals"))).scalar_one()
+    assert rows == 0
+
+
 async def test_upsert_strategies_inserts_then_updates_in_place(db_session: AsyncSession) -> None:
     count = await upsert_strategies(db_session, [_strategy_row()], clock=CLOCK)
     await db_session.commit()

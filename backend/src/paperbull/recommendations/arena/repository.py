@@ -55,10 +55,6 @@ from paperbull.recommendations.arena.models import (
 RATIO_SCALE = Decimal("0.0000000001")
 
 
-def _str(value: Decimal | None) -> str | None:
-    return None if value is None else str(value)
-
-
 def _equity_curve_json(curve: Sequence[tuple[date, Decimal]]) -> list[list[str]]:
     """`[[date, "decimal-string"], ...]` (R-L). `str(Decimal(...))` keeps
 
