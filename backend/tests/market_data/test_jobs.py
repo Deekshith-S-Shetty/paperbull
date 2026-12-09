@@ -42,6 +42,7 @@ from paperbull.market_data.nse.urls import (
     delivery_url,
     fo_bhavcopy_legacy_url,
     fo_bhavcopy_url,
+    fo_bhavcopy_url_for,
     index_close_url,
 )
 from paperbull.market_data.series import keys
@@ -1094,3 +1095,47 @@ async def test_backfill_day_never_detects_successions(
 
     await backfill_day(db_session, deps, day)
     assert calls == []
+
+
+@respx.mock
+async def test_a_month_first_index_file_is_stored_under_its_own_day(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """NSE's real 2023-04-10 file writes `Index Date` as `04-10-2023`, month
+    first. Read day-first it is 4 October 2023, a different trading day, so
+    the row was stored there (and 04-06/04-11 landed on a Sunday and a
+    Saturday, which the mood history then scored as sessions). The file is
+    one day's file: its rows are that day's, whatever the date layout."""
+    day = date(2023, 4, 10)
+    respx.get(index_close_url(day)).mock(
+        return_value=httpx.Response(
+            200, content=(FIXTURES / "ind_close_all_10042023_month_first.csv").read_bytes()
+        )
+    )
+    respx.get(fo_bhavcopy_url_for(day)).mock(return_value=httpx.Response(404))
+
+    await sync_market_series(db_session, deps, day)
+
+    on_day = await load_series(db_session, [keys.NIFTY_50, keys.INDIA_VIX], day, day)
+    assert on_day[keys.NIFTY_50][0].value == Decimal("17624.050000")
+    october = date(2023, 10, 4)
+    assert await load_series(db_session, [keys.NIFTY_50], october, october) == {}
+
+
+@respx.mock
+async def test_an_index_row_dated_for_another_day_is_refused(
+    db_session: AsyncSession, deps: JobDeps
+) -> None:
+    """A row that is neither the file's day nor its day/month swap is not
+    stored under any date."""
+    day = date(2026, 9, 11)
+    text = (FIXTURES / "ind_close_all_11092026.csv").read_text().replace("11-09-2026", "12-09-2026")
+    respx.get(index_close_url(day)).mock(return_value=httpx.Response(200, content=text.encode()))
+    respx.get(fo_bhavcopy_url_for(day)).mock(return_value=httpx.Response(404))
+
+    detail = await sync_market_series(db_session, deps, day)
+
+    assert "indices=0" in detail
+    assert (
+        await load_series(db_session, [keys.NIFTY_50], date(2026, 9, 12), date(2026, 9, 12)) == {}
+    )

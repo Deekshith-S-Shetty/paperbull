@@ -298,6 +298,28 @@ async def sync_instrument_details(session: AsyncSession, deps: JobDeps, day: dat
     return f"upstox_matched={matched} flagged={flagged} cleared={cleared}"
 
 
+def _file_day(parsed: date, file_day: date) -> date | None:
+    """The day an index-close row belongs to: always the file's own day.
+
+    `ind_close_all_DDMMYYYY.csv` is one day's file, so every row in it is for
+    that day. NSE published three files (2023-04-06, 04-10 and 04-11) with
+    `Index Date` written month-first (`04-06-2023`), which the day-first
+    parser read as 4 June, 4 October and 4 November. Those rows were stored
+    under the wrong dates: two of them on a weekend, which the mood history
+    then scored as sessions. A row whose date is the file's day with day and
+    month swapped is that same day in the other layout, and is kept as the
+    file's day. Any other mismatch is refused, never stored under a date the
+    file is not for.
+    """
+    if parsed == file_day:
+        return parsed
+    try:
+        swapped = date(parsed.year, parsed.day, parsed.month)
+    except ValueError:
+        return None
+    return file_day if swapped == file_day else None
+
+
 async def sync_market_series(session: AsyncSession, deps: JobDeps, day: date) -> str:
     """NSE's own index close file, plus the Nifty put-call ratio, into `market_series`.
 
@@ -404,7 +426,17 @@ async def _sync_market_series(
                 row.close,
             )
             continue
-        points.append(SeriesPoint(key, row.day, row.close, row.open, row.high, row.low))
+        row_day = _file_day(row.day, day)
+        if row_day is None:
+            rejected += 1
+            log.warning(
+                "refusing %s from the %s index file: its row is dated %s",
+                key,
+                day,
+                row.day,
+            )
+            continue
+        points.append(SeriesPoint(key, row_day, row.close, row.open, row.high, row.low))
 
     # "No F&O file published today" and "the file parsed, but no PCR came out
     # of it" used to both collapse into `pcr=unavailable` here -- so when
