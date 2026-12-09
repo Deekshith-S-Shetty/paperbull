@@ -21,6 +21,7 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M3a** Strategy interface, point-in-time data, costed backtester | `2026-11-03-m3a-strategy-backtester.md` | `2026-11-14-m3a-rulings.md`, `2026-11-14-m3a-deferred.md` |
 | **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md`. **Its multi-year real-data figures were measured again under ISIN successions and found contaminated — see that milestone's section below** |
 | **M3b** Market Mood Score (merged 2026-12-03) | `2026-11-29-m3b-market-mood.md` | `2026-11-30-m3b-rulings.md`, `2026-12-02-m3b-deferred.md`, `2026-11-25-m3b-preflight-decisions.md` |
+| **ISIN successions** (merged 2026-12-09) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md`, `2026-12-08-isin-successions-deferred.md` |
 | **ISIN successions** — price continuity across a listing's ISIN change (complete on branch `isin-successions`, 2026-12-08; not yet merged) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md` (91 numbered rulings and findings through Task 6, plus the fix wave's W-R1..W-R7), `2026-12-08-isin-successions-deferred.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
@@ -216,7 +217,7 @@ A dispatch should carry: the brief path, the interfaces the task consumes **veri
 
 ---
 
-## ISIN successions: complete on branch `isin-successions`, 2026-12-08, not yet merged
+## ISIN successions: merged to `main` 2026-12-09 (fast-forward to `5448dfa`)
 
 Plan `docs/superpowers/plans/2026-12-05-isin-successions.md`. Split out of the model-portfolio + leaderboard plan on 2026-12-05 (that plan's own pre-flight found this defect), and finished first because **M3e depends on it being merged**.
 
