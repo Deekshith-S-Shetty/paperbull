@@ -2448,18 +2448,25 @@ async def _dividend_credit(db_session, portfolio_id: int) -> Decimal | None:
     )
 
 
-async def _make_model_portfolio(db_session) -> Portfolio:
+async def _make_model_portfolio(db_session, *, strategy_code: str = "DEMO") -> Portfolio:
     """A `kind = model` portfolio, built directly.
 
     §4.6 model portfolios are blocked on §5's Strategy Arena, so
     `create_portfolio` -- which always writes `kind=user` -- has no path to
     one; this is the same direct-construction approach `_seed_action` uses
     for a shape its own normal callers never produce.
+
+    `strategy_code` defaults to `"DEMO"` but is a parameter, not a literal,
+    because M3e's `0023` adds `uq_portfolios_active_model`: one **active**
+    model portfolio per `strategy_code`. A caller building two active model
+    portfolios in the same test (`test_a_model_portfolios_holding_and_order_
+    are_both_swept`) must give them different codes, or the second insert
+    violates that index.
     """
     portfolio = Portfolio(
         user_id=None,
         kind=PortfolioKind.MODEL,
-        strategy_code="DEMO",
+        strategy_code=strategy_code,
         name="Demo Strategy",
         starting_capital=Decimal("1000000.00"),
         status=PortfolioStatus.ACTIVE,
@@ -2720,8 +2727,8 @@ async def test_a_model_portfolios_holding_and_order_are_both_swept(
     holds only that reservation, so the release brings it back to 0.00).
     """
     clock = FakeClock(NOW)
-    holder = await _make_model_portfolio(db_session)
-    order_only = await _make_model_portfolio(db_session)
+    holder = await _make_model_portfolio(db_session, strategy_code="DEMO_HOLDER")
+    order_only = await _make_model_portfolio(db_session, strategy_code="DEMO_ORDER")
     instrument = await make_instrument(db_session, symbol="MODEL1", isin="INEMODEL1ABC")
     holding = await make_holding(db_session, holder.id, instrument.id)
     order = await _pending_order(
