@@ -63,6 +63,14 @@ likely in a short (6-month) walk-forward window.
 **No blocker, no fix pending — also the owner's call.** Reversing it means
 dropping the `has_traded` filter from `choose_champion`.
 
+> **Superseded, 2026-12-05 (M3e Task 3, T3-R1).** The owner reversed this:
+> `has_traded` no longer gates `choose_champion`'s eligibility, only reports
+> the fact on the winner as `Champion.traded`. A cash-sitter can now win a
+> slot, with exactly the bear-window cost this item already named. See
+> `docs/superpowers/notes/2026-12-09-m3e-rulings.md` ("Task 3") and
+> `research/champion.py`. Item 1 above (the worse-of-two drawdown gate) is
+> unchanged by that decision and stands as written.
+
 ---
 
 ## Blocked entrants, each with a named blocker and owner
