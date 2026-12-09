@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
 from paperbull.config import get_settings
+from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.flow_history import flow_gap_fill
 from paperbull.market_data.jobs import (
     JobDeps,
@@ -23,8 +24,10 @@ from paperbull.market_data.jobs import (
     sync_market_series,
 )
 from paperbull.market_data.sessions import AssetClass, sessions_for
-from paperbull.platform.clock import IST
+from paperbull.platform.clock import IST, Clock, SystemClock
+from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob
+from paperbull.recommendations.arena.backtests import run_cycle
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -460,3 +463,56 @@ def exit_date_triggers_task() -> str:
 @celery_app.task(name="paperbull.market_mood_sync")
 def market_mood_sync_task() -> str:
     return _run("market_mood_sync")
+
+
+async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
+    """The backtest cycle's real (storing) run (M3e Task 5).
+
+    **Not wired into `JOBS`/`run_scheduled`/`BEAT_SCHEDULE` yet.** Those
+    three share one shape -- one `AsyncSession` per `(job_name,
+    trading_date)`, tracked in `job_runs` -- and `run_cycle` deliberately
+    does not fit it: each entrant's simulation needs its own READ ONLY
+    transaction, and the writes need a further one, after every simulation
+    has finished (`recommendations/arena/backtests.py`'s own docstring).
+    `upsert_backtest`'s own idempotence on `(strategy_code, window_kind,
+    oos_start, oos_end)` is this job's safety net instead of a `job_runs`
+    row, since it only ever fires twice a year.
+
+    **Skips, rather than runs, on a day with no candle** -- Jan 2 or Jul 2
+    can fall on a weekend or holiday, and there is no catch-up schedule for
+    this job (unlike R-I's nightly runner): the next semiannual fire is six
+    months away either way, so skipping cleanly is simpler than inventing
+    one.
+
+    **The Beat entry itself is deliberately not in `celery_app.py` yet**
+    (Global Constraints: "No Celery Beat entry in this plan may be
+    committed before `0023` is applied" -- O1, still pending as this task
+    closes). `celery_app.ARENA_BACKTEST_SCHEDULE` is the crontab this job
+    will run on, once a one-line addition to `BEAT_SCHEDULE` registers it.
+    """
+    settings = get_settings()
+    clock = clock or SystemClock()
+    today = clock.now().astimezone(IST).date()
+    engine = make_engine(settings.database_url)
+    try:
+        sm = make_sessionmaker(engine)
+        async with sm() as session:
+            is_session = await session.scalar(
+                select(CandleDaily.trade_date).where(CandleDaily.trade_date == today).limit(1)
+            )
+            await session.rollback()
+        if is_session is None:
+            return f"skipped: {today} is not a trading session"
+        report = await run_cycle(
+            sm, end=today, windows=("oos", "extended"), clock=clock, write=True
+        )
+    finally:
+        await engine.dispose()
+    return (
+        f"ran {len(report.outcomes)} backtests, skipped {len(report.skipped)}, wrote={report.wrote}"
+    )
+
+
+@celery_app.task(name="paperbull.arena_backtest_semiannual")
+def arena_backtest_semiannual_task() -> str:
+    return asyncio.run(_arena_backtest_semiannual())

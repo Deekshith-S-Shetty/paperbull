@@ -41,6 +41,16 @@ class Settings(BaseSettings):
     # third pass (a lone listing found by issuer prefix and symbol). Separate
     # from `successions_live` because neither depends on a succession.
     extended_actions_live: bool = False
+    # M3e R-D: the Arena's ranking window. The owner decided "2022" on
+    # 2026-12-09, on the ISIN-successions milestone's clean figures (the
+    # M3e rulings note). `"2022"` means `RANKING_WINDOW_CHOICES["2022"]`
+    # (2022-01-03) is `oos` (the window every champion is chosen on) and
+    # `"2018"` (2018-01-01) is `extended` (display only); the other string
+    # value swaps the two. `None` would mean undecided, and
+    # `recommendations/arena/backtests.py`'s `--write` refuses in that
+    # state (Task 5) -- but the decision is made, so the default is set to
+    # it rather than left `None` for a test fixture to discover.
+    arena_ranking_window: Literal["2022", "2018"] | None = "2022"
     celery_broker_url: str = "redis://localhost:6379/1"
     upstox_access_token: str = ""
     upstox_base_url: str = "https://api.upstox.com"

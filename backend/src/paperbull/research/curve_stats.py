@@ -1,0 +1,183 @@
+"""R-K: curve statistics kept beside `BacktestResult`, not inside it.
+
+`research/champion.py`'s rule reads only CAGR and max drawdown, and
+`BacktestResult` (`research/backtest.py`) is §5.4's eight metrics plus
+`trades`, constructed positionally across the whole test suite -- M3c
+Ruling 59 wanted a tenth field there for recovery time, and M3e departs
+from it (R-K, `2026-12-03-m3e-model-portfolios-leaderboard.md`): a
+positional field nobody but the leaderboard reads would ripple through
+every other construction site for nothing `choose_champion` ever looks at.
+So recovery time, volatility and calendar-year returns live in this
+sibling type, `CurveStats`, computed by `curve_statistics` from the same
+`(date, Decimal)` curve shape `BacktestRun.equity_curve` and `score_curve`'s
+own input already share -- an entrant's portfolio curve and an index level
+series are the same argument to both functions.
+
+**Recovery is defined for the maximum drawdown only, never every
+drawdown.** It is the calendar days from the peak that preceded the single
+deepest trough to the first close at or above that peak. If the peak is
+never regained by the window's last point, `recovered=False` and the days
+are still counted, to that last point -- R-K is explicit that an
+unrecovered drawdown has a number, not a NULL. `recovery_days` is `None`
+only when there is no drawdown at all to measure (a curve whose running
+peak is never broken downward -- i.e. non-decreasing throughout).
+
+**Volatility is the annualised standard deviation of daily returns**, at
+`TRADING_DAYS_PER_YEAR` -- plain (not log) returns, `value[t]/value[t-1] -
+1`, the same return definition `_statistics` (`research/backtest.py`) uses
+for CAGR and Sharpe, not the log returns `research/factors.py`'s momentum
+features use for a different job (ranking candidates, not scoring a
+finished curve). Population standard deviation (`ddof=0`): with one curve
+and no second sample to estimate a population from, there is nothing a
+Bessel correction would be correcting for.
+
+**Calendar returns chain from the prior year's last session's close, never
+from a year's own first point and never from 1 January.** A year that
+cannot chain -- the curve's first year, or a year with a gap before it, so
+there is no previous year's last session inside this curve -- is flagged
+`partial`: its return is measured from whatever the curve's own first
+point in that year happens to be, which is not a full year's return and
+must not be read as one. On the M3e ranking window (2022-01-03 ->), 2022 is
+always `partial` under this rule, deliberately: the curve carries no
+2021-12-31 close to chain from, so there is nothing else honest to do.
+
+**Neither function here performs the point-in-time fencing, the cost
+model, or the `Decimal`<->`float` conversion at any boundary but one.**
+`to_float` (`research/numeric.py`) is used once, on the way in; nothing
+here ever produces money, and the caller (`recommendations/arena/
+backtests.py`) is the one place a `float` statistic crosses back into a
+`Decimal` for storage, via `from_float`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+from paperbull.research.backtest import TRADING_DAYS_PER_YEAR
+from paperbull.research.numeric import to_float
+
+
+@dataclass(frozen=True)
+class CalendarReturn:
+    """One calendar year's return. `partial=True` when there was no prior
+    year's last session inside the curve to chain from -- see the module
+    docstring."""
+
+    year: int
+    return_pct: float
+    partial: bool
+
+
+@dataclass(frozen=True)
+class CurveStats:
+    """R-K's three figures, computed alongside `BacktestResult` rather than
+    inside it. `volatility` is a ratio, the same `float` type
+    `BacktestResult`'s own ratio fields use; the caller converts to
+    `Decimal` at the storage boundary exactly as it already does for those.
+    """
+
+    volatility: float
+    recovery_days: int | None
+    recovered: bool
+    calendar_returns: tuple[CalendarReturn, ...]
+
+
+def curve_statistics(curve: Sequence[tuple[date, Decimal]]) -> CurveStats:
+    """R-K's three figures for one equity (or index) curve.
+
+    `curve` is the shape `score_curve` and `BacktestRun.equity_curve`
+    already share: one `(date, value)` per trading day, chronological,
+    every value positive. Raises `ValueError` below two points or on a
+    non-positive value, matching `score_curve`'s own guard -- the two
+    functions are always called on the same curve in this package's own
+    cycle (`recommendations/arena/backtests.py`), so neither should accept
+    a curve the other would refuse.
+    """
+    if len(curve) < 2:
+        raise ValueError(f"curve statistics need at least two points; got {len(curve)}")
+    dates = [day for day, _value in curve]
+    values = [to_float(value) for _day, value in curve]
+    for day, value in zip(dates, values, strict=True):
+        if value <= 0:
+            raise ValueError(f"curve statistics need every value positive; got {value} on {day}")
+
+    recovery_days, recovered = _recovery(dates, values)
+    return CurveStats(
+        volatility=_volatility(values),
+        recovery_days=recovery_days,
+        recovered=recovered,
+        calendar_returns=_calendar_returns(dates, values),
+    )
+
+
+def _volatility(values: Sequence[float]) -> float:
+    """Annualised population standard deviation of daily simple returns."""
+    returns = [values[i] / values[i - 1] - 1.0 for i in range(1, len(values))]
+    mean = sum(returns) / len(returns)
+    variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+    return float(variance**0.5) * float(TRADING_DAYS_PER_YEAR**0.5)
+
+
+def _recovery(dates: Sequence[date], values: Sequence[float]) -> tuple[int | None, bool]:
+    """The maximum drawdown's recovery, in calendar days from its peak.
+
+    A single forward pass tracks the running peak (value and index) and,
+    at each point, the drawdown from that peak. Whichever point reaches the
+    largest drawdown is the maximum trough, and the peak recorded at that
+    same point is "the peak before its trough" (R-K) -- the running peak as
+    it stood exactly when the deepest decline was measured, which is the
+    standard definition and the one a reader can audit from the curve
+    itself.
+    """
+    peak_value = values[0]
+    peak_idx = 0
+    max_drawdown = 0.0
+    trough_idx = 0
+    drawdown_peak_idx = 0
+    for i, value in enumerate(values):
+        if value > peak_value:
+            peak_value = value
+            peak_idx = i
+        drawdown = (peak_value - value) / peak_value
+        if drawdown > max_drawdown:
+            max_drawdown = drawdown
+            trough_idx = i
+            drawdown_peak_idx = peak_idx
+
+    if max_drawdown <= 0.0:
+        return None, True  # no drawdown in this window at all (F4)
+
+    peak_at_max = values[drawdown_peak_idx]
+    for i in range(trough_idx + 1, len(values)):
+        if values[i] >= peak_at_max:
+            return (dates[i] - dates[drawdown_peak_idx]).days, True
+    return (dates[-1] - dates[drawdown_peak_idx]).days, False
+
+
+def _calendar_returns(dates: Sequence[date], values: Sequence[float]) -> tuple[CalendarReturn, ...]:
+    """Per-calendar-year returns, chained from the prior year's last
+    session -- see the module docstring."""
+    by_year: dict[int, list[float]] = {}
+    for day, value in zip(dates, values, strict=True):
+        by_year.setdefault(day.year, []).append(value)
+
+    results: list[CalendarReturn] = []
+    prev_year: int | None = None
+    prev_last_value: float | None = None
+    for year in sorted(by_year):
+        year_values = by_year[year]
+        last_value = year_values[-1]
+        if prev_year == year - 1 and prev_last_value is not None:
+            start_value = prev_last_value
+            partial = False
+        else:
+            start_value = year_values[0]
+            partial = True
+        results.append(
+            CalendarReturn(year=year, return_pct=(last_value / start_value) - 1.0, partial=partial)
+        )
+        prev_year, prev_last_value = year, last_value
+    return tuple(results)

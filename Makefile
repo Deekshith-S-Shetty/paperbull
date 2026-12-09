@@ -115,6 +115,22 @@ corporate-actions-history:
 	  $(if $(START),--start $(START)) $(if $(END),--end $(END)) \
 	  $(if $(INDEX),--index $(INDEX)) $(if $(WRITE),--write)
 
+# M3e Task 5: every Arena entrant's out-of-sample backtest
+# (recommendations/arena/backtests.py). Dry run by default: each entrant's
+# simulation runs inside its own READ ONLY transaction, rolled back
+# unconditionally. WINDOW=oos|extended|both (default both) picks which of
+# R-D's two windows to run; END=YYYY-MM-DD overrides the default (the
+# latest session in candles_daily). WRITE=1 stores strategies and
+# strategy_backtests in one further transaction, after every simulation has
+# finished, and refuses unless alembic_version >= 0022, instrument_successions
+# is non-empty (the succession milestone has landed, R-A) and
+# settings.arena_ranking_window is set (R-D). Not gated on `up`, for the
+# same reason as mood-history. Do not pass WRITE=1 against `paperbull`
+# before migration 0023 is applied (O1) -- the Arena tables do not exist yet.
+arena-backtest:
+	cd backend && uv run python -m paperbull.recommendations.arena.backtests \
+	  $(if $(WRITE),--write) $(if $(WINDOW),--window $(WINDOW)) $(if $(END),--end $(END))
+
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \
 	uv run pytest --cov=paperbull --cov-report=term-missing

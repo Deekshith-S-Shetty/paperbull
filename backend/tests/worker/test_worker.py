@@ -23,9 +23,10 @@ from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus, SkipJob
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import PortfolioSnapshot
-from paperbull.worker.celery_app import BEAT_SCHEDULE, celery_app
+from paperbull.worker.celery_app import ARENA_BACKTEST_SCHEDULE, BEAT_SCHEDULE, celery_app
 from paperbull.worker.runtime import run_scheduled
-from paperbull.worker.tasks import JOBS
+from paperbull.worker.tasks import JOBS, _arena_backtest_semiannual
+from tests.conftest import PgUrls
 from tests.trading.test_ledger import NOW, make_portfolio
 from tests.trading.test_schema import make_holding, make_instrument
 
@@ -411,6 +412,58 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
     # would start recording tomorrow.
     next_fire("market-mood-2315", 23, 15)
     next_fire("market-mood-retry-2345", 23, 45)
+
+
+def test_arena_backtest_semiannual_is_not_yet_in_beat_schedule() -> None:
+    """Global Constraints: "No Celery Beat entry in this plan may be
+    committed before `0023` is applied" -- O1 is still pending as this task
+    closes. The task itself is registered with Celery (harmless -- an
+    unscheduled task never fires on its own); only the `BEAT_SCHEDULE` entry
+    is withheld, so this pins the withholding rather than assuming it."""
+    assert "arena-backtest-semiannual" not in BEAT_SCHEDULE
+    assert "paperbull.arena_backtest_semiannual" not in {
+        entry["task"] for entry in BEAT_SCHEDULE.values()
+    }
+    assert "paperbull.arena_backtest_semiannual" in celery_app.tasks
+
+
+def test_the_arena_backtest_schedules_next_fire_instant_is_0600_ist_on_jan_2_or_jul_2() -> None:
+    """R-I: "Jan 2 and Jul 2, 06:00 IST". Asked of the schedule itself, the
+    same way `test_the_schedules_fire_at_the_instants_they_claim_in_ist`
+    asks every other entry -- never read back from `crontab(...)`'s own
+    `hour`/`minute` arguments, which is exactly what would stay green under
+    an hour-as-UTC mistake (`celery_app.conf.timezone` is what actually
+    governs the interpretation, per that test's own docstring)."""
+    now = celery_app.now()
+    assert str(now.tzinfo) == "Asia/Kolkata"
+    computed = now + ARENA_BACKTEST_SCHEDULE.remaining_estimate(now)
+    # `remaining_estimate` samples `now()` a second time internally, a few
+    # microseconds later, which lands `computed` a hair *before* the true
+    # target second rather than exactly on it (the same sampling gap
+    # `test_the_schedules_fire_at_the_instants_they_claim_in_ist` tolerates
+    # with a one-second window). Rounding up by a second before flooring to
+    # the minute absorbs that without hiding a real scheduling error -- an
+    # entry wrong by a whole hour still fails this by a wide margin.
+    rounded = (computed + timedelta(seconds=1)).replace(second=0, microsecond=0)
+    assert rounded.month in (1, 7)
+    assert rounded.day == 2
+    assert rounded.hour == 6
+    assert rounded.minute == 0
+    assert rounded.tzinfo is not None and str(rounded.tzinfo) == "Asia/Kolkata"
+
+
+async def test_arena_backtest_semiannual_skips_a_day_with_no_candle(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`db_session` is depended on only for its truncation, so this test
+    starts from an empty `candles_daily` regardless of what ran before it
+    in the same (session-scoped) testcontainer."""
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+    )
+    clock = FakeClock(datetime(2026, 1, 10, 3, 0, tzinfo=UTC))  # no candle seeded on this date
+    detail = await _arena_backtest_semiannual(clock=clock)
+    assert detail == "skipped: 2026-01-10 is not a trading session"
 
 
 @pytest.fixture
