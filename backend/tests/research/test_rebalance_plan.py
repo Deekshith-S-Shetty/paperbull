@@ -224,7 +224,7 @@ def test_below_one_share_with_a_holding_sells_it_as_a_resize_not_a_removal() -> 
             reason=FillReason.RESIZE,
             limit=None,
             reference_close=CLOSE,
-            whole_position=False,
+            whole_position=True,
             liquidates=True,
         ),
     )
@@ -237,6 +237,32 @@ def test_below_one_share_with_a_holding_sells_it_as_a_resize_not_a_removal() -> 
             reason=DeclineReason.BELOW_ONE_SHARE,
         ),
     )
+
+
+def test_only_a_sell_that_closes_the_holding_sells_whatever_is_held_at_the_fill() -> None:
+    """**M3e review F2.** `whole_position` is the flag that tells the live
+    runner to sell the holding as it stands at the fill, not the quantity
+    planned at the signal. A bonus or split between the two rescales a fixed
+    quantity: 5 shares through a 3:2 bonus is 7.5 against the 7 actually
+    held, which leaves a share behind or oversells.
+
+    So every sell meant to close the position carries it -- the removal and
+    the RESIZE down to zero shares (M3c Ruling 23's liquidating resize) --
+    and the partial trim, which means "sell this many", does not."""
+    plan = plan_rebalance(
+        day=DAY,
+        targets=[_target(TINY_HELD, "0.0001"), _target(TRIM)],
+        held={TINY_HELD: Decimal(5), TRIM: Decimal(3000), REMOVED: Decimal(700)},
+        closes={TINY_HELD: CLOSE, TRIM: CLOSE},
+        equity=EQUITY,
+    )
+    assert {
+        o.instrument_id: (o.side, o.reason, o.liquidates, o.whole_position) for o in plan.orders
+    } == {
+        REMOVED: (OrderSide.SELL, FillReason.REMOVAL, False, True),
+        TINY_HELD: (OrderSide.SELL, FillReason.RESIZE, True, True),
+        TRIM: (OrderSide.SELL, FillReason.RESIZE, False, False),
+    }
 
 
 def test_every_shape_in_one_plan_keeps_removals_first_then_the_selection_order() -> None:

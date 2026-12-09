@@ -840,19 +840,26 @@ class PlannedOrder:
     - `limit` is §5.5's don't-chase cap on a buy, `None` on a sell.
     - `reference_close` is the signal-day close the order was sized against;
       `None` on a removal, which is sized against the holding, not a price.
-    - `whole_position` is set on a **removal**: it sells whatever is held
-      when it fills. In the backtester nothing changes the holding between
-      signal and fill (a removal wins over a trigger, `_net_day_orders`), so
-      the quantity is the same either way; live, a split between signal and
-      fill does change it.
+    - `whole_position` is set on every sell that means to close the holding:
+      a **removal**, and a RESIZE down to zero shares. It sells whatever is
+      held when it fills. In the backtester nothing changes the holding
+      between signal and fill (a removal wins over a trigger, and a
+      liquidating resize that meets a trigger is dropped in its favour,
+      `_net_day_orders`), so the quantity is the same either way; live, a
+      bonus or split between signal and fill does change it, and a rescaled
+      fixed quantity (5 shares through a 3:2 bonus is 7.5, against 7 held)
+      would leave a share behind or oversell.
     - `liquidates` is set on a RESIZE sell whose target is zero shares (M3c
       Ruling 23: the entrant still selected the name, so it is not a
       REMOVAL). `_net_day_orders` reads it.
     - `target`/`stop`/`exit_date` ride only on an order that opens a
       position (an ENTRY); a top-up keeps the plan the holding was entered
       with. They are this type's addition to the plan's field list (M3e
-      Task 1 ruling T1-R3): the backtester needs them, and the live runner
-      refuses an order that carries them.
+      Task 1 ruling T1-R3), carried because the backtester needs them for a
+      triple-barrier entrant. **They are not where the live runner refuses
+      an exit triple** (plan R-H): the triple is dropped here on a top-up,
+      a trim and every decline, so the runner checks `select`'s
+      `TargetPosition`s before calling `plan_rebalance`, never these orders.
     """
 
     instrument_id: int
@@ -903,8 +910,8 @@ def plan_rebalance(
     - no close (`closes[id] is None`) is `NO_SIGNAL_BAR` with `qty None`: a
       new name is not entered and a held one keeps its quantity;
     - a target of zero shares is `BELOW_ONE_SHARE` whether or not anything is
-      held, and a holding is then sold as a RESIZE that `liquidates`, never a
-      REMOVAL (M3c Ruling 23).
+      held, and a holding is then sold as a RESIZE that `liquidates` (and is
+      `whole_position`, like a removal), never a REMOVAL (M3c Ruling 23).
 
     The caller names everything in one key space -- the backtester's chain
     heads, the live book's instrument ids -- and owns the async checks this
@@ -1000,6 +1007,9 @@ def plan_rebalance(
                     limit=None,  # the don't-chase cap is a buyer's rule
                     reference_close=close,
                     liquidates=wanted_qty == 0,
+                    # A resize to zero closes the holding, like a removal,
+                    # so it sells whatever is held at the fill (M3e F2).
+                    whole_position=wanted_qty == 0,
                 )
             )
             continue
@@ -1060,10 +1070,11 @@ class _Order:
     # it executes**. Every trigger sets it, because §4.2 and §4.3 close the
     # whole position rather than a stated quantity -- `qty` is still carried
     # so a reader of the order (and `_net_day_orders`' pairing arithmetic)
-    # sees the holding it was built against. A queued REMOVAL sets it too
-    # (`PlannedOrder.whole_position`, M3e Task 1), which changes no quantity
-    # here: a removal wins over a same-day trigger, so nothing alters the
-    # holding between its signal and its fill.
+    # sees the holding it was built against. A queued REMOVAL sets it too,
+    # and so does a RESIZE down to zero shares (`PlannedOrder.whole_position`,
+    # M3e Task 1), which changes no quantity here: a removal wins over a
+    # same-day trigger and a liquidating resize loses to one outright, so
+    # nothing alters the holding between its signal and its fill.
     #
     # **It changes nothing for a stop or a target and is required for an
     # exit date**, which is the whole reason it exists. Nothing can alter a
