@@ -575,6 +575,50 @@ async def test_a_write_run_refuses_without_successions_data_and_still_writes_not
     assert strategies == 0
 
 
+class _CountingStrategy:
+    """Records every `select()` call it is given, so a test can prove the
+    sweep did or did not start (fix round F5)."""
+
+    code = "counter"
+    horizon = Horizon.SWING
+    rebalance = RebalanceSchedule.DAILY
+
+    def __init__(self, calls: list[date]) -> None:
+        self._calls = calls
+
+    async def select(self, as_of: date, data: object) -> list[TargetPosition]:
+        self._calls.append(as_of)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_write_refuses_before_the_sweep_starts_not_only_before_the_commit(
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    _seeded_cycle: tuple[date, date, date],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix round F5. `_ensure_write_is_safe`'s DB-backed conditions
+    (`alembic_version`, `instrument_successions`) used to be checked only
+    immediately before the commit -- correct, but only after the whole
+    ~28-minute sweep had already run for nothing. A counting entrant
+    proves the sweep itself never starts now: if the early check were
+    removed, `calls` would be non-empty by the time `run_cycle` raises."""
+    _oos_start, _extended_start, end = _seeded_cycle
+    calls: list[date] = []
+    spec = EntrantSpec(
+        code="counter",
+        name="Counter",
+        description="counts select() calls",
+        factory=lambda: _CountingStrategy(calls),
+        is_benchmark=False,
+        needs_mood=False,
+    )
+    monkeypatch.setattr(backtests_module, "ENTRANTS", (spec,))
+    with pytest.raises(RuntimeError, match="instrument_successions"):
+        await run_cycle(db_sessionmaker, end=end, windows=("oos",), clock=CLOCK, write=True)
+    assert calls == []
+
+
 @pytest.mark.asyncio
 async def test_write_is_idempotent_on_the_unique_key(
     db_session: AsyncSession,
