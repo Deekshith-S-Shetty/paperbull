@@ -484,11 +484,14 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     months away either way, so skipping cleanly is simpler than inventing
     one.
 
-    **The Beat entry itself is deliberately not in `celery_app.py` yet**
-    (Global Constraints: "No Celery Beat entry in this plan may be
-    committed before `0023` is applied" -- O1, still pending as this task
-    closes). `celery_app.ARENA_BACKTEST_SCHEDULE` is the crontab this job
-    will run on, once a one-line addition to `BEAT_SCHEDULE` registers it.
+    **The Beat entry itself is deliberately not in `celery_app.py` yet,
+    even though O1 (migration `0023`) landed on `paperbull` during this
+    task** (2026-12-10 00:30 IST). O2, the first write, is still a
+    controller step after review (`make arena-backtest WRITE=1`);
+    registering the entry before that would let an unsupervised run fire
+    on the next Jan 2 or Jul 2 if O2 had not happened by hand first.
+    `celery_app.ARENA_BACKTEST_SCHEDULE` is the crontab this job will run
+    on, once a one-line addition to `BEAT_SCHEDULE` registers it.
     """
     settings = get_settings()
     clock = clock or SystemClock()

@@ -207,16 +207,18 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
 }
 
 # M3e Task 5 (R-E, R-I): the semiannual backtest cycle, 06:00 IST on Jan 2
-# and Jul 2. **Deliberately not in `BEAT_SCHEDULE` yet.** Global
-# Constraints: "No Celery Beat entry in this plan may be committed before
-# `0023` is applied" -- O1 (the controller's migration) is still pending as
-# this task closes, and the live worker/beat containers mount `./backend`
-# and reload on change, so adding this to `BEAT_SCHEDULE` today would make
-# it live at once, against a database with no Arena tables. The task
-# itself (`paperbull.arena_backtest_semiannual`, `worker/tasks.py`) is
+# and Jul 2. **Deliberately not in `BEAT_SCHEDULE` yet, even though O1 has
+# now landed** (migration `0023` was applied to `paperbull` 2026-12-10
+# 00:30 IST, during this task -- see the M3e rulings note, T5-R-schedule).
+# O2, the first backtest cycle's write, is still a controller step after
+# this task's review (`make arena-backtest WRITE=1`), and registering this
+# entry today would let an *unsupervised* run fire on 2027-01-02 if nobody
+# had run O2 by hand before then -- the live worker/beat containers mount
+# `./backend` and reload on change, so this would be live at once. The
+# task itself (`paperbull.arena_backtest_semiannual`, `worker/tasks.py`) is
 # registered with Celery regardless -- that is harmless, since a
 # registered-but-unscheduled task never fires on its own -- so the only
-# thing left for the controller to do, once O1 lands, is add
+# thing left, once O2 has run, is for the controller to add
 # `"arena-backtest-semiannual": {"task": "paperbull.arena_backtest_semiannual",
 # "schedule": ARENA_BACKTEST_SCHEDULE}` to `BEAT_SCHEDULE` above.
 ARENA_BACKTEST_SCHEDULE = crontab(minute=0, hour=6, day_of_month="2", month_of_year="1,7")

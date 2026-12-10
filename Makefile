@@ -125,8 +125,9 @@ corporate-actions-history:
 # finished, and refuses unless alembic_version >= 0022, instrument_successions
 # is non-empty (the succession milestone has landed, R-A) and
 # settings.arena_ranking_window is set (R-D). Not gated on `up`, for the
-# same reason as mood-history. Do not pass WRITE=1 against `paperbull`
-# before migration 0023 is applied (O1) -- the Arena tables do not exist yet.
+# same reason as mood-history. Migration 0023 is applied to `paperbull`
+# (O1, 2026-12-10); WRITE=1's first real run against it (O2) is a
+# controller step after this task's review, not something this task runs.
 arena-backtest:
 	cd backend && uv run python -m paperbull.recommendations.arena.backtests \
 	  $(if $(WRITE),--write) $(if $(WINDOW),--window $(WINDOW)) $(if $(END),--end $(END))
