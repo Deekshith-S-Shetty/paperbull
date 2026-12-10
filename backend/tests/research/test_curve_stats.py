@@ -200,6 +200,46 @@ def test_a_later_year_chains_from_the_prior_years_last_session_not_its_own_first
     assert year_2025.return_pct == pytest.approx((200 / 120) - 1, rel=1e-9)
 
 
+def test_the_final_year_is_flagged_partial_when_the_curve_ends_mid_year() -> None:
+    """Fix round F2. 2023 is a full year (chained from nothing -- it is
+    the curve's own first year, always partial on that account); 2024
+    chains correctly from 2023's last close (110), so the *chaining* rule
+    alone would call it a full year -- but the curve stops on 06-16, not
+    12-31, so 2024 must still be flagged `partial`. The return itself is
+    unaffected: it is still measured from 2023's close, not from 2024's
+    own first point."""
+    c = curve(
+        (D(2023, 1, 2), "100"),
+        (D(2023, 12, 29), "110"),
+        (D(2024, 1, 2), "112"),
+        (D(2024, 6, 16), "120"),
+    )
+    stats = curve_statistics(c)
+    assert [r.year for r in stats.calendar_returns] == [2023, 2024]
+    year_2023, year_2024 = stats.calendar_returns
+    assert year_2023.partial is True  # the curve's first year
+    assert year_2024.partial is True  # chains correctly, but the year isn't over
+    assert year_2024.return_pct == pytest.approx((120 / 110) - 1, rel=1e-9)
+
+
+def test_the_final_year_is_not_flagged_partial_when_the_curve_ends_on_31_december() -> None:
+    """A second year that both chains correctly *and* ends on 31 December
+    stays `partial=False` -- the F2 fix only adds a flag for a mid-year
+    ending, it never removes the one the chaining rule already clears.
+    (The curve's own *first* year, 2023, is partial regardless, as
+    always.)"""
+    c = curve(
+        (D(2023, 1, 2), "100"),
+        (D(2023, 12, 29), "110"),
+        (D(2024, 1, 2), "112"),
+        (D(2024, 12, 31), "150"),
+    )
+    stats = curve_statistics(c)
+    year_2023, year_2024 = stats.calendar_returns
+    assert year_2023.partial is True
+    assert year_2024.partial is False
+
+
 def test_a_gap_year_with_no_data_before_it_is_also_flagged_partial() -> None:
     """2024 has no points at all (the curve skips straight from 2023 to
     2025 would be the pathological case); here the curve starts in 2025

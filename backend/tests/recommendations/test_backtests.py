@@ -31,19 +31,18 @@ from paperbull.recommendations.arena import backtests as backtests_module
 from paperbull.recommendations.arena.backtests import (
     CycleReport,
     _ensure_write_is_safe,
-    _latest_session,
     _round_curve,
     _run_one,
     _SelectSpy,
     _strategy_row,
     _summarise_declines,
     _window_start,
+    latest_session,
     run_cycle,
 )
 from paperbull.recommendations.arena.registry import ENTRANTS as REGISTRY_ENTRANTS
 from paperbull.recommendations.arena.registry import EntrantSpec
 from paperbull.research.backtest import Decline
-from paperbull.research.numeric import to_float
 from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
 from paperbull.trading.charges import ChargeRates
 
@@ -362,8 +361,16 @@ async def test_run_one_scores_the_benchmark_from_its_index_series_not_the_engine
         Decimal("110.00"),
         Decimal("99.01"),  # 99.005 rounds half-up to 99.01
     ]
-    # score_curve's own CAGR: two return periods, 100 -> 110 -> 99.005.
-    assert row.cagr == pytest.approx(Decimal(str(to_float(row.cagr))))  # sanity: a real Decimal
+    # Fix round F4: literals, not a tautology. Stats are computed on the
+    # full-precision curve (99.005, not the stored 99.01): peak 110
+    # (2024-01-02) -> trough 99.005 (2024-01-03), drawdown (110-99.005)/110
+    # = 0.0999545454545... -> quantized to RATIO_SCALE (1e-10), HALF_UP.
+    # It never recovers inside this 3-point window, so recovery counts the
+    # 1 calendar day from the peak (01-02) to the window's last point
+    # (01-03).
+    assert row.max_drawdown == Decimal("0.0999545455")
+    assert row.recovered is False
+    assert row.recovery_days == 1
 
 
 @pytest.mark.asyncio
@@ -495,6 +502,66 @@ async def test_a_dry_run_inserts_nothing_into_either_arena_table(
     assert backtests == 0
 
 
+class _WriterStrategy:
+    """A deliberately misbehaving entrant (fix round F3): it writes
+    directly through the session `data` hands it, reaching `data._session`
+    -- `PointInTimeData`'s own docstring calls this "private by
+    convention", the documented seam a caller can always reach through.
+    This is the only way to witness that a simulation's transaction is
+    genuinely `SET TRANSACTION READ ONLY` and genuinely rolled back:
+    nothing on the real entrant/research path ever writes, so with a
+    well-behaved entrant "committed" and "rolled back" are indistinguishable
+    -- there is nothing pending either way (the review's own F3 finding).
+    """
+
+    code = "writer"
+    horizon = Horizon.SWING
+    rebalance = RebalanceSchedule.DAILY
+
+    async def select(self, as_of: date, data: object) -> list[TargetPosition]:
+        session = data._session  # type: ignore[attr-defined]
+        await session.execute(
+            text(
+                "INSERT INTO strategies "
+                "(code, name, horizon, rebalance, description, is_ml, enabled, updated_at) "
+                "VALUES ('writer_leak', 'leak', 'swing', 'daily', 'd', false, true, :now)"
+            ),
+            {"now": NOW},
+        )
+        return []  # unreached: the INSERT above always raises first
+
+
+@pytest.mark.asyncio
+async def test_an_entrant_that_writes_through_its_own_session_is_refused_and_leaves_no_trace(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    _seeded_cycle: tuple[date, date, date],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix round F3. Witnesses both of the review's re-run sabotages at
+    once: dropping `SET TRANSACTION READ ONLY` would let the INSERT above
+    succeed silently (no raise -- `pytest.raises` below would then see
+    nothing and fail), and changing the simulation's `finally: rollback()`
+    to `commit()` only matters once something is pending to commit, which
+    only a misbehaving entrant like this one can arrange."""
+    _oos_start, _extended_start, end = _seeded_cycle
+    writer_spec = EntrantSpec(
+        code="writer",
+        name="Writer",
+        description="writes through its own session",
+        factory=_WriterStrategy,
+        is_benchmark=False,
+        needs_mood=False,
+    )
+    monkeypatch.setattr(backtests_module, "ENTRANTS", (writer_spec,))
+    with pytest.raises(Exception, match="read-only"):
+        await run_cycle(db_sessionmaker, end=end, windows=("oos",), clock=CLOCK, write=False)
+    leaked = await db_session.scalar(
+        text("SELECT count(*) FROM strategies WHERE code = 'writer_leak'")
+    )
+    assert leaked == 0
+
+
 @pytest.mark.asyncio
 async def test_a_write_run_refuses_without_successions_data_and_still_writes_nothing(
     db_session: AsyncSession,
@@ -542,6 +609,61 @@ async def test_write_is_idempotent_on_the_unique_key(
 
 
 @pytest.mark.asyncio
+async def test_a_written_row_reads_back_correctly_in_a_fresh_session(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    _seeded_cycle: tuple[date, date, date],
+) -> None:
+    """Fix round F4: the idempotence test above counts rows but never
+    reads a single column back. This reads `fake_a`'s own stored
+    `strategy_backtests` row in a session distinct from both the one
+    `run_cycle` wrote with and `db_session` (`db_sessionmaker` is its own
+    engine/connection, per its own fixture docstring), and checks the
+    values against the in-memory `CycleReport` `run_cycle` returned --
+    proving the round trip, not just the row count."""
+    oos_start, _extended_start, end = _seeded_cycle
+    pred = await _make_instrument(db_session)
+    succ = await _make_instrument(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO instrument_successions "
+            "(predecessor_id, successor_id, effective_date, rule, status, evidence, detected_at) "
+            "VALUES (:p, :s, :d, 'auto', 'active', 'test', :now)"
+        ),
+        {"p": pred, "s": succ, "d": date(2024, 1, 1), "now": NOW},
+    )
+    await db_session.commit()
+
+    report = await run_cycle(db_sessionmaker, end=end, windows=("oos",), clock=CLOCK, write=True)
+    fake_a_outcome = next(o for o in report.outcomes if o.strategy_code == "fake_a")
+
+    async with db_sessionmaker() as fresh_session:
+        row = (
+            (
+                await fresh_session.execute(
+                    text(
+                        "SELECT strategy_code, oos_start, oos_end, cagr, trades, "
+                        "final_selection_empty, equity_curve "
+                        "FROM strategy_backtests WHERE strategy_code = 'fake_a'"
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+
+    assert row["strategy_code"] == "fake_a"
+    assert row["oos_start"] == oos_start
+    assert row["oos_end"] == end
+    assert Decimal(row["cagr"]) == fake_a_outcome.row.cagr
+    assert row["trades"] == fake_a_outcome.row.trades == 0
+    assert row["final_selection_empty"] == fake_a_outcome.row.final_selection_empty is True
+    # `fake_a` never trades: a flat curve at the ₹10L starting cash,
+    # rounded to 2dp, for every seeded trading day.
+    assert [point[1] for point in row["equity_curve"]] == ["1000000.00"] * 3
+
+
+@pytest.mark.asyncio
 async def test_run_cycle_refuses_a_write_before_running_any_simulation_when_window_is_unset(
     db_sessionmaker: async_sessionmaker[AsyncSession],
     _seeded_cycle: tuple[date, date, date],
@@ -569,7 +691,7 @@ async def test_latest_session_reads_the_newest_candle_date(
     await _seed_candle(db_session, inst, date(2026, 2, 1))
     await _seed_candle(db_session, inst, date(2026, 2, 3))  # the newer of the two
     await db_session.commit()
-    assert await _latest_session(db_sessionmaker) == date(2026, 2, 3)
+    assert await latest_session(db_sessionmaker) == date(2026, 2, 3)
 
 
 @pytest.mark.asyncio
@@ -577,4 +699,4 @@ async def test_latest_session_refuses_an_empty_candles_table(
     db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     with pytest.raises(RuntimeError, match="candles_daily is empty"):
-        await _latest_session(db_sessionmaker)
+        await latest_session(db_sessionmaker)

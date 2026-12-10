@@ -207,14 +207,18 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
 }
 
 # M3e Task 5 (R-E, R-I): the semiannual backtest cycle, 06:00 IST on Jan 2
-# and Jul 2. **Deliberately not in `BEAT_SCHEDULE` yet, even though O1 has
+# and Jul 2 -- fired whether or not that date is itself a trading day (fix
+# round F1, T5-R7: the job runs against `latest_session`, not against
+# `today`). **Deliberately not in `BEAT_SCHEDULE` yet, even though O1 has
 # now landed** (migration `0023` was applied to `paperbull` 2026-12-10
-# 00:30 IST, during this task -- see the M3e rulings note, T5-R-schedule).
-# O2, the first backtest cycle's write, is still a controller step after
-# this task's review (`make arena-backtest WRITE=1`), and registering this
+# 00:30 IST, during this task -- see the M3e rulings note, T5-R5). O2, the
+# first backtest cycle's write, is still a controller step after this
+# task's review (`make arena-backtest WRITE=1`), and registering this
 # entry today would let an *unsupervised* run fire on 2027-01-02 if nobody
 # had run O2 by hand before then -- the live worker/beat containers mount
-# `./backend` and reload on change, so this would be live at once. The
+# `./backend` and reload on change, so this would be live at once, and
+# with F1 fixed the job would actually run (it previously could not, so
+# this risk was latent, not real, until this fix round closed it). The
 # task itself (`paperbull.arena_backtest_semiannual`, `worker/tasks.py`) is
 # registered with Celery regardless -- that is harmless, since a
 # registered-but-unscheduled task never fires on its own -- so the only

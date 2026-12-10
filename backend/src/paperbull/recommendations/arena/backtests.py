@@ -1,16 +1,21 @@
 """`make arena-backtest [WRITE=1] [WINDOW=oos|extended|both]`: the backtest
 cycle that runs every §5.7 entrant's out-of-sample backtest and stores it.
 
-**Two transactions per (entrant, window), never one shared across the whole
-cycle.** Each simulation (`run_simulation`, or `score_curve` for the one
-benchmark row) runs in its own `SET TRANSACTION READ ONLY` session, rolled
-back unconditionally once it returns -- Postgres itself refuses a write
-inside it, not merely this module's own discipline. The writes, when
-`write=True`, happen afterwards in one separate session that commits once,
-after every simulation has already finished and been read back into plain
-Python values. **No row from a simulation's own transaction is ever carried
-into the write transaction** -- only the `BacktestRow`s this module builds
-from what each simulation returned.
+**One `SET TRANSACTION READ ONLY` transaction per (entrant, window), plus
+one further write transaction for the whole cycle -- never one shared
+across everything.** (Fix round F7: this heading used to say "two
+transactions per (entrant, window)", which overstated it -- there is
+exactly one write transaction total, not one per cell.) Each simulation
+(`run_simulation`, or `score_curve` for the one benchmark row) runs in its
+own read-only session, rolled back unconditionally once it returns --
+Postgres itself refuses a write inside it, not merely this module's own
+discipline (witnessed directly, fix round F3:
+`test_an_entrant_that_writes_through_its_own_session_is_refused_and_leaves_no_trace`).
+The writes, when `write=True`, happen afterwards in one separate session
+that commits once, after every simulation has already finished and been
+read back into plain Python values. **No row from a simulation's own
+transaction is ever carried into the write transaction** -- only the
+`BacktestRow`s this module builds from what each simulation returned.
 
 **`nifty50_bh` is scored by `score_curve` over its index series, never by
 `run_simulation`.** It is `EntrantSpec.is_benchmark`; an index is not
@@ -277,11 +282,35 @@ async def _run_one(
     )
 
 
+async def latest_session(sm: async_sessionmaker[AsyncSession]) -> date:
+    """The most recent `candles_daily.trade_date` -- "the latest stored
+    trading session", read inside its own `SET TRANSACTION READ ONLY`
+    session, rolled back. Shared by the CLI (`_main`, the `--end` default)
+    and the worker task (`worker/tasks.py::_arena_backtest_semiannual`,
+    fix round F1): both need "today" and "the latest session" to be able
+    to disagree, because a session that fires before the evening's EOD
+    ingest sees no candle for "today" at all.
+    """
+    async with sm() as session:
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        found = await session.scalar(select(func.max(CandleDaily.trade_date)))
+        await session.rollback()
+    if found is None:
+        raise RuntimeError("candles_daily is empty: nothing to backtest")
+    return found
+
+
 async def _ensure_write_is_safe(session: AsyncSession, settings: Settings) -> None:
     """The three conditions the plan's own trap names: the ranking window
     is decided, the succession milestone's migration (`0022`) is applied,
     and its data has actually landed. Raises `RuntimeError` naming whichever
-    fails first; never silently downgrades to a dry run."""
+    fails first; never silently downgrades to a dry run.
+
+    **Called twice by `run_cycle`** (fix round F5): once before the sweep
+    (so a bad `alembic_version` or an empty `instrument_successions` fails
+    in seconds, not after the ~28-minute run) and once more immediately
+    before the commit (defense in depth against a flag flipped mid-run).
+    """
     if settings.arena_ranking_window is None:
         raise RuntimeError(
             "arena_ranking_window is unset: the owner has not chosen the ranking "
@@ -313,13 +342,23 @@ async def run_cycle(
 ) -> CycleReport:
     """Run every `ENTRANTS` row over every window in `windows` (each
     `"oos"` or `"extended"`), store the results if `write`, and report what
-    happened. See the module docstring for the transaction shape."""
+    happened. See the module docstring for the transaction shape.
+
+    **`--write`'s full readiness check runs before the sweep, not only
+    before the commit** (fix round F5): `_ensure_write_is_safe` needs a
+    session, so it is called once here, read-only, immediately -- a bad
+    `alembic_version` or an empty `instrument_successions` now fails in
+    seconds rather than after the ~28-minute sweep. The pre-commit call
+    stays, as T5-R3's own defense in depth against a flag flipped mid-run.
+    """
     settings = get_settings()
-    if write and settings.arena_ranking_window is None:
-        raise RuntimeError(
-            "arena_ranking_window is unset (R-D): --write refuses before any "
-            "simulation runs, not after"
-        )
+    if write:
+        async with session_factory() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            try:
+                await _ensure_write_is_safe(session, settings)
+            finally:
+                await session.rollback()
     ranking_key = settings.arena_ranking_window or "2022"
 
     outcomes: list[BacktestOutcome] = []
@@ -385,16 +424,6 @@ async def run_cycle(
 # ------------------------------------------------------------------- CLI --
 
 
-async def _latest_session(sm: async_sessionmaker[AsyncSession]) -> date:
-    async with sm() as session:
-        await session.execute(text("SET TRANSACTION READ ONLY"))
-        latest = await session.scalar(select(func.max(CandleDaily.trade_date)))
-        await session.rollback()
-    if latest is None:
-        raise RuntimeError("candles_daily is empty: nothing to backtest")
-    return latest
-
-
 async def _main(*, write: bool, window: str, end: date | None) -> None:
     window_choices: dict[str, tuple[str, ...]] = {
         "oos": ("oos",),
@@ -407,7 +436,7 @@ async def _main(*, write: bool, window: str, end: date | None) -> None:
     clock = SystemClock()
     try:
         sm = make_sessionmaker(engine)
-        resolved_end = end if end is not None else await _latest_session(sm)
+        resolved_end = end if end is not None else await latest_session(sm)
         report = await run_cycle(sm, end=resolved_end, windows=windows, clock=clock, write=write)
     finally:
         await engine.dispose()

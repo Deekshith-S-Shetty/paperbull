@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from redis.asyncio import Redis
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.config import Settings
@@ -21,12 +21,19 @@ from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.platform.clock import FakeClock
 from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus, SkipJob
+from paperbull.recommendations.arena import backtests as backtests_module
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import PortfolioSnapshot
 from paperbull.worker.celery_app import ARENA_BACKTEST_SCHEDULE, BEAT_SCHEDULE, celery_app
 from paperbull.worker.runtime import run_scheduled
 from paperbull.worker.tasks import JOBS, _arena_backtest_semiannual
 from tests.conftest import PgUrls
+from tests.recommendations.test_backtests import (
+    _fake_entrants,
+    _make_instrument,
+    _seed_candle,
+    _seed_nifty_point,
+)
 from tests.trading.test_ledger import NOW, make_portfolio
 from tests.trading.test_schema import make_holding, make_instrument
 
@@ -415,11 +422,12 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
 
 
 def test_arena_backtest_semiannual_is_not_yet_in_beat_schedule() -> None:
-    """Global Constraints: "No Celery Beat entry in this plan may be
-    committed before `0023` is applied" -- O1 is still pending as this task
-    closes. The task itself is registered with Celery (harmless -- an
-    unscheduled task never fires on its own); only the `BEAT_SCHEDULE` entry
-    is withheld, so this pins the withholding rather than assuming it."""
+    """O1 (migration `0023`) landed on `paperbull` during Task 5
+    (`ab38a28`), but the Beat entry still waits on O2 -- the controller's
+    first reviewed write (T5-R5). The task itself is registered with
+    Celery (harmless -- an unscheduled task never fires on its own); only
+    the `BEAT_SCHEDULE` entry is withheld, so this pins the withholding
+    rather than assuming it."""
     assert "arena-backtest-semiannual" not in BEAT_SCHEDULE
     assert "paperbull.arena_backtest_semiannual" not in {
         entry["task"] for entry in BEAT_SCHEDULE.values()
@@ -452,18 +460,90 @@ def test_the_arena_backtest_schedules_next_fire_instant_is_0600_ist_on_jan_2_or_
     assert rounded.tzinfo is not None and str(rounded.tzinfo) == "Asia/Kolkata"
 
 
-async def test_arena_backtest_semiannual_skips_a_day_with_no_candle(
+@pytest.fixture
+async def _seeded_arena_job(
     pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`db_session` is depended on only for its truncation, so this test
-    starts from an empty `candles_daily` regardless of what ran before it
-    in the same (session-scoped) testcontainer."""
+) -> date:
+    """A tiny universe for `_arena_backtest_semiannual` (fix round F1): two
+    fake cash-sitting entrants plus the real `nifty50_bh` benchmark spec
+    (`_fake_entrants()`, shared with `test_backtests.py`), three candle
+    days, and one `instrument_successions` row so `_ensure_write_is_safe`
+    passes. `RANKING_WINDOW_CHOICES` is patched so both `oos` and
+    `extended` read from this same tiny range -- the mood-skip and the
+    real 2022/2018 windows are `test_backtests.py`'s own concern, not
+    this file's. Returns the latest seeded session: what `end` must
+    resolve to, on every clock this fixture is paired with.
+    """
     monkeypatch.setattr(
         "paperbull.worker.tasks.get_settings", lambda: Settings(database_url=pg_urls.async_url)
     )
-    clock = FakeClock(datetime(2026, 1, 10, 3, 0, tzinfo=UTC))  # no candle seeded on this date
+    monkeypatch.setattr(backtests_module, "ENTRANTS", _fake_entrants())
+    inst = await _make_instrument(db_session)
+    days = [date(2026, 6, 29), date(2026, 6, 30), date(2026, 7, 1)]
+    for day in days:
+        await _seed_candle(db_session, inst, day)
+        await _seed_nifty_point(db_session, day, "100.00")
+    pred = await _make_instrument(db_session)
+    succ = await _make_instrument(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO instrument_successions "
+            "(predecessor_id, successor_id, effective_date, rule, status, evidence, detected_at) "
+            "VALUES (:p, :s, :d, 'auto', 'active', 'test', :now)"
+        ),
+        {"p": pred, "s": succ, "d": date(2024, 1, 1), "now": NOW},
+    )
+    await db_session.commit()  # the job opens its own engine/connection
+    monkeypatch.setitem(backtests_module.RANKING_WINDOW_CHOICES, "2022", days[0])
+    monkeypatch.setitem(backtests_module.RANKING_WINDOW_CHOICES, "2018", days[0])
+    return days[-1]
+
+
+async def test_arena_backtest_semiannual_runs_against_the_latest_session_not_today(
+    _seeded_arena_job: date,
+) -> None:
+    """Fix round F1. At 06:00 IST on 2026-07-02 (a Thursday, an ordinary
+    trading day) `today`'s own candle does not exist yet -- EOD ingest
+    lands in the evening -- so the first version's `CandleDaily.trade_date
+    == today` check always failed and the job always skipped. The fix
+    stops asking that question: it must run, using 07-01 (`latest_session`),
+    not skip for "today" having no bar."""
+    latest = _seeded_arena_job
+    clock = FakeClock(datetime(2026, 7, 2, 0, 30, tzinfo=UTC))  # 06:00 IST, 2026-07-02 (Thu)
     detail = await _arena_backtest_semiannual(clock=clock)
-    assert detail == "skipped: 2026-01-10 is not a trading session"
+    assert detail.startswith("ran ")
+    assert f"end={latest.isoformat()}" in detail
+    assert latest == date(2026, 7, 1)
+
+
+async def test_arena_backtest_semiannual_runs_even_when_the_trigger_date_is_a_weekend(
+    _seeded_arena_job: date,
+) -> None:
+    """Fix round F1, T5-R7. 2027-01-02 is a Saturday. The job never reads
+    `today`'s weekday at all any more -- it always runs against
+    `latest_session` -- so it must still run, with the exact same `end`
+    this fixture's other clock produces, proving the result does not
+    depend on what day the crontab happened to fire on."""
+    latest = _seeded_arena_job
+    clock = FakeClock(datetime(2027, 1, 2, 0, 30, tzinfo=UTC))  # 06:00 IST, 2027-01-02 (Sat)
+    detail = await _arena_backtest_semiannual(clock=clock)
+    assert detail.startswith("ran ")
+    assert f"end={latest.isoformat()}" in detail
+
+
+async def test_arena_backtest_semiannual_runs_both_windows(
+    db_session: AsyncSession, _seeded_arena_job: date
+) -> None:
+    """R-E/R-I: the scheduled job runs both windows, exactly as `make
+    arena-backtest WRITE=1` (no `WINDOW=`) does. Sabotaging
+    `windows=("oos", "extended")` to `("oos",)` in `tasks.py`
+    (the review's sabotage #8) must fail this."""
+    clock = FakeClock(datetime(2026, 7, 2, 0, 30, tzinfo=UTC))
+    await _arena_backtest_semiannual(clock=clock)
+    kinds = (
+        await db_session.scalars(text("SELECT DISTINCT window_kind FROM strategy_backtests"))
+    ).all()
+    assert set(kinds) == {"oos", "extended"}
 
 
 @pytest.fixture

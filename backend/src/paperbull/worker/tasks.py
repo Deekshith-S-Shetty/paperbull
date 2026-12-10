@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
 from paperbull.config import get_settings
-from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.flow_history import flow_gap_fill
 from paperbull.market_data.jobs import (
     JobDeps,
@@ -27,7 +26,7 @@ from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob
-from paperbull.recommendations.arena.backtests import run_cycle
+from paperbull.recommendations.arena.backtests import latest_session, run_cycle
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -478,41 +477,39 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     oos_start, oos_end)` is this job's safety net instead of a `job_runs`
     row, since it only ever fires twice a year.
 
-    **Skips, rather than runs, on a day with no candle** -- Jan 2 or Jul 2
-    can fall on a weekend or holiday, and there is no catch-up schedule for
-    this job (unlike R-I's nightly runner): the next semiannual fire is six
-    months away either way, so skipping cleanly is simpler than inventing
-    one.
-
-    **The Beat entry itself is deliberately not in `celery_app.py` yet,
-    even though O1 (migration `0023`) landed on `paperbull` during this
-    task** (2026-12-10 00:30 IST). O2, the first write, is still a
-    controller step after review (`make arena-backtest WRITE=1`);
-    registering the entry before that would let an unsupervised run fire
-    on the next Jan 2 or Jul 2 if O2 had not happened by hand first.
-    `celery_app.ARENA_BACKTEST_SCHEDULE` is the crontab this job will run
-    on, once a one-line addition to `BEAT_SCHEDULE` registers it.
+    **Always runs, against the latest stored session -- it never checks
+    whether `today` (the crontab's own fire date, Jan 2 or Jul 2) is
+    itself a trading day (fix round F1, T5-R7).** The first version
+    checked `CandleDaily.trade_date == today` at 06:00 IST, which a daily
+    candle never satisfies that early (EOD ingest lands 18:30-23:00 IST),
+    so the job skipped on *every* invocation, trading day or not -- it
+    could never run at all. The fix is not "ask the calendar whether
+    today is a session instead"; it is to stop asking the question.
+    `latest_session(sm)` (`recommendations/arena/backtests.py`, shared with
+    the CLI's own `--end` default) is simply "the most recent candle this
+    database has", which on an ordinary trading day resolves to
+    *yesterday's* close (today's has not landed yet) and on a Jan-2
+    Saturday resolves to whatever session preceded the weekend -- in both
+    cases, real, already-ingested data, which is exactly what a walk-
+    forward refresh needs. **Cost:** on a holiday Jan 2 / Jul 2, the
+    stored `oos_end`/`data_snapshot_date` is a few calendar days earlier
+    than the literal trigger date, not that date itself; R-E's own
+    "re-run every entrant to the latest session" already asks for the
+    latest session, not for the trigger date's own (possibly nonexistent)
+    bar, so this is the literal reading, not a compromise of it.
     """
     settings = get_settings()
     clock = clock or SystemClock()
-    today = clock.now().astimezone(IST).date()
     engine = make_engine(settings.database_url)
     try:
         sm = make_sessionmaker(engine)
-        async with sm() as session:
-            is_session = await session.scalar(
-                select(CandleDaily.trade_date).where(CandleDaily.trade_date == today).limit(1)
-            )
-            await session.rollback()
-        if is_session is None:
-            return f"skipped: {today} is not a trading session"
-        report = await run_cycle(
-            sm, end=today, windows=("oos", "extended"), clock=clock, write=True
-        )
+        end = await latest_session(sm)
+        report = await run_cycle(sm, end=end, windows=("oos", "extended"), clock=clock, write=True)
     finally:
         await engine.dispose()
     return (
-        f"ran {len(report.outcomes)} backtests, skipped {len(report.skipped)}, wrote={report.wrote}"
+        f"ran {len(report.outcomes)} backtests, skipped {len(report.skipped)}, "
+        f"end={end.isoformat()}, wrote={report.wrote}"
     )
 
 

@@ -159,11 +159,31 @@ def _recovery(dates: Sequence[date], values: Sequence[float]) -> tuple[int | Non
 
 def _calendar_returns(dates: Sequence[date], values: Sequence[float]) -> tuple[CalendarReturn, ...]:
     """Per-calendar-year returns, chained from the prior year's last
-    session -- see the module docstring."""
+    session -- see the module docstring.
+
+    **The final year is also flagged `partial` whenever the curve's own
+    last point is not 31 December of that year** (fix round F2). A year
+    other than the last one is never partial on this account: the curve
+    keeps going past it by construction, so its own last point already is
+    that year's final close. But the curve's overall last point can land
+    anywhere in its year -- most often it is simply "today", mid-year --
+    and reading that year's return as a full year's (as the chaining rule
+    alone would, since there is nothing to stop a mid-year point also
+    being the year's *latest* close) overstates annualisation at every
+    cycle that is not itself run on 31 December or 1 January. This has no
+    calendar to consult (`curve_statistics` takes no DB session), so it is
+    a literal date comparison, not a trading-calendar one: if 31 December
+    is itself a holiday, the true last session is a day or two earlier and
+    this flags one extra, genuinely-complete year as `partial` -- the
+    conservative direction, and never the reverse (a partial year is never
+    read as a full one).
+    """
     by_year: dict[int, list[float]] = {}
     for day, value in zip(dates, values, strict=True):
         by_year.setdefault(day.year, []).append(value)
 
+    final_year = dates[-1].year
+    final_date = dates[-1]
     results: list[CalendarReturn] = []
     prev_year: int | None = None
     prev_last_value: float | None = None
@@ -175,6 +195,8 @@ def _calendar_returns(dates: Sequence[date], values: Sequence[float]) -> tuple[C
             partial = False
         else:
             start_value = year_values[0]
+            partial = True
+        if year == final_year and final_date != date(year, 12, 31):
             partial = True
         results.append(
             CalendarReturn(year=year, return_pct=(last_value / start_value) - 1.0, partial=partial)
