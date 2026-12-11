@@ -1400,3 +1400,29 @@ async def test_the_0845_job_books_last_night_before_its_sweep_applies_today(
         .execution_options(populate_existing=True)
     )
     assert held == Decimal("29235")
+
+
+async def test_a_permanent_stop_is_recorded_as_needs_replay(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I3, T6-R17: a stop no retry clears is `failed` with the
+    `ArenaNeedsReplay` class and `needs_replay=N` leading the detail, so the
+    status page can tell it from a retryable failure in production."""
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    day = date(2026, 1, 5)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, day, close="100")
+    await launch(db_session, [spec_for(Scripted(by_day({}), code="retired"))], day)
+    detail = await _arena_models(clock=night_of(day), entrants=[])
+    assert detail.startswith("failed: ArenaNeedsReplay: needs_replay=1 ")
+    assert "STOP[retired@None]: no runnable entrant" in detail
