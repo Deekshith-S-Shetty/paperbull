@@ -27,12 +27,16 @@ from paperbull.recommendations.arena.repository import (
     RATIO_SCALE,
     BacktestRow,
     ModelSignalRow,
+    SignalNotPending,
     StrategyRow,
+    amend_pending_signal,
     append_champion,
+    decline_signal,
     insert_signals,
     last_run_session,
     latest_backtests,
     latest_champions,
+    outstanding_signals,
     pending_signals,
     record_run,
     resolve_signal,
@@ -807,5 +811,251 @@ async def test_record_run_twice_for_the_same_session_raises(db_session: AsyncSes
             signalled=1,
             snapshot=True,
             completed_at=CLOCK.now(),
+        )
+    await db_session.rollback()
+
+
+# ------------------------------------------- Task 6 (Task 4 review F6) --
+
+
+async def _signal(
+    db: AsyncSession,
+    portfolio_id: int,
+    instrument_id: int,
+    *,
+    signal_date: date = date(2026, 12, 7),
+    status: str = "pending",
+    side: str = "buy",
+) -> None:
+    await insert_signals(
+        db,
+        [
+            ModelSignalRow(
+                portfolio_id=portfolio_id,
+                signal_date=signal_date,
+                fill_date=date(2026, 12, 8),
+                instrument_id=instrument_id,
+                side=side,
+                qty=Decimal("10"),
+                whole_position=False,
+                reason="entry",
+                status=status,
+                reference_close=Decimal("100.0000"),
+                dont_chase_limit=Decimal("102.0000"),
+                decline_reason="below_one_share" if status == "declined" else None,
+                held_at_decline=Decimal("0") if status == "declined" else None,
+            )
+        ],
+        clock=CLOCK,
+    )
+
+
+async def test_outstanding_signals_are_pending_ones_signalled_before_the_session(
+    db_session: AsyncSession,
+) -> None:
+    """T6-R3: the runner fills every pending signal signalled on an earlier
+    session, whatever `fill_date` the calendar guessed. A same-day signal,
+    a later one, a declined one and another portfolio's are all excluded."""
+    pf = await _portfolio(db_session)
+    other = await _portfolio(db_session, strategy_code="lowvol50")
+    a = await _instrument(db_session, "INE000T6A001", "T6A")
+    b = await _instrument(db_session, "INE000T6B001", "T6B")
+    c = await _instrument(db_session, "INE000T6C001", "T6C")
+    await _signal(db_session, pf, b, signal_date=date(2026, 12, 4))
+    await _signal(db_session, pf, a, signal_date=date(2026, 12, 7))
+    await _signal(db_session, pf, c, signal_date=date(2026, 12, 8))  # same session: not yet
+    await _signal(db_session, pf, c, signal_date=date(2026, 12, 3), status="declined")
+    await _signal(db_session, other, a, signal_date=date(2026, 12, 7))
+    await db_session.commit()
+
+    found = await outstanding_signals(db_session, pf, before=date(2026, 12, 8))
+    assert [(s.instrument_id, s.signal_date) for s in found] == [
+        (a, date(2026, 12, 7)),
+        (b, date(2026, 12, 4)),
+    ]
+
+
+async def test_resolve_signal_records_the_open_and_refuses_a_second_resolve(
+    db_session: AsyncSession,
+) -> None:
+    """F6: `resolve_signal` sets `reference_open` (R-J) and the real fill
+    date, and a second resolve of a `filled` row raises rather than
+    silently overwriting its `order_id`."""
+    pf = await _portfolio(db_session)
+    inst = await _instrument(db_session, "INE000T6D001", "T6D")
+    await _signal(db_session, pf, inst)
+    first = await _order(db_session, pf, inst)
+    second = await _order(db_session, pf, inst)
+    await db_session.commit()
+    [row] = await outstanding_signals(db_session, pf, before=date(2026, 12, 9))
+    signal_id = row.id
+    at = datetime(2026, 12, 9, 3, 45, tzinfo=UTC)
+    await resolve_signal(
+        db_session,
+        signal_id,
+        order_id=first,
+        resolved_at=at,
+        reference_open=Decimal("101.5000"),
+        fill_date=date(2026, 12, 9),
+    )
+    await db_session.commit()
+    stored = (
+        await db_session.execute(
+            text(
+                "SELECT status, order_id, reference_open, fill_date FROM model_signals "
+                "WHERE id = :id"
+            ),
+            {"id": signal_id},
+        )
+    ).one()
+    assert tuple(stored) == ("filled", first, Decimal("101.5000"), date(2026, 12, 9))
+
+    with pytest.raises(SignalNotPending):
+        await resolve_signal(db_session, signal_id, order_id=second, resolved_at=at)
+    await db_session.rollback()
+    order_id = await db_session.scalar(
+        text("SELECT order_id FROM model_signals WHERE id = :id"), {"id": signal_id}
+    )
+    assert order_id == first
+
+
+async def test_decline_signal_records_the_refusal_without_an_order(
+    db_session: AsyncSession,
+) -> None:
+    """R-H/§5.6: a fill-time refusal moves `pending -> declined` with its
+    reason, the quantity it wanted and the holding at refusal, and no
+    `order_id`. A second decline of the same row is refused (F6)."""
+    pf = await _portfolio(db_session)
+    inst = await _instrument(db_session, "INE000T6E001", "T6E")
+    await _signal(db_session, pf, inst)
+    await db_session.commit()
+    [row] = await outstanding_signals(db_session, pf, before=date(2026, 12, 9))
+    at = datetime(2026, 12, 9, 3, 45, tzinfo=UTC)
+    await decline_signal(
+        db_session,
+        row.id,
+        reason="dont_chase",
+        held=Decimal("4"),
+        qty=Decimal("10"),
+        fill_date=date(2026, 12, 9),
+        resolved_at=at,
+        reference_open=Decimal("104.0000"),
+    )
+    await db_session.commit()
+    stored = (
+        await db_session.execute(
+            text(
+                "SELECT status, decline_reason, held_at_decline, qty, order_id, fill_date "
+                "FROM model_signals WHERE id = :id"
+            ),
+            {"id": row.id},
+        )
+    ).one()
+    assert tuple(stored) == (
+        "declined",
+        "dont_chase",
+        Decimal("4.00000000"),
+        Decimal("10.00000000"),
+        None,
+        date(2026, 12, 9),
+    )
+    with pytest.raises(SignalNotPending):
+        await decline_signal(
+            db_session,
+            row.id,
+            reason="cash",
+            held=Decimal("0"),
+            qty=Decimal("10"),
+            fill_date=date(2026, 12, 9),
+            resolved_at=at,
+        )
+    await db_session.rollback()
+
+
+async def test_amend_pending_signal_rescales_and_repoints(db_session: AsyncSession) -> None:
+    """R-H between signal and fill: a 1:5 split (factor 0.2) divides the
+    quantity and multiplies the prices; a succession re-points the row."""
+    pf = await _portfolio(db_session)
+    old = await _instrument(db_session, "INE000T6F001", "T6F")
+    new = await _instrument(db_session, "INE000T6F002", "T6FN")
+    await _signal(db_session, pf, old)
+    await db_session.commit()
+    [row] = await outstanding_signals(db_session, pf, before=date(2026, 12, 9))
+    await amend_pending_signal(
+        db_session,
+        row,
+        instrument_id=new,
+        qty=Decimal("50"),
+        reference_close=Decimal("20.0000"),
+        dont_chase_limit=Decimal("20.4000"),
+    )
+    await db_session.commit()
+    stored = (
+        await db_session.execute(
+            text(
+                "SELECT instrument_id, qty, reference_close, dont_chase_limit, status "
+                "FROM model_signals WHERE id = :id"
+            ),
+            {"id": row.id},
+        )
+    ).one()
+    assert tuple(stored) == (
+        new,
+        Decimal("50.00000000"),
+        Decimal("20.0000"),
+        Decimal("20.4000"),
+        "pending",
+    )
+
+
+async def test_amend_refuses_a_repoint_onto_a_listing_already_signalled_that_day(
+    db_session: AsyncSession,
+) -> None:
+    """F6: a re-point that would collide with
+    `uq_model_signals_portfolio_signal_instrument` is refused by name."""
+    pf = await _portfolio(db_session)
+    old = await _instrument(db_session, "INE000T6G001", "T6G")
+    new = await _instrument(db_session, "INE000T6G002", "T6GN")
+    await _signal(db_session, pf, old)
+    await _signal(db_session, pf, new)
+    await db_session.commit()
+    rows = await outstanding_signals(db_session, pf, before=date(2026, 12, 9))
+    row = next(r for r in rows if r.instrument_id == old)
+    with pytest.raises(SignalNotPending, match="already names it"):
+        await amend_pending_signal(
+            db_session,
+            row,
+            instrument_id=new,
+            qty=Decimal("10"),
+            reference_close=None,
+            dont_chase_limit=None,
+        )
+    await db_session.rollback()
+
+
+async def test_amend_refuses_a_signal_that_is_no_longer_pending(
+    db_session: AsyncSession,
+) -> None:
+    pf = await _portfolio(db_session)
+    inst = await _instrument(db_session, "INE000T6H001", "T6H")
+    await _signal(db_session, pf, inst, status="declined")
+    await db_session.commit()
+    row = (
+        await db_session.scalars(
+            text("SELECT id FROM model_signals WHERE portfolio_id = :p"), {"p": pf}
+        )
+    ).one()
+    from paperbull.recommendations.arena.models import ModelSignal
+
+    signal = await db_session.get(ModelSignal, row)
+    assert signal is not None
+    with pytest.raises(SignalNotPending):
+        await amend_pending_signal(
+            db_session,
+            signal,
+            instrument_id=inst,
+            qty=Decimal("5"),
+            reference_close=None,
+            dont_chase_limit=None,
         )
     await db_session.rollback()

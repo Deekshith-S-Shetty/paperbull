@@ -355,17 +355,154 @@ async def pending_signals(
     return list((await session.scalars(stmt)).all())
 
 
-async def resolve_signal(
-    session: AsyncSession, signal_id: int, *, order_id: int, resolved_at: datetime
-) -> None:
-    """Mark a pending signal `filled`, recording the `Order` it produced."""
+class SignalNotPending(RuntimeError):
+    """A write that only a `pending` signal may take found the row in another
+
+    state (or missing). Task 4 review F6: a second resolve of an already
+    `filled` signal used to overwrite its `order_id` silently.
+    """
+
+
+async def outstanding_signals(
+    session: AsyncSession, portfolio_id: int, *, before: date
+) -> list[ModelSignal]:
+    """Pending signals for one portfolio signalled on a session before `before`
+
+    -- what the runner fills at `before`'s open (R-H step 1, T6-R3).
+
+    `fill_date` is the calendar's guess at signal time; the fill happens at
+    the next session the runner actually processes, which is the next date
+    with candles (the backtester's calendar, Ruling 4). Keyed on
+    `signal_date < before`, so an unexpected holiday cannot strand a signal.
+    Ordered by `instrument_id` (R-H's fill order within a side).
+    """
     stmt = (
-        update(ModelSignal)
-        .where(ModelSignal.id == signal_id)
-        .values(status="filled", order_id=order_id, resolved_at=resolved_at)
+        select(ModelSignal)
+        .where(
+            ModelSignal.portfolio_id == portfolio_id,
+            ModelSignal.signal_date < before,
+            ModelSignal.status == "pending",
+        )
+        .order_by(ModelSignal.instrument_id)
     )
-    await session.execute(stmt)
+    return list((await session.scalars(stmt)).all())
+
+
+async def _update_pending(session: AsyncSession, signal_id: int, values: dict[str, Any]) -> None:
+    result = await session.execute(
+        update(ModelSignal)
+        .where(ModelSignal.id == signal_id, ModelSignal.status == "pending")
+        .values(**values)
+    )
+    if result.rowcount != 1:  # type: ignore[attr-defined]
+        raise SignalNotPending(f"model signal {signal_id} is not pending: refusing {values}")
     await session.flush()
+
+
+async def resolve_signal(
+    session: AsyncSession,
+    signal_id: int,
+    *,
+    order_id: int,
+    resolved_at: datetime,
+    reference_open: Decimal | None = None,
+    fill_date: date | None = None,
+) -> None:
+    """Mark a **pending** signal `filled`, recording the `Order` it produced.
+
+    `reference_open` is the fill session's daily open before slippage (R-J:
+    live slippage is measured against it). `fill_date`, when given, records
+    the session the signal actually filled at. Raises `SignalNotPending`
+    when the row is not pending (F6).
+    """
+    values: dict[str, Any] = {
+        "status": "filled",
+        "order_id": order_id,
+        "resolved_at": resolved_at,
+        "reference_open": reference_open,
+    }
+    if fill_date is not None:
+        values["fill_date"] = fill_date
+    await _update_pending(session, signal_id, values)
+
+
+async def decline_signal(
+    session: AsyncSession,
+    signal_id: int,
+    *,
+    reason: str,
+    held: Decimal,
+    qty: Decimal | None,
+    fill_date: date,
+    resolved_at: datetime,
+    reference_open: Decimal | None = None,
+) -> None:
+    """A pending signal refused at its fill (R-H, §5.6's `not_taken`): one of
+
+    `NO_FILL_BAR`, `DONT_CHASE`, `CASH`. No `Order` is created. `qty` is the
+    quantity the fill would have taken (a whole-position sell resolves to
+    the holding), and `held` the holding at the refusal, as
+    `research.backtest.Decline` records them.
+    """
+    await _update_pending(
+        session,
+        signal_id,
+        {
+            "status": "declined",
+            "decline_reason": reason,
+            "held_at_decline": held,
+            "qty": qty,
+            "fill_date": fill_date,
+            "resolved_at": resolved_at,
+            "reference_open": reference_open,
+        },
+    )
+
+
+async def amend_pending_signal(
+    session: AsyncSession,
+    signal: ModelSignal,
+    *,
+    instrument_id: int,
+    qty: Decimal | None,
+    reference_close: Decimal | None,
+    dont_chase_limit: Decimal | None,
+) -> None:
+    """Re-point and/or rescale a pending signal between its signal and its
+
+    fill (R-H): a succession moves it to the successor; a split or bonus
+    divides its quantity and multiplies its prices by the factor.
+
+    A re-point onto a listing that already has a signal from the same
+    portfolio and signal date would violate
+    `uq_model_signals_portfolio_signal_instrument`; that is refused here by
+    name rather than left to surface as an anonymous `IntegrityError`
+    (F6). The runner's planner names one company once per rebalance, so it
+    is not expected; refusing loudly is the backstop.
+    """
+    if instrument_id != signal.instrument_id:
+        clash = await session.scalar(
+            select(ModelSignal.id).where(
+                ModelSignal.portfolio_id == signal.portfolio_id,
+                ModelSignal.signal_date == signal.signal_date,
+                ModelSignal.instrument_id == instrument_id,
+            )
+        )
+        if clash is not None:
+            raise SignalNotPending(
+                f"model signal {signal.id} cannot be re-pointed to instrument "
+                f"{instrument_id}: signal {clash} already names it on {signal.signal_date}"
+            )
+    await _update_pending(
+        session,
+        signal.id,
+        {
+            "instrument_id": instrument_id,
+            "qty": qty,
+            "reference_close": reference_close,
+            "dont_chase_limit": dont_chase_limit,
+        },
+    )
 
 
 async def last_run_session(session: AsyncSession, portfolio_id: int) -> date | None:
