@@ -152,6 +152,16 @@ class RunnerStop(Exception):
         self.retryable = retryable
 
 
+class GapStop(RunnerStop):
+    """The M6 gap stop (T6-R16/T6-R22): retryable while young, escalated to
+    `needs_replay` once it has held a portfolio for `GAP_ESCALATE_AFTER`
+    further sessions, because a genuine gap never clears by itself."""
+
+
+#: A gap stop older than this many later sessions needs a person (T6-R22).
+GAP_ESCALATE_AFTER = 3
+
+
 @dataclass(frozen=True)
 class SessionRun:
     portfolio_id: int
@@ -210,13 +220,27 @@ class RunReport:
         return " ".join(parts)
 
 
-def serving_night(now: datetime) -> date:
-    """The trading night a tick serves (I1, T6-R12): the IST date from 12:00
-    onward, the previous date before it. 23:50 on D and 07:15 on D+1 serve
-    the same night D, so they share one `job_runs` key and the 07:15 tick
-    retries only a 23:50 tick that did not succeed."""
+def serving_night(now: datetime, calendar: MarketSessions) -> date:
+    """The trading night a tick serves (T6-R12, re-review N2, T6-R20).
+
+    Today, once today's session has closed; before that, the previous
+    trading day. 23:50 on D and 07:15 on D+1 therefore share night D's
+    `job_runs` key, and an afternoon wake on D+1 (before D+1's close) keys
+    night D too, so it can never use up night D+1's key with a run that
+    found nothing to book. A trading day the calendar does not time
+    (Muhurat) closes at the regular 15:30 for this purpose."""
     local = now.astimezone(IST)
-    return local.date() if local.hour >= 12 else local.date() - timedelta(days=1)
+    today = local.date()
+    if calendar.is_trading_day(today):
+        bounds = calendar.session_bounds(today)
+        close = (
+            bounds[1]
+            if bounds is not None
+            else datetime.combine(today, _REGULAR_CLOSE, tzinfo=IST).astimezone(UTC)
+        )
+        if now >= close:
+            return today
+    return calendar.previous_trading_day(today)
 
 
 class _CandleSessions:
@@ -707,11 +731,15 @@ async def fill_session(
             tally.declined += 1
             continue
         reference = moved.reference_close or await _reference_before(session, instrument_id, day)
-        if reference is not None and reference > 0 and abs(bar.open / reference - 1) > GAP_LIMIT:
-            raise RunnerStop(
+        if reference is not None and reference > 0 and bar.open / reference - 1 < -GAP_LIMIT:
+            # Down only (re-review N1, T6-R22): a split or bonus only ever
+            # moves the price down, and the don't-chase limit already
+            # declines an up-gapped buy.
+            raise GapStop(
                 f"instrument {instrument_id} opens at {bar.open} on {day} against a "
-                f"reference of {reference}: beyond the 20 % band with no corporate action "
-                f"recorded -- possible unrecorded action; waiting for it to be filed",
+                f"reference of {reference}: down beyond the 20 % band with no corporate "
+                f"action recorded -- possible unrecorded action; file the action, or "
+                f"decline the signal by hand (README runbook)",
                 retryable=True,
             )
         if signal.side == OrderSide.BUY and moved.limit is not None and bar.open > moved.limit:
@@ -949,6 +977,48 @@ async def _refuse_a_catch_up_across_applied_actions(
 # ------------------------------------------------------------ a session --
 
 
+def _refuse_to_skip_a_session(sessions: MarketSessions, *, after: date, day: date) -> None:
+    """Re-review N3, T6-R21: the next date with candles is `day`, so every
+    date strictly between `after` and `day` has none. If the calendar says
+    one of them was a trading session, its bhavcopy is late (`eod_ingest`
+    does not catch up a missed day): wait for it, retryably. Booking `day`
+    would skip that session for good, and the live record would lack a day
+    the backtest has."""
+    probe = after + timedelta(days=1)
+    while probe < day:
+        if sessions.is_trading_day(probe):
+            raise RunnerStop(
+                f"waiting for candles: {probe} is a calendar trading session with no "
+                f"candles, before {day}; it is booked first once backfilled",
+                retryable=True,
+            )
+        probe += timedelta(days=1)
+
+
+async def first_unbooked_sessions(
+    session: AsyncSession, sessions: MarketSessions
+) -> dict[int, date]:
+    """Each active model portfolio's first calendar trading session not yet
+    booked: the day after its last `arena_model_runs` session (or its launch
+    date), stepped to a trading day. The 08:45 sweep holds a portfolio back
+    from an action going ex after that session (T6-R21), so a late bhavcopy
+    can never leave it behind an applied action."""
+    found: dict[int, date] = {}
+    for portfolio in await session.scalars(
+        select(Portfolio).where(
+            Portfolio.kind == PortfolioKind.MODEL, Portfolio.status == PortfolioStatus.ACTIVE
+        )
+    ):
+        previous = await last_run_session(session, portfolio.id)
+        probe = (previous + timedelta(days=1)) if previous is not None else _launch_date(portfolio)
+        for _ in range(30):
+            if sessions.is_trading_day(probe):
+                break
+            probe += timedelta(days=1)
+        found[portfolio.id] = probe
+    return found
+
+
 def _launch_date(portfolio: Portfolio) -> date:
     return portfolio.created_at.astimezone(IST).date()
 
@@ -976,18 +1046,32 @@ async def run_next_session(
     day = await _next_candle_session(session, after=after, through=through)
     if day is None:
         return None
+    _refuse_to_skip_a_session(sessions, after=after, day=day)
     await _wait_for_the_applier(session, portfolio_id, day, after=after)
     await _refuse_a_catch_up_across_applied_actions(session, portfolio_id, day)
 
     rates = await rates_for(session, day)
-    tally = await fill_session(
-        session,
-        clock,
-        portfolio_id=portfolio_id,
-        day=day,
-        rates=rates,
-        fill_clock=_FillClock(_fill_instant(day, sessions)),
-    )
+    try:
+        tally = await fill_session(
+            session,
+            clock,
+            portfolio_id=portfolio_id,
+            day=day,
+            rates=rates,
+            fill_clock=_FillClock(_fill_instant(day, sessions)),
+        )
+    except GapStop as stop:
+        later = await session.scalar(
+            select(func.count(func.distinct(CandleDaily.trade_date))).where(
+                CandleDaily.trade_date > day, CandleDaily.trade_date <= through
+            )
+        )
+        if (later or 0) >= GAP_ESCALATE_AFTER:
+            raise RunnerStop(
+                f"{stop.reason}; still unresolved after {later} later sessions",
+                retryable=False,
+            ) from stop
+        raise
 
     signalled = 0
     declined = tally.declined
@@ -1064,9 +1148,10 @@ async def run_models(
 
     awaiting: date | None = None
     if through is None:
-        night = serving_night(clock.now())
-        bounds = calendar.session_bounds(night)
-        if bounds is not None and clock.now() >= bounds[1] and (latest is None or latest < night):
+        # The night served has always closed (`serving_night`), so it is
+        # owed exactly when its candles are not in yet.
+        night = serving_night(clock.now(), calendar)
+        if latest is None or latest < night:
             awaiting = night
         through = latest
     by_code = {spec.code: spec for spec in (entrants if entrants is not None else ENTRANTS)}

@@ -30,7 +30,11 @@ from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob, run_job
 from paperbull.recommendations.arena.backtests import latest_session, run_cycle
 from paperbull.recommendations.arena.registry import EntrantSpec
-from paperbull.recommendations.arena.runner import run_models, serving_night
+from paperbull.recommendations.arena.runner import (
+    first_unbooked_sessions,
+    run_models,
+    serving_night,
+)
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -142,9 +146,10 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     """
     assert deps.redis is not None  # run_scheduled always supplies one
     arena = await _arena_models_before_the_sweep(session, deps)
+    hold_back = await _arena_models_behind(session)
     live = get_settings().successions_live
     claimed = await apply_due_corporate_actions(
-        session, deps.clock, redis=deps.redis, successions_live=live
+        session, deps.clock, redis=deps.redis, successions_live=live, hold_back=hold_back
     )
     if not live:
         return f"claimed={claimed} pairs{arena}"
@@ -157,7 +162,7 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     # listing after the run; the status page flags any N above zero.
     run = await run_due_successions(session, deps.clock, redis=deps.redis)
     claimed += await apply_due_corporate_actions(
-        session, deps.clock, redis=deps.redis, successions_live=live
+        session, deps.clock, redis=deps.redis, successions_live=live, hold_back=hold_back
     )
     return f"claimed={claimed} pairs {run.detail()}{arena}"
 
@@ -188,6 +193,17 @@ async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -
     if report.needs_replay:
         tail += f" arena_needs_replay={len(report.needs_replay)}"
     return tail
+
+
+async def _arena_models_behind(session: AsyncSession) -> dict[int, date]:
+    """T6-R21: each model portfolio's first unbooked calendar session, for the
+    sweep's `hold_back`. Empty while `arena_models_live` is off."""
+    if not get_settings().arena_models_live:
+        return {}
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+    behind = await first_unbooked_sessions(session, sessions)
+    await session.commit()  # end the read before the sweep's own transactions
+    return behind
 
 
 async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -569,10 +585,11 @@ async def _arena_models(
 ) -> str:
     """The nightly model-portfolio runner (M3e Task 6, R-H/R-I), tracked in
     `job_runs` under `arena_models` and **the night it serves**
-    (`serving_night`: the IST date from 12:00, the previous date before;
-    T6-R12). 23:50 on D and 07:15 on D+1 share the key for night D, so the
-    07:15 tick retries only a 23:50 tick that did not succeed, and the next
-    23:50 tick is a new night (review I1).
+    (`serving_night`: today once today's session has closed, the previous
+    trading day before; T6-R12, T6-R20). 23:50 on D and 07:15 on D+1 share
+    the key for night D, so the 07:15 tick retries only a 23:50 tick that did
+    not succeed, the next 23:50 tick is a new night (review I1), and an
+    afternoon wake before D+1's close cannot use up night D+1 (N2).
 
     **Gated by `arena_models_live`** (default off): with it off this returns
     `ARENA_OFF` before touching `job_runs` or the database, so a later flip
@@ -591,10 +608,12 @@ async def _arena_models(
     if not settings.arena_models_live:
         return ARENA_OFF
     clock = clock or SystemClock()
-    night = serving_night(clock.now())
     engine = make_engine(settings.database_url)
     try:
         sm = make_sessionmaker(engine)
+        async with sm() as session:
+            night = serving_night(clock.now(), await sessions_for(AssetClass.NSE_EQUITY, session))
+            await session.rollback()
 
         async def call(_session: AsyncSession) -> str:
             report = await run_models(sm, clock, entrants=entrants)

@@ -141,7 +141,7 @@ module rounds. The deviation is accepted, not eliminated, because at the
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
@@ -1924,7 +1924,12 @@ async def _misfiled_after_switch(
 
 
 async def apply_due_corporate_actions(
-    session: AsyncSession, clock: Clock, *, redis: Redis, successions_live: bool = False
+    session: AsyncSession,
+    clock: Clock,
+    *,
+    redis: Redis,
+    successions_live: bool = False,
+    hold_back: Mapping[int, date] | None = None,
 ) -> int:
     """§3.4's sweep: every unapplied, due action, across every portfolio
 
@@ -2094,8 +2099,21 @@ async def apply_due_corporate_actions(
     nothing and only had its pending limit order cancelled**: that pair is
     real §3.4 work and a real gate row, which is why F1's order arm moves this
     count as well as the orders.
+
+    **`hold_back` (M3e Task 6, T6-R21): a portfolio whose own books are
+    behind is held back from an action going ex after its first unbooked
+    session**, the way `waiting` holds back a predecessor's holders: skipped,
+    and the action left unstamped so a later sweep re-offers it. The 08:45
+    job passes each Arena model portfolio's first calendar session the
+    nightly runner has not booked. Applied now, the action would scale or
+    credit a holding still missing that session's fills, and the runner could
+    then never book it honestly. Held back, the runner books the late session
+    first, and the next sweep applies the action through the ordinary late
+    path (the ex-date fence dates those fills, stamped at their session's
+    open, as held at the ex-date). Every other portfolio is applied as usual.
     """
     today = clock.now().astimezone(IST).date()
+    behind = dict(hold_back or {})
     # Logged *before* the selection below excludes these rows, because that
     # exclusion would otherwise be perfectly silent -- the only other
     # `WARNING` in this function is the per-portfolio one inside the loop,
@@ -2232,8 +2250,19 @@ async def apply_due_corporate_actions(
                 sorted(waiting),
             )
             completed = False
-        candidates = [(p, False) for p in reach.visited if p not in waiting] + [
-            (p, True) for p in reach.followers if p not in waiting
+        held = {p for p, first in behind.items() if first < ex_date}
+        if held:
+            log.info(
+                "apply_due_corporate_actions: action %s (ex_date %s) holds back model "
+                "portfolios %s, whose books are behind its ex-date; left unstamped",
+                action_id,
+                ex_date,
+                sorted(held),
+            )
+            completed = False
+        skip = waiting | held
+        candidates = [(p, False) for p in reach.visited if p not in skip] + [
+            (p, True) for p in reach.followers if p not in skip
         ]
         for portfolio_id, follows in candidates:
             action = await session.get(CorporateAction, action_id)
