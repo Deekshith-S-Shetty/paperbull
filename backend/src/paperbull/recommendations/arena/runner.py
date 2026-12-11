@@ -47,7 +47,7 @@ across a corporate action the engine has already applied (T6-R5), or an
 entrant bug (an exit triple, an index). Both are reported in `RunReport`;
 the worker task turns any stop into a failed `job_runs` row.
 
-The rulings this module makes are T6-R1 to T6-R9 in
+The rulings this module makes are T6-R1 to T6-R10 in
 `docs/superpowers/notes/2026-12-09-m3e-rulings.md`.
 """
 
