@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Sequence
 from datetime import date
 
 from sqlalchemy import select
@@ -25,8 +26,10 @@ from paperbull.market_data.jobs import (
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
-from paperbull.platform.jobs.runner import SkipJob
+from paperbull.platform.jobs.runner import SkipJob, run_job
 from paperbull.recommendations.arena.backtests import latest_session, run_cycle
+from paperbull.recommendations.arena.registry import EntrantSpec
+from paperbull.recommendations.arena.runner import run_models
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -516,3 +519,51 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
 @celery_app.task(name="paperbull.arena_backtest_semiannual")
 def arena_backtest_semiannual_task() -> str:
     return asyncio.run(_arena_backtest_semiannual())
+
+
+ARENA_MODELS_JOB = "arena_models"
+
+
+async def _arena_models(
+    clock: Clock | None = None, *, entrants: Sequence[EntrantSpec] | None = None
+) -> str:
+    """The nightly model-portfolio runner (M3e Task 6, R-H/R-I), tracked in
+    `job_runs` under `arena_models` and the clock's IST date.
+
+    **Not in `JOBS`/`BEAT_SCHEDULE`.** `run_models` opens one transaction
+    per (portfolio, session) on its own sessionmaker, so it cannot share the
+    single session `run_scheduled` hands a job; it uses `run_job` directly
+    (no Redis: model portfolios publish nothing, and no NSE client). The
+    session `run_job` opens is unused. The Beat entries
+    (`ARENA_MODELS_SCHEDULE`, `ARENA_MODELS_CATCHUP_SCHEDULE`) are added by
+    the controller at launch (O5), not here.
+
+    **The trading date is only the `job_runs` key** (R-I). The runner
+    processes whatever each portfolio has not booked, so a replayed tick
+    after a wake-up is harmless, and two concurrent ticks serialise on the
+    portfolio lock. Any stop, and a session day past its close with no
+    candles yet, records `failed` (not terminal), so the next tick retries
+    and the stop is visible on the status page.
+    """
+    settings = get_settings()
+    clock = clock or SystemClock()
+    trading_date = clock.now().astimezone(IST).date()
+    engine = make_engine(settings.database_url)
+    try:
+        sm = make_sessionmaker(engine)
+
+        async def call(_session: AsyncSession) -> str:
+            report = await run_models(sm, clock, entrants=entrants)
+            if report.stopped or report.awaiting is not None:
+                raise RuntimeError(report.detail())
+            return report.detail()
+
+        outcome = await run_job(sm, clock, ARENA_MODELS_JOB, trading_date, call)
+    finally:
+        await engine.dispose()
+    return f"{outcome.status}: {outcome.detail}"
+
+
+@celery_app.task(name="paperbull.arena_models")
+def arena_models_task() -> str:
+    return asyncio.run(_arena_models())

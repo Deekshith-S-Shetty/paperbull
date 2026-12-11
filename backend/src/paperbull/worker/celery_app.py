@@ -227,6 +227,22 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
 # "schedule": ARENA_BACKTEST_SCHEDULE}` to `BEAT_SCHEDULE` above.
 ARENA_BACKTEST_SCHEDULE = crontab(minute=0, hour=6, day_of_month="2", month_of_year="1,7")
 
+# M3e Task 6 (R-I): the model-portfolio runner, `paperbull.arena_models`.
+# 23:50 IST, after "market-mood-retry-2345" (mom_regime reads the day's
+# mood); and a 07:15 IST catch-up, before "corporate-actions-daily" (07:30)
+# and the 08:45 applier, so a night the 23:50 tick missed is booked before
+# the morning's actions and successions land (T6-R5 stops a portfolio that
+# would have to book across one already applied). **Deliberately not in
+# `BEAT_SCHEDULE`**: the model portfolios do not exist until the controller
+# launches them (O5, `make arena-launch WRITE=1`), and the live beat runs
+# this tree. At launch the controller adds:
+#   "arena-models-2350": {"task": "paperbull.arena_models",
+#                         "schedule": ARENA_MODELS_SCHEDULE},
+#   "arena-models-catchup-0715": {"task": "paperbull.arena_models",
+#                                 "schedule": ARENA_MODELS_CATCHUP_SCHEDULE},
+ARENA_MODELS_SCHEDULE = crontab(minute=50, hour=23)
+ARENA_MODELS_CATCHUP_SCHEDULE = crontab(minute=15, hour=7)
+
 
 def create_celery() -> Celery:
     settings = get_settings()

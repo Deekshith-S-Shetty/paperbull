@@ -24,9 +24,15 @@ from paperbull.platform.jobs.runner import JobStatus, SkipJob
 from paperbull.recommendations.arena import backtests as backtests_module
 from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import PortfolioSnapshot
-from paperbull.worker.celery_app import ARENA_BACKTEST_SCHEDULE, BEAT_SCHEDULE, celery_app
+from paperbull.worker.celery_app import (
+    ARENA_BACKTEST_SCHEDULE,
+    ARENA_MODELS_CATCHUP_SCHEDULE,
+    ARENA_MODELS_SCHEDULE,
+    BEAT_SCHEDULE,
+    celery_app,
+)
 from paperbull.worker.runtime import run_scheduled
-from paperbull.worker.tasks import JOBS, _arena_backtest_semiannual
+from paperbull.worker.tasks import JOBS, _arena_backtest_semiannual, _arena_models
 from tests.conftest import PgUrls
 from tests.recommendations.test_backtests import (
     _fake_entrants,
@@ -1126,3 +1132,82 @@ async def test_run_scheduled_records_job_for_ist_date(
     assert outcome.status is JobStatus.SUCCEEDED and seen == [date(2026, 9, 16)]
     row = await db_session.scalar(select(JobRun).where(JobRun.job_name == "demo_job"))
     assert row is not None and row.trading_date == date(2026, 9, 16)
+
+
+# ------------------------------------------------ M3e Task 6: arena_models --
+
+
+def test_arena_models_is_registered_but_not_yet_in_beat_schedule() -> None:
+    """The model portfolios do not exist until the controller launches them
+    (O5), and the live beat runs this tree: the task is registered, the two
+    schedule constants exist, and no `BEAT_SCHEDULE` entry names the task."""
+    assert "paperbull.arena_models" in celery_app.tasks
+    assert "paperbull.arena_models" not in {entry["task"] for entry in BEAT_SCHEDULE.values()}
+    assert "arena-models-2350" not in BEAT_SCHEDULE
+    assert "arena-models-catchup-0715" not in BEAT_SCHEDULE
+
+
+@pytest.mark.parametrize(
+    ("schedule", "hour", "minute"),
+    [(ARENA_MODELS_SCHEDULE, 23, 50), (ARENA_MODELS_CATCHUP_SCHEDULE, 7, 15)],
+)
+def test_the_arena_models_schedules_fire_at_2350_and_0715_ist(
+    schedule: object, hour: int, minute: int
+) -> None:
+    """R-I, asked of each crontab's next fire instant (never its arguments):
+    23:50 IST, after the 23:45 mood retry, and the 07:15 IST catch-up,
+    before the 07:30 corporate-actions ingest."""
+    now = celery_app.now()
+    assert str(now.tzinfo) == "Asia/Kolkata"
+    computed = now + schedule.remaining_estimate(now)  # type: ignore[attr-defined]
+    rounded = (computed + timedelta(seconds=1)).replace(second=0, microsecond=0)
+    assert (rounded.hour, rounded.minute) == (hour, minute)
+    assert timedelta(0) < rounded - now <= timedelta(days=1)
+
+
+def test_the_catch_up_precedes_the_morning_actions_and_the_night_run_follows_the_mood() -> None:
+    def minutes(schedule: object) -> int:
+        return next(iter(schedule.hour)) * 60 + next(iter(schedule.minute))  # type: ignore[attr-defined]
+
+    assert minutes(ARENA_MODELS_CATCHUP_SCHEDULE) < minutes(
+        BEAT_SCHEDULE["corporate-actions-daily"]["schedule"]
+    )
+    assert minutes(BEAT_SCHEDULE["market-mood-retry-2345"]["schedule"]) < minutes(
+        ARENA_MODELS_SCHEDULE
+    )
+
+
+async def test_arena_models_books_the_sessions_and_records_the_job(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+    )
+    day = date(2026, 1, 5)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({day: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], day)
+
+    detail = await _arena_models(clock=night_of(day), entrants=[spec])
+    assert detail.startswith("succeeded: sessions=1")
+    row = await db_session.scalar(
+        select(JobRun).where(JobRun.job_name == "arena_models", JobRun.trading_date == day)
+    )
+    assert row is not None and row.status == JobStatus.SUCCEEDED
+
+    # The next weekday's night with no candles yet: retryable, recorded failed.
+    later = await _arena_models(clock=night_of(date(2026, 1, 6)), entrants=[spec])
+    assert later.startswith("failed:") and "awaiting_candles=2026-01-06" in later

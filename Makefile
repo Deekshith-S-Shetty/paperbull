@@ -132,6 +132,13 @@ arena-backtest:
 	cd backend && uv run python -m paperbull.recommendations.arena.backtests \
 	  $(if $(WRITE),--write) $(if $(WINDOW),--window $(WINDOW)) $(if $(END),--end $(END))
 
+# M3e Task 6. Owner-gated (O5): launch only once M3e is reviewed.
+arena-launch:
+	cd backend && uv run python -m paperbull.recommendations.arena.launch $(if $(WRITE),--write)
+
+arena-run:
+	cd backend && uv run python -m paperbull.recommendations.arena.runner $(if $(WRITE),--write)
+
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \
 	uv run pytest --cov=paperbull --cov-report=term-missing

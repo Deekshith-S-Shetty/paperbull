@@ -815,7 +815,7 @@ async def run_models(
     clock: Clock,
     *,
     through: date | None = None,
-    entrants: Sequence[EntrantSpec] = ENTRANTS,
+    entrants: Sequence[EntrantSpec] | None = None,
 ) -> RunReport:
     """R-H/R-I: every active model portfolio, every unprocessed session up to
     `through` (default: the latest session with candles), one transaction
@@ -843,7 +843,7 @@ async def run_models(
         if bounds is not None and clock.now() >= bounds[1] and (latest is None or latest < today):
             awaiting = today
         through = latest
-    by_code = {spec.code: spec for spec in entrants}
+    by_code = {spec.code: spec for spec in (entrants if entrants is not None else ENTRANTS)}
     processed: list[SessionRun] = []
     stopped: list[StoppedPortfolio] = []
     if through is None:
