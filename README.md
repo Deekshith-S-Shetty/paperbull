@@ -732,6 +732,82 @@ with its query, never baked into prose that would go stale), but if one is
 ever found quoted elsewhere dated before that fix, treat it as pre-repair.
 The clean figures are in "Price continuity across ISIN changes" below.
 
+## Arena model portfolios (M3e)
+
+Every non-benchmark Arena entrant runs its own ₹10,00,000 model portfolio
+through the paper-trading engine (§4.6, §5.7). `nifty50_bh` gets none: an
+index is not tradeable. Code: `backend/src/paperbull/recommendations/arena/`
+(`launch.py`, `runner.py`).
+
+**Launch (owner-gated, O5).** The Beat entries are committed and gated by one
+setting, so launch needs no code edit:
+
+```bash
+make arena-launch                # dry run (READ ONLY): what would be created, each entrant's first orders
+make arena-launch WRITE=1        # creates the six portfolios (refuses a duplicate)
+# then set PAPERBULL_ARENA_MODELS_LIVE=true in the root .env and restart the worker and beat
+```
+
+With `arena_models_live` off (the default), `paperbull.arena_models` and
+`paperbull.arena_backtest_semiannual` return `skipped: arena_models_live off`
+and write nothing.
+
+**When it runs.**
+- 23:50 IST books the evening's session (after the 23:45 mood retry).
+- 07:15 IST is a catch-up for the same night. Both share one `job_runs` key,
+  the night they serve.
+- The 08:45 corporate-actions job also runs the runner **before** its sweep,
+  so a morning wake-up herd books last night before today's ex-date actions
+  land.
+
+A session is booked only once every split, bonus and dividend going ex on or
+before it, on a name the portfolio holds or is about to trade, has been
+applied. Until then it waits, and the next tick books it. `make arena-run`
+reports each portfolio's last booked session; `make arena-run WRITE=1` books
+what is outstanding.
+
+### Runbook: a model portfolio that "needs a person"
+
+**What you see.** The `arena_models` job is red with
+`ArenaNeedsReplay needs_replay=N`, and the status page shows "N model
+portfolio(s) need a person". The 08:45 job's detail carries
+`arena_needs_replay=N`. In dev the full detail names each portfolio and
+session: `STOP[<code>@<date>]: catch-up of <date> crosses a split …` or
+`… crosses the succession …`.
+
+**What happened.** The runner fell more than a session behind (the machine
+was asleep across 23:50, 07:15 and 08:45, or `mom_regime` had no mood), and
+the engine meanwhile applied something dated after the unbooked session:
+- a split or bonus on a held or traded name;
+- a dividend on a name that session trades;
+- a holding migration to a new ISIN.
+
+Booking the old session now would put its fills and the already-adjusted
+holding in two share bases, so the runner refuses for good. Retrying does
+not help, and the job stays red every day until this is resolved.
+
+**What to do: archive and relaunch** (no replay tool exists; see ruling
+T6-R14 in `docs/superpowers/notes/2026-12-09-m3e-rulings.md`):
+
+```bash
+# 1. Find the stopped portfolio.
+PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
+  "SELECT id, strategy_code, created_at FROM portfolios WHERE kind='model' AND status='active';"
+# 2. Archive it. History is kept, read-only.
+PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
+  "UPDATE portfolios SET status='archived' WHERE id=<id> AND kind='model';"
+# 3. Relaunch the missing entrant. Only codes with no active portfolio are created.
+make arena-launch WRITE=1
+```
+
+**What it costs.** The entrant's live record restarts from the relaunch
+date:
+- its 12-month live clock (R-J: no live CAGR before 12 months);
+- the live half of the champion rule's weighting (R-F).
+
+The archived portfolio's fills, snapshots and `model_signals` stay in the
+database as history.
+
 ## Market Mood Score (M3b)
 
 **§6.2's Market Mood Score: every component as a rolling 3-year percentile,
