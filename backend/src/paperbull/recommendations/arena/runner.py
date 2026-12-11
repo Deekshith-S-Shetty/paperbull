@@ -683,7 +683,8 @@ async def _refuse_a_catch_up_across_applied_actions(
     """T6-R5. Booking session D is honest only while nothing the engine does
     later than D has already reached this portfolio's instruments. A split,
     bonus or dividend going ex after D that the applier has already
-    processed, or a succession effective after D, means the holdings (or the
+    processed, or a holding already migrated onto a successor whose switch
+    is after D, means the holdings (or the
     applier's view of them) are already past D: replaying D's fills on top
     would mix two share bases. No retry clears that, so it stops loudly."""
     touched = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
@@ -712,10 +713,12 @@ async def _refuse_a_catch_up_across_applied_actions(
             f"manual replay",
             retryable=False,
         )
+    # Only a holding *already on* a successor whose switch is after D: the
+    # engine has migrated past D. A predecessor still held or signalled is
+    # the ordinary case (it trades on D; the migration comes later).
+    held_ids = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
     for link in await active_successions(session):
-        if link.effective_date > day and (
-            link.successor_id in touched or link.predecessor_id in touched
-        ):
+        if link.effective_date > day and link.successor_id in held_ids:
             raise RunnerStop(
                 f"catch-up of {day} crosses the succession {link.predecessor_id} -> "
                 f"{link.successor_id} effective {link.effective_date}; this session needs "
@@ -892,16 +895,19 @@ async def run_models(
 async def _pending_day(
     session_factory: SessionFactory, portfolio_id: int, through: date
 ) -> date | None:
+    """The session a stopped portfolio is held at, for the report."""
     async with session_factory() as session:
         previous = await last_run_session(session, portfolio_id)
-        portfolio = await session.get(Portfolio, portfolio_id)
-        await session.rollback()
-        if portfolio is None:
+        created = await session.scalar(
+            select(Portfolio.created_at).where(Portfolio.id == portfolio_id)
+        )
+        if created is None:
+            await session.rollback()
             return None
-        after = previous if previous is not None else _launch_date(portfolio) - timedelta(days=1)
-        async with session_factory() as again:
-            day = await _next_candle_session(again, after=after, through=through)
-            await again.rollback()
+        launch = created.astimezone(IST).date()
+        after = previous if previous is not None else launch - timedelta(days=1)
+        day = await _next_candle_session(session, after=after, through=through)
+        await session.rollback()
         return day
 
 

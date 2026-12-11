@@ -1,0 +1,552 @@
+"""The nightly model-portfolio runner (M3e Task 6, R-H/R-I) on fixtures.
+
+Every expected figure is derived here by hand -- see `arena_fixtures.py`
+for the constants. The equivalence against `run_simulation` lives in
+`test_runner_equivalence.py`; launch in `test_launch.py`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from paperbull.market_data.corporate_actions.models import CorporateAction
+from paperbull.market_data.instruments.models import Instrument
+from paperbull.market_data.sessions import AssetClass, sessions_for
+from paperbull.platform.clock import FakeClock
+from paperbull.platform.db import make_engine, make_sessionmaker
+from paperbull.recommendations.arena.models import ArenaModelRun, ModelSignal
+from paperbull.recommendations.arena.runner import plan_signal, run_models
+from paperbull.research.pit import MoodUnavailable, PointInTimeData
+from paperbull.research.strategy import RebalanceSchedule, TargetPosition
+from paperbull.sentiment.mood.models import MarketMoodDay
+from paperbull.trading.ledger import balance
+from paperbull.trading.models import Fill, Holding, Order, PortfolioSnapshot
+from paperbull.trading.snapshots import write_snapshot
+from tests.conftest import PgUrls
+from tests.recommendations.arena_fixtures import (
+    NOW,
+    Scripted,
+    by_day,
+    ist,
+    launch,
+    make_bar,
+    make_instrument,
+    night_of,
+    spec_for,
+    w,
+    weekdays,
+)
+from tests.research.test_chains import make_succession
+
+DAYS = weekdays(date(2026, 1, 5), 10)  # Mon 2026-01-05 .. Fri 2026-01-16
+D0, D1, D2, D3, D4 = DAYS[:5]
+#: floor(1,000,000 x 0.5 / (102.00 x 1.005)) = floor(500000 / 102.51) = 4877
+#: (102.51 x 4877 = 499,941.27; 102.51 x 4878 = 500,043.78).
+HALF_AT_100 = Decimal("4877")
+#: Half the book in A at a flat ₹100, re-weighted daily: D1 buys 4,877 at
+#: ₹100.06 for ₹4,87,992.62 plus about ₹580 of charges, so D1's equity is
+#: about ₹9,99,128 and the target becomes floor(499,564 / 102.51) = 4,873:
+#: D2 trims 4. After that the target stays 4,873.
+FLAT_HALF_FILLS = [("buy", Decimal("4877")), ("sell", Decimal("4"))]
+
+
+async def _rows(db: AsyncSession, portfolio_id: int) -> list[ModelSignal]:
+    return list(
+        await db.scalars(
+            select(ModelSignal)
+            .where(ModelSignal.portfolio_id == portfolio_id)
+            .order_by(ModelSignal.signal_date, ModelSignal.instrument_id)
+            .execution_options(populate_existing=True)
+        )
+    )
+
+
+async def _fills(db: AsyncSession, portfolio_id: int) -> list[tuple[Order, Fill]]:
+    return [
+        (order, fill)
+        for order, fill in (
+            await db.execute(
+                select(Order, Fill)
+                .join(Fill, Fill.order_id == Order.id)
+                .where(Order.portfolio_id == portfolio_id)
+                .order_by(Fill.filled_at, Order.id)
+                .execution_options(populate_existing=True)
+            )
+        ).tuples()
+    ]
+
+
+async def _run_dates(db: AsyncSession, portfolio_id: int) -> list[date]:
+    return list(
+        await db.scalars(
+            select(ArenaModelRun.session_date)
+            .where(ArenaModelRun.portfolio_id == portfolio_id)
+            .order_by(ArenaModelRun.session_date)
+        )
+    )
+
+
+async def test_every_fill_is_reconciled_at_the_daily_open_plus_slippage(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H step 1. 4,877 shares at an open of ₹100.00: slippage is
+    0.05 % + 10 % x (487,700 / 10,000,000,000) = 0.000504877, so the buy
+    pays 100.0504877, rounded up to the paisa: **₹100.06**. Stamped at the
+    fill session's own 09:15 IST open (T6-R1), labelled `reconciled`."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100", open_="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")], D1: [w(a, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+    assert [r.session_date for r in report.processed] == [D0, D1]
+
+    [(order, fill)] = await _fills(db_session, pid)
+    assert (order.instrument_id, order.side, order.qty) == (a, "buy", HALF_AT_100)
+    assert fill.price == Decimal("100.0600")
+    assert fill.data_quality == "reconciled"
+    assert fill.filled_at == ist(D1, 9, 15)
+    [signal] = [s for s in await _rows(db_session, pid) if s.signal_date == D0]
+    assert (signal.status, signal.order_id, signal.reference_open) == (
+        "filled",
+        order.id,
+        Decimal("100.0000"),
+    )
+
+
+async def test_sells_fill_before_buys_so_a_rebalance_funds_its_own_purchases(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """D0 buys 8,779 of A (90 %: floor(900000 / 102.51)), leaving about
+    ₹1.21L. D1 swaps A for B at 90 %: B's ~₹8.78L buy is affordable only
+    from A's sale on the same open. Buys first would decline it `CASH`."""
+    a = await make_instrument(db_session)
+    b = await make_instrument(db_session)
+    for day in (D0, D1, D2):
+        await make_bar(db_session, a, day, close="100")
+        await make_bar(db_session, b, day, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.9")], D1: [w(b, "0.9")], D2: [w(b, "0.9")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    await run_models(db_sessionmaker, night_of(D2), entrants=[spec_for(strategy)])
+
+    fills = [(o.instrument_id, o.side, o.qty) for o, _f in await _fills(db_session, pid)]
+    assert fills[0] == (a, "buy", Decimal("8779"))
+    assert fills[1] == (a, "sell", Decimal("8779"))
+    assert fills[2][:2] == (b, "buy")
+    declined = [s.decline_reason for s in await _rows(db_session, pid) if s.status == "declined"]
+    assert declined == []
+    held = await db_session.scalar(
+        select(Holding.qty).where(Holding.portfolio_id == pid, Holding.instrument_id == b)
+    )
+    assert held == fills[2][2]
+
+
+async def test_a_declined_signal_creates_no_order(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """§5.5/§5.6: D1 opens at ₹102.01, above the ₹102.00 don't-chase limit
+    over D0's ₹100 close. The signal is `declined`, with the quantity it
+    wanted and the holding at refusal, and no `Order` row exists."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="102", open_="102.01")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+
+    [signal] = await _rows(db_session, pid)
+    assert (signal.status, signal.decline_reason, signal.qty, signal.held_at_decline) == (
+        "declined",
+        "dont_chase",
+        HALF_AT_100,
+        Decimal("0"),
+    )
+    assert signal.order_id is None
+    assert signal.dont_chase_limit == Decimal("102.0000")
+    assert await db_session.scalar(select(func.count()).select_from(Order)) == 0
+    assert await balance(db_session, pid) == Decimal("1000000.00")
+
+
+async def test_a_split_on_the_fill_date_rescales_the_signal(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H: a ₹10 -> ₹2 split (stored factor 0.2) going ex on the fill date.
+    The D0 entry of 4,877 at a ₹102.00 limit becomes 4,877 / 0.2 = 24,385
+    at 102.00 x 0.2 = ₹20.40, and fills against the post-split ₹20.10 open.
+    Unrescaled, the open would sit far below the old limit and 4,877 shares
+    would fill: a fifth of the position."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="20", open_="20.10")
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=D1,
+            record_date=None,
+            kind="split",
+            price_factor=Decimal("0.2"),
+            dividend_amount=None,
+            subject="Face value split from Rs 10 to Rs 2",
+            created_at=NOW,
+            applied_at=None,
+        )
+    )
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+
+    [signal] = [s for s in await _rows(db_session, pid) if s.signal_date == D0]
+    assert (signal.qty, signal.dont_chase_limit, signal.reference_close) == (
+        Decimal("24385"),
+        Decimal("20.4000"),
+        Decimal("20.0000"),
+    )
+    [(order, _fill)] = await _fills(db_session, pid)
+    assert order.qty == Decimal("24385")
+
+
+async def test_a_succession_on_the_fill_date_repoints_the_signal(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H: OLD moves to NEW effective on the fill date. The signal follows
+    the company: it fills NEW at NEW's open, and the row now names NEW."""
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    await make_bar(db_session, old, D0, close="100")
+    await make_bar(db_session, new, D1, close="100")
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D1)
+    strategy = Scripted(by_day({D0: [w(old, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+
+    [(order, _fill)] = await _fills(db_session, pid)
+    assert (order.instrument_id, order.qty) == (new, HALF_AT_100)
+    entry = next(s for s in await _rows(db_session, pid) if s.signal_date == D0)
+    assert (entry.instrument_id, entry.status) == (new, "filled")
+
+
+async def test_a_removal_sells_the_whole_position_as_held_at_the_fill(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H / Task 1 review F2: a `whole_position` sell closes whatever is
+    held when it fills, not the quantity it was signalled with. The holding
+    is moved from 4,877 to 4,880 between signal and fill (as an applied
+    bonus would move it); the sale is 4,880 and the book ends flat."""
+    a = await make_instrument(db_session)
+    for day in (D0, D1, D2):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))  # D1 selects nothing: a removal
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    removal = next(s for s in await _rows(db_session, pid) if s.signal_date == D1)
+    assert (removal.reason, removal.whole_position, removal.qty) == ("removal", True, HALF_AT_100)
+
+    await db_session.execute(
+        text("UPDATE holdings SET qty = 4880 WHERE portfolio_id = :p"), {"p": pid}
+    )
+    await db_session.commit()
+    await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+
+    sells = [(o.qty, o.side) for o, _f in await _fills(db_session, pid) if o.side == "sell"]
+    assert sells == [(Decimal("4880"), "sell")]
+    held = await db_session.scalar(
+        select(Holding.qty)
+        .where(Holding.portfolio_id == pid)
+        .execution_options(populate_existing=True)
+    )
+    assert held == 0
+
+
+async def test_missed_sessions_run_in_order_and_a_rerun_does_nothing(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-I: five sessions never processed are booked in date order by one
+    run; a second run processes none and writes nothing (`arena_model_runs`
+    is the marker)."""
+    a = await make_instrument(db_session)
+    for day in (D0, D1, D2, D3, D4):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({d: [w(a, "0.5")] for d in (D0, D1, D2, D3, D4)}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+
+    first = await run_models(db_sessionmaker, night_of(D4), entrants=[spec])
+    assert [r.session_date for r in first.processed] == [D0, D1, D2, D3, D4]
+    assert strategy.calls == [D0, D1, D2, D3, D4]
+    signals = len(await _rows(db_session, pid))
+
+    again = await run_models(db_sessionmaker, night_of(D4), entrants=[spec])
+    assert again.processed == ()
+    assert again.stopped == ()
+    assert await _run_dates(db_session, pid) == [D0, D1, D2, D3, D4]
+    assert len(await _rows(db_session, pid)) == signals
+    assert [(o.side, o.qty) for o, _f in await _fills(db_session, pid)] == FLAT_HALF_FILLS
+
+
+async def test_concurrent_runs_book_each_session_once(
+    pg_urls: PgUrls, db_session: AsyncSession
+) -> None:
+    """R-I's wake-up herd: two runs at once serialise on the portfolio lock
+    and the re-read marker, so each session is booked exactly once."""
+    a = await make_instrument(db_session)
+    for day in (D0, D1, D2, D3, D4):
+        await make_bar(db_session, a, day, close="100")
+    strategy_a = Scripted(by_day({d: [w(a, "0.5")] for d in (D0, D1, D2, D3, D4)}))
+    strategy_b = Scripted(by_day({d: [w(a, "0.5")] for d in (D0, D1, D2, D3, D4)}))
+    pid = (await launch(db_session, [spec_for(strategy_a)], D0))[strategy_a.code]
+
+    engines = [make_engine(pg_urls.async_url) for _ in range(2)]
+    try:
+        reports = await asyncio.gather(
+            run_models(
+                make_sessionmaker(engines[0]), night_of(D4), entrants=[spec_for(strategy_a)]
+            ),
+            run_models(
+                make_sessionmaker(engines[1]), night_of(D4), entrants=[spec_for(strategy_b)]
+            ),
+        )
+    finally:
+        for engine in engines:
+            await engine.dispose()
+
+    booked = sorted(r.session_date for report in reports for r in report.processed)
+    assert booked == [D0, D1, D2, D3, D4]
+    assert await _run_dates(db_session, pid) == [D0, D1, D2, D3, D4]
+    assert [(o.side, o.qty) for o, _f in await _fills(db_session, pid)] == FLAT_HALF_FILLS
+
+
+async def test_a_catch_up_across_a_bucket_boundary_rebalances_once_per_bucket(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-I trap: a rebalance day is a bucket change from the previous
+    *processed* session. Ten sessions over two ISO weeks, booked in one
+    catch-up run on a later night, call a weekly `select` exactly twice:
+    the launch Monday and the next Monday."""
+    a = await make_instrument(db_session)
+    for day in DAYS:
+        await make_bar(db_session, a, day, close="100")
+
+    async def always(as_of: date, data: PointInTimeData) -> list[TargetPosition]:
+        return [w(a, "0.5")]
+
+    strategy = Scripted(always, rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], D0)
+
+    report = await run_models(db_sessionmaker, night_of(date(2026, 1, 21)), entrants=[spec])
+    assert len(report.processed) == 10
+    assert strategy.calls == [date(2026, 1, 5), date(2026, 1, 12)]
+
+
+async def test_a_due_mood_entrant_with_no_mood_stops_alone_and_retryably(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-I / T2-R9: `MoodUnavailable` stops that one portfolio, leaves its
+    session unbooked for the next tick, and the other portfolio proceeds.
+    Once the mood row lands, the next run books it."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+
+    async def needs_mood(as_of: date, data: PointInTimeData) -> list[TargetPosition]:
+        if await data.mood() is None:
+            raise MoodUnavailable(f"no mood for {as_of}")
+        return [w(a, "0.5")]
+
+    moody = Scripted(needs_mood, code="moody")
+    plain = Scripted(by_day({D0: [w(a, "0.5")]}), code="plain")
+    specs = [spec_for(moody, needs_mood=True), spec_for(plain)]
+    ids = await launch(db_session, specs, D0)
+
+    report = await run_models(db_sessionmaker, night_of(D0), entrants=specs)
+    assert [(s.strategy_code, s.session_date, s.retryable) for s in report.stopped] == [
+        ("moody", D0, True)
+    ]
+    assert report.needs_retry
+    assert await _run_dates(db_session, ids["moody"]) == []
+    assert await _run_dates(db_session, ids["plain"]) == [D0]
+    assert await _rows(db_session, ids["moody"]) == []
+
+    db_session.add(
+        MarketMoodDay(
+            trade_date=D0,
+            score=Decimal("55.00"),
+            regime="neutral",
+            components=[],
+            weights_version=None,
+            null_reason=None,
+            computed_at=NOW,
+        )
+    )
+    await db_session.commit()
+    retry = await run_models(db_sessionmaker, night_of(D0), entrants=specs)
+    assert [(r.strategy_code, r.session_date) for r in retry.processed] == [("moody", D0)]
+    assert retry.stopped == ()
+
+
+async def test_a_trading_day_past_its_close_with_no_candles_is_retryable(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-I: at 23:50 on D1 with only D0's candles, the run books D0 and
+    reports D1 as awaited, so the job records a retryable failure."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], D0)
+
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec])
+    assert [r.session_date for r in report.processed] == [D0]
+    assert report.awaiting == D1
+    assert report.needs_retry
+    # Before the close the day is not yet owed.
+    early = await run_models(db_sessionmaker, FakeClock(ist(D1, 7, 15)), entrants=[spec])
+    assert early.awaiting is None
+
+
+async def test_the_snapshot_is_upserted_after_the_sessions_fills(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H step 3: the 18:45 snapshot of D1 (before the runner books D1's
+    fill) is replaced by one valued after it: cash = the ledger, invested =
+    4,877 x 100.06, total = cash + 4,877 x the ₹100 close."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D0), through=D0, entrants=[spec])
+
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, db_session)
+    early = await write_snapshot(
+        db_session, FakeClock(ist(D1, 18, 45)), portfolio_id=pid, day=D1, sessions=sessions
+    )
+    await db_session.commit()
+    assert early is not None and early.cash == Decimal("1000000.0000")
+
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    snap = await db_session.scalar(
+        select(PortfolioSnapshot)
+        .where(PortfolioSnapshot.portfolio_id == pid, PortfolioSnapshot.snapshot_date == D1)
+        .execution_options(populate_existing=True)
+    )
+    assert snap is not None
+    cash = await balance(db_session, pid)
+    assert snap.cash == cash
+    assert snap.invested == Decimal("487992.6200")  # 4,877 x 100.06
+    assert snap.total_value == cash + Decimal("487700")
+
+
+async def test_an_exit_triple_stops_the_portfolio_before_any_signal(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """R-H / T1-R3: a `TargetPosition` carrying target/stop/exit_date is
+    refused on `select`'s output; nothing is signalled or booked."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    triple = TargetPosition(
+        instrument_id=a,
+        weight=Decimal("0.5"),
+        target=Decimal("120"),
+        stop=Decimal("90"),
+        exit_date=date(2026, 3, 1),
+    )
+    strategy = Scripted(by_day({D0: [triple]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(D0), entrants=[spec])
+    [stop] = report.stopped
+    assert not stop.retryable and "exit plan" in stop.reason
+    assert await _run_dates(db_session, pid) == []
+    assert await _rows(db_session, pid) == []
+
+
+async def test_an_exit_triple_on_a_held_name_is_refused_too(db_session: AsyncSession) -> None:
+    """Task 1 review F1: the planner drops the triple on a top-up, so the
+    refusal must read `select`'s output. A held name with a triple raises."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    triple = TargetPosition(
+        instrument_id=a,
+        weight=Decimal("0.9"),
+        target=Decimal("120"),
+        stop=Decimal("90"),
+        exit_date=date(2026, 3, 1),
+    )
+    with pytest.raises(ValueError, match="exit plan"):
+        await plan_signal(
+            db_session,
+            Scripted(by_day({D0: [triple]})),
+            day=D0,
+            book={a: Decimal("10")},
+            equity=Decimal("1000000.00"),
+        )
+
+
+async def test_an_index_target_is_refused(db_session: AsyncSession) -> None:
+    index = await make_instrument(db_session, asset_class=AssetClass.NSE_INDEX)
+    with pytest.raises(ValueError, match="index"):
+        await plan_signal(
+            db_session,
+            Scripted(by_day({D0: [w(index, "0.5")]})),
+            day=D0,
+            book={},
+            equity=Decimal("1000000.00"),
+        )
+
+
+async def test_the_book_names_the_listing_trading_that_day_before_the_migration(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T1-R1: OLD is held when it moves to NEW on Monday 01-12, and the
+    engine has not migrated the holding (successions are pinned off in the
+    suite). The book a weekly `select` sees on that Monday names NEW, the
+    listing trading that day, as the backtester's book does. Launched on the
+    Wednesday before, so no signal is pending across the switch."""
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    wednesday, thursday, friday, monday = (
+        date(2026, 1, 7),
+        date(2026, 1, 8),
+        date(2026, 1, 9),
+        date(2026, 1, 12),
+    )
+    for day in (wednesday, thursday, friday):
+        await make_bar(db_session, old, day, close="100")
+    await make_bar(db_session, new, monday, close="100")
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, monday)
+
+    async def follow(as_of: date, data: PointInTimeData) -> list[TargetPosition]:
+        return [w(await data.current_listing(old), "0.5")]
+
+    strategy = Scripted(follow, rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], wednesday))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(monday), entrants=[spec])
+    assert [r.session_date for r in report.processed] == [wednesday, thursday, friday, monday]
+    assert strategy.calls == [wednesday, monday]
+    assert strategy.books == [frozenset(), frozenset({new})]
+    holding = await db_session.scalar(select(Holding).where(Holding.portfolio_id == pid))
+    assert holding is not None and holding.instrument_id == old  # not migrated here
