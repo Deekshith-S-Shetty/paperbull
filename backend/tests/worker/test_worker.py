@@ -1587,3 +1587,20 @@ async def test_a_late_bhavcopy_never_leaves_a_model_portfolio_behind_an_applied_
         assert await held() == Decimal("24385")
     finally:
         await engine.dispose()
+
+
+def test_the_worker_and_beat_start_without_vectorbt() -> None:
+    """The live worker and beat containers have no `vectorbt`. On 2026-12-10 a
+    top-level Arena import in this module pulled in the research backtester,
+    which imports it, and both processes failed to start: no nightly job ran
+    for two trading days. Importing the modules they load must never need it.
+    Run in a fresh interpreter so this suite's own imports can't mask it."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['vectorbt'] = None\n"
+        "import paperbull.worker.celery_app, paperbull.worker.tasks\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-2000:]

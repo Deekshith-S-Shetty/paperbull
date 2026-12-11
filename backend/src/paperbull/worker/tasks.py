@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import date
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,13 +28,6 @@ from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob, run_job
-from paperbull.recommendations.arena.backtests import latest_session, run_cycle
-from paperbull.recommendations.arena.registry import EntrantSpec
-from paperbull.recommendations.arena.runner import (
-    first_unbooked_sessions,
-    run_models,
-    serving_night,
-)
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -47,6 +40,16 @@ from paperbull.trading.snapshots import unpriceable_holdings, write_snapshot
 from paperbull.trading.sweeps import fill_at_session_open, fire_due_exit_dates
 from paperbull.worker.celery_app import celery_app
 from paperbull.worker.runtime import run_scheduled
+
+if TYPE_CHECKING:
+    from paperbull.recommendations.arena.registry import EntrantSpec
+
+# The Arena modules import the research backtester, which imports `vectorbt`.
+# They are imported inside the Arena jobs, never at module load: the worker
+# and beat import this module to start at all, and on 2026-12-10 a top-level
+# Arena import took both down in a container without `vectorbt`, so no
+# nightly job ran for two trading days. Every Arena job is gated by
+# `arena_models_live`, so with it off nothing here ever needs `vectorbt`.
 
 log = logging.getLogger("paperbull.worker.tasks")
 
@@ -183,6 +186,8 @@ async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -
     appended to the detail."""
     if not get_settings().arena_models_live:
         return ""
+    from paperbull.recommendations.arena.runner import run_models
+
     sm = make_sessionmaker(cast(AsyncEngine, session.bind))
     try:
         report = await run_models(sm, deps.clock)
@@ -200,6 +205,8 @@ async def _arena_models_behind(session: AsyncSession) -> dict[int, date]:
     sweep's `hold_back`. Empty while `arena_models_live` is off."""
     if not get_settings().arena_models_live:
         return {}
+    from paperbull.recommendations.arena.runner import first_unbooked_sessions
+
     sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
     behind = await first_unbooked_sessions(session, sessions)
     await session.commit()  # end the read before the sweep's own transactions
@@ -550,6 +557,8 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     settings = get_settings()
     if not settings.arena_models_live:
         return ARENA_OFF
+    from paperbull.recommendations.arena.backtests import latest_session, run_cycle
+
     clock = clock or SystemClock()
     engine = make_engine(settings.database_url)
     try:
@@ -581,7 +590,7 @@ class ArenaNeedsReplay(RuntimeError):
 
 
 async def _arena_models(
-    clock: Clock | None = None, *, entrants: Sequence[EntrantSpec] | None = None
+    clock: Clock | None = None, *, entrants: "Sequence[EntrantSpec] | None" = None
 ) -> str:
     """The nightly model-portfolio runner (M3e Task 6, R-H/R-I), tracked in
     `job_runs` under `arena_models` and **the night it serves**
@@ -607,6 +616,8 @@ async def _arena_models(
     settings = get_settings()
     if not settings.arena_models_live:
         return ARENA_OFF
+    from paperbull.recommendations.arena.runner import run_models, serving_night
+
     clock = clock or SystemClock()
     engine = make_engine(settings.database_url)
     try:
