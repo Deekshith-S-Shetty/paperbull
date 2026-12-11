@@ -1093,3 +1093,31 @@ async def test_an_open_beyond_the_band_with_no_action_recorded_stops_retryably(
     assert again.stopped == ()
     [(order, _f)] = await _fills(db_session, pid)
     assert order.qty == Decimal("24385")  # 4,877 / 0.2
+
+
+async def test_a_partial_applier_run_that_reached_this_portfolio_lets_it_book(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """C1, T6-R11: the applier scaled this portfolio (its own
+    `corporate_action_applications` row) but another portfolio failed, so
+    the global `applied_at` is still NULL. This portfolio is not kept
+    waiting: it books D2, 29,235."""
+    a, pid, spec = await _split_on_d2_fixture(db_session, db_sessionmaker)
+    action_id = await db_session.scalar(
+        select(CorporateAction.id).where(CorporateAction.instrument_id == a)
+    )
+    await db_session.execute(
+        text("UPDATE holdings SET qty = 24385, avg_cost = 20.0120 WHERE portfolio_id = :p"),
+        {"p": pid},
+    )
+    await db_session.execute(
+        text(
+            "INSERT INTO corporate_action_applications (corporate_action_id, portfolio_id, "
+            "applied_at) VALUES (:c, :p, :t)"
+        ),
+        {"c": action_id, "p": pid, "t": ist(D2, 8, 45)},
+    )
+    await db_session.commit()
+    report = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+    assert report.stopped == ()
+    assert await _held(db_session, pid) == Decimal("29235")
