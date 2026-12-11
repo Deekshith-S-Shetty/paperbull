@@ -42,6 +42,23 @@ describe("SystemStatusPage", () => {
     expect(within(clear).queryByText(/waiting$/)).not.toBeInTheDocument();
   });
 
+  it("flags a model portfolio the Arena runner stopped for good, as production shows it", async () => {
+    const jobs = [
+      { ...status.jobs[1], job_name: "arena_models", detail: "ArenaNeedsReplay needs_replay=1" },
+      { ...status.jobs[0], job_name: "corporate_actions_apply", detail: "claimed=3 pairs arena_sessions=0 arena_needs_replay=2" },
+      { ...status.jobs[1], job_name: "market_mood_sync", detail: "RuntimeError" },
+    ];
+    mockFetch({ "GET /api/v1/system/status": () => ({ status: 200, body: { ...status, jobs } }) });
+    renderWithProviders(<SystemStatusPage />);
+    const table = await screen.findByRole("table", { name: "Background jobs" });
+    const arena = within(table).getByRole("row", { name: /arena_models/ });
+    expect(within(arena).getByText("1 model portfolio needs a person")).toBeInTheDocument();
+    const chained = within(table).getByRole("row", { name: /corporate_actions_apply/ });
+    expect(within(chained).getByText("2 model portfolios need a person")).toBeInTheDocument();
+    const other = within(table).getByRole("row", { name: /market_mood_sync/ });
+    expect(within(other).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("shows empty states", async () => {
     mockFetch({
       "GET /api/v1/system/status": () => ({

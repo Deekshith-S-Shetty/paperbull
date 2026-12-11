@@ -132,9 +132,14 @@ async def seed_due_dividend(
     await db_session.flush()
 
 
+#: Scheduled tasks deliberately outside `JOBS`: each opens its own sessions
+#: rather than taking `run_scheduled`'s one (M3e Tasks 5 and 6).
+OWN_SESSION_TASKS = {"paperbull.arena_models", "paperbull.arena_backtest_semiannual"}
+
+
 def test_every_job_has_a_registered_task_and_schedule() -> None:
     scheduled = {entry["task"] for entry in BEAT_SCHEDULE.values()}
-    assert scheduled == {f"paperbull.{name}" for name in JOBS}
+    assert scheduled == {f"paperbull.{name}" for name in JOBS} | OWN_SESSION_TASKS
     for task_name in scheduled:
         assert task_name in celery_app.tasks
 
@@ -427,17 +432,12 @@ def test_the_schedules_fire_at_the_instants_they_claim_in_ist() -> None:
     next_fire("market-mood-retry-2345", 23, 45)
 
 
-def test_arena_backtest_semiannual_is_not_yet_in_beat_schedule() -> None:
-    """O1 (migration `0023`) landed on `paperbull` during Task 5
-    (`ab38a28`), but the Beat entry still waits on O2 -- the controller's
-    first reviewed write (T5-R5). The task itself is registered with
-    Celery (harmless -- an unscheduled task never fires on its own); only
-    the `BEAT_SCHEDULE` entry is withheld, so this pins the withholding
-    rather than assuming it."""
-    assert "arena-backtest-semiannual" not in BEAT_SCHEDULE
-    assert "paperbull.arena_backtest_semiannual" not in {
-        entry["task"] for entry in BEAT_SCHEDULE.values()
-    }
+def test_arena_backtest_semiannual_is_scheduled_and_gated() -> None:
+    """Task 6 fix round I2: the entry is committed, and the task is gated by
+    `arena_models_live` (default off) rather than by a missing entry."""
+    entry = BEAT_SCHEDULE["arena-backtest-semiannual"]
+    assert entry["task"] == "paperbull.arena_backtest_semiannual"
+    assert entry["schedule"] is ARENA_BACKTEST_SCHEDULE
     assert "paperbull.arena_backtest_semiannual" in celery_app.tasks
 
 
@@ -481,7 +481,8 @@ async def _seeded_arena_job(
     resolve to, on every clock this fixture is paired with.
     """
     monkeypatch.setattr(
-        "paperbull.worker.tasks.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=True),
     )
     monkeypatch.setattr(backtests_module, "ENTRANTS", _fake_entrants())
     inst = await _make_instrument(db_session)
@@ -1137,14 +1138,37 @@ async def test_run_scheduled_records_job_for_ist_date(
 # ------------------------------------------------ M3e Task 6: arena_models --
 
 
-def test_arena_models_is_registered_but_not_yet_in_beat_schedule() -> None:
-    """The model portfolios do not exist until the controller launches them
-    (O5), and the live beat runs this tree: the task is registered, the two
-    schedule constants exist, and no `BEAT_SCHEDULE` entry names the task."""
+def test_arena_models_is_scheduled_at_2350_and_0715_and_gated() -> None:
+    """Task 6 fix round I2: both runner entries are committed, pointing at
+    the constants (defined above `BEAT_SCHEDULE`, so the module imports)."""
+    assert BEAT_SCHEDULE["arena-models-2350"] == {
+        "task": "paperbull.arena_models",
+        "schedule": ARENA_MODELS_SCHEDULE,
+    }
+    assert BEAT_SCHEDULE["arena-models-catchup-0715"] == {
+        "task": "paperbull.arena_models",
+        "schedule": ARENA_MODELS_CATCHUP_SCHEDULE,
+    }
     assert "paperbull.arena_models" in celery_app.tasks
-    assert "paperbull.arena_models" not in {entry["task"] for entry in BEAT_SCHEDULE.values()}
-    assert "arena-models-2350" not in BEAT_SCHEDULE
-    assert "arena-models-catchup-0715" not in BEAT_SCHEDULE
+
+
+def test_arena_models_live_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PAPERBULL_ARENA_MODELS_LIVE", raising=False)
+    assert Settings(_env_file=None).arena_models_live is False
+
+
+async def test_with_the_flag_off_both_arena_tasks_skip_and_write_nothing(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=False),
+    )
+    clock = FakeClock(datetime(2026, 7, 2, 0, 30, tzinfo=UTC))
+    assert await _arena_models(clock=clock) == "skipped: arena_models_live off"
+    assert await _arena_backtest_semiannual(clock=clock) == "skipped: arena_models_live off"
+    assert await db_session.scalar(select(func.count()).select_from(JobRun)) == 0
+    assert await db_session.scalar(text("SELECT count(*) FROM strategy_backtests")) == 0
 
 
 @pytest.mark.parametrize(
@@ -1192,7 +1216,8 @@ async def test_arena_models_books_the_sessions_and_records_the_job(
     )
 
     monkeypatch.setattr(
-        "paperbull.worker.tasks.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=True),
     )
     day = date(2026, 1, 5)
     a = await make_instrument(db_session)

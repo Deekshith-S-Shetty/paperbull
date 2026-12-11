@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     # third pass (a lone listing found by issuer prefix and symbol). Separate
     # from `successions_live` because neither depends on a succession.
     extended_actions_live: bool = False
+    # Off until the controller launches the Arena's model portfolios (M3e
+    # O5, Task 6 fix round). Gates every Arena write the beat schedules:
+    # the nightly model-portfolio runner (23:50, the 07:15 catch-up and the
+    # tail of the 08:45 corporate-actions job) and the semiannual backtest
+    # cycle. The Beat entries are committed; with this off each returns
+    # "skipped: arena_models_live off" and writes nothing. Launch is
+    # `make arena-launch WRITE=1` plus `PAPERBULL_ARENA_MODELS_LIVE=true`.
+    arena_models_live: bool = False
     # M3e R-D: the Arena's ranking window. The owner decided "2022" on
     # 2026-12-09, on the ISIN-successions milestone's clean figures (the
     # M3e rulings note). `"2022"` means `RANKING_WINDOW_CHOICES["2022"]`

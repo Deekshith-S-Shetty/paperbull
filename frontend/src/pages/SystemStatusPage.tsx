@@ -35,8 +35,17 @@ export function waitingCount(detail: string): number {
   return match ? Number(match[1]) : 0;
 }
 
+// A model portfolio the Arena runner stopped for good (M3e T6-R17) reports
+// `needs_replay=N` -- kept through production redaction. It needs a person:
+// the README's "Arena runbook" says what to do. Display only.
+export function needsReplayCount(detail: string): number {
+  const match = /needs_replay=(\d+)/.exec(detail);
+  return match ? Number(match[1]) : 0;
+}
+
 function JobRow({ job }: { job: JobRun }) {
   const waiting = waitingCount(job.detail);
+  const needsReplay = needsReplayCount(job.detail);
   return (
     <tr className="border-t border-slate-100 align-top">
       <td className="px-3 py-2 font-mono text-xs">{job.job_name}</td>
@@ -46,6 +55,11 @@ function JobRow({ job }: { job: JobRun }) {
         {waiting > 0 && (
           <span role="status" className="ml-2 rounded bg-amber-50 px-2 py-0.5 text-xs text-amber-800">
             {waiting} {waiting === 1 ? "holding" : "holdings"} waiting
+          </span>
+        )}
+        {needsReplay > 0 && (
+          <span role="alert" className="ml-2 rounded bg-red-50 px-2 py-0.5 text-xs text-red-800">
+            {needsReplay} model {needsReplay === 1 ? "portfolio needs" : "portfolios need"} a person
           </span>
         )}
       </td>

@@ -93,3 +93,19 @@ async def test_successful_job_detail_is_never_redacted(api: ApiHarness) -> None:
     [eod] = [job for job in body["jobs"] if job["job_name"] == "eod_ingest"]
     assert eod["status"] == "succeeded"
     assert eod["detail"].startswith("written=")
+
+
+async def test_a_model_portfolio_needing_a_person_is_shown_in_prod_too(api: ApiHarness) -> None:
+    """M3e T6-R17: the runner's non-retryable stop keeps its class and its
+    `needs_replay=N` count through production redaction, and nothing else."""
+    await signup(api.client, "a@example.com")
+    api.app.state.settings.env = "prod"
+    await record_failed_job(
+        api.app.state.sessionmaker,
+        "arena_models",
+        "ArenaNeedsReplay: needs_replay=2 sessions=0 through=2026-01-08 "
+        "STOP[lowvol50@2026-01-07]: catch-up of 2026-01-07 crosses a split on instrument 9",
+    )
+    body = (await api.client.get("/api/v1/system/status")).json()
+    row = next(job for job in body["jobs"] if job["job_name"] == "arena_models")
+    assert row["detail"] == "ArenaNeedsReplay needs_replay=2"

@@ -2,10 +2,11 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import date
+from typing import cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from paperbull.accounts.jobs import purge_expired_sessions
 from paperbull.config import get_settings
@@ -29,7 +30,7 @@ from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob, run_job
 from paperbull.recommendations.arena.backtests import latest_session, run_cycle
 from paperbull.recommendations.arena.registry import EntrantSpec
-from paperbull.recommendations.arena.runner import run_models
+from paperbull.recommendations.arena.runner import run_models, serving_night
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     apply_due_corporate_actions,
@@ -140,12 +141,13 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     or firing falsely on the ordinary, successful "nothing was due" day.
     """
     assert deps.redis is not None  # run_scheduled always supplies one
+    arena = await _arena_models_before_the_sweep(session, deps)
     live = get_settings().successions_live
     claimed = await apply_due_corporate_actions(
         session, deps.clock, redis=deps.redis, successions_live=live
     )
     if not live:
-        return f"claimed={claimed} pairs"
+        return f"claimed={claimed} pairs{arena}"
     # ISIN-successions S-F, in three steps once `successions_live` is on:
     # actions (a predecessor's own, applied to the holders still on it; a
     # successor's wait while any predecessor holder has not migrated), then
@@ -157,7 +159,35 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     claimed += await apply_due_corporate_actions(
         session, deps.clock, redis=deps.redis, successions_live=live
     )
-    return f"claimed={claimed} pairs {run.detail()}"
+    return f"claimed={claimed} pairs {run.detail()}{arena}"
+
+
+async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -> str:
+    """C1(b), T6-R11: book every model-portfolio session that can be booked
+    **before** this morning's sweep applies today's ex-date actions.
+
+    In a wake-up herd the 07:15 tick and this job fire together. Run first,
+    the runner books last night's session (its own ex-date actions were
+    applied by yesterday's sweep; T6-R11's guard waits otherwise), and only
+    then does the sweep scale or credit what that session left held. Run
+    after the sweep, a portfolio still owing last night would find today's
+    actions already applied and stop for good (T6-R5).
+
+    Gated by `arena_models_live`. Never fails this job: the runner's own
+    `job_runs` row and the next tick carry its stops; a short count is
+    appended to the detail."""
+    if not get_settings().arena_models_live:
+        return ""
+    sm = make_sessionmaker(cast(AsyncEngine, session.bind))
+    try:
+        report = await run_models(sm, deps.clock)
+    except Exception:
+        log.warning("corporate_actions_apply: the arena runner failed", exc_info=True)
+        return " arena=failed"
+    tail = f" arena_sessions={len(report.processed)}"
+    if report.needs_replay:
+        tail += f" arena_needs_replay={len(report.needs_replay)}"
+    return tail
 
 
 async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -502,6 +532,8 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     bar, so this is the literal reading, not a compromise of it.
     """
     settings = get_settings()
+    if not settings.arena_models_live:
+        return ARENA_OFF
     clock = clock or SystemClock()
     engine = make_engine(settings.database_url)
     try:
@@ -522,43 +554,57 @@ def arena_backtest_semiannual_task() -> str:
 
 
 ARENA_MODELS_JOB = "arena_models"
+ARENA_OFF = "skipped: arena_models_live off"
+
+
+class ArenaNeedsReplay(RuntimeError):
+    """A model portfolio stopped for good (T6-R5): a person must act (T6-R17).
+
+    Its own class so the status page shows it in production, where a failed
+    job's detail is reduced to the exception's class name."""
 
 
 async def _arena_models(
     clock: Clock | None = None, *, entrants: Sequence[EntrantSpec] | None = None
 ) -> str:
     """The nightly model-portfolio runner (M3e Task 6, R-H/R-I), tracked in
-    `job_runs` under `arena_models` and the clock's IST date.
+    `job_runs` under `arena_models` and **the night it serves**
+    (`serving_night`: the IST date from 12:00, the previous date before;
+    T6-R12). 23:50 on D and 07:15 on D+1 share the key for night D, so the
+    07:15 tick retries only a 23:50 tick that did not succeed, and the next
+    23:50 tick is a new night (review I1).
 
-    **Not in `JOBS`/`BEAT_SCHEDULE`.** `run_models` opens one transaction
-    per (portfolio, session) on its own sessionmaker, so it cannot share the
-    single session `run_scheduled` hands a job; it uses `run_job` directly
-    (no Redis: model portfolios publish nothing, and no NSE client). The
-    session `run_job` opens is unused. The Beat entries
-    (`ARENA_MODELS_SCHEDULE`, `ARENA_MODELS_CATCHUP_SCHEDULE`) are added by
-    the controller at launch (O5), not here.
+    **Gated by `arena_models_live`** (default off): with it off this returns
+    `ARENA_OFF` before touching `job_runs` or the database, so a later flip
+    of the flag is not met by a terminal `skipped` row.
 
-    **The trading date is only the `job_runs` key** (R-I). The runner
-    processes whatever each portfolio has not booked, so a replayed tick
-    after a wake-up is harmless, and two concurrent ticks serialise on the
-    portfolio lock. Any stop, and a session day past its close with no
-    candles yet, records `failed` (not terminal), so the next tick retries
-    and the stop is visible on the status page.
+    **Not in `JOBS`.** `run_models` opens one transaction per (portfolio,
+    session) on its own sessionmaker, so it cannot share the single session
+    `run_scheduled` hands a job; it uses `run_job` directly (no Redis: model
+    portfolios publish nothing, and no NSE client).
+
+    A retryable stop, or the night's session past its close with no candles
+    yet, raises `RuntimeError` (`failed`, not terminal). A non-retryable stop
+    raises `ArenaNeedsReplay`, whose detail leads with `needs_replay=N`.
     """
     settings = get_settings()
+    if not settings.arena_models_live:
+        return ARENA_OFF
     clock = clock or SystemClock()
-    trading_date = clock.now().astimezone(IST).date()
+    night = serving_night(clock.now())
     engine = make_engine(settings.database_url)
     try:
         sm = make_sessionmaker(engine)
 
         async def call(_session: AsyncSession) -> str:
             report = await run_models(sm, clock, entrants=entrants)
+            if report.needs_replay:
+                raise ArenaNeedsReplay(report.detail())
             if report.stopped or report.awaiting is not None:
                 raise RuntimeError(report.detail())
             return report.detail()
 
-        outcome = await run_job(sm, clock, ARENA_MODELS_JOB, trading_date, call)
+        outcome = await run_job(sm, clock, ARENA_MODELS_JOB, night, call)
     finally:
         await engine.dispose()
     return f"{outcome.status}: {outcome.detail}"

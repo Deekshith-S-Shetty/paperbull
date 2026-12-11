@@ -7,6 +7,21 @@ from celery.signals import setup_logging
 from paperbull.config import get_settings
 from paperbull.platform.logging import configure_logging
 
+# M3e (R-E, R-I). Defined above `BEAT_SCHEDULE`, which names them (review
+# I2: defined below it, the entries raised NameError at import, and the
+# live worker and beat import this tree).
+#
+# The semiannual backtest cycle: 06:00 IST on Jan 2 and Jul 2, against the
+# latest stored session (Task 5, T5-R7).
+ARENA_BACKTEST_SCHEDULE = crontab(minute=0, hour=6, day_of_month="2", month_of_year="1,7")
+# The model-portfolio runner (Task 6): 23:50 IST, after the 23:45 mood retry
+# (mom_regime reads the night's mood), and a 07:15 IST catch-up, before the
+# 07:30 ingest. Both serve the same trading night and share one `job_runs`
+# key (`serving_night`, T6-R12). The 08:45 corporate-actions job also runs
+# the runner, before its sweep (T6-R11).
+ARENA_MODELS_SCHEDULE = crontab(minute=50, hour=23)
+ARENA_MODELS_CATCHUP_SCHEDULE = crontab(minute=15, hour=7)
+
 BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     "calendar-sync-weekly": {
         "task": "paperbull.calendar_sync",
@@ -204,44 +219,20 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.market_mood_sync",
         "schedule": crontab(minute=45, hour=23),
     },
+    # M3e: the three Arena entries, committed and gated by
+    # `settings.arena_models_live` (default off, task 6 fix round I2): with
+    # the flag off each task returns "skipped: arena_models_live off" and
+    # writes nothing, so launch needs no code edit.
+    "arena-models-2350": {"task": "paperbull.arena_models", "schedule": ARENA_MODELS_SCHEDULE},
+    "arena-models-catchup-0715": {
+        "task": "paperbull.arena_models",
+        "schedule": ARENA_MODELS_CATCHUP_SCHEDULE,
+    },
+    "arena-backtest-semiannual": {
+        "task": "paperbull.arena_backtest_semiannual",
+        "schedule": ARENA_BACKTEST_SCHEDULE,
+    },
 }
-
-# M3e Task 5 (R-E, R-I): the semiannual backtest cycle, 06:00 IST on Jan 2
-# and Jul 2 -- fired whether or not that date is itself a trading day (fix
-# round F1, T5-R7: the job runs against `latest_session`, not against
-# `today`). **Deliberately not in `BEAT_SCHEDULE` yet, even though O1 has
-# now landed** (migration `0023` was applied to `paperbull` 2026-12-10
-# 00:30 IST, during this task -- see the M3e rulings note, T5-R5). O2, the
-# first backtest cycle's write, is still a controller step after this
-# task's review (`make arena-backtest WRITE=1`), and registering this
-# entry today would let an *unsupervised* run fire on 2027-01-02 if nobody
-# had run O2 by hand before then -- the live worker/beat containers mount
-# `./backend` and reload on change, so this would be live at once, and
-# with F1 fixed the job would actually run (it previously could not, so
-# this risk was latent, not real, until this fix round closed it). The
-# task itself (`paperbull.arena_backtest_semiannual`, `worker/tasks.py`) is
-# registered with Celery regardless -- that is harmless, since a
-# registered-but-unscheduled task never fires on its own -- so the only
-# thing left, once O2 has run, is for the controller to add
-# `"arena-backtest-semiannual": {"task": "paperbull.arena_backtest_semiannual",
-# "schedule": ARENA_BACKTEST_SCHEDULE}` to `BEAT_SCHEDULE` above.
-ARENA_BACKTEST_SCHEDULE = crontab(minute=0, hour=6, day_of_month="2", month_of_year="1,7")
-
-# M3e Task 6 (R-I): the model-portfolio runner, `paperbull.arena_models`.
-# 23:50 IST, after "market-mood-retry-2345" (mom_regime reads the day's
-# mood); and a 07:15 IST catch-up, before "corporate-actions-daily" (07:30)
-# and the 08:45 applier, so a night the 23:50 tick missed is booked before
-# the morning's actions and successions land (T6-R5 stops a portfolio that
-# would have to book across one already applied). **Deliberately not in
-# `BEAT_SCHEDULE`**: the model portfolios do not exist until the controller
-# launches them (O5, `make arena-launch WRITE=1`), and the live beat runs
-# this tree. At launch the controller adds:
-#   "arena-models-2350": {"task": "paperbull.arena_models",
-#                         "schedule": ARENA_MODELS_SCHEDULE},
-#   "arena-models-catchup-0715": {"task": "paperbull.arena_models",
-#                                 "schedule": ARENA_MODELS_CATCHUP_SCHEDULE},
-ARENA_MODELS_SCHEDULE = crontab(minute=50, hour=23)
-ARENA_MODELS_CATCHUP_SCHEDULE = crontab(minute=15, hour=7)
 
 
 def create_celery() -> Celery:

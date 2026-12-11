@@ -1,3 +1,4 @@
+import re
 from dataclasses import asdict
 from datetime import date, datetime
 
@@ -9,6 +10,9 @@ from paperbull.market_data.status import data_freshness
 from paperbull.platform.jobs.runner import latest_runs
 
 router = APIRouter(tags=["system"])
+
+
+_NEEDS_REPLAY = re.compile(r"needs_replay=\d+")
 
 
 def _detail(detail: str, *, status: str, expose: bool) -> str:
@@ -26,7 +30,11 @@ def _detail(detail: str, *, status: str, expose: bool) -> str:
         return detail
     head = detail.split(":", 1)[0].strip()
     # Keep the exception class (useful, non-identifying); drop URLs and payload text.
-    return head if head and " " not in head else "error"
+    shown = head if head and " " not in head else "error"
+    # A model portfolio that needs a person (M3e T6-R17) must be visible in
+    # production too: the count is a bare integer, safe to keep.
+    replay = _NEEDS_REPLAY.search(detail)
+    return f"{shown} {replay.group(0)}" if replay else shown
 
 
 class JobRunOut(BaseModel):

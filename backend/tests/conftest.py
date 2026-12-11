@@ -20,7 +20,11 @@ from paperbull.platform.db import make_engine, make_sessionmaker, run_migrations
 # the env file in pydantic-settings, so pinning them here makes every test
 # see the class default unless it opts in explicitly (tests that need a
 # switch on pass `Settings(successions_live=True)` themselves).
-_PINNED_OFF = ("PAPERBULL_SUCCESSIONS_LIVE", "PAPERBULL_EXTENDED_ACTIONS_LIVE")
+_PINNED_OFF = (
+    "PAPERBULL_SUCCESSIONS_LIVE",
+    "PAPERBULL_EXTENDED_ACTIONS_LIVE",
+    "PAPERBULL_ARENA_MODELS_LIVE",
+)
 
 
 def pytest_configure(config: pytest.Config) -> None:
