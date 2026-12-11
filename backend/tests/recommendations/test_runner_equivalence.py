@@ -54,7 +54,12 @@ from tests.recommendations.arena_fixtures import (
 
 DAYS = weekdays(date(2026, 1, 5), 15)  # Mon 01-05 .. Fri 01-23: three ISO weeks
 MONDAYS = (DAYS[0], DAYS[5], DAYS[10])
-TURNOVER = Decimal("50000000.00")  # ₹5 crore: a ₹4.5L order pays ~0.09 % of impact
+TURNOVER = Decimal("50000000.00")
+#: The two fixtures' final cash, from the simulation's fills by
+#: `_simulated_cash` (measured once, 2026-12-12, and pinned): a change to
+#: either path's cash arithmetic moves these, not only their agreement.
+WEEKLY_FINAL_CASH = Decimal("718516.63")
+DAILY_FINAL_CASH = Decimal("439565.17")  # ₹5 crore: a ₹4.5L order pays ~0.09 % of impact
 
 
 def _q2(value: Decimal) -> str:
@@ -149,9 +154,23 @@ async def _fills_of(db_session: AsyncSession, pid: int) -> list[tuple[object, ..
     ]
 
 
+def _simulated_cash(simulated: BacktestRun) -> Decimal:
+    """The simulation's final cash, from its own fills alone (review M3):
+    ₹10,00,000, less each buy's turnover and charges, plus each sell's
+    turnover less its charges -- turnover at 4-dp price, rounded to the paisa
+    as both the backtester and the engine round it."""
+    cash = Decimal("1000000.00")
+    for f in simulated.fills:
+        turnover = (f.qty * f.price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        cash += (-turnover if f.side == "buy" else turnover) - f.charge
+    return cash
+
+
 async def _equity_matches(
     db_session: AsyncSession, pid: int, simulated: BacktestRun, unpriced: set[date]
-) -> None:
+) -> Decimal:
+    """Every snapshot's total value is the simulation's equity that day, and
+    the ledger's final balance is the cash its fills leave. Returns it."""
     snapshots = {
         snap.snapshot_date: snap
         for snap in await db_session.scalars(
@@ -162,9 +181,9 @@ async def _equity_matches(
     curve = dict(simulated.equity_curve)
     for day, snap in snapshots.items():
         assert snap.total_value.quantize(Decimal("0.01")) == curve[day], day
-    last = snapshots[DAYS[-1]]
-    final_cash = curve[DAYS[-1]] - (last.total_value - last.cash)
-    assert await balance(db_session, pid) == final_cash
+    cash = _simulated_cash(simulated)
+    assert await balance(db_session, pid) == cash
+    return cash
 
 
 async def test_the_runner_books_what_the_backtester_simulates(
@@ -228,7 +247,8 @@ async def test_the_runner_books_what_the_backtester_simulates(
     }
 
     # ---- equity, day by day, and the final cash (B is unpriced on i=6)
-    await _equity_matches(db_session, pid, simulated, {DAYS[6]})
+    cash = await _equity_matches(db_session, pid, simulated, {DAYS[6]})
+    assert cash == WEEKLY_FINAL_CASH
 
 
 async def test_the_runner_matches_the_backtester_rebalancing_daily(
@@ -271,4 +291,5 @@ async def test_the_runner_matches_the_backtester_rebalancing_daily(
     ) == sorted(
         (d.trade_date, d.instrument_id, d.reason, d.qty, d.held) for d in simulated.declines
     )
-    await _equity_matches(db_session, pid, simulated, set())
+    cash = await _equity_matches(db_session, pid, simulated, set())
+    assert cash == DAILY_FINAL_CASH

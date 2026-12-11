@@ -8,23 +8,27 @@ for the constants. The equivalence against `run_simulation` lives in
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from paperbull.market_data.calendar.models import CalendarRow
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass, sessions_for
 from paperbull.platform.clock import IST, FakeClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.recommendations.arena.models import ArenaModelRun, ModelSignal
+from paperbull.recommendations.arena.registry import EntrantSpec
 from paperbull.recommendations.arena.runner import plan_signal, run_models
 from paperbull.research.pit import MoodUnavailable, PointInTimeData
 from paperbull.research.strategy import RebalanceSchedule, TargetPosition
 from paperbull.sentiment.mood.models import MarketMoodDay
+from paperbull.trading.corporate_actions import apply_due_corporate_actions
 from paperbull.trading.ledger import balance
 from paperbull.trading.models import Fill, Holding, Order, PortfolioSnapshot
 from paperbull.trading.snapshots import write_snapshot
@@ -335,6 +339,9 @@ async def test_concurrent_runs_book_each_session_once(
 
     booked = sorted(r.session_date for report in reports for r in report.processed)
     assert booked == [D0, D1, D2, D3, D4]
+    # Review M2: without the portfolio lock the loser of the race hits a
+    # unique key and stops (non-retryably) while the money still matches.
+    assert all(report.stopped == () for report in reports)
     assert await _run_dates(db_session, pid) == [D0, D1, D2, D3, D4]
     assert [
         (f.filled_at.astimezone(IST).date(), o.side, o.qty)
@@ -839,3 +846,250 @@ async def test_an_empty_candle_table_reports_nothing_to_run(
 ) -> None:
     report = await run_models(db_sessionmaker, FakeClock(ist(D0, 7, 15)), entrants=[])
     assert (report.processed, report.stopped, report.through) == ((), (), None)
+
+
+async def _split_on_d2_fixture(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> tuple[int, int, EntrantSpec]:
+    """The review's C1(b) case. A is bought on D1 at 4,877 (50 %); D1's
+    rebalance asks for 60 %, a top-up of 970 (floor(E1 x 0.6 / 102.51) =
+    5,847, E1 about ₹9,99,128); a 1:5 split goes ex on D2, the top-up's fill
+    day. Right answer: 4,877 x 5 + 970 / 0.2 = **29,235** shares."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100")
+    await make_bar(db_session, a, D2, close="20", open_="20")
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=D2,
+            record_date=None,
+            kind="split",
+            price_factor=Decimal("0.2"),
+            dividend_amount=None,
+            subject="Face value split from Rs 10 to Rs 2",
+            created_at=NOW,
+            applied_at=None,
+        )
+    )
+    strategy = Scripted(by_day({D0: [w(a, "0.5")], D1: [w(a, "0.6")], D2: [w(a, "0.6")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    top_up = next(s for s in await _rows(db_session, pid) if s.signal_date == D1)
+    assert (top_up.side, top_up.reason, top_up.qty) == ("buy", "resize", Decimal("970"))
+    return a, pid, spec
+
+
+async def _apply(sm: async_sessionmaker[AsyncSession], redis: Redis, at: datetime) -> None:
+    async with sm() as session:
+        await apply_due_corporate_actions(session, FakeClock(at), redis=redis)
+        await session.commit()
+
+
+async def _held(db_session: AsyncSession, pid: int) -> Decimal | None:
+    held: Decimal | None = await db_session.scalar(
+        select(Holding.qty)
+        .where(Holding.portfolio_id == pid)
+        .execution_options(populate_existing=True)
+    )
+    return held
+
+
+async def test_a_split_on_the_fill_day_with_the_applier_first_books_29235(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> None:
+    """The normal order: the 08:45 applier scales 4,877 to 24,385, then
+    23:50 books the rescaled top-up of 4,850."""
+    _a, pid, spec = await _split_on_d2_fixture(db_session, db_sessionmaker)
+    await _apply(db_sessionmaker, redis_client, ist(D2, 8, 45))
+    report = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+    assert report.stopped == ()
+    assert await _held(db_session, pid) == Decimal("29235")
+
+
+async def test_a_split_on_the_fill_day_with_the_runner_first_waits_then_books_29235(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> None:
+    """C1(a), T6-R11: an evening herd runs the runner before D2's applier.
+    It must wait (retryably), not book the top-up onto the unscaled 4,877:
+    the applier would then scale that too, to 48,635 (19,400 phantom
+    shares). After the applier, the next tick books 29,235."""
+    _a, pid, spec = await _split_on_d2_fixture(db_session, db_sessionmaker)
+    early = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+    [stop] = early.stopped
+    assert (stop.session_date, stop.retryable) == (D2, True)
+    assert "waiting for the applier" in stop.reason
+    assert await _held(db_session, pid) == Decimal("4877")
+
+    await _apply(db_sessionmaker, redis_client, ist(D2, 23, 55))
+    later = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+    assert later.stopped == ()
+    assert await _held(db_session, pid) == Decimal("29235")
+
+
+async def test_an_action_applied_on_its_own_ex_date_lets_that_session_book(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Review M1: a dividend going ex on D2, applied at 08:45 on D2, is the
+    ordinary day. Booking D2 at 23:50 proceeds; a `>=` in T6-R5's
+    `ex_date > D` would stop it for good."""
+    a = await make_instrument(db_session)
+    for day in (D0, D1, D2):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")], D1: [w(a, "0.5")], D2: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=D2,
+            record_date=None,
+            kind="dividend",
+            price_factor=None,
+            dividend_amount=Decimal("5.0000"),
+            subject="Dividend - Rs 5 Per Share",
+            created_at=NOW,
+            applied_at=ist(D2, 8, 45),
+        )
+    )
+    await db_session.commit()
+    report = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
+    assert report.stopped == ()
+    assert await _run_dates(db_session, pid) == [D0, D1, D2]
+
+
+async def test_a_suspended_instrument_is_a_declined_signal_not_a_stop(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Review M4: `execute_fill` refuses a suspended instrument. The runner
+    records a `suspended` decline, books the session, and goes on."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await db_session.execute(
+        text("UPDATE instruments SET is_suspended = true WHERE id = :a"), {"a": a}
+    )
+    await db_session.commit()
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec])
+    assert report.stopped == ()
+    assert await _run_dates(db_session, pid) == [D0, D1]
+    entry = next(s for s in await _rows(db_session, pid) if s.signal_date == D0)
+    assert (entry.status, entry.decline_reason) == ("declined", "suspended")
+    assert await db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+
+async def test_any_other_engine_refusal_is_a_declined_signal_not_a_stop(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review M4: an `OrderNotFillable` from `execute_fill` (a sell whose
+    charges overdraw, an index) is rolled back to its savepoint and
+    recorded as `engine_refused`; no `Order` survives."""
+    from paperbull.recommendations.arena import runner as runner_module
+    from paperbull.trading.errors import OrderNotFillable
+
+    async def refuse(*args: object, **kwargs: object) -> None:
+        raise OrderNotFillable("Filling order 1 would leave cash at -3.00, below zero.")
+
+    monkeypatch.setattr(runner_module, "execute_fill", refuse)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec])
+    assert report.stopped == ()
+    entry = next(s for s in await _rows(db_session, pid) if s.signal_date == D0)
+    assert (entry.status, entry.decline_reason) == ("declined", "engine_refused")
+    assert await db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+
+async def test_an_untimed_special_session_is_booked_with_its_snapshot(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Review M5: a Muhurat-style session the calendar announces with no
+    timings (Sunday 2026-01-11 here) has candles, so the runner books it,
+    and now snapshots it like the backtester's curve has it."""
+    sunday = date(2026, 1, 11)
+    db_session.add(
+        CalendarRow(
+            day=sunday,
+            is_trading=True,
+            open_time=None,
+            close_time=None,
+            session_note="Muhurat trading",
+        )
+    )
+    a = await make_instrument(db_session)
+    for day in (date(2026, 1, 9), sunday):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({}), rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], date(2026, 1, 9)))[strategy.code]
+    report = await run_models(db_sessionmaker, night_of(sunday), entrants=[spec])
+    assert [(r.session_date, r.snapshot) for r in report.processed] == [
+        (date(2026, 1, 9), True),
+        (sunday, True),
+    ]
+    snap = await db_session.scalar(
+        select(PortfolioSnapshot).where(
+            PortfolioSnapshot.portfolio_id == pid, PortfolioSnapshot.snapshot_date == sunday
+        )
+    )
+    assert snap is not None and snap.total_value == Decimal("1000000.0000")
+
+
+async def test_an_open_beyond_the_band_with_no_action_recorded_stops_retryably(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Review M6: A opens at ₹20 against a ₹100 reference and no split is on
+    file: possibly an action NSE has not published yet. The portfolio waits
+    (retryably); once the split is filed and applied, the session books."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="20", open_="20")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec])
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D1, True)
+    assert "possible unrecorded action" in stop.reason
+    assert await _run_dates(db_session, pid) == [D0]
+
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=D1,
+            record_date=None,
+            kind="split",
+            price_factor=Decimal("0.2"),
+            dividend_amount=None,
+            subject="Face value split from Rs 10 to Rs 2",
+            created_at=NOW,
+            applied_at=ist(D1, 23, 55),
+        )
+    )
+    await db_session.commit()
+    again = await run_models(db_sessionmaker, night_of(D1), entrants=[spec])
+    assert again.stopped == ()
+    [(order, _f)] = await _fills(db_session, pid)
+    assert order.qty == Decimal("24385")  # 4,877 / 0.2

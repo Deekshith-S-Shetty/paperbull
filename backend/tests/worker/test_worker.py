@@ -19,11 +19,12 @@ from paperbull.market_data.nse.http import NseHttp
 from paperbull.market_data.series import keys
 from paperbull.market_data.series.repository import SeriesPoint, upsert_points
 from paperbull.platform.clock import FakeClock
+from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.models import JobRun
 from paperbull.platform.jobs.runner import JobStatus, SkipJob
 from paperbull.recommendations.arena import backtests as backtests_module
 from paperbull.trading.enums import PortfolioStatus
-from paperbull.trading.models import PortfolioSnapshot
+from paperbull.trading.models import Holding, PortfolioSnapshot
 from paperbull.worker.celery_app import (
     ARENA_BACKTEST_SCHEDULE,
     ARENA_MODELS_CATCHUP_SCHEDULE,
@@ -1236,3 +1237,166 @@ async def test_arena_models_books_the_sessions_and_records_the_job(
     # The next weekday's night with no candles yet: retryable, recorded failed.
     later = await _arena_models(clock=night_of(date(2026, 1, 6)), entrants=[spec])
     assert later.startswith("failed:") and "awaiting_candles=2026-01-06" in later
+
+
+def _arena_on(monkeypatch: pytest.MonkeyPatch, pg_urls: PgUrls) -> None:
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=True),
+    )
+
+
+async def test_the_0715_and_2350_ticks_serve_their_own_nights(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I1, T6-R12. Monday 23:50 books Monday (key Monday). Tuesday
+    07:15 serves Monday's night too: the succeeded row is terminal, so it
+    does not run again. Tuesday's candles land; Tuesday 23:50 is a new night
+    and books Tuesday -- it no longer returns the morning's stale result."""
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    monday, tuesday = date(2026, 1, 5), date(2026, 1, 6)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, monday, close="100")
+    strategy = Scripted(by_day({monday: [w(a, "0.5")], tuesday: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], monday)
+
+    assert (await _arena_models(clock=night_of(monday), entrants=[spec])).startswith(
+        "succeeded: sessions=1"
+    )
+    morning = await _arena_models(clock=FakeClock(ist(tuesday, 7, 15)), entrants=[spec])
+    assert morning.startswith(
+        "succeeded: sessions=1 through=2026-01-05"
+    )  # the same row, not re-run
+    await make_bar(db_session, a, tuesday, close="100")
+    await db_session.commit()
+    evening = await _arena_models(clock=night_of(tuesday), entrants=[spec])
+    assert evening.startswith("succeeded: sessions=1 through=2026-01-06")
+    keys = list(
+        await db_session.scalars(
+            select(JobRun.trading_date)
+            .where(JobRun.job_name == "arena_models")
+            .order_by(JobRun.trading_date)
+        )
+    )
+    assert keys == [monday, tuesday]
+
+
+async def test_a_0715_tick_with_the_nights_candles_still_missing_fails_retryably(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I1: 07:15 on Tuesday serves Monday's night. With Monday's
+    candles still missing it is `failed` (retryable), keyed Monday, not a
+    success with the night unbooked."""
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        spec_for,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    friday, monday = date(2026, 1, 2), date(2026, 1, 5)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, friday, close="100")
+    strategy = Scripted(by_day({}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], friday)
+
+    detail = await _arena_models(clock=FakeClock(ist(date(2026, 1, 6), 7, 15)), entrants=[spec])
+    assert detail.startswith("failed:") and "awaiting_candles=2026-01-05" in detail
+    row = await db_session.scalar(select(JobRun).where(JobRun.job_name == "arena_models"))
+    assert row is not None and (row.trading_date, row.status) == (monday, JobStatus.FAILED)
+
+
+async def test_the_0845_job_books_last_night_before_its_sweep_applies_today(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    job_deps: JobDeps,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1(b), T6-R11, the morning herd: D1's 23:50 and D2's 07:15 ticks were
+    missed. At 08:45 on D2 the corporate-actions job first books D1 (the
+    4,877 buy and the 970 top-up signal), then its sweep applies D2's 1:5
+    split to the 4,877. D2's own tick then books the rescaled top-up:
+    **29,235**. A runner after the sweep would have found the split already
+    applied with D1 unbooked and stopped the portfolio for good."""
+    from paperbull.recommendations.arena.runner import run_models
+    from tests.recommendations.arena_fixtures import (
+        NOW as FIXTURE_NOW,
+    )
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    d0, d1, d2 = date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, d0, close="100")
+    await make_bar(db_session, a, d1, close="100")
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=d2,
+            record_date=None,
+            kind=ActionKind.SPLIT.value,
+            price_factor=Decimal("0.2"),
+            dividend_amount=None,
+            subject="Face value split from Rs 10 to Rs 2",
+            created_at=FIXTURE_NOW,
+            applied_at=None,
+        )
+    )
+    strategy = Scripted(by_day({d0: [w(a, "0.5")], d1: [w(a, "0.6")], d2: [w(a, "0.6")]}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], d0))[strategy.code]
+    monkeypatch.setattr("paperbull.recommendations.arena.runner.ENTRANTS", (spec,))
+    sm = make_sessionmaker(make_engine(pg_urls.async_url))
+    await run_models(sm, night_of(d0), through=d0, entrants=[spec])
+
+    job_deps.clock.set(ist(d2, 8, 45))  # type: ignore[attr-defined]
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, d2)
+    await db_session.commit()
+    assert "arena_sessions=1" in detail and "needs_replay" not in detail
+    held = await db_session.scalar(
+        select(Holding.qty)
+        .where(Holding.portfolio_id == pid)
+        .execution_options(populate_existing=True)
+    )
+    assert held == Decimal("24385")  # D1's 4,877, scaled by the sweep
+
+    await make_bar(db_session, a, d2, close="20", open_="20")
+    await db_session.commit()
+    report = await run_models(sm, night_of(d2), through=d2, entrants=[spec])
+    assert report.stopped == ()
+    held = await db_session.scalar(
+        select(Holding.qty)
+        .where(Holding.portfolio_id == pid)
+        .execution_options(populate_existing=True)
+    )
+    assert held == Decimal("29235")
