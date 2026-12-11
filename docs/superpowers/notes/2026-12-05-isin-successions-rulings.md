@@ -622,6 +622,14 @@ The three orphans are applied in `ex_date` order, all on the late path.
 **Measured, R10 (read-only, 2018-01-01 → 2026-12-04, Task 3's overlay plus
 the would-ingest actions):**
 
+> **Superseded (M3e Ruling 6b, 2026-12-11).** These figures are not clean.
+> `index_universe_at` admitted funds and ETFs (`INF` ISINs stored as
+> `nse_equity`), so `lowvol50` and `nifty200_mom30` here could hold liquid
+> funds and index ETFs. `lowvol50`'s "three ETF splits" are a symptom of that:
+> a Nifty 500 replica should hold no ETF. `dual_momentum` trades ETFs on
+> purpose and does not use that universe, so its row stands. The re-measured
+> figures are in `2026-12-09-m3e-rulings.md`, "Task 6b".
+
 | entrant | CAGR / max DD | held through a move above 35 % | frozen |
 |---|---|---|---|
 | `dual_momentum` | **0.1510 / 0.3198** (from −0.2220 / 0.9719) | 0 (was 1: GOLDBEES −99 %) | 0 % |
@@ -1009,7 +1017,7 @@ Both `successions_live` and `extended_actions_live` remain OFF: the owner's deci
 - HDFC: merger into HDFCBANK, 2023-07-12;
 - JBCHEPHARM `INE572A01036`: last bar 2026-07-16; no successor listing; unverified against an NSE record.
 
-The stored tables reproduce Task 3b's overlay figures (`nifty200_mom30` 0.1577, `lowvol50` 0.1114, `dual_momentum` 0.1510 to 12-04). **These are the clean figures for M3e's ranking window.** Pre-flight 3's figures were all contaminated. The 2018 window, for example, went from `nifty200_mom30` 0.1197 / 0.4190 to 0.1576 / 0.3870, and `clenow_momentum` from 0.0227 to 0.0405.
+The stored tables reproduce Task 3b's overlay figures (`nifty200_mom30` 0.1577, `lowvol50` 0.1114, `dual_momentum` 0.1510 to 12-04). **These are the clean figures for M3e's ranking window.** *(Superseded, M3e Ruling 6b, 2026-12-11: they are clean of the succession defects, not of a second one. `index_universe_at` admitted funds and ETFs, so every row above except `dual_momentum` and `nifty50_bh` includes ETF holdings. The re-measured figures are in `2026-12-09-m3e-rulings.md`, "Task 6b".)* Pre-flight 3's figures were all contaminated. The 2018 window, for example, went from `nifty200_mom30` 0.1197 / 0.4190 to 0.1576 / 0.3870, and `clenow_momentum` from 0.0227 to 0.0405.
 
 ## Both flags turned on, 2026-12-08 06:53 IST (owner approved)
 
