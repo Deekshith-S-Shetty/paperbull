@@ -58,6 +58,12 @@ than merely unlikely, via two decisions:
   is, once, under its successor. That is a supersession, not a delisting, so
   the first bullet's rule is untouched. A listing whose successor is not yet
   effective on `as_of`, or whose succession is `needs_factor`, stays.
+- **Funds, ETFs and SME stay in by default.** `dual_momentum` trades ETFs on
+  purpose (Ruling 32) and checks its proxies against `universe_at`.
+  `equity_shares_only=True` narrows the result to
+  `market_data.instruments.models.EQUITY_SHARES`: `INE` ISINs, not SME. The
+  index universes pass it (M3e Ruling 6b), because NSE's Nifty indices hold
+  equity shares only.
 """
 
 from collections.abc import Sequence
@@ -67,7 +73,11 @@ from datetime import date
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from paperbull.market_data.instruments.models import Instrument, InstrumentSymbolChange
+from paperbull.market_data.instruments.models import (
+    EQUITY_SHARES,
+    Instrument,
+    InstrumentSymbolChange,
+)
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.chains import Successions, succeeded, superseded
 
@@ -81,7 +91,11 @@ class UniverseMember:
 
 
 async def universe_at(
-    session: AsyncSession, as_of: date, *, successions: Successions | None = None
+    session: AsyncSession,
+    as_of: date,
+    *,
+    successions: Successions | None = None,
+    equity_shares_only: bool = False,
 ) -> list[UniverseMember]:
     """The survivorship-free, point-in-time tradeable universe on `as_of`.
 
@@ -124,21 +138,23 @@ async def universe_at(
 
     `successions` (the active rows, already loaded) is for a caller that
     holds them, such as `PointInTimeData`; omitted, they are read here.
+
+    `equity_shares_only` drops funds, ETFs, DVRs and SME listings (see the
+    module docstring). It is off by default.
     """
     gone = await superseded(session, as_of, successions=successions)
     continuing = await succeeded(session, as_of, successions=successions)
-    rows = (
-        await session.scalars(
-            select(Instrument).where(
-                Instrument.asset_class != AssetClass.NSE_INDEX,
-                or_(
-                    Instrument.listing_date.is_(None),
-                    Instrument.listing_date <= as_of,
-                    Instrument.id.in_(continuing),
-                ),
-            )
-        )
-    ).all()
+    query = select(Instrument).where(
+        Instrument.asset_class != AssetClass.NSE_INDEX,
+        or_(
+            Instrument.listing_date.is_(None),
+            Instrument.listing_date <= as_of,
+            Instrument.id.in_(continuing),
+        ),
+    )
+    if equity_shares_only:
+        query = query.where(*EQUITY_SHARES)
+    rows = (await session.scalars(query)).all()
     instruments = [row for row in rows if row.id not in gone]
     if not instruments:
         return []

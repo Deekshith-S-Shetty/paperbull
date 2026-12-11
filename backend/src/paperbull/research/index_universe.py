@@ -64,6 +64,18 @@ ranks on all twenty. Read alone, it would fall below `min_sessions` for three
 weeks after every split, and drop out of every replica that ranks by
 turnover. Rupee turnover is invariant across a split, so no factor applies.
 The tie-break is the head's `instrument_id`, the member `universe_at` lists.
+
+**Equity shares only (M3e Ruling 6b).** NSE's Nifty indices hold equity
+shares and nothing else. `candles_daily` holds 448 funds and ETFs with `INF`
+ISINs, stored as `nse_equity` in series EQ, and the busiest of them out-trade
+most companies. Before this ruling the ranking admitted them. On 2026-12-09
+`nifty200_mom30`, `midcap150_mom50` and `mom_regime` picked LIQUIDCASE,
+LIQUIDPLUS, BANKBEES, NIFTYBEES and MID150BEES, and `lowvol50` picked liquid
+funds: a liquid fund barely moves, so it tops a low-volatility ranking and
+flatters the drawdown. So the ranking reads `universe_at(...,
+equity_shares_only=True)`: `INE` ISINs, not SME, the same definition M3b's
+breadth uses (`EQUITY_SHARES`). That also drops four `IN9` DVRs, and the
+SME board, which no Nifty index admits.
 """
 
 from dataclasses import dataclass
@@ -114,6 +126,9 @@ async def index_universe_at(
 
     `successions` is the active rows, already loaded (see `universe_at`).
 
+    Only equity shares are ranked: no fund, ETF, DVR or SME listing (see
+    the module docstring).
+
     Returns fewer than `size` entries when the universe is smaller, or when
     the session floor excludes enough names. That is not an error -- a
     backtest's early dates legitimately have a thinner universe.
@@ -122,7 +137,7 @@ async def index_universe_at(
         raise ValueError(f"index_universe_at needs a positive size, got {size}")
     if successions is None:
         successions = await active_successions(session)
-    members = await universe_at(session, as_of, successions=successions)
+    members = await universe_at(session, as_of, successions=successions, equity_shares_only=True)
     window_start = await _market_window_start(session, as_of, lookback_days)
     if not members or window_start is None:
         return []

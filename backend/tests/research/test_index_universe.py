@@ -461,3 +461,72 @@ async def test_a_successor_ranks_on_its_whole_chain_in_the_window(
     # The floor still bites the chain as a whole: 20 sessions clear 15 and not 21.
     floor = await index_universe_at(db_session, as_of, size=4, lookback_days=20, min_sessions=21)
     assert floor == []
+
+
+# ------------------------------------------- equity shares only (M3e 6b) --
+
+
+async def _ranked_fixture(
+    db_session: AsyncSession, listings: dict[str, tuple[str, str, int]]
+) -> date:
+    """Each `symbol: (isin, series, turnover)` trades all 20 sessions ending
+    `as_of`, at a constant turnover."""
+    as_of = date(2026, 3, 31)
+    for symbol, (isin, series, turnover) in listings.items():
+        instrument = await make_instrument(db_session, symbol=symbol, isin=isin, series=series)
+        await _run(db_session, instrument.id, last=as_of, count=20, turnover=turnover)
+    await db_session.commit()
+    return as_of
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (1, ["AAA"]),
+        (2, ["AAA", "BBB"]),
+        (3, ["AAA", "BBB", "CCC"]),
+        (500, ["AAA", "BBB", "CCC"]),
+    ],
+)
+async def test_a_fund_with_top_turnover_never_enters_at_any_size(
+    db_session: AsyncSession, size: int, expected: list[str]
+) -> None:
+    """M3e Ruling 6b. On 2026-12-09 the replicas held LIQUIDCASE and
+    BANKBEES. Both are funds (`INF` ISINs) stored as `nse_equity`, series EQ,
+    and here they out-trade every company. NSE's indices hold no fund, so at
+    every size the slots go to the shares, and the share just below the
+    cut moves in: at size 2 that is BBB. With the funds ranked, size 2 would
+    be [LIQUIDCASE, BANKBEES] and size 3 would end at AAA."""
+    as_of = await _ranked_fixture(
+        db_session,
+        {
+            "LIQUIDCASE": ("INF0R8F01034", "EQ", 9_000),
+            "BANKBEES": ("INF204KB15I9", "EQ", 8_000),
+            "AAA": ("INE001A01011", "EQ", 500),
+            "BBB": ("INE002A01019", "EQ", 400),
+            "CCC": ("INE003A01017", "EQ", 300),
+        },
+    )
+    members = await index_universe_at(db_session, as_of, size=size)
+    assert [m.symbol for m in members] == expected
+
+
+async def test_a_dvr_and_an_sme_share_never_enter(db_session: AsyncSession) -> None:
+    """The rest of `EQUITY_SHARES`. A DVR carries an `IN9` ISIN, so the
+    prefix drops it. An SME share has an `INE` ISIN, so only its series (SM
+    or ST) drops it. Each out-trades the companies, so at size 2 the slots
+    fall to AAA and BBB only if all three are excluded. A T2T (BE) share is
+    still a share, and ranks."""
+    as_of = await _ranked_fixture(
+        db_session,
+        {
+            "TATAMTRDVR": ("IN9155A01020", "EQ", 9_000),
+            "SMECO": ("INE004A01015", "SM", 8_000),
+            "STCO": ("INE005A01012", "ST", 7_000),
+            "AAA": ("INE001A01011", "BE", 500),
+            "BBB": ("INE002A01019", "EQ", 400),
+            "CCC": ("INE003A01017", "EQ", 300),
+        },
+    )
+    members = await index_universe_at(db_session, as_of, size=2)
+    assert [m.symbol for m in members] == ["AAA", "BBB"]

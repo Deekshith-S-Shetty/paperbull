@@ -21,12 +21,13 @@ async def make_instrument(
     isin: str,
     asset_class: str = AssetClass.NSE_EQUITY,
     symbol_as_of: date = date(2026, 1, 1),
+    series: str = "EQ",
 ) -> Instrument:
     instrument = Instrument(
         isin=isin,
         symbol=symbol,
         name=symbol,
-        series="EQ",
+        series=series,
         symbol_as_of=symbol_as_of,
         asset_class=asset_class,
         created_at=NOW,
@@ -294,3 +295,57 @@ async def test_a_successor_is_admitted_from_its_switch_whatever_its_listing_date
     assert {m.instrument_id for m in await universe_at(db_session, date(2026, 9, 22))} == {old.id}
     assert {m.instrument_id for m in await universe_at(db_session, switch)} == {new.id}
     assert {m.instrument_id for m in await universe_at(db_session, date(2026, 10, 1))} == {new.id}
+
+
+# ------------------------------------------- equity shares only (M3e 6b) --
+
+
+async def _one_of_each(db_session: AsyncSession) -> dict[str, int]:
+    """One listing of each kind `nse_equity` stores, as the census of
+    2026-12-11 found them: an EQ share, a T2T (BE) share, an ETF, a DVR and
+    an SME (SM and ST) share. Every one is `nse_equity`."""
+    kinds = {
+        "SHARE": ("INE001A01011", "EQ"),
+        "T2T": ("INE002A01019", "BE"),
+        "NIFTYBEES": ("INF204KB14I2", "EQ"),
+        "TATAMTRDVR": ("IN9155A01020", "EQ"),
+        "SMECO": ("INE003A01017", "SM"),
+        "STCO": ("INE004A01015", "ST"),
+    }
+    ids: dict[str, int] = {}
+    for symbol, (isin, series) in kinds.items():
+        ids[symbol] = (
+            await make_instrument(db_session, symbol=symbol, isin=isin, series=series)
+        ).id
+    await db_session.commit()
+    return ids
+
+
+async def test_the_plain_universe_still_admits_funds_dvrs_and_sme(
+    db_session: AsyncSession,
+) -> None:
+    """`dual_momentum` trades NIFTYBEES, MID150BEES and GOLDBEES (Ruling 32)
+    and checks each proxy against `universe_at`. The default must keep every
+    kind of listing, or that entrant would sit in cash."""
+    ids = await _one_of_each(db_session)
+    members = await universe_at(db_session, date(2026, 10, 1))
+    assert {m.symbol for m in members} == {
+        "SHARE",
+        "T2T",
+        "NIFTYBEES",
+        "TATAMTRDVR",
+        "SMECO",
+        "STCO",
+    }
+    assert {m.instrument_id for m in members} == set(ids.values())
+
+
+async def test_equity_shares_only_keeps_ine_main_board_shares(
+    db_session: AsyncSession,
+) -> None:
+    """M3e Ruling 6b: `INE` ISINs, not SME. The ETF (`INF`) and the DVR
+    (`IN9`) go, and so do both SME series. A T2T share is still an equity
+    share, as it is in M3b breadth."""
+    await _one_of_each(db_session)
+    members = await universe_at(db_session, date(2026, 10, 1), equity_shares_only=True)
+    assert sorted(m.symbol for m in members) == ["SHARE", "T2T"]

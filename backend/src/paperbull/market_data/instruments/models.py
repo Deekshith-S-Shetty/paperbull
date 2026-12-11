@@ -66,6 +66,25 @@ class Instrument(Base):
         return (Decimal(self.tick_size_paise) / Decimal(100)).quantize(Decimal("0.01"))
 
 
+EQUITY_SHARES = (
+    Instrument.asset_class == AssetClass.NSE_EQUITY,
+    Instrument.isin.like("INE%"),
+    Instrument.series.not_in(SME_SERIES),
+)
+"""`WHERE` clauses that keep main-board equity shares and nothing else.
+
+Market breadth (M3b R-H) and the turnover-ranked index universes (M3e
+Ruling 6b) both use it. An `INE` ISIN is an Indian company's share. 448
+funds and ETFs (`INF`) and four DVRs (`IN9`) are stored as `nse_equity`, and
+nothing else on an instrument row tells them apart. SME (`SM`/`ST`) is the
+SME board, which no Nifty index admits.
+
+**It reads the current row.** `series` and `isin` have no history table, so
+an SME company that later moved to the main board counts as main-board for
+its SME years too. R-H accepts that cost.
+"""
+
+
 class InstrumentSymbolChange(Base):
     __tablename__ = "instrument_symbol_changes"
 

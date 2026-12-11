@@ -81,8 +81,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
-from paperbull.market_data.instruments.models import Instrument
-from paperbull.market_data.nse.parsers import SME_SERIES
+from paperbull.market_data.instruments.models import EQUITY_SHARES, Instrument
 from paperbull.market_data.series.keys import (
     BREADTH_ABOVE_50,
     BREADTH_ABOVE_200,
@@ -90,7 +89,6 @@ from paperbull.market_data.series.keys import (
     BREADTH_NH_NL,
 )
 from paperbull.market_data.series.repository import SeriesPoint, upsert_points
-from paperbull.market_data.sessions import AssetClass
 from paperbull.platform.clock import Clock
 
 #: The widest window any breadth metric needs (the 252-candle new-high/new-low
@@ -296,11 +294,9 @@ async def _load_actions(session: AsyncSession) -> dict[int, list[tuple[date, Dec
     return by_instrument
 
 
-_CANDLE_FILTER = (
-    Instrument.asset_class == AssetClass.NSE_EQUITY,
-    Instrument.isin.like("INE%"),
-    Instrument.series.not_in(SME_SERIES),
-)
+_CANDLE_FILTER = EQUITY_SHARES
+"""R-H's universe. The definition is shared with the index universes
+(`research/index_universe.py`, M3e Ruling 6b)."""
 
 
 def _candle_stream_statement(start: date, end: date) -> "Select[tuple[int, date, Decimal]]":
