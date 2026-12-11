@@ -1121,3 +1121,68 @@ async def test_a_partial_applier_run_that_reached_this_portfolio_lets_it_book(
     report = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
     assert report.stopped == ()
     assert await _held(db_session, pid) == Decimal("29235")
+
+
+async def test_an_up_gap_is_not_an_unrecorded_action(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Re-review N1, T6-R22: a split or bonus only moves the price down, so a
+    removal opening 30 % up on D2 simply sells."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, a, D1, close="100")
+    await make_bar(db_session, a, D2, close="130", open_="130")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))  # D1 selects nothing: a removal
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    report = await run_models(db_sessionmaker, night_of(D2), entrants=[spec])
+    assert report.stopped == ()
+    sells = [o.qty for o, _f in await _fills(db_session, pid) if o.side == "sell"]
+    assert sells == [HALF_AT_100]
+
+
+async def test_a_gap_stop_that_persists_escalates_to_needs_replay(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T6-R22: a genuine down-gap never clears by itself. Once three later
+    sessions have printed with it still unresolved, the stop is reported as
+    needing a person (`needs_replay`), not as a routine retry."""
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    for day in (D1, D2, D3, D4):
+        await make_bar(db_session, a, day, close="20", open_="20")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], D0)
+    report = await run_models(db_sessionmaker, night_of(D4), entrants=[spec])
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D1, False)
+    assert "possible unrecorded action" in stop.reason and "3 later sessions" in stop.reason
+    assert report.detail().startswith("needs_replay=1 ")
+
+
+async def test_a_calendar_session_with_no_candles_is_waited_for_never_skipped(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Re-review N3, T6-R21, the late-backfill shape that used to skip a day:
+    D1's bhavcopy is missing while D2 and D3 have printed. The runner books
+    D0 and waits at D1 (retryably), rather than booking D2 and losing D1 for
+    good. Once D1 is backfilled, D1, D2 and D3 are booked in order."""
+    a = await make_instrument(db_session)
+    for day in (D0, D2, D3):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({d: [w(a, "0.5")] for d in (D0, D1, D2, D3)}))
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D2, True)
+    assert f"{D1} is a calendar trading session with no candles" in stop.reason
+    assert await _run_dates(db_session, pid) == [D0]
+
+    await make_bar(db_session, a, D1, close="100")
+    await db_session.commit()
+    again = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
+    assert again.stopped == ()
+    assert await _run_dates(db_session, pid) == [D0, D1, D2, D3]

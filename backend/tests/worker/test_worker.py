@@ -1426,3 +1426,164 @@ async def test_a_permanent_stop_is_recorded_as_needs_replay(
     detail = await _arena_models(clock=night_of(day), entrants=[])
     assert detail.startswith("failed: ArenaNeedsReplay: needs_replay=1 ")
     assert "STOP[retired@None]: no runnable entrant" in detail
+
+
+async def test_an_afternoon_wake_does_not_use_up_the_nights_key(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review N2, T6-R20, the reviewer's case. Monday 23:50 books Monday.
+    A 13:00 Tuesday wake (Tuesday's session not closed yet) serves Monday's
+    night: Monday's key has succeeded, so nothing is recorded for night
+    Tuesday. Tuesday's candles land, and Tuesday 23:50 books Tuesday."""
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    monday, tuesday = date(2026, 1, 5), date(2026, 1, 6)
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, monday, close="100")
+    strategy = Scripted(by_day({monday: [w(a, "0.5")], tuesday: [w(a, "0.5")]}))
+    spec = spec_for(strategy)
+    await launch(db_session, [spec], monday)
+
+    await _arena_models(clock=night_of(monday), entrants=[spec])
+    afternoon = await _arena_models(clock=FakeClock(ist(tuesday, 13, 0)), entrants=[spec])
+    assert afternoon.startswith("succeeded: sessions=1 through=2026-01-05")  # Monday's row
+    tuesday_rows = await db_session.scalar(
+        select(func.count())
+        .select_from(JobRun)
+        .where(JobRun.job_name == "arena_models", JobRun.trading_date == tuesday)
+    )
+    assert tuesday_rows == 0
+
+    await make_bar(db_session, a, tuesday, close="100")
+    await db_session.commit()
+    evening = await _arena_models(clock=night_of(tuesday), entrants=[spec])
+    assert evening.startswith("succeeded: sessions=1 through=2026-01-06")
+
+
+async def test_a_late_bhavcopy_never_leaves_a_model_portfolio_behind_an_applied_split(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    job_deps: JobDeps,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-review N3, T6-R21, the late-backfill shape that used to STOP. A is
+    held at 4,877 after D1. D2's bhavcopy is late. A 1:5 split goes ex D3.
+
+    - 08:45 D3: the runner has nothing to book (D2 missing), and the sweep
+      holds the portfolio back: 4,877 unscaled, the action unstamped.
+    - D2 is backfilled and D3 prints. 23:50 D3 books D2 (nothing applied
+      past it), then waits at D3 for the split.
+    - 08:45 D4: the sweep applies the split through the late path
+      (4,877 -> 24,385) and stamps it; the runner books D3.
+
+    No permanent stop, no skipped session. Applying the split at 08:45 D3
+    instead (no hold-back) makes the D2 booking a `needs_replay` stop."""
+    from paperbull.recommendations.arena.runner import run_models
+    from paperbull.research.strategy import RebalanceSchedule
+    from tests.recommendations.arena_fixtures import NOW as FIXTURE_NOW
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    d0, d1, d2, d3, d4 = (date(2026, 1, d) for d in (5, 6, 7, 8, 9))
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, d0, close="100")
+    await make_bar(db_session, a, d1, close="100")
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=d3,
+            record_date=None,
+            kind=ActionKind.SPLIT.value,
+            price_factor=Decimal("0.2"),
+            dividend_amount=None,
+            subject="Face value split from Rs 10 to Rs 2",
+            created_at=FIXTURE_NOW,
+            applied_at=None,
+        )
+    )
+    strategy = Scripted(by_day({d0: [w(a, "0.5")]}), rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], d0))[strategy.code]
+    monkeypatch.setattr("paperbull.recommendations.arena.runner.ENTRANTS", (spec,))
+    engine = make_engine(pg_urls.async_url)
+    sm = make_sessionmaker(engine)
+
+    async def held() -> Decimal | None:
+        qty: Decimal | None = await db_session.scalar(
+            select(Holding.qty)
+            .where(Holding.portfolio_id == pid)
+            .execution_options(populate_existing=True)
+        )
+        return qty
+
+    async def stamped() -> bool:
+        return bool(
+            await db_session.scalar(
+                text(
+                    "SELECT applied_at IS NOT NULL FROM corporate_actions WHERE instrument_id = :a"
+                ),
+                {"a": a},
+            )
+        )
+
+    try:
+        await run_models(sm, night_of(d1), entrants=[spec])
+        assert await held() == Decimal("4877")
+
+        job_deps.clock.set(ist(d3, 8, 45))  # type: ignore[attr-defined]
+        await JOBS["corporate_actions_apply"](db_session, job_deps, d3)
+        await db_session.commit()
+        assert await held() == Decimal("4877") and not await stamped()
+
+        await make_bar(db_session, a, d2, close="100")
+        await make_bar(db_session, a, d3, close="20", open_="20")
+        await db_session.commit()
+        night = await run_models(sm, night_of(d3), entrants=[spec])
+        assert [r.session_date for r in night.processed] == [d2]
+        assert [(s.session_date, s.retryable) for s in night.stopped] == [(d3, True)]
+
+        job_deps.clock.set(ist(d4, 8, 45))  # type: ignore[attr-defined]
+        detail = await JOBS["corporate_actions_apply"](db_session, job_deps, d4)
+        await db_session.commit()
+        assert "needs_replay" not in detail
+        assert await stamped()
+        assert await held() == Decimal("24385")  # the late path scaled D1's 4,877
+
+        # The next tick (the runner ran before this sweep) books D3.
+        later = await run_models(sm, FakeClock(ist(d4, 9, 0)), entrants=[spec])
+        assert later.stopped == ()
+        rows = list(
+            await db_session.scalars(
+                select(text("session_date"))
+                .select_from(text("arena_model_runs"))
+                .where(text(f"portfolio_id = {pid}"))
+                .order_by(text("session_date"))
+            )
+        )
+        assert rows == [d0, d1, d2, d3]
+        assert await held() == Decimal("24385")
+    finally:
+        await engine.dispose()

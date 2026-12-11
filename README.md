@@ -766,6 +766,29 @@ applied. Until then it waits, and the next tick books it. `make arena-run`
 reports each portfolio's last booked session; `make arena-run WRITE=1` books
 what is outstanding.
 
+Two retryable waits clear by themselves:
+- **"waiting for the applier"** clears once the 08:45 sweep has applied
+  the action.
+- **"waiting for candles"** is a calendar trading day before the latest
+  session that has no bhavcopy yet. Backfill that day; the runner never
+  skips it. While a model portfolio is behind like this, the 08:45 sweep
+  holds it back from actions going ex after its first unbooked session, and
+  applies them once it has caught up.
+
+One wait does not clear by itself. **"possible unrecorded action"** is an
+open more than 20 % *below* the signal's reference with no split or bonus
+on file. Either:
+- file the corporate action (the next ticks then rescale and book); or
+- if the gap is genuine, decline the signal by hand:
+
+```bash
+PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
+  "UPDATE model_signals SET status='declined', decline_reason='manual', held_at_decline=0, resolved_at=now() WHERE id=<signal id> AND status='pending';"
+```
+
+After three later sessions it is reported as `needs_replay`, so it gets the
+badge below.
+
 ### Runbook: a model portfolio that "needs a person"
 
 **What you see.** The `arena_models` job is red with
