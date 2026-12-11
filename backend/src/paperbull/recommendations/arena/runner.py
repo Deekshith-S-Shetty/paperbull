@@ -61,7 +61,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
-from sqlalchemy import func, select, text
+from sqlalchemy import ColumnElement, and_, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.candles.models import CandleDaily
@@ -110,10 +110,11 @@ from paperbull.trading.enums import (
     PortfolioStatus,
     Validity,
 )
+from paperbull.trading.errors import OrderNotFillable
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.holdings import holding_for
 from paperbull.trading.ledger import balance
-from paperbull.trading.models import Holding, Order, Portfolio
+from paperbull.trading.models import CorporateActionApplication, Holding, Order, Portfolio
 from paperbull.trading.snapshots import write_snapshot
 
 log = logging.getLogger("paperbull.recommendations.arena.runner")
@@ -125,6 +126,15 @@ _ONE = Decimal(1)
 _NSE_OPEN = time(9, 15)
 _FACTOR_KINDS = (ActionKind.SPLIT.value, ActionKind.BONUS.value)
 _APPLIED_KINDS = (ActionKind.SPLIT.value, ActionKind.BONUS.value, ActionKind.DIVIDEND.value)
+_REGULAR_OPEN = time(9, 15)
+_REGULAR_CLOSE = time(15, 30)
+#: NSE's widest price band: an open further than this from the reference,
+#: with no corporate action recorded, is more likely an unrecorded split or
+#: bonus than a market move (T6-R16).
+GAP_LIMIT = Decimal("0.20")
+#: Fill-time refusals beyond the backtester's six (T6-R15).
+SUSPENDED = "suspended"
+ENGINE_REFUSED = "engine_refused"
 
 
 class RunnerStop(Exception):
@@ -172,17 +182,78 @@ class RunReport:
     def needs_retry(self) -> bool:
         return self.awaiting is not None or any(stop.retryable for stop in self.stopped)
 
+    @property
+    def needs_replay(self) -> tuple[StoppedPortfolio, ...]:
+        """The stops no retry can clear (T6-R5): a person must act (T6-R17)."""
+        return tuple(stop for stop in self.stopped if not stop.retryable)
+
     def detail(self) -> str:
-        parts = [
+        """One line for `job_runs`. A `needs_replay=N` token and those stops
+        come first, so `MAX_DETAIL` truncation can never hide them and the
+        status page can flag them in production (T6-R17)."""
+        parts: list[str] = []
+        if self.needs_replay:
+            parts.append(f"needs_replay={len(self.needs_replay)}")
+        parts += [
             f"sessions={len(self.processed)}",
             f"through={self.through.isoformat() if self.through else None}",
         ]
         if self.awaiting is not None:
             parts.append(f"awaiting_candles={self.awaiting.isoformat()}")
-        for stop in self.stopped:
+        ordered = sorted(self.stopped, key=lambda stop: stop.retryable)
+        for stop in ordered:
             kind = "retry" if stop.retryable else "STOP"
-            parts.append(f"{kind}[{stop.strategy_code}@{stop.session_date}]: {stop.reason}")
+            reason = stop.reason if len(stop.reason) <= 240 else stop.reason[:237] + "..."
+            parts.append(f"{kind}[{stop.strategy_code}@{stop.session_date}]: {reason}")
         return " ".join(parts)
+
+
+def serving_night(now: datetime) -> date:
+    """The trading night a tick serves (I1, T6-R12): the IST date from 12:00
+    onward, the previous date before it. 23:50 on D and 07:15 on D+1 serve
+    the same night D, so they share one `job_runs` key and the 07:15 tick
+    retries only a 23:50 tick that did not succeed."""
+    local = now.astimezone(IST)
+    return local.date() if local.hour >= 12 else local.date() - timedelta(days=1)
+
+
+class _CandleSessions:
+    """The calendar, but every date with candles is a session (M5, T6-R18).
+
+    The runner books the backtester's calendar: the dates with candles. A
+    special session the calendar announced without timings (2026-11-08,
+    Muhurat) would otherwise get no snapshot, and a fill no instant. Such a
+    day gets the regular 09:15-15:30 bounds; the runner only books it once its
+    bhavcopy exists, well after any real close.
+    """
+
+    def __init__(self, inner: MarketSessions) -> None:
+        self._inner = inner
+
+    @property
+    def asset_class(self) -> str:
+        return self._inner.asset_class
+
+    def is_open(self, at: datetime) -> bool:
+        return self._inner.is_open(at)
+
+    def is_trading_day(self, day: date) -> bool:
+        return self._inner.is_trading_day(day)
+
+    def session_bounds(self, day: date) -> tuple[datetime, datetime] | None:
+        bounds = self._inner.session_bounds(day)
+        if bounds is not None:
+            return bounds
+        return (
+            datetime.combine(day, _REGULAR_OPEN, tzinfo=IST).astimezone(UTC),
+            datetime.combine(day, _REGULAR_CLOSE, tzinfo=IST).astimezone(UTC),
+        )
+
+    def previous_trading_day(self, before: date) -> date:
+        return self._inner.previous_trading_day(before)
+
+    def next_session_close(self, at: datetime) -> datetime:
+        return self._inner.next_session_close(at)
 
 
 class _FillClock:
@@ -526,6 +597,39 @@ async def _bar_on(session: AsyncSession, instrument_id: int, day: date) -> Candl
     return bar
 
 
+async def _reference_before(session: AsyncSession, instrument_id: int, day: date) -> Decimal | None:
+    """A removal's reference for the gap test (M6): the instrument's last raw
+    close before `day`, scaled by every split or bonus recorded with an
+    ex-date after it and on or before `day`. `None` when it has no earlier
+    bar (a listing's first session), and then there is nothing to compare."""
+    row = (
+        await session.execute(
+            select(CandleDaily.trade_date, CandleDaily.close)
+            .where(CandleDaily.instrument_id == instrument_id, CandleDaily.trade_date < day)
+            .order_by(CandleDaily.trade_date.desc())
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    last_day, close = row
+    for factor in (
+        await session.scalars(
+            select(CorporateAction.price_factor).where(
+                CorporateAction.instrument_id == instrument_id,
+                CorporateAction.kind.in_(_FACTOR_KINDS),
+                CorporateAction.price_factor.is_not(None),
+                CorporateAction.ex_date > last_day,
+                CorporateAction.ex_date <= day,
+            )
+        )
+    ).all():
+        if factor is not None:
+            close = close * factor
+    result: Decimal = close
+    return result
+
+
 async def _adtv(session: AsyncSession, instrument_id: int, day: date) -> Decimal | None:
     chain = await chain_at(session, instrument_id, day)
     return await average_turnover(session, [link.instrument_id for link in chain], day)
@@ -600,6 +704,14 @@ async def fill_session(
             )
             tally.declined += 1
             continue
+        reference = moved.reference_close or await _reference_before(session, instrument_id, day)
+        if reference is not None and reference > 0 and abs(bar.open / reference - 1) > GAP_LIMIT:
+            raise RunnerStop(
+                f"instrument {instrument_id} opens at {bar.open} on {day} against a "
+                f"reference of {reference}: beyond the 20 % band with no corporate action "
+                f"recorded -- possible unrecorded action; waiting for it to be filed",
+                retryable=True,
+            )
         if signal.side == OrderSide.BUY and moved.limit is not None and bar.open > moved.limit:
             await decline_signal(
                 session,
@@ -614,6 +726,20 @@ async def fill_session(
             tally.declined += 1
             continue
         instrument = await session.get(Instrument, instrument_id)
+        if instrument is not None and instrument.is_suspended:
+            # `execute_fill` would refuse it; a §5.6 decline, not a stop (M4).
+            await decline_signal(
+                session,
+                signal.id,
+                reason=SUSPENDED,
+                held=held,
+                qty=qty,
+                fill_date=day,
+                resolved_at=resolved_at,
+                reference_open=bar.open,
+            )
+            tally.declined += 1
+            continue
         price = slipped_price(
             side=signal.side,
             reference=bar.open,
@@ -643,27 +769,45 @@ async def fill_session(
                 )
                 tally.declined += 1
                 continue
-        order = Order(
-            portfolio_id=portfolio_id,
-            instrument_id=instrument_id,
-            side=signal.side,
-            type=OrderType.MARKET,
-            qty=qty,
-            limit_price=None,
-            validity=Validity.DAY,
-            status=OrderStatus.PENDING,
-            placed_at=fill_clock.now(),
-        )
-        session.add(order)
-        await session.flush()
-        await execute_fill(
-            session,
-            fill_clock,
-            order=order,
-            price=price,
-            data_quality=DataQuality.RECONCILED,
-            rates=rates,
-        )
+        try:
+            async with session.begin_nested():
+                order = Order(
+                    portfolio_id=portfolio_id,
+                    instrument_id=instrument_id,
+                    side=signal.side,
+                    type=OrderType.MARKET,
+                    qty=qty,
+                    limit_price=None,
+                    validity=Validity.DAY,
+                    status=OrderStatus.PENDING,
+                    placed_at=fill_clock.now(),
+                )
+                session.add(order)
+                await session.flush()
+                await execute_fill(
+                    session,
+                    fill_clock,
+                    order=order,
+                    price=price,
+                    data_quality=DataQuality.RECONCILED,
+                    rates=rates,
+                )
+        except OrderNotFillable as refused:
+            # Any other engine refusal (a sell whose charges overdraw, an
+            # index) is a recorded decline too, never a portfolio stop (M4).
+            log.warning("arena runner: signal %s refused by the engine: %s", signal.id, refused)
+            await decline_signal(
+                session,
+                signal.id,
+                reason=ENGINE_REFUSED,
+                held=held,
+                qty=qty,
+                fill_date=day,
+                resolved_at=resolved_at,
+                reference_open=bar.open,
+            )
+            tally.declined += 1
+            continue
         await resolve_signal(
             session,
             signal.id,
@@ -679,48 +823,119 @@ async def fill_session(
 # -------------------------------------------------------------- guards --
 
 
-async def _refuse_a_catch_up_across_applied_actions(
+async def _touched(
     session: AsyncSession, portfolio_id: int, day: date
+) -> tuple[set[int], set[int]]:
+    """(held, traded): the listings this portfolio holds, and the listings
+    `day`'s fills will trade -- every outstanding signal's own instrument and
+    the listing it would be re-pointed to on `day`."""
+    held = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
+    traded: set[int] = set()
+    for signal in await outstanding_signals(session, portfolio_id, before=day):
+        traded.add(signal.instrument_id)
+        traded.add(await listing_on(session, signal.instrument_id, day))
+    return held, traded
+
+
+def _applied_here(portfolio_id: int) -> ColumnElement[bool]:
+    """The applier has processed the action: globally (`applied_at`), or for
+    this portfolio (its own `corporate_action_applications` row), which a
+    partial sweep leaves behind with `applied_at` still NULL (C1)."""
+    return or_(
+        CorporateAction.applied_at.is_not(None),
+        exists().where(
+            CorporateActionApplication.corporate_action_id == CorporateAction.id,
+            CorporateActionApplication.portfolio_id == portfolio_id,
+        ),
+    )
+
+
+async def _wait_for_the_applier(
+    session: AsyncSession, portfolio_id: int, day: date, *, after: date
 ) -> None:
-    """T6-R5. Booking session D is honest only while nothing the engine does
-    later than D has already reached this portfolio's instruments. A split,
-    bonus or dividend going ex after D that the applier has already
-    processed, or a holding already migrated onto a successor whose switch
-    is after D, means the holdings (or the
-    applier's view of them) are already past D: replaying D's fills on top
-    would mix two share bases. No retry clears that, so it stops loudly."""
-    touched = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
-    touched |= {
-        signal.instrument_id
-        for signal in await outstanding_signals(session, portfolio_id, before=day)
-    }
+    """C1(a), T6-R11. Session D is booked only once every split, bonus and
+    dividend going ex in `(after, D]` on a name held or about to be traded has
+    been applied. The applier dates a holding at the ex-date boundary and
+    scales whatever is held when it runs, so a top-up booked on its ex-date
+    before the split is applied would be scaled a second time (the review's
+    measured 48,635 shares for 29,235). Retryable: the 08:45 job applies it,
+    and the next tick books D."""
+    held, traded = await _touched(session, portfolio_id, day)
+    touched = held | traded
     if not touched:
         return
-    applied = (
+    due = (
         await session.execute(
             select(CorporateAction.instrument_id, CorporateAction.kind, CorporateAction.ex_date)
             .where(
                 CorporateAction.instrument_id.in_(sorted(touched)),
                 CorporateAction.kind.in_(_APPLIED_KINDS),
-                CorporateAction.ex_date > day,
-                CorporateAction.applied_at.is_not(None),
+                CorporateAction.ex_date > after,
+                CorporateAction.ex_date <= day,
+                ~_applied_here(portfolio_id),
             )
+            .order_by(CorporateAction.ex_date, CorporateAction.id)
             .limit(1)
         )
     ).first()
-    if applied is not None:
+    if due is not None:
         raise RunnerStop(
-            f"catch-up of {day} crosses a {applied[1]} on instrument {applied[0]} "
-            f"(ex {applied[2]}) the engine has already applied; this session needs a "
-            f"manual replay",
-            retryable=False,
+            f"waiting for the applier: a {due[1]} on instrument {due[0]} goes ex "
+            f"{due[2]} and is not applied yet; {day} is booked after it is",
+            retryable=True,
         )
-    # Only a holding *already on* a successor whose switch is after D: the
-    # engine has migrated past D. A predecessor still held or signalled is
-    # the ordinary case (it trades on D; the migration comes later).
-    held_ids = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
+
+
+async def _refuse_a_catch_up_across_applied_actions(
+    session: AsyncSession, portfolio_id: int, day: date
+) -> None:
+    """T6-R5, narrowed by the fix round (T6-R13). Booking session D is honest
+    only while nothing the engine does later than D has already reached this
+    portfolio's instruments:
+
+    - a split or bonus going ex after D, already applied (globally or to this
+      portfolio), on a name held or traded on D: D's fills and the holding
+      would be in two share bases;
+    - a dividend going ex after D, already applied, on a name **D's fills
+      trade**: the credit was computed on a holding D would have changed. A
+      dividend on a name D only holds just lands in D's cash a few sessions
+      early, which is not worth a permanent stop (review I3.3);
+    - a holding already on a successor whose switch is after D.
+
+    No retry clears these, so the stop is non-retryable and reported as
+    `needs_replay` (T6-R17; the runbook is in the README)."""
+    held, traded = await _touched(session, portfolio_id, day)
+    touched = held | traded
+    if touched:
+        applied = (
+            await session.execute(
+                select(CorporateAction.instrument_id, CorporateAction.kind, CorporateAction.ex_date)
+                .where(
+                    or_(
+                        and_(
+                            CorporateAction.instrument_id.in_(sorted(touched)),
+                            CorporateAction.kind.in_(_FACTOR_KINDS),
+                        ),
+                        and_(
+                            CorporateAction.instrument_id.in_(sorted(traded)),
+                            CorporateAction.kind == ActionKind.DIVIDEND.value,
+                        ),
+                    ),
+                    CorporateAction.ex_date > day,
+                    _applied_here(portfolio_id),
+                )
+                .limit(1)
+            )
+        ).first()
+        if applied is not None:
+            raise RunnerStop(
+                f"catch-up of {day} crosses a {applied[1]} on instrument {applied[0]} "
+                f"(ex {applied[2]}) the engine has already applied; this session needs a "
+                f"manual replay",
+                retryable=False,
+            )
     for link in await active_successions(session):
-        if link.effective_date > day and link.successor_id in held_ids:
+        if link.effective_date > day and link.successor_id in held:
             raise RunnerStop(
                 f"catch-up of {day} crosses the succession {link.predecessor_id} -> "
                 f"{link.successor_id} effective {link.effective_date}; this session needs "
@@ -759,6 +974,7 @@ async def run_next_session(
     day = await _next_candle_session(session, after=after, through=through)
     if day is None:
         return None
+    await _wait_for_the_applier(session, portfolio_id, day, after=after)
     await _refuse_a_catch_up_across_applied_actions(session, portfolio_id, day)
 
     rates = await rates_for(session, day)
@@ -821,10 +1037,16 @@ async def run_models(
 ) -> RunReport:
     """R-H/R-I: every active model portfolio, every unprocessed session up to
     `through` (default: the latest session with candles), one transaction
-    per (portfolio, session)."""
+    per (portfolio, session).
+
+    `awaiting` is judged against the night this tick serves
+    (`serving_night`, T6-R12): a 07:15 tick that still finds no candles for
+    the previous evening's session reports it, so the job fails retryably
+    rather than recording a success with the night unbooked."""
     async with session_factory() as session:
         latest = await latest_equity_session(session)
-        sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+        calendar = await sessions_for(AssetClass.NSE_EQUITY, session)
+        sessions = _CandleSessions(calendar)
         portfolios = [
             (row.id, row.strategy_code)
             for row in await session.scalars(
@@ -840,10 +1062,10 @@ async def run_models(
 
     awaiting: date | None = None
     if through is None:
-        today = clock.now().astimezone(IST).date()
-        bounds = sessions.session_bounds(today)
-        if bounds is not None and clock.now() >= bounds[1] and (latest is None or latest < today):
-            awaiting = today
+        night = serving_night(clock.now())
+        bounds = calendar.session_bounds(night)
+        if bounds is not None and clock.now() >= bounds[1] and (latest is None or latest < night):
+            awaiting = night
         through = latest
     by_code = {spec.code: spec for spec in (entrants if entrants is not None else ENTRANTS)}
     processed: list[SessionRun] = []

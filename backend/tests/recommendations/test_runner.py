@@ -201,7 +201,9 @@ async def test_a_split_on_the_fill_date_rescales_the_signal(
             dividend_amount=None,
             subject="Face value split from Rs 10 to Rs 2",
             created_at=NOW,
-            applied_at=None,
+            # The 08:45 applier has swept it (nothing held, so it only
+            # stamps the action): D1 may be booked (C1, T6-R11).
+            applied_at=ist(D1, 8, 45),
         )
     )
     strategy = Scripted(by_day({D0: [w(a, "0.5")]}))
@@ -560,15 +562,27 @@ async def test_the_book_names_the_listing_trading_that_day_before_the_migration(
     assert holding is not None and holding.instrument_id == old  # not migrated here
 
 
-@pytest.mark.parametrize("applied", [True, False])
-async def test_a_catch_up_across_an_action_already_applied_stops_for_a_person(
-    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession], applied: bool
+@pytest.mark.parametrize(
+    ("kind", "applied", "expected_runs", "expected_stop"),
+    [
+        # A split ex D3 already applied: D2 cannot be booked honestly.
+        ("split", True, [D0, D1], (D2, False)),
+        # The same split not yet applied: D2 books, D3 waits for the applier.
+        ("split", False, [D0, D1, D2], (D3, True)),
+        # A dividend ex D3 already applied, on a name D2 only holds: an early
+        # credit, not a stop (T6-R13). D3's own dividend is applied too.
+        ("dividend", True, [D0, D1, D2, D3], None),
+    ],
+)
+async def test_a_catch_up_across_an_applied_action(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    kind: str,
+    applied: bool,
+    expected_runs: list[date],
+    expected_stop: tuple[date, bool] | None,
 ) -> None:
-    """T6-R5: A is held after D1. D2 and D3 are booked late, after a
-    dividend going ex on D3 was already applied: booking D2 then would mix
-    the applier's view with D2's fills, so the portfolio stops,
-    non-retryably, at D2. The same action not yet applied (the ordinary
-    07:15 catch-up before the 08:45 applier) books both sessions."""
+    """T6-R5/T6-R11/T6-R13. A is held after D1; D2 and D3 are booked late."""
     a = await make_instrument(db_session)
     for day in (D0, D1, D2, D3):
         await make_bar(db_session, a, day, close="100")
@@ -583,10 +597,10 @@ async def test_a_catch_up_across_an_action_already_applied_stops_for_a_person(
             symbol="A",
             ex_date=D3,
             record_date=None,
-            kind="dividend",
-            price_factor=None,
-            dividend_amount=Decimal("5.0000"),
-            subject="Dividend - Rs 5 Per Share",
+            kind=kind,
+            price_factor=Decimal("0.2") if kind == "split" else None,
+            dividend_amount=Decimal("5.0000") if kind == "dividend" else None,
+            subject=kind,
             created_at=NOW,
             applied_at=ist(D3, 8, 45) if applied else None,
         )
@@ -594,14 +608,15 @@ async def test_a_catch_up_across_an_action_already_applied_stops_for_a_person(
     await db_session.commit()
 
     report = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
-    if applied:
-        [stop] = report.stopped
-        assert (stop.session_date, stop.retryable) == (D2, False)
-        assert "dividend" in stop.reason
-        assert await _run_dates(db_session, pid) == [D0, D1]
-    else:
+    assert await _run_dates(db_session, pid) == expected_runs
+    if expected_stop is None:
         assert report.stopped == ()
-        assert await _run_dates(db_session, pid) == [D0, D1, D2, D3]
+    else:
+        [stop] = report.stopped
+        assert (stop.session_date, stop.retryable) == expected_stop
+        assert ("manual replay" in stop.reason) is (not expected_stop[1])
+        assert ("waiting for the applier" in stop.reason) is expected_stop[1]
+        assert ("needs_replay=1" in report.detail()) is (not expected_stop[1])
 
 
 async def test_a_holding_already_migrated_past_the_session_stops_the_catch_up(
