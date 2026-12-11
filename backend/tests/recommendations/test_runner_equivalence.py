@@ -25,6 +25,7 @@ different units by design; the split and succession paths are pinned in
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -34,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from paperbull.platform.clock import IST
 from paperbull.recommendations.arena.models import ModelSignal
 from paperbull.recommendations.arena.runner import run_models
-from paperbull.research.backtest import DeclineReason, run_simulation
+from paperbull.research.backtest import BacktestRun, DeclineReason, run_simulation
 from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import RebalanceSchedule, TargetPosition
 from paperbull.trading.charge_repository import rates_for
@@ -107,25 +108,24 @@ def _strategy(ids: dict[str, int]) -> Scripted:
     return Scripted(picks, code="equivalence", rebalance=RebalanceSchedule.WEEKLY)
 
 
-async def test_the_runner_books_what_the_backtester_simulates(
-    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
-) -> None:
-    ids = await _seed(db_session)
+async def _run_both(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    make: Callable[[], Scripted],
+) -> tuple[BacktestRun, int, Scripted]:
     rates = await rates_for(db_session, DAYS[-1])
-    simulated = await run_simulation(
-        db_session, _strategy(ids), start=DAYS[0], end=DAYS[-1], rates=rates
-    )
+    simulated = await run_simulation(db_session, make(), start=DAYS[0], end=DAYS[-1], rates=rates)
     await db_session.rollback()
-
-    strategy = _strategy(ids)
+    strategy = make()
     spec = spec_for(strategy)
     pid = (await launch(db_session, [spec], DAYS[0]))[strategy.code]
     report = await run_models(db_sessionmaker, night_of(DAYS[-1]), entrants=[spec])
     assert report.stopped == ()
     assert [r.session_date for r in report.processed] == DAYS
-    assert strategy.calls == list(MONDAYS)
+    return simulated, pid, strategy
 
-    # ---- fills, fill for fill
+
+async def _fills_of(db_session: AsyncSession, pid: int) -> list[tuple[object, ...]]:
     booked = (
         await db_session.execute(
             select(Order, Fill, ModelSignal.reason)
@@ -135,7 +135,7 @@ async def test_the_runner_books_what_the_backtester_simulates(
             .order_by(Fill.filled_at, Order.id)
         )
     ).tuples()
-    live = [
+    return [
         (
             fill.filled_at.astimezone(IST).date(),
             order.instrument_id,
@@ -147,6 +147,35 @@ async def test_the_runner_books_what_the_backtester_simulates(
         )
         for order, fill, reason in booked
     ]
+
+
+async def _equity_matches(
+    db_session: AsyncSession, pid: int, simulated: BacktestRun, unpriced: set[date]
+) -> None:
+    snapshots = {
+        snap.snapshot_date: snap
+        for snap in await db_session.scalars(
+            select(PortfolioSnapshot).where(PortfolioSnapshot.portfolio_id == pid)
+        )
+    }
+    assert sorted(snapshots) == [d for d in DAYS if d not in unpriced]
+    curve = dict(simulated.equity_curve)
+    for day, snap in snapshots.items():
+        assert snap.total_value.quantize(Decimal("0.01")) == curve[day], day
+    last = snapshots[DAYS[-1]]
+    final_cash = curve[DAYS[-1]] - (last.total_value - last.cash)
+    assert await balance(db_session, pid) == final_cash
+
+
+async def test_the_runner_books_what_the_backtester_simulates(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    ids = await _seed(db_session)
+    simulated, pid, strategy = await _run_both(db_session, db_sessionmaker, lambda: _strategy(ids))
+    assert strategy.calls == list(MONDAYS)
+
+    # ---- fills, fill for fill
+    live = await _fills_of(db_session, pid)
     expected = [
         (f.trade_date, f.instrument_id, f.side, f.qty, f.price, f.charge, f.reason)
         for f in simulated.fills
@@ -198,17 +227,48 @@ async def test_the_runner_books_what_the_backtester_simulates(
         DeclineReason.DONT_CHASE,
     }
 
-    # ---- equity, day by day, and the final cash
-    snapshots = {
-        snap.snapshot_date: snap
-        for snap in await db_session.scalars(
-            select(PortfolioSnapshot).where(PortfolioSnapshot.portfolio_id == pid)
+    # ---- equity, day by day, and the final cash (B is unpriced on i=6)
+    await _equity_matches(db_session, pid, simulated, {DAYS[6]})
+
+
+async def test_the_runner_matches_the_backtester_rebalancing_daily(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """The weekly case above cannot see *when* equity is read: under a
+    weekly cadence with a next-open fill, no rebalance session ever has
+    fills of its own, so equity before and after them is the same number
+    (Task 6 sabotage 2 did not fire on it). Daily, every rebalance follows
+    the same session's fills, and sizing on equity before them changes the
+    next day's resize quantities."""
+    ids = await _seed(db_session)
+    weights = ("0.30", "0.34", "0.26")
+
+    def make() -> Scripted:
+        async def picks(as_of: date, data: PointInTimeData) -> list[TargetPosition]:
+            i = DAYS.index(as_of)
+            return [w(ids["A"], weights[i % 3]), w(ids["C"], weights[(i + 1) % 3])]
+
+        return Scripted(picks, code="daily_equivalence", rebalance=RebalanceSchedule.DAILY)
+
+    simulated, pid, strategy = await _run_both(db_session, db_sessionmaker, make)
+    assert strategy.calls == DAYS
+    expected = [
+        (f.trade_date, f.instrument_id, f.side, f.qty, f.price, f.charge, f.reason)
+        for f in simulated.fills
+    ]
+    assert await _fills_of(db_session, pid) == expected
+    assert len(expected) >= 20  # A and C resized on most of the 14 fill days
+    declined = list(
+        await db_session.scalars(
+            select(ModelSignal).where(
+                ModelSignal.portfolio_id == pid, ModelSignal.status == "declined"
+            )
         )
-    }
-    assert sorted(snapshots) == [d for i, d in enumerate(DAYS) if i != 6]  # B unpriced on i=6
-    curve = dict(simulated.equity_curve)
-    for day, snap in snapshots.items():
-        assert snap.total_value.quantize(Decimal("0.01")) == curve[day], day
-    last = snapshots[DAYS[-1]]
-    final_cash = curve[DAYS[-1]] - (last.total_value - last.cash)
-    assert await balance(db_session, pid) == final_cash
+    )
+    assert sorted(
+        (r.fill_date, r.instrument_id, str(r.decline_reason), r.qty, r.held_at_decline)
+        for r in declined
+    ) == sorted(
+        (d.trade_date, d.instrument_id, d.reason, d.qty, d.held) for d in simulated.declines
+    )
+    await _equity_matches(db_session, pid, simulated, set())

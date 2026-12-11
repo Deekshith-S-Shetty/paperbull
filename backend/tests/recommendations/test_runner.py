@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.sessions import AssetClass, sessions_for
-from paperbull.platform.clock import FakeClock
+from paperbull.platform.clock import IST, FakeClock
 from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.recommendations.arena.models import ArenaModelRun, ModelSignal
 from paperbull.recommendations.arena.runner import plan_signal, run_models
@@ -53,7 +53,9 @@ HALF_AT_100 = Decimal("4877")
 #: ₹100.06 for ₹4,87,992.62 plus about ₹580 of charges, so D1's equity is
 #: about ₹9,99,128 and the target becomes floor(499,564 / 102.51) = 4,873:
 #: D2 trims 4. After that the target stays 4,873.
-FLAT_HALF_FILLS = [("buy", Decimal("4877")), ("sell", Decimal("4"))]
+FLAT_HALF_FILLS = [(D1, "buy", Decimal("4877")), (D2, "sell", Decimal("4"))]
+#: Sized on equity *before* D1's fill (₹10,00,000) the D1 target would stay
+#: 4,877 and the trim would slip to D3: the date is the witness.
 
 
 async def _rows(db: AsyncSession, portfolio_id: int) -> list[ModelSignal]:
@@ -297,7 +299,10 @@ async def test_missed_sessions_run_in_order_and_a_rerun_does_nothing(
     assert again.stopped == ()
     assert await _run_dates(db_session, pid) == [D0, D1, D2, D3, D4]
     assert len(await _rows(db_session, pid)) == signals
-    assert [(o.side, o.qty) for o, _f in await _fills(db_session, pid)] == FLAT_HALF_FILLS
+    assert [
+        (f.filled_at.astimezone(IST).date(), o.side, o.qty)
+        for o, f in await _fills(db_session, pid)
+    ] == FLAT_HALF_FILLS
 
 
 async def test_concurrent_runs_book_each_session_once(
@@ -329,7 +334,10 @@ async def test_concurrent_runs_book_each_session_once(
     booked = sorted(r.session_date for report in reports for r in report.processed)
     assert booked == [D0, D1, D2, D3, D4]
     assert await _run_dates(db_session, pid) == [D0, D1, D2, D3, D4]
-    assert [(o.side, o.qty) for o, _f in await _fills(db_session, pid)] == FLAT_HALF_FILLS
+    assert [
+        (f.filled_at.astimezone(IST).date(), o.side, o.qty)
+        for o, f in await _fills(db_session, pid)
+    ] == FLAT_HALF_FILLS
 
 
 async def test_a_catch_up_across_a_bucket_boundary_rebalances_once_per_bucket(
