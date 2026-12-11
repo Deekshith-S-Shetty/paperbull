@@ -317,13 +317,15 @@ async def book_and_equity(
     total = cash
     book: dict[int, Decimal] = {}
     for holding in await _open_holdings(session, portfolio_id):
-        close = await _close_on_or_before(data, holding.instrument_id)
-        if close is not None:
-            total += holding.qty * close
         listing = await listing_on(session, holding.instrument_id, day)
         qty = holding.qty
         if listing != holding.instrument_id:
             qty = await _in_listing_shares(session, holding.instrument_id, qty, day)
+        # Valued in the book's own units: the listing's shares at the
+        # listing's (stitched, adjusted-at-`day`) close.
+        close = await _close_on_or_before(data, listing)
+        if close is not None:
+            total += qty * close
         book[listing] = book.get(listing, Decimal(0)) + qty
     return book, total.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
 

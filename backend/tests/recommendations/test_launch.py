@@ -6,9 +6,11 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from paperbull.config import Settings
 from paperbull.platform.clock import FakeClock
 from paperbull.recommendations.arena.launch import launch_models, preview_first_rebalance
 from paperbull.recommendations.arena.registry import ENTRANTS
@@ -17,6 +19,7 @@ from paperbull.research.pit import PointInTimeData
 from paperbull.research.strategy import RebalanceSchedule, TargetPosition
 from paperbull.trading.ledger import balance
 from paperbull.trading.models import CashLedgerEntry, Portfolio
+from tests.conftest import PgUrls
 from tests.recommendations.arena_fixtures import (
     Scripted,
     by_day,
@@ -131,3 +134,54 @@ async def test_the_preview_plans_a_fresh_book_without_writing(db_session: AsyncS
     assert [(o.instrument_id, o.side, o.qty) for o in plan.orders] == [(a, "buy", Decimal("4877"))]
     assert strategy.books == [frozenset()]
     assert await db_session.scalar(select(func.count()).select_from(Portfolio)) == 0
+
+
+async def test_the_clis_dry_run_by_default_and_write_when_asked(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`make arena-launch` / `make arena-run`: a dry run writes nothing; the
+    write launches the six and books what there is to book."""
+    from paperbull.recommendations.arena import launch as launch_module
+    from paperbull.recommendations.arena import runner as runner_module
+
+    monkeypatch.setattr(
+        "paperbull.config.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+    )
+    await launch_module._main(write=False)
+    assert "would_create" in capsys.readouterr().out
+    assert await db_session.scalar(select(func.count()).select_from(Portfolio)) == 0
+
+    await launch_module._main(write=True)
+    assert "# launched on" in capsys.readouterr().out
+    assert await db_session.scalar(select(func.count()).select_from(Portfolio)) == 6
+
+    await runner_module._main(write=False)
+    out = capsys.readouterr().out
+    assert "last_run=None" in out and "dry run" in out
+    await runner_module._main(write=True)
+    assert "sessions=0" in capsys.readouterr().out
+
+
+async def test_the_launch_dry_run_previews_each_entrant_on_the_latest_session(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from paperbull.recommendations.arena import launch as launch_module
+
+    monkeypatch.setattr(
+        "paperbull.config.get_settings", lambda: Settings(database_url=pg_urls.async_url)
+    )
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, date(2026, 1, 7), close="100")
+    await db_session.commit()
+    strategy = Scripted(by_day({date(2026, 1, 7): [w(a, "0.5")]}), code="preview")
+    monkeypatch.setattr(launch_module, "ENTRANTS", (spec_for(strategy),))
+    await launch_module._main(write=False)
+    out = capsys.readouterr().out
+    assert "preview on 2026-01-07: 1 orders" in out
+    assert "qty=4877" in out

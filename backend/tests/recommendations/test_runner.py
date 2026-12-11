@@ -629,3 +629,198 @@ async def test_a_holding_already_migrated_past_the_session_stops_the_catch_up(
     assert (stop.session_date, stop.retryable) == (D2, False)
     assert "succession" in stop.reason
     assert await _run_dates(db_session, pid) == [D0, D1]
+
+
+async def test_a_sell_whose_holding_awaits_its_migration_stops_retryably(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T1-R1, the fill side. A removal of OLD signalled on D1 is re-pointed
+    to NEW, effective D2; the holding is still on OLD (the engine has not
+    migrated it). The runner does not migrate holdings itself: it stops the
+    portfolio retryably at D2 until the engine's migration runs."""
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    await make_bar(db_session, old, D0, close="100")
+    await make_bar(db_session, old, D1, close="100")
+    await make_bar(db_session, new, D2, close="100")
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D2)
+    strategy = Scripted(by_day({D0: [w(old, "0.5")]}))  # D1 selects nothing
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(D2), entrants=[spec])
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D2, True)
+    assert "migration" in stop.reason
+    assert "retry[" in report.detail()
+    assert await _run_dates(db_session, pid) == [D0, D1]
+    removal = next(s for s in await _rows(db_session, pid) if s.signal_date == D1)
+    assert (removal.instrument_id, removal.status) == (old, "pending")  # rolled back whole
+
+
+async def test_the_book_converts_an_unmigrated_holding_through_the_switch_factor(
+    db_session: AsyncSession,
+) -> None:
+    """T1-R1 with a factor: 4,877 OLD at a 1:5 switch (factor 0.2) is
+    4,877 / 0.2 = 24,385 NEW in the book, as the migration would make it."""
+    from paperbull.recommendations.arena.runner import book_and_equity
+
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    await make_bar(db_session, old, D0, close="100")
+    await make_bar(db_session, new, D1, close="20")
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D1, factor="0.2")
+    strategy = Scripted(by_day({}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+    db_session.add(
+        Holding(
+            portfolio_id=pid,
+            instrument_id=old,
+            qty=Decimal("4877"),
+            avg_cost=Decimal("100.0000"),
+            realised_pnl=Decimal("0.00"),
+            opened_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    await db_session.flush()
+    book, equity = await book_and_equity(db_session, pid, D1)
+    assert book == {new: Decimal("24385.00000000")}
+    # Valued in NEW's shares at NEW's close: 1,000,000 + 24,385 x 20.
+    assert equity == Decimal("1487700.00")
+
+
+async def test_carry_signal_rescales_whole_positions_and_follows_a_factored_switch(
+    db_session: AsyncSession,
+) -> None:
+    """R-H, `carry_signal` directly. A whole-position sell keeps its
+    fractional rescale (the fill reads the holding anyway); a fixed buy
+    across a factored switch is re-pointed and rescaled, its limit rounded
+    down; a switch effective by the signal date is not followed again."""
+    from paperbull.recommendations.arena.runner import carry_signal
+
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    held = await make_instrument(db_session)
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D2, factor="0.4")
+    db_session.add(
+        CorporateAction(
+            instrument_id=held,
+            isin="INEYYYYYYYYY",
+            symbol="H",
+            ex_date=D2,
+            record_date=None,
+            kind="bonus",
+            price_factor=Decimal("0.4"),
+            dividend_amount=None,
+            subject="Bonus 3:2",
+            created_at=NOW,
+            applied_at=None,
+        )
+    )
+    await db_session.flush()
+
+    sell = ModelSignal(
+        portfolio_id=1,
+        signal_date=D1,
+        fill_date=D2,
+        instrument_id=held,
+        side="sell",
+        qty=Decimal("5"),
+        whole_position=True,
+        reason="removal",
+        reference_close=None,
+        dont_chase_limit=None,
+        status="pending",
+    )
+    carried = await carry_signal(db_session, sell, D2)
+    assert (carried.instrument_id, carried.qty, carried.limit) == (held, Decimal("12.5"), None)
+
+    buy = ModelSignal(
+        portfolio_id=1,
+        signal_date=D1,
+        fill_date=D2,
+        instrument_id=old,
+        side="buy",
+        qty=Decimal("5"),
+        whole_position=False,
+        reason="entry",
+        reference_close=Decimal("100.0000"),
+        dont_chase_limit=Decimal("102.0050"),
+        status="pending",
+    )
+    carried = await carry_signal(db_session, buy, D2)
+    # 5 / 0.4 = 12.5 -> 12 whole shares; 102.0050 x 0.4 = 40.802 -> 40.8020.
+    assert (carried.instrument_id, carried.qty, carried.reference_close, carried.limit) == (
+        new,
+        Decimal("12"),
+        Decimal("40.0000"),
+        Decimal("40.8020"),
+    )
+    late = ModelSignal(
+        portfolio_id=1,
+        signal_date=D2,
+        fill_date=D3,
+        instrument_id=old,
+        side="buy",
+        qty=Decimal("5"),
+        whole_position=False,
+        reason="entry",
+        reference_close=None,
+        dont_chase_limit=None,
+        status="pending",
+    )
+    carried = await carry_signal(db_session, late, D3)
+    assert (carried.instrument_id, carried.qty) == (old, Decimal("5"))
+
+
+async def test_two_listings_of_one_company_in_one_selection_are_refused(
+    db_session: AsyncSession,
+) -> None:
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D1)
+    with pytest.raises(ValueError, match="one company"):
+        await plan_signal(
+            db_session,
+            Scripted(by_day({D1: [w(old, "0.3"), w(new, "0.3")]})),
+            day=D1,
+            book={},
+            equity=Decimal("1000000.00"),
+        )
+
+
+async def test_a_portfolio_with_no_runnable_entrant_is_reported_not_run(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    a = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    strategy = Scripted(by_day({}), code="retired")
+    await launch(db_session, [spec_for(strategy)], D0)
+    report = await run_models(db_sessionmaker, night_of(D0), entrants=[])
+    [stop] = report.stopped
+    assert (stop.strategy_code, stop.retryable, stop.reason) == (
+        "retired",
+        False,
+        "no runnable entrant",
+    )
+    assert "STOP[retired@None]" in report.detail()
+
+
+async def test_an_empty_candle_table_reports_nothing_to_run(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    report = await run_models(db_sessionmaker, FakeClock(ist(D0, 7, 15)), entrants=[])
+    assert (report.processed, report.stopped, report.through) == ((), (), None)
