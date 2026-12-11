@@ -550,3 +550,74 @@ async def test_the_book_names_the_listing_trading_that_day_before_the_migration(
     assert strategy.books == [frozenset(), frozenset({new})]
     holding = await db_session.scalar(select(Holding).where(Holding.portfolio_id == pid))
     assert holding is not None and holding.instrument_id == old  # not migrated here
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_a_catch_up_across_an_action_already_applied_stops_for_a_person(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession], applied: bool
+) -> None:
+    """T6-R5: A is held after D1. D2 and D3 are booked late, after a
+    dividend going ex on D3 was already applied: booking D2 then would mix
+    the applier's view with D2's fills, so the portfolio stops,
+    non-retryably, at D2. The same action not yet applied (the ordinary
+    07:15 catch-up before the 08:45 applier) books both sessions."""
+    a = await make_instrument(db_session)
+    for day in (D0, D1, D2, D3):
+        await make_bar(db_session, a, day, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")]}), rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    db_session.add(
+        CorporateAction(
+            instrument_id=a,
+            isin="INEXXXXXXXXX",
+            symbol="A",
+            ex_date=D3,
+            record_date=None,
+            kind="dividend",
+            price_factor=None,
+            dividend_amount=Decimal("5.0000"),
+            subject="Dividend - Rs 5 Per Share",
+            created_at=NOW,
+            applied_at=ist(D3, 8, 45) if applied else None,
+        )
+    )
+    await db_session.commit()
+
+    report = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
+    if applied:
+        [stop] = report.stopped
+        assert (stop.session_date, stop.retryable) == (D2, False)
+        assert "dividend" in stop.reason
+        assert await _run_dates(db_session, pid) == [D0, D1]
+    else:
+        assert report.stopped == ()
+        assert await _run_dates(db_session, pid) == [D0, D1, D2, D3]
+
+
+async def test_a_holding_already_migrated_past_the_session_stops_the_catch_up(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T6-R5, successions: the book already holds NEW, the successor of a
+    switch effective D3. Booking D2 after that would be booking a session
+    the engine has already migrated past."""
+    other = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    for day in (D0, D1, D2, D3):
+        await make_bar(db_session, new, day, close="100")
+    strategy = Scripted(by_day({D0: [w(new, "0.5")]}), rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], D0))[strategy.code]
+    await run_models(db_sessionmaker, night_of(D1), through=D1, entrants=[spec])
+    other_row = await db_session.get(Instrument, other)
+    new_row = await db_session.get(Instrument, new)
+    assert other_row is not None and new_row is not None
+    await make_succession(db_session, other_row, new_row, D3)
+    await db_session.commit()
+
+    report = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D2, False)
+    assert "succession" in stop.reason
+    assert await _run_dates(db_session, pid) == [D0, D1]
