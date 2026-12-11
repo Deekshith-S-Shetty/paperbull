@@ -42,12 +42,14 @@ book each session once. One portfolio's stop never stops another.
 **Stops.** `RunnerStop(retryable=True)` leaves the session unprocessed for
 the next tick: a due entrant with no mood (`research.pit.MoodUnavailable`,
 T2-R9/R-C), a holding still on a superseded listing whose migration has not
-run. `retryable=False` is a condition no retry can clear, such as a catch-up
+run, an action going ex by D that the applier has not applied yet (T6-R11),
+an open gapping beyond 20 % with no action on file (T6-R16).
+`retryable=False` is a condition no retry can clear, such as a catch-up
 across a corporate action the engine has already applied (T6-R5), or an
 entrant bug (an exit triple, an index). Both are reported in `RunReport`;
 the worker task turns any stop into a failed `job_runs` row.
 
-The rulings this module makes are T6-R1 to T6-R10 in
+The rulings this module makes are T6-R1 to T6-R19 in
 `docs/superpowers/notes/2026-12-09-m3e-rulings.md`.
 """
 
