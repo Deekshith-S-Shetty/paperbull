@@ -270,6 +270,7 @@ async def test_the_curve_stops_at_the_last_session_the_runner_booked(
     live = await live_result(db_session, pid)
 
     assert [day for day, _v in live.curve] == [D0, D1]
+    assert (live.first_session, live.last_session) == (D0, D1)
     assert live.return_since_launch == Decimal("0.0100000000")
 
 
@@ -282,6 +283,7 @@ async def test_a_portfolio_the_runner_has_not_booked_has_no_live_record(
     live = await live_result(db_session, pid)
 
     assert live.curve == ()
+    assert (live.first_session, live.last_session) == (None, None)
     assert live.result is None
     assert live.live_months == 0
     assert live.return_since_launch is None

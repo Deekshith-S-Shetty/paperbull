@@ -36,6 +36,7 @@ from paperbull.recommendations.arena.repository import (
 )
 from paperbull.research.strategy import Horizon, RebalanceSchedule, TargetPosition
 from paperbull.trading.models import Portfolio, PortfolioSnapshot
+from tests.conftest import PgUrls
 from tests.recommendations.arena_fixtures import ist
 from tests.recommendations.test_live import _booked
 
@@ -472,3 +473,39 @@ async def test_a_dry_run_writes_nothing_and_a_disabled_strategy_does_not_stand(
 async def test_an_unknown_basis_is_refused(db_session: AsyncSession) -> None:
     with pytest.raises(ValueError, match="basis"):
         await evaluate(db_session, CLOCK, basis="weekly", write=False, settings=WINDOW_2022)
+
+
+# --------------------------------------------------------------------- CLI --
+
+
+async def test_the_cli_dry_run_prints_and_writes_nothing_and_write_commits(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`make arena-champions` is the controller's O3 path. `evaluate` only
+    flushes (T4-R1), so the CLI's own commit is what makes `WRITE=1` stick:
+    the rows are read back here on another connection."""
+    from paperbull.recommendations.arena import champions as module
+
+    await _store(db_session, "nifty200_mom30", cagr="0.10", drawdown="0.30")
+    await _store(db_session, "clenow_momentum", cagr="0.0125", drawdown="0.17")
+    await db_session.commit()
+    monkeypatch.setattr(
+        module,
+        "get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_ranking_window="2022"),
+    )
+
+    await module._main(write=False, basis="walk_forward")
+    dry = capsys.readouterr().out
+    assert "positional default    -> clenow_momentum" in dry
+    assert "positional max_return -> nifty200_mom30" in dry
+    assert "dry run (READ ONLY)" in dry
+    assert await db_session.scalar(select(func.count()).select_from(StrategyChampion)) == 0
+
+    await module._main(write=True, basis="walk_forward")
+    assert "dry run" not in capsys.readouterr().out
+    await db_session.rollback()  # a fresh snapshot of the committed rows
+    assert await db_session.scalar(select(func.count()).select_from(StrategyChampion)) == 6
