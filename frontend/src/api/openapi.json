@@ -1,6 +1,51 @@
 {
   "components": {
     "schemas": {
+      "ArenaOut": {
+        "properties": {
+          "curves": {
+            "$ref": "#/components/schemas/CurvesOut"
+          },
+          "extended": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExtendedOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "ranking": {
+            "title": "Ranking",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/RowOut"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "window": {
+            "$ref": "#/components/schemas/WindowOut"
+          }
+        },
+        "required": [
+          "mode",
+          "ranking",
+          "window",
+          "rows",
+          "curves",
+          "extended"
+        ],
+        "title": "ArenaOut",
+        "type": "object"
+      },
       "AuthOut": {
         "properties": {
           "csrf_token": {
@@ -42,6 +87,29 @@
           "indexed"
         ],
         "title": "BenchmarkPointOut",
+        "type": "object"
+      },
+      "CalendarReturnOut": {
+        "properties": {
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "return_pct": {
+            "title": "Return Pct",
+            "type": "string"
+          },
+          "year": {
+            "title": "Year",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "year",
+          "return_pct",
+          "partial"
+        ],
+        "title": "CalendarReturnOut",
         "type": "object"
       },
       "CandleOut": {
@@ -178,6 +246,83 @@
         "title": "Credentials",
         "type": "object"
       },
+      "CurvePointOut": {
+        "properties": {
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "value"
+        ],
+        "title": "CurvePointOut",
+        "type": "object"
+      },
+      "CurveSeriesOut": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/CurvePointOut"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "points"
+        ],
+        "title": "CurveSeriesOut",
+        "type": "object"
+      },
+      "CurvesOut": {
+        "properties": {
+          "base_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Date"
+          },
+          "benchmark": {
+            "items": {
+              "$ref": "#/components/schemas/CurvePointOut"
+            },
+            "title": "Benchmark",
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/CurveSeriesOut"
+            },
+            "title": "Series",
+            "type": "array"
+          }
+        },
+        "required": [
+          "base_date",
+          "series",
+          "benchmark"
+        ],
+        "title": "CurvesOut",
+        "type": "object"
+      },
       "DataFreshnessOut": {
         "properties": {
           "candles_on_latest_date": {
@@ -217,6 +362,29 @@
           "flagged_last_7d"
         ],
         "title": "DataFreshnessOut",
+        "type": "object"
+      },
+      "DeclineSummaryOut": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "held_positive": {
+            "title": "Held Positive",
+            "type": "boolean"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "held_positive",
+          "count"
+        ],
+        "title": "DeclineSummaryOut",
         "type": "object"
       },
       "ExitPlanIn": {
@@ -318,6 +486,26 @@
           "updated_at"
         ],
         "title": "ExitPlanOut",
+        "type": "object"
+      },
+      "ExtendedOut": {
+        "properties": {
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/RowOut"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "window": {
+            "$ref": "#/components/schemas/WindowOut"
+          }
+        },
+        "required": [
+          "window",
+          "rows"
+        ],
+        "title": "ExtendedOut",
         "type": "object"
       },
       "FeedOut": {
@@ -474,104 +662,6 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
-      "HoldingOut": {
-        "properties": {
-          "avg_cost": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Avg Cost",
-            "type": "string"
-          },
-          "data_quality": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Data Quality"
-          },
-          "instrument_id": {
-            "title": "Instrument Id",
-            "type": "integer"
-          },
-          "is_suspended": {
-            "title": "Is Suspended",
-            "type": "boolean"
-          },
-          "last_price": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Price"
-          },
-          "market_value": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Market Value"
-          },
-          "opened_at": {
-            "format": "date-time",
-            "title": "Opened At",
-            "type": "string"
-          },
-          "qty": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Qty",
-            "type": "string"
-          },
-          "realised_pnl": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Realised Pnl",
-            "type": "string"
-          },
-          "symbol": {
-            "title": "Symbol",
-            "type": "string"
-          },
-          "unrealised_pnl": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Unrealised Pnl"
-          }
-        },
-        "required": [
-          "instrument_id",
-          "symbol",
-          "qty",
-          "avg_cost",
-          "realised_pnl",
-          "last_price",
-          "market_value",
-          "unrealised_pnl",
-          "data_quality",
-          "is_suspended",
-          "opened_at"
-        ],
-        "title": "HoldingOut",
-        "type": "object"
-      },
       "InstrumentOut": {
         "properties": {
           "asset_class": {
@@ -719,6 +809,146 @@
           "detail"
         ],
         "title": "JobRunOut",
+        "type": "object"
+      },
+      "LatestRebalanceOut": {
+        "properties": {
+          "signal_date": {
+            "format": "date",
+            "title": "Signal Date",
+            "type": "string"
+          },
+          "signals": {
+            "items": {
+              "$ref": "#/components/schemas/SignalOut"
+            },
+            "title": "Signals",
+            "type": "array"
+          }
+        },
+        "required": [
+          "signal_date",
+          "signals"
+        ],
+        "title": "LatestRebalanceOut",
+        "type": "object"
+      },
+      "LiveSummaryOut": {
+        "properties": {
+          "cagr": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cagr"
+          },
+          "cost_drag": {
+            "title": "Cost Drag",
+            "type": "string"
+          },
+          "holds_cash": {
+            "title": "Holds Cash",
+            "type": "boolean"
+          },
+          "launched_on": {
+            "format": "date",
+            "title": "Launched On",
+            "type": "string"
+          },
+          "live_months": {
+            "title": "Live Months",
+            "type": "integer"
+          },
+          "max_drawdown": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Drawdown"
+          },
+          "portfolio_id": {
+            "title": "Portfolio Id",
+            "type": "integer"
+          },
+          "recovered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered"
+          },
+          "recovery_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Days"
+          },
+          "return_since_launch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Return Since Launch"
+          },
+          "sharpe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sharpe"
+          },
+          "volatility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volatility"
+          }
+        },
+        "required": [
+          "portfolio_id",
+          "launched_on",
+          "live_months",
+          "return_since_launch",
+          "cagr",
+          "max_drawdown",
+          "recovery_days",
+          "recovered",
+          "volatility",
+          "sharpe",
+          "cost_drag",
+          "holds_cash"
+        ],
+        "title": "LiveSummaryOut",
         "type": "object"
       },
       "MarketMoodOut": {
@@ -1520,6 +1750,247 @@
         "title": "QuotesOut",
         "type": "object"
       },
+      "RowOut": {
+        "properties": {
+          "cagr": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cagr"
+          },
+          "champion_since": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Champion Since"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "constraint_met": {
+            "title": "Constraint Met",
+            "type": "boolean"
+          },
+          "cost_drag": {
+            "title": "Cost Drag",
+            "type": "string"
+          },
+          "holds_cash": {
+            "title": "Holds Cash",
+            "type": "boolean"
+          },
+          "horizon": {
+            "title": "Horizon",
+            "type": "string"
+          },
+          "is_benchmark": {
+            "title": "Is Benchmark",
+            "type": "boolean"
+          },
+          "is_champion": {
+            "title": "Is Champion",
+            "type": "boolean"
+          },
+          "live_months": {
+            "title": "Live Months",
+            "type": "integer"
+          },
+          "max_drawdown": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Drawdown"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rank"
+          },
+          "recovered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered"
+          },
+          "recovery_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Days"
+          },
+          "return_since_launch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Return Since Launch"
+          },
+          "sharpe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sharpe"
+          },
+          "trades": {
+            "title": "Trades",
+            "type": "integer"
+          },
+          "turnover": {
+            "title": "Turnover",
+            "type": "string"
+          },
+          "volatility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volatility"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "horizon",
+          "is_benchmark",
+          "rank",
+          "cagr",
+          "return_since_launch",
+          "max_drawdown",
+          "recovery_days",
+          "recovered",
+          "volatility",
+          "sharpe",
+          "turnover",
+          "cost_drag",
+          "trades",
+          "constraint_met",
+          "is_champion",
+          "champion_since",
+          "holds_cash",
+          "live_months"
+        ],
+        "title": "RowOut",
+        "type": "object"
+      },
+      "SignalOut": {
+        "properties": {
+          "decline_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decline Reason"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "qty": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qty"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "side": {
+            "title": "Side",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "weight": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "side",
+          "status",
+          "reason",
+          "qty",
+          "weight",
+          "decline_reason"
+        ],
+        "title": "SignalOut",
+        "type": "object"
+      },
       "SnapshotPointOut": {
         "properties": {
           "cash": {
@@ -1575,6 +2046,82 @@
           "indexed"
         ],
         "title": "SnapshotPointOut",
+        "type": "object"
+      },
+      "StrategyDetailOut": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "holdings": {
+            "items": {
+              "$ref": "#/components/schemas/paperbull__recommendations__arena__routes__HoldingOut"
+            },
+            "title": "Holdings",
+            "type": "array"
+          },
+          "horizon": {
+            "title": "Horizon",
+            "type": "string"
+          },
+          "is_benchmark": {
+            "title": "Is Benchmark",
+            "type": "boolean"
+          },
+          "latest_rebalance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LatestRebalanceOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "live": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LiveSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rebalance": {
+            "title": "Rebalance",
+            "type": "string"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/WindowRowOut"
+            },
+            "title": "Windows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "description",
+          "horizon",
+          "rebalance",
+          "is_benchmark",
+          "windows",
+          "live",
+          "holdings",
+          "latest_rebalance"
+        ],
+        "title": "StrategyDetailOut",
         "type": "object"
       },
       "SystemStatusOut": {
@@ -1697,6 +2244,274 @@
         ],
         "title": "WatchlistItemOut",
         "type": "object"
+      },
+      "WindowOut": {
+        "properties": {
+          "end": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          }
+        },
+        "required": [
+          "kind",
+          "start",
+          "end"
+        ],
+        "title": "WindowOut",
+        "type": "object"
+      },
+      "WindowRowOut": {
+        "properties": {
+          "cagr": {
+            "title": "Cagr",
+            "type": "string"
+          },
+          "calendar_returns": {
+            "items": {
+              "$ref": "#/components/schemas/CalendarReturnOut"
+            },
+            "title": "Calendar Returns",
+            "type": "array"
+          },
+          "cost_drag": {
+            "title": "Cost Drag",
+            "type": "string"
+          },
+          "declines": {
+            "items": {
+              "$ref": "#/components/schemas/DeclineSummaryOut"
+            },
+            "title": "Declines",
+            "type": "array"
+          },
+          "holds_cash": {
+            "title": "Holds Cash",
+            "type": "boolean"
+          },
+          "max_drawdown": {
+            "title": "Max Drawdown",
+            "type": "string"
+          },
+          "oos_end": {
+            "format": "date",
+            "title": "Oos End",
+            "type": "string"
+          },
+          "oos_start": {
+            "format": "date",
+            "title": "Oos Start",
+            "type": "string"
+          },
+          "recovered": {
+            "title": "Recovered",
+            "type": "boolean"
+          },
+          "recovery_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Days"
+          },
+          "sharpe": {
+            "title": "Sharpe",
+            "type": "string"
+          },
+          "trades": {
+            "title": "Trades",
+            "type": "integer"
+          },
+          "turnover": {
+            "title": "Turnover",
+            "type": "string"
+          },
+          "volatility": {
+            "title": "Volatility",
+            "type": "string"
+          },
+          "window_kind": {
+            "title": "Window Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "window_kind",
+          "oos_start",
+          "oos_end",
+          "cagr",
+          "max_drawdown",
+          "recovery_days",
+          "recovered",
+          "volatility",
+          "sharpe",
+          "turnover",
+          "cost_drag",
+          "trades",
+          "holds_cash",
+          "calendar_returns",
+          "declines"
+        ],
+        "title": "WindowRowOut",
+        "type": "object"
+      },
+      "paperbull__recommendations__arena__routes__HoldingOut": {
+        "properties": {
+          "avg_cost": {
+            "title": "Avg Cost",
+            "type": "string"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "qty": {
+            "title": "Qty",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "name",
+          "qty",
+          "avg_cost"
+        ],
+        "title": "HoldingOut",
+        "type": "object"
+      },
+      "paperbull__trading__routes__HoldingOut": {
+        "properties": {
+          "avg_cost": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Avg Cost",
+            "type": "string"
+          },
+          "data_quality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Quality"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "is_suspended": {
+            "title": "Is Suspended",
+            "type": "boolean"
+          },
+          "last_price": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Price"
+          },
+          "market_value": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Market Value"
+          },
+          "opened_at": {
+            "format": "date-time",
+            "title": "Opened At",
+            "type": "string"
+          },
+          "qty": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Qty",
+            "type": "string"
+          },
+          "realised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Realised Pnl",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "unrealised_pnl": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unrealised Pnl"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "qty",
+          "avg_cost",
+          "realised_pnl",
+          "last_price",
+          "market_value",
+          "unrealised_pnl",
+          "data_quality",
+          "is_suspended",
+          "opened_at"
+        ],
+        "title": "HoldingOut",
+        "type": "object"
       }
     }
   },
@@ -1706,6 +2521,111 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/arena": {
+      "get": {
+        "operationId": "get_arena_api_v1_arena_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "horizon",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "title": "Horizon",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ranking",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "Ranking",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "default": "backtest",
+              "title": "Mode",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArenaOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Arena",
+        "tags": [
+          "arena"
+        ]
+      }
+    },
+    "/api/v1/arena/strategies/{code}": {
+      "get": {
+        "operationId": "get_arena_strategy_api_v1_arena_strategies__code__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "title": "Code",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyDetailOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Arena Strategy",
+        "tags": [
+          "arena"
+        ]
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "operationId": "login_api_v1_auth_login_post",
@@ -2460,7 +3380,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/HoldingOut"
+                    "$ref": "#/components/schemas/paperbull__trading__routes__HoldingOut"
                   },
                   "title": "Response Get Holdings Api V1 Portfolios  Portfolio Id  Holdings Get",
                   "type": "array"

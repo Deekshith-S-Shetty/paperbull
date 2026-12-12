@@ -4,6 +4,40 @@
  */
 
 export interface paths {
+    "/api/v1/arena": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Arena */
+        get: operations["get_arena_api_v1_arena_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/arena/strategies/{code}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Arena Strategy */
+        get: operations["get_arena_strategy_api_v1_arena_strategies__code__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/login": {
         parameters: {
             query?: never;
@@ -515,6 +549,18 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** ArenaOut */
+        ArenaOut: {
+            curves: components["schemas"]["CurvesOut"];
+            extended: components["schemas"]["ExtendedOut"] | null;
+            /** Mode */
+            mode: string;
+            /** Ranking */
+            ranking: string;
+            /** Rows */
+            rows: components["schemas"]["RowOut"][];
+            window: components["schemas"]["WindowOut"];
+        };
         /** AuthOut */
         AuthOut: {
             /** Csrf Token */
@@ -532,6 +578,15 @@ export interface components {
             date: string;
             /** Indexed */
             indexed: string;
+        };
+        /** CalendarReturnOut */
+        CalendarReturnOut: {
+            /** Partial */
+            partial: boolean;
+            /** Return Pct */
+            return_pct: string;
+            /** Year */
+            year: number;
         };
         /** CandleOut */
         CandleOut: {
@@ -587,6 +642,32 @@ export interface components {
             /** Password */
             password: string;
         };
+        /** CurvePointOut */
+        CurvePointOut: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Value */
+            value: string;
+        };
+        /** CurveSeriesOut */
+        CurveSeriesOut: {
+            /** Code */
+            code: string;
+            /** Points */
+            points: components["schemas"]["CurvePointOut"][];
+        };
+        /** CurvesOut */
+        CurvesOut: {
+            /** Base Date */
+            base_date: string | null;
+            /** Benchmark */
+            benchmark: components["schemas"]["CurvePointOut"][];
+            /** Series */
+            series: components["schemas"]["CurveSeriesOut"][];
+        };
         /** DataFreshnessOut */
         DataFreshnessOut: {
             /** Candles On Latest Date */
@@ -599,6 +680,15 @@ export interface components {
             latest_candle_date: string | null;
             /** Rejected Last 7D */
             rejected_last_7d: number;
+        };
+        /** DeclineSummaryOut */
+        DeclineSummaryOut: {
+            /** Count */
+            count: number;
+            /** Held Positive */
+            held_positive: boolean;
+            /** Reason */
+            reason: string;
         };
         /** ExitPlanIn */
         ExitPlanIn: {
@@ -622,6 +712,12 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** ExtendedOut */
+        ExtendedOut: {
+            /** Rows */
+            rows: components["schemas"]["RowOut"][];
+            window: components["schemas"]["WindowOut"];
         };
         /** FeedOut */
         FeedOut: {
@@ -670,34 +766,6 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
-        };
-        /** HoldingOut */
-        HoldingOut: {
-            /** Avg Cost */
-            avg_cost: string;
-            /** Data Quality */
-            data_quality: string | null;
-            /** Instrument Id */
-            instrument_id: number;
-            /** Is Suspended */
-            is_suspended: boolean;
-            /** Last Price */
-            last_price: string | null;
-            /** Market Value */
-            market_value: string | null;
-            /**
-             * Opened At
-             * Format: date-time
-             */
-            opened_at: string;
-            /** Qty */
-            qty: string;
-            /** Realised Pnl */
-            realised_pnl: string;
-            /** Symbol */
-            symbol: string;
-            /** Unrealised Pnl */
-            unrealised_pnl: string | null;
         };
         /** InstrumentOut */
         InstrumentOut: {
@@ -750,6 +818,46 @@ export interface components {
              * Format: date
              */
             trading_date: string;
+        };
+        /** LatestRebalanceOut */
+        LatestRebalanceOut: {
+            /**
+             * Signal Date
+             * Format: date
+             */
+            signal_date: string;
+            /** Signals */
+            signals: components["schemas"]["SignalOut"][];
+        };
+        /** LiveSummaryOut */
+        LiveSummaryOut: {
+            /** Cagr */
+            cagr: string | null;
+            /** Cost Drag */
+            cost_drag: string;
+            /** Holds Cash */
+            holds_cash: boolean;
+            /**
+             * Launched On
+             * Format: date
+             */
+            launched_on: string;
+            /** Live Months */
+            live_months: number;
+            /** Max Drawdown */
+            max_drawdown: string | null;
+            /** Portfolio Id */
+            portfolio_id: number;
+            /** Recovered */
+            recovered: boolean | null;
+            /** Recovery Days */
+            recovery_days: number | null;
+            /** Return Since Launch */
+            return_since_launch: string | null;
+            /** Sharpe */
+            sharpe: string | null;
+            /** Volatility */
+            volatility: string | null;
         };
         /** MarketMoodOut */
         MarketMoodOut: {
@@ -995,6 +1103,68 @@ export interface components {
             /** Quotes */
             quotes: components["schemas"]["QuoteOut"][];
         };
+        /** RowOut */
+        RowOut: {
+            /** Cagr */
+            cagr: string | null;
+            /** Champion Since */
+            champion_since: string | null;
+            /** Code */
+            code: string;
+            /** Constraint Met */
+            constraint_met: boolean;
+            /** Cost Drag */
+            cost_drag: string;
+            /** Holds Cash */
+            holds_cash: boolean;
+            /** Horizon */
+            horizon: string;
+            /** Is Benchmark */
+            is_benchmark: boolean;
+            /** Is Champion */
+            is_champion: boolean;
+            /** Live Months */
+            live_months: number;
+            /** Max Drawdown */
+            max_drawdown: string | null;
+            /** Name */
+            name: string;
+            /** Rank */
+            rank: number | null;
+            /** Recovered */
+            recovered: boolean | null;
+            /** Recovery Days */
+            recovery_days: number | null;
+            /** Return Since Launch */
+            return_since_launch: string | null;
+            /** Sharpe */
+            sharpe: string | null;
+            /** Trades */
+            trades: number;
+            /** Turnover */
+            turnover: string;
+            /** Volatility */
+            volatility: string | null;
+        };
+        /** SignalOut */
+        SignalOut: {
+            /** Decline Reason */
+            decline_reason: string | null;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Qty */
+            qty: string | null;
+            /** Reason */
+            reason: string;
+            /** Side */
+            side: string;
+            /** Status */
+            status: string;
+            /** Symbol */
+            symbol: string;
+            /** Weight */
+            weight: string | null;
+        };
         /** SnapshotPointOut */
         SnapshotPointOut: {
             /** Cash */
@@ -1014,6 +1184,27 @@ export interface components {
             total_value: string;
             /** Unrealised Pnl */
             unrealised_pnl: string;
+        };
+        /** StrategyDetailOut */
+        StrategyDetailOut: {
+            /** Code */
+            code: string;
+            /** Description */
+            description: string;
+            /** Holdings */
+            holdings: components["schemas"]["paperbull__recommendations__arena__routes__HoldingOut"][];
+            /** Horizon */
+            horizon: string;
+            /** Is Benchmark */
+            is_benchmark: boolean;
+            latest_rebalance: components["schemas"]["LatestRebalanceOut"] | null;
+            live: components["schemas"]["LiveSummaryOut"] | null;
+            /** Name */
+            name: string;
+            /** Rebalance */
+            rebalance: string;
+            /** Windows */
+            windows: components["schemas"]["WindowRowOut"][];
         };
         /** SystemStatusOut */
         SystemStatusOut: {
@@ -1063,6 +1254,95 @@ export interface components {
             /** Symbol */
             symbol: string;
         };
+        /** WindowOut */
+        WindowOut: {
+            /** End */
+            end: string | null;
+            /** Kind */
+            kind: string;
+            /** Start */
+            start: string | null;
+        };
+        /** WindowRowOut */
+        WindowRowOut: {
+            /** Cagr */
+            cagr: string;
+            /** Calendar Returns */
+            calendar_returns: components["schemas"]["CalendarReturnOut"][];
+            /** Cost Drag */
+            cost_drag: string;
+            /** Declines */
+            declines: components["schemas"]["DeclineSummaryOut"][];
+            /** Holds Cash */
+            holds_cash: boolean;
+            /** Max Drawdown */
+            max_drawdown: string;
+            /**
+             * Oos End
+             * Format: date
+             */
+            oos_end: string;
+            /**
+             * Oos Start
+             * Format: date
+             */
+            oos_start: string;
+            /** Recovered */
+            recovered: boolean;
+            /** Recovery Days */
+            recovery_days: number | null;
+            /** Sharpe */
+            sharpe: string;
+            /** Trades */
+            trades: number;
+            /** Turnover */
+            turnover: string;
+            /** Volatility */
+            volatility: string;
+            /** Window Kind */
+            window_kind: string;
+        };
+        /** HoldingOut */
+        paperbull__recommendations__arena__routes__HoldingOut: {
+            /** Avg Cost */
+            avg_cost: string;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Name */
+            name: string;
+            /** Qty */
+            qty: string;
+            /** Symbol */
+            symbol: string;
+        };
+        /** HoldingOut */
+        paperbull__trading__routes__HoldingOut: {
+            /** Avg Cost */
+            avg_cost: string;
+            /** Data Quality */
+            data_quality: string | null;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Is Suspended */
+            is_suspended: boolean;
+            /** Last Price */
+            last_price: string | null;
+            /** Market Value */
+            market_value: string | null;
+            /**
+             * Opened At
+             * Format: date-time
+             */
+            opened_at: string;
+            /** Qty */
+            qty: string;
+            /** Realised Pnl */
+            realised_pnl: string;
+            /** Symbol */
+            symbol: string;
+            /** Unrealised Pnl */
+            unrealised_pnl: string | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -1072,6 +1352,70 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_arena_api_v1_arena_get: {
+        parameters: {
+            query?: {
+                horizon?: string;
+                ranking?: string;
+                mode?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArenaOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_arena_strategy_api_v1_arena_strategies__code__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategyDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     login_api_v1_auth_login_post: {
         parameters: {
             query?: never;
@@ -1608,7 +1952,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HoldingOut"][];
+                    "application/json": components["schemas"]["paperbull__trading__routes__HoldingOut"][];
                 };
             };
             /** @description Validation Error */

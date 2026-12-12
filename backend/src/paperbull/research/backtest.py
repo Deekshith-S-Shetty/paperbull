@@ -359,7 +359,7 @@ from paperbull.market_data.instruments.successions import (
 from paperbull.market_data.sessions import AssetClass
 from paperbull.research.chains import average_turnover, canonical_ids, chain_at, member_on
 from paperbull.research.costs import slipped_price, trade_cost
-from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, to_float
+from paperbull.research.numeric import MONEY_SCALE, PRICE_SCALE, TRADING_DAYS_PER_YEAR, to_float
 from paperbull.research.pit import PointInTimeData, Since
 from paperbull.research.strategy import RebalanceSchedule, Strategy, TargetPosition
 from paperbull.trading.charges import ChargeRates
@@ -374,16 +374,11 @@ INITIAL_CASH = Decimal("1000000")
 DONT_CHASE_HEADROOM = Decimal("0.02")
 """§5.5: the don't-chase limit is "+2 % over reference"."""
 
-TRADING_DAYS_PER_YEAR = 252
-"""Annualisation is in **trading** days, not calendar days.
-
-The equity curve has one point per trading day, so a year is ~252 points.
-Annualising the same curve over 365 would inflate every CAGR by the ratio of
-the exponents -- a 253-day backtest would report `total^(365/252)` instead of
-`total` -- and `strategy_backtests.cagr` is compared directly against live
-paper-trading results, which are measured the same way.
-"""
-
+#: Moved to `research/numeric.py` (M3e Task 8, T8-R1): that module has no
+#: `vectorbt` import, and this one does (below), so a reader needing only
+#: the constant can avoid this module's heavy dependency. Imported here
+#: under its old name so every existing `from paperbull.research.backtest
+#: import TRADING_DAYS_PER_YEAR` call site keeps working unchanged.
 _YEAR_FREQ = f"{TRADING_DAYS_PER_YEAR} days"
 _FREQ = "1D"
 

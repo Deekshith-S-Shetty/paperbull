@@ -29,9 +29,11 @@ from paperbull.recommendations.arena.repository import (
     ModelSignalRow,
     SignalNotPending,
     StrategyRow,
+    all_strategies,
     amend_pending_signal,
     append_champion,
     decline_signal,
+    get_strategy,
     insert_signals,
     last_run_session,
     latest_backtests,
@@ -553,6 +555,31 @@ async def test_upsert_strategies_inserts_then_updates_in_place(db_session: Async
     ).one()
     assert row.name == "Nifty 200 Momentum 30 (renamed)"
     assert row.enabled is False
+
+
+async def test_get_strategy_returns_the_row_or_none(db_session: AsyncSession) -> None:
+    """M3e Task 8: the Arena API's 404 for an unknown code reads this as
+
+    `None`, never an exception -- the route decides what a missing row
+    means, this function only reports it."""
+    assert await get_strategy(db_session, "nifty200_mom30") is None
+    await upsert_strategies(db_session, [_strategy_row()], clock=CLOCK)
+    await db_session.commit()
+    row = await get_strategy(db_session, "nifty200_mom30")
+    assert row is not None
+    assert row.name == "Nifty200 Momentum 30"
+    assert await get_strategy(db_session, "does_not_exist") is None
+
+
+async def test_all_strategies_is_ordered_by_code(db_session: AsyncSession) -> None:
+    await upsert_strategies(
+        db_session,
+        [_strategy_row(code="nifty200_mom30"), _strategy_row(code="dual_momentum")],
+        clock=CLOCK,
+    )
+    await db_session.commit()
+    rows = await all_strategies(db_session)
+    assert [r.code for r in rows] == ["dual_momentum", "nifty200_mom30"]
 
 
 async def test_upsert_backtest_is_idempotent_on_the_unique_key(db_session: AsyncSession) -> None:

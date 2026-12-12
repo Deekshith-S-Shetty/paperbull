@@ -7,7 +7,7 @@ happened: a test that asks the code under test what the answer should be
 witnesses nothing.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -274,3 +274,130 @@ def test_curve_stats_is_a_frozen_dataclass_with_the_four_named_fields() -> None:
     assert isinstance(stats, CurveStats)
     with pytest.raises(AttributeError):
         stats.volatility = 0.5  # type: ignore[misc]
+
+
+# ------------------------------------------------------- cagr / drawdown / sharpe (T8-R2) --
+#
+# `TRADING_DAYS_PER_YEAR` is restated as the literal `252` throughout this
+# section, never imported from the module under test: test-discipline.md's
+# catalogue B ("an assertion that imports the constant under test") is
+# exactly the shape a `252 -> 365` mutation would hide behind otherwise.
+
+
+def test_cagr_is_the_annualised_total_return_hand_computed() -> None:
+    """253 points span exactly 252 return periods, so the exponent is 1:
+
+    CAGR is the bare total return, 200/100 - 1 = 1.0 (100%). The 251
+    interior points are irrelevant to CAGR by construction (it reads only
+    the first and last value and the period count) and are set to a value
+    with no drawdown, so this fixture also pins `max_drawdown == 0.0`,
+    `recovered is True` and `recovery_days is None` for free.
+    """
+    start = D(2024, 1, 1)
+    pairs: list[tuple[date, str]] = [(start, "100")]
+    for i in range(1, 252):
+        pairs.append((start + timedelta(days=i), "150"))
+    pairs.append((start + timedelta(days=252), "200"))
+    stats = curve_statistics(curve(*pairs))
+    assert len(pairs) == 253
+    assert stats.cagr == pytest.approx(1.0, rel=1e-12)
+    assert stats.max_drawdown == 0.0
+    assert stats.recovered is True
+    assert stats.recovery_days is None
+
+
+def test_cagr_on_a_losing_curve_is_negative_hand_computed() -> None:
+    """253 points, 100 -> 50: CAGR is 50/100 - 1 = -0.5 (the exponent is 1
+    again, same reasoning as above)."""
+    start = D(2024, 1, 1)
+    pairs = [(start + timedelta(days=i), "75") for i in range(253)]
+    pairs[0] = (start, "100")
+    pairs[-1] = (start + timedelta(days=252), "50")
+    stats = curve_statistics(curve(*pairs))
+    assert stats.cagr == pytest.approx(-0.5, rel=1e-12)
+
+
+def test_max_drawdown_is_the_running_peak_magnitude_hand_computed() -> None:
+    """100 -> 80 -> 100: the running peak is 100 throughout, so the drawdown
+    at the trough is (100-80)/100 = 0.2 exactly -- the same fixture
+    `test_a_v_shaped_drawdown_recovers_in_the_calendar_days_between_the_two_peaks`
+    uses for recovery, now also checked for its magnitude."""
+    c = curve(
+        (D(2024, 1, 1), "100"),
+        (D(2024, 1, 2), "80"),
+        (D(2024, 1, 3), "100"),
+    )
+    stats = curve_statistics(c)
+    assert stats.max_drawdown == pytest.approx(0.2, rel=1e-12)
+
+
+def test_max_drawdown_is_from_the_running_peak_not_the_starting_value() -> None:
+    """100 -> 200 -> 150: the peak is 200 (a mid-series high), so the
+    drawdown is (200-150)/200 = 0.25, not (200-150)/100 and not 0 (the
+    curve is above its *starting* value throughout)."""
+    c = curve(
+        (D(2024, 1, 1), "100"),
+        (D(2024, 1, 2), "200"),
+        (D(2024, 1, 3), "150"),
+    )
+    stats = curve_statistics(c)
+    assert stats.max_drawdown == pytest.approx(0.25, rel=1e-12)
+
+
+def test_sharpe_is_zero_on_a_flat_curve_hand_computed() -> None:
+    """Every return is 0.0, so the variance is 0.0 and `_sharpe` reads the
+    explicit zero-denominator branch, matching `backtest.py`'s `_finite`
+    convention for the same case (never `nan`/`inf`)."""
+    c = curve(*[(D(2024, 1, 1) + timedelta(days=i), "100") for i in range(5)])
+    stats = curve_statistics(c)
+    assert stats.sharpe == 0.0
+
+
+def test_sharpe_matches_a_hand_rolled_ddof1_formula() -> None:
+    """100 -> 120 -> 100: returns are 0.2 and 100/120 - 1 = -1/6 exactly.
+
+    The expected Sharpe is computed here by an independent formula (sample
+    stdev, `ddof=1`, annualised by `sqrt(252)`), restating the arithmetic
+    rather than calling anything in `curve_stats.py` -- the point of this
+    test is that `_sharpe`'s own formula agrees with this one, not that it
+    agrees with itself.
+    """
+    returns = [0.2, 100 / 120 - 1]
+    mean = sum(returns) / 2
+    variance = sum((r - mean) ** 2 for r in returns) / (2 - 1)
+    expected = (mean / variance**0.5) * (252**0.5)
+    c = curve((D(2024, 1, 1), "100"), (D(2024, 1, 2), "120"), (D(2024, 1, 3), "100"))
+    stats = curve_statistics(c)
+    assert stats.sharpe == pytest.approx(expected, rel=1e-12)
+
+
+def test_cagr_max_drawdown_and_sharpe_match_score_curve_exactly() -> None:
+    """The equivalence property T8-R2's ruling and `curve_stats.py`'s own
+
+    docstring both name: this hand-rolled, vectorbt-free computation and
+    `research.backtest.score_curve`'s `vectorbt`-backed one must agree on
+    the same curves to float precision. This is deliberately *not* "reading
+    back the code under test" (test-discipline.md's own anti-pattern): the
+    reference value comes from a wholly independent implementation
+    (`vectorbt`, imported only here, never by `curve_stats.py`), not from
+    `curve_statistics` asking itself what the answer should be. If this
+    test ever goes red, the two implementations have diverged and the
+    Arena API's live-mode figures no longer match its backtest-mode ones.
+    """
+    import random
+
+    from paperbull.research.backtest import score_curve
+
+    random.seed(20261212)
+    for trial in range(8):
+        n = random.choice([10, 60, 130, 253, 400])
+        values = [1_000_000.0]
+        for _ in range(n - 1):
+            values.append(values[-1] * (1 + random.uniform(-0.04, 0.045)))
+        start = D(2022, 1, 3)
+        c = curve(*[(start + timedelta(days=i), str(v)) for i, v in enumerate(values)])
+        stats = curve_statistics(c)
+        result = score_curve(c)
+        assert stats.cagr == pytest.approx(result.cagr_after_costs, rel=1e-9, abs=1e-12), trial
+        assert stats.max_drawdown == pytest.approx(result.max_drawdown, rel=1e-9, abs=1e-12), trial
+        assert stats.sharpe == pytest.approx(result.sharpe, rel=1e-9, abs=1e-12), trial

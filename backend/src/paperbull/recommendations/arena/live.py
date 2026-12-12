@@ -44,25 +44,43 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.market_data.series.keys import NIFTY_50
 from paperbull.market_data.series.repository import load_series
-from paperbull.platform.clock import IST
+from paperbull.recommendations.arena.live_data import (
+    Curve,
+    active_model_portfolios,
+    booked_curve,
+    cost_by_day,
+    cumulative_costs,
+    gross_curve,
+    holds_cash,
+    launch_date,
+    return_since,
+    whole_months,
+)
 from paperbull.recommendations.arena.models import ModelSignal
-from paperbull.recommendations.arena.repository import RATIO_SCALE, last_run_session
+from paperbull.recommendations.arena.repository import last_run_session
 from paperbull.research.backtest import BacktestResult, DeclineReason, FillReason, score_curve
 from paperbull.research.champion import LIVE_WEIGHTING_MONTHS
 from paperbull.research.curve_stats import CurveStats, curve_statistics
-from paperbull.research.numeric import MONEY_SCALE
-from paperbull.trading.enums import OrderSide, PortfolioKind, PortfolioStatus
-from paperbull.trading.models import Fill, Holding, Order, Portfolio, PortfolioSnapshot
+from paperbull.trading.enums import OrderSide, PortfolioKind
+from paperbull.trading.models import Portfolio
 
-Curve = tuple[tuple[date, Decimal], ...]
+__all__ = [
+    "LiveResult",
+    "active_model_portfolios",
+    "benchmark_live",
+    "live_declines",
+    "live_result",
+    "live_results",
+    "whole_months",
+]
 
 
 @dataclass(frozen=True)
@@ -108,31 +126,6 @@ class LiveResult:
         return self.result.cagr_after_costs
 
 
-def whole_months(first: date, last: date) -> int:
-    """Whole calendar months from `first` to `last` (T7-R2).
-
-    A month is complete on the same day-of-month: 2027-01-05 -> 2028-01-05 is
-    12, and -> 2028-01-04 is 11. A month-end start counts conservatively:
-    2027-01-31 -> 2027-02-28 is 0, because the 31st has not come round.
-    """
-    if last < first:
-        raise ValueError(f"whole_months: {last} is before {first}")
-    months = (last.year - first.year) * 12 + (last.month - first.month)
-    if last.day < first.day:
-        months -= 1
-    return months
-
-
-def _paisa(value: Decimal) -> Decimal:
-    return value.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
-
-
-def _return_since(curve: Curve) -> Decimal | None:
-    if not curve:
-        return None
-    return (curve[-1][1] / curve[0][1] - 1).quantize(RATIO_SCALE, rounding=ROUND_HALF_UP)
-
-
 def _scored(
     curve: Curve, add_back: Sequence[Decimal] | None = None
 ) -> tuple[BacktestResult | None, float, CurveStats | None]:
@@ -143,96 +136,8 @@ def _scored(
     result = score_curve(curve)
     drag = 0.0
     if add_back is not None:
-        gross = tuple(
-            (day, value + extra) for (day, value), extra in zip(curve, add_back, strict=True)
-        )
-        drag = score_curve(gross).cagr_after_costs - result.cagr_after_costs
+        drag = score_curve(gross_curve(curve, add_back)).cagr_after_costs - result.cagr_after_costs
     return result, drag, curve_statistics(curve)
-
-
-def _launch_date(portfolio: Portfolio) -> date:
-    return portfolio.created_at.astimezone(IST).date()
-
-
-async def _booked_curve(session: AsyncSession, portfolio: Portfolio) -> Curve:
-    """The snapshots from launch through the last booked session (T7-R3)."""
-    last = await last_run_session(session, portfolio.id)
-    if last is None:
-        return ()
-    rows = await session.execute(
-        select(PortfolioSnapshot.snapshot_date, PortfolioSnapshot.total_value)
-        .where(
-            PortfolioSnapshot.portfolio_id == portfolio.id,
-            PortfolioSnapshot.snapshot_date >= _launch_date(portfolio),
-            PortfolioSnapshot.snapshot_date <= last,
-        )
-        .order_by(PortfolioSnapshot.snapshot_date)
-    )
-    return tuple((day, _paisa(value)) for day, value in rows.tuples())
-
-
-async def _cost_by_day(session: AsyncSession, portfolio_id: int) -> dict[date, Decimal]:
-    """Per fill session, the charges plus slippage its fills paid (R-J).
-
-    Slippage is the turnover difference against `reference_open`, each side
-    rounded to the paisa: a buy paid `qty x price` where the gross book paid
-    `qty x reference`; a sell received less by the same difference. A fill
-    with no `reference_open` (none is booked without one today) adds back
-    its charges only.
-    """
-    rows = await session.execute(
-        select(
-            Fill.filled_at,
-            Fill.qty,
-            Fill.price,
-            Fill.charges_total,
-            Order.side,
-            ModelSignal.reference_open,
-        )
-        .join(Order, Order.id == Fill.order_id)
-        .outerjoin(ModelSignal, ModelSignal.order_id == Order.id)
-        .where(Order.portfolio_id == portfolio_id)
-    )
-    costs: dict[date, Decimal] = {}
-    for filled_at, qty, price, charges, side, reference in rows.tuples():
-        day = filled_at.astimezone(IST).date()
-        slippage = Decimal(0)
-        if reference is not None:
-            paid = _paisa(qty * price)
-            at_reference = _paisa(qty * reference)
-            slippage = paid - at_reference if side == OrderSide.BUY else at_reference - paid
-        costs[day] = costs.get(day, Decimal(0)) + charges + slippage
-    return costs
-
-
-def _cumulative(curve: Curve, costs: dict[date, Decimal]) -> list[Decimal]:
-    """The add-back at each curve point: every cost paid on or before it."""
-    days = sorted(costs)
-    out: list[Decimal] = []
-    total = Decimal(0)
-    i = 0
-    for day, _value in curve:
-        while i < len(days) and days[i] <= day:
-            total += costs[days[i]]
-            i += 1
-        out.append(total)
-    return out
-
-
-async def _holds_cash(session: AsyncSession, portfolio_id: int) -> bool:
-    holding = await session.scalar(
-        select(exists().where(Holding.portfolio_id == portfolio_id, Holding.qty > 0))
-    )
-    pending_buy = await session.scalar(
-        select(
-            exists().where(
-                ModelSignal.portfolio_id == portfolio_id,
-                ModelSignal.status == "pending",
-                ModelSignal.side == OrderSide.BUY,
-            )
-        )
-    )
-    return not holding and not pending_buy
 
 
 async def live_result(session: AsyncSession, portfolio_id: int) -> LiveResult:
@@ -240,32 +145,20 @@ async def live_result(session: AsyncSession, portfolio_id: int) -> LiveResult:
     portfolio = await session.get(Portfolio, portfolio_id)
     if portfolio is None or portfolio.kind != PortfolioKind.MODEL:
         raise ValueError(f"portfolio {portfolio_id} is not a model portfolio")
-    curve = await _booked_curve(session, portfolio)
-    costs = await _cost_by_day(session, portfolio_id)
-    result, drag, stats = _scored(curve, _cumulative(curve, costs))
+    curve = await booked_curve(session, portfolio)
+    costs = await cost_by_day(session, portfolio_id)
+    result, drag, stats = _scored(curve, cumulative_costs(curve, costs))
     return LiveResult(
         strategy_code=str(portfolio.strategy_code),
         portfolio_id=portfolio_id,
         curve=curve,
         live_months=whole_months(curve[0][0], curve[-1][0]) if curve else 0,
-        return_since_launch=_return_since(curve),
+        return_since_launch=return_since(curve),
         result=result,
         cost_drag=drag,
         stats=stats,
-        holds_cash=await _holds_cash(session, portfolio_id),
+        holds_cash=await holds_cash(session, portfolio_id),
     )
-
-
-async def active_model_portfolios(session: AsyncSession) -> dict[str, Portfolio]:
-    """`strategy_code` -> its one active model portfolio
-    (`uq_portfolios_active_model`). An archived one is history: a relaunch
-    restarts the live record (T6-R14)."""
-    rows = await session.scalars(
-        select(Portfolio).where(
-            Portfolio.kind == PortfolioKind.MODEL, Portfolio.status == PortfolioStatus.ACTIVE
-        )
-    )
-    return {str(p.strategy_code): p for p in rows}
 
 
 async def live_results(session: AsyncSession) -> dict[str, LiveResult]:
@@ -283,7 +176,7 @@ async def benchmark_live(session: AsyncSession, code: str) -> LiveResult | None:
     portfolios = list((await active_model_portfolios(session)).values())
     if not portfolios:
         return None
-    since = min(_launch_date(p) for p in portfolios)
+    since = min(launch_date(p) for p in portfolios)
     booked = [await last_run_session(session, p.id) for p in portfolios]
     through = max((d for d in booked if d is not None), default=None)
     if through is None:
@@ -296,7 +189,7 @@ async def benchmark_live(session: AsyncSession, code: str) -> LiveResult | None:
         portfolio_id=None,
         curve=curve,
         live_months=whole_months(curve[0][0], curve[-1][0]) if curve else 0,
-        return_since_launch=_return_since(curve),
+        return_since_launch=return_since(curve),
         result=result,
         cost_drag=0.0,
         stats=stats,

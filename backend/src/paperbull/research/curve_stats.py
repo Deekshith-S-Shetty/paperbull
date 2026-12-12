@@ -47,17 +47,59 @@ model, or the `Decimal`<->`float` conversion at any boundary but one.**
 here ever produces money, and the caller (`recommendations/arena/
 backtests.py`) is the one place a `float` statistic crosses back into a
 `Decimal` for storage, via `from_float`.
+
+**M3e Task 8 adds `cagr`, `max_drawdown` and `sharpe` -- the three figures
+this module's own opening paragraph used to say belonged to `BacktestResult`
+alone, computed through `vectorbt` (`research/backtest.py`'s `_statistics`).
+That is still the authoritative implementation for every stored
+`strategy_backtests` row.** This module gains a second, hand-rolled
+computation of the same three figures for exactly one reason: the Arena
+API's container ships with no `vectorbt`, and `_statistics` imports it
+unconditionally, so nothing on a request path may import `backtest.py` --
+see `recommendations/arena/routes.py`'s own docstring. The live-mode
+leaderboard needs these figures for curves `score_curve` can never be asked
+to score at request time, and the choice was "store it, or factor it into a
+module without the heavy import" (M3e Task 8's hard constraint); storing a
+daily live backtest would need a new table and a worker job this task does
+not add, so this module -- already the vectorbt-free, hand-rolled sibling
+of `_statistics` -- is where the second implementation lives.
+
+**Measured equivalent, not argued.** `_cagr`'s formula is the exact
+telescoping identity `_statistics`'s own `annualized()` computes (both
+raise the curve's total compounded return to `TRADING_DAYS_PER_YEAR /
+(periods)`), `max_drawdown` is the same running-peak forward pass
+`_recovery` already walks for R-K's recovery figure (merely returned
+instead of discarded), and `_sharpe` is `mean(returns) / std(returns, ddof=1)
+* sqrt(TRADING_DAYS_PER_YEAR)` -- `ddof=1`, matched empirically against
+`vectorbt`'s own `sharpe_ratio()` (not `_volatility`'s `ddof=0`, a
+*different* statistic with its own reasoning above). `test_curve_stats.py`'s
+`test_cagr_max_drawdown_and_sharpe_match_score_curve_exactly` runs both
+implementations on the same random curves and asserts agreement to float
+precision -- that test, not this docstring, is what a change to either
+formula must keep green. *Cost if wrong:* a future change to
+`_statistics`'s formula (a different annualisation convention, a different
+Sharpe `ddof`) that is not mirrored here would make live-mode figures
+disagree with backtest-mode figures on the leaderboard, silently, unless
+the equivalence test is kept and extended alongside it.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from paperbull.research.backtest import TRADING_DAYS_PER_YEAR
-from paperbull.research.numeric import to_float
+from paperbull.research.numeric import TRADING_DAYS_PER_YEAR, to_float
+
+
+def _finite(value: float) -> float:
+    """`0.0` for a non-finite statistic (matches `backtest.py`'s `_finite`,
+
+    duplicated rather than imported for the same vectorbt-free reason the
+    module docstring states for `_cagr`/`_sharpe`)."""
+    return value if math.isfinite(value) else 0.0
 
 
 @dataclass(frozen=True)
@@ -74,19 +116,26 @@ class CalendarReturn:
 @dataclass(frozen=True)
 class CurveStats:
     """R-K's three figures, computed alongside `BacktestResult` rather than
-    inside it. `volatility` is a ratio, the same `float` type
-    `BacktestResult`'s own ratio fields use; the caller converts to
-    `Decimal` at the storage boundary exactly as it already does for those.
+    inside it, plus (M3e Task 8, T8-R2) `cagr`, `max_drawdown` and `sharpe`
+    -- a second, vectorbt-free computation of the figures `BacktestResult`
+    itself carries, for the one caller (the Arena API's live mode) that
+    cannot import `research.backtest` at all. Every field here is a ratio,
+    the same `float` type `BacktestResult`'s own ratio fields use; the
+    caller converts to `Decimal` at the storage/wire boundary exactly as it
+    already does for those.
     """
 
     volatility: float
     recovery_days: int | None
     recovered: bool
     calendar_returns: tuple[CalendarReturn, ...]
+    cagr: float
+    max_drawdown: float
+    sharpe: float
 
 
 def curve_statistics(curve: Sequence[tuple[date, Decimal]]) -> CurveStats:
-    """R-K's three figures for one equity (or index) curve.
+    """R-K's figures for one equity (or index) curve.
 
     `curve` is the shape `score_curve` and `BacktestRun.equity_curve`
     already share: one `(date, value)` per trading day, chronological,
@@ -104,13 +153,52 @@ def curve_statistics(curve: Sequence[tuple[date, Decimal]]) -> CurveStats:
         if value <= 0:
             raise ValueError(f"curve statistics need every value positive; got {value} on {day}")
 
-    recovery_days, recovered = _recovery(dates, values)
+    recovery_days, recovered, max_drawdown = _recovery(dates, values)
     return CurveStats(
         volatility=_volatility(values),
         recovery_days=recovery_days,
         recovered=recovered,
         calendar_returns=_calendar_returns(dates, values),
+        cagr=_cagr(values),
+        max_drawdown=max_drawdown,
+        sharpe=_sharpe(values),
     )
+
+
+def _cagr(values: Sequence[float]) -> float:
+    """CAGR from the curve's total compounded return (T8-R2).
+
+    `values[-1] / values[0]` is the exact product of every daily
+    `(1 + return)` factor (telescoping), so raising it to
+    `TRADING_DAYS_PER_YEAR / periods` is `_statistics`'s `annualized()` on
+    the identical return series, not an approximation of it -- confirmed to
+    float precision by `test_curve_stats.py`'s equivalence test.
+    """
+    periods = len(values) - 1
+    total_return = values[-1] / values[0]
+    return _finite(total_return ** (TRADING_DAYS_PER_YEAR / periods) - 1.0)
+
+
+def _sharpe(values: Sequence[float]) -> float:
+    """Annualised Sharpe at `ddof=1` (sample standard deviation).
+
+    Deliberately **not** `_volatility`'s `ddof=0`: Sharpe and volatility are
+    different statistics on the same return series, and `ddof=1` is the one
+    that was measured to match `vectorbt`'s `sharpe_ratio()` (M3e Task 8's
+    probe, and `test_curve_stats.py`'s committed equivalence test). A zero
+    denominator (a curve with no variance) reads `0.0`, matching
+    `backtest.py`'s own `_finite` convention for the same case.
+    """
+    returns = [values[i] / values[i - 1] - 1.0 for i in range(1, len(values))]
+    n = len(returns)
+    mean = sum(returns) / n
+    if n < 2:
+        return 0.0
+    variance = sum((r - mean) ** 2 for r in returns) / (n - 1)
+    std = variance**0.5
+    if std == 0.0:
+        return 0.0
+    return _finite((mean / std) * (TRADING_DAYS_PER_YEAR**0.5))
 
 
 def _volatility(values: Sequence[float]) -> float:
@@ -121,8 +209,13 @@ def _volatility(values: Sequence[float]) -> float:
     return float(variance**0.5) * float(TRADING_DAYS_PER_YEAR**0.5)
 
 
-def _recovery(dates: Sequence[date], values: Sequence[float]) -> tuple[int | None, bool]:
-    """The maximum drawdown's recovery, in calendar days from its peak.
+def _recovery(dates: Sequence[date], values: Sequence[float]) -> tuple[int | None, bool, float]:
+    """The maximum drawdown's recovery, in calendar days from its peak, and
+
+    (T8-R2) the maximum drawdown itself -- the same running-peak magnitude
+    `_statistics`'s `vbt.drawdown().min()` computes from the level curve,
+    now returned instead of discarded, so a second forward pass is not
+    needed to get it independently.
 
     A single forward pass tracks the running peak (value and index) and,
     at each point, the drawdown from that peak. Whichever point reaches the
@@ -148,13 +241,13 @@ def _recovery(dates: Sequence[date], values: Sequence[float]) -> tuple[int | Non
             drawdown_peak_idx = peak_idx
 
     if max_drawdown <= 0.0:
-        return None, True  # no drawdown in this window at all (F4)
+        return None, True, 0.0  # no drawdown in this window at all (F4)
 
     peak_at_max = values[drawdown_peak_idx]
     for i in range(trough_idx + 1, len(values)):
         if values[i] >= peak_at_max:
-            return (dates[i] - dates[drawdown_peak_idx]).days, True
-    return (dates[-1] - dates[drawdown_peak_idx]).days, False
+            return (dates[i] - dates[drawdown_peak_idx]).days, True, max_drawdown
+    return (dates[-1] - dates[drawdown_peak_idx]).days, False, max_drawdown
 
 
 def _calendar_returns(dates: Sequence[date], values: Sequence[float]) -> tuple[CalendarReturn, ...]:

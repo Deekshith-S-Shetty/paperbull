@@ -70,6 +70,29 @@ PRICE_SCALE = Decimal("0.0001")  # candles_daily OHLC, NUMERIC(14,4)
 MONEY_SCALE = Decimal("0.01")  # cash_ledger.amount, NUMERIC(18,2)
 QTY_SCALE = Decimal("0.00000001")  # holdings.qty, NUMERIC(18,8)
 
+TRADING_DAYS_PER_YEAR = 252
+"""Annualisation is in **trading** days, not calendar days (moved here from
+`research/backtest.py`, M3e Task 8, T8-R1).
+
+The equity curve has one point per trading day, so a year is ~252 points.
+Annualising the same curve over 365 would inflate every CAGR by the ratio of
+the exponents, and `strategy_backtests.cagr` is compared directly against
+live paper-trading results, which are measured the same way.
+
+**Why this constant lives in the one module with no `vectorbt` import,
+rather than in `backtest.py` where it was defined until this task.**
+`research/curve_stats.py` imported it from `backtest.py`, and `backtest.py`
+does `import vectorbt` unconditionally at module scope -- so importing
+*anything* from `backtest.py`, even a plain `int`, pulls `vectorbt` in.
+The Arena API's container has no `vectorbt` (M3e Task 8's hard constraint),
+so `curve_stats.py` -- which the API needs for live-mode statistics, see its
+own docstring -- could not stay vectorbt-free while this constant's only
+home was `backtest.py`. `backtest.py` now imports it from here instead of
+defining it, so there is still exactly one literal `252` in the codebase.
+*Cost if wrong:* none measured -- this is a pure relocation, and
+`test_backtest.py`'s existing suite (which reads `TRADING_DAYS_PER_YEAR`
+off `backtest.py` as before, via the re-export) is the regression check."""
+
 
 def to_float(value: Decimal) -> float:
     """Convert a `Decimal` into the `float64` `vectorbt` expects.

@@ -226,6 +226,21 @@ async def upsert_backtest(session: AsyncSession, row: BacktestRow, *, clock: Clo
     return backtest_id
 
 
+async def get_strategy(session: AsyncSession, code: str) -> Strategy | None:
+    """One `strategies` row by its code, or `None` (M3e Task 8: the Arena
+
+    API's 404 for `GET /arena/strategies/{code}`)."""
+    return await session.get(Strategy, code)
+
+
+async def all_strategies(session: AsyncSession) -> list[Strategy]:
+    """Every `strategies` row (M3e Task 8: the leaderboard's entrant list),
+
+    ordered by `code` for a stable response order across requests."""
+    stmt = select(Strategy).order_by(Strategy.code)
+    return list((await session.scalars(stmt)).all())
+
+
 async def latest_backtests(
     session: AsyncSession, window_kind: str, *, oos_start: date | None = None
 ) -> list[StrategyBacktest]:
