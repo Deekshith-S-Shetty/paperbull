@@ -549,6 +549,19 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** ArenaHoldingOut */
+        ArenaHoldingOut: {
+            /** Avg Cost */
+            avg_cost: string;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Name */
+            name: string;
+            /** Qty */
+            qty: string;
+            /** Symbol */
+            symbol: string;
+        };
         /** ArenaOut */
         ArenaOut: {
             curves: components["schemas"]["CurvesOut"];
@@ -766,6 +779,34 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** HoldingOut */
+        HoldingOut: {
+            /** Avg Cost */
+            avg_cost: string;
+            /** Data Quality */
+            data_quality: string | null;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Is Suspended */
+            is_suspended: boolean;
+            /** Last Price */
+            last_price: string | null;
+            /** Market Value */
+            market_value: string | null;
+            /**
+             * Opened At
+             * Format: date-time
+             */
+            opened_at: string;
+            /** Qty */
+            qty: string;
+            /** Realised Pnl */
+            realised_pnl: string;
+            /** Symbol */
+            symbol: string;
+            /** Unrealised Pnl */
+            unrealised_pnl: string | null;
         };
         /** InstrumentOut */
         InstrumentOut: {
@@ -1192,7 +1233,7 @@ export interface components {
             /** Description */
             description: string;
             /** Holdings */
-            holdings: components["schemas"]["paperbull__recommendations__arena__routes__HoldingOut"][];
+            holdings: components["schemas"]["ArenaHoldingOut"][];
             /** Horizon */
             horizon: string;
             /** Is Benchmark */
@@ -1301,47 +1342,6 @@ export interface components {
             volatility: string;
             /** Window Kind */
             window_kind: string;
-        };
-        /** HoldingOut */
-        paperbull__recommendations__arena__routes__HoldingOut: {
-            /** Avg Cost */
-            avg_cost: string;
-            /** Instrument Id */
-            instrument_id: number;
-            /** Name */
-            name: string;
-            /** Qty */
-            qty: string;
-            /** Symbol */
-            symbol: string;
-        };
-        /** HoldingOut */
-        paperbull__trading__routes__HoldingOut: {
-            /** Avg Cost */
-            avg_cost: string;
-            /** Data Quality */
-            data_quality: string | null;
-            /** Instrument Id */
-            instrument_id: number;
-            /** Is Suspended */
-            is_suspended: boolean;
-            /** Last Price */
-            last_price: string | null;
-            /** Market Value */
-            market_value: string | null;
-            /**
-             * Opened At
-             * Format: date-time
-             */
-            opened_at: string;
-            /** Qty */
-            qty: string;
-            /** Realised Pnl */
-            realised_pnl: string;
-            /** Symbol */
-            symbol: string;
-            /** Unrealised Pnl */
-            unrealised_pnl: string | null;
         };
     };
     responses: never;
@@ -1952,7 +1952,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["paperbull__trading__routes__HoldingOut"][];
+                    "application/json": components["schemas"]["HoldingOut"][];
                 };
             };
             /** @description Validation Error */

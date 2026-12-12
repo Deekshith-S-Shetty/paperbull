@@ -1,6 +1,39 @@
 {
   "components": {
     "schemas": {
+      "ArenaHoldingOut": {
+        "properties": {
+          "avg_cost": {
+            "title": "Avg Cost",
+            "type": "string"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "qty": {
+            "title": "Qty",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "name",
+          "qty",
+          "avg_cost"
+        ],
+        "title": "ArenaHoldingOut",
+        "type": "object"
+      },
       "ArenaOut": {
         "properties": {
           "curves": {
@@ -660,6 +693,104 @@
           }
         },
         "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "HoldingOut": {
+        "properties": {
+          "avg_cost": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Avg Cost",
+            "type": "string"
+          },
+          "data_quality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Quality"
+          },
+          "instrument_id": {
+            "title": "Instrument Id",
+            "type": "integer"
+          },
+          "is_suspended": {
+            "title": "Is Suspended",
+            "type": "boolean"
+          },
+          "last_price": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Price"
+          },
+          "market_value": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Market Value"
+          },
+          "opened_at": {
+            "format": "date-time",
+            "title": "Opened At",
+            "type": "string"
+          },
+          "qty": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Qty",
+            "type": "string"
+          },
+          "realised_pnl": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Realised Pnl",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "unrealised_pnl": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unrealised Pnl"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "symbol",
+          "qty",
+          "avg_cost",
+          "realised_pnl",
+          "last_price",
+          "market_value",
+          "unrealised_pnl",
+          "data_quality",
+          "is_suspended",
+          "opened_at"
+        ],
+        "title": "HoldingOut",
         "type": "object"
       },
       "InstrumentOut": {
@@ -2060,7 +2191,7 @@
           },
           "holdings": {
             "items": {
-              "$ref": "#/components/schemas/paperbull__recommendations__arena__routes__HoldingOut"
+              "$ref": "#/components/schemas/ArenaHoldingOut"
             },
             "title": "Holdings",
             "type": "array"
@@ -2380,137 +2511,6 @@
           "declines"
         ],
         "title": "WindowRowOut",
-        "type": "object"
-      },
-      "paperbull__recommendations__arena__routes__HoldingOut": {
-        "properties": {
-          "avg_cost": {
-            "title": "Avg Cost",
-            "type": "string"
-          },
-          "instrument_id": {
-            "title": "Instrument Id",
-            "type": "integer"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "qty": {
-            "title": "Qty",
-            "type": "string"
-          },
-          "symbol": {
-            "title": "Symbol",
-            "type": "string"
-          }
-        },
-        "required": [
-          "instrument_id",
-          "symbol",
-          "name",
-          "qty",
-          "avg_cost"
-        ],
-        "title": "HoldingOut",
-        "type": "object"
-      },
-      "paperbull__trading__routes__HoldingOut": {
-        "properties": {
-          "avg_cost": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Avg Cost",
-            "type": "string"
-          },
-          "data_quality": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Data Quality"
-          },
-          "instrument_id": {
-            "title": "Instrument Id",
-            "type": "integer"
-          },
-          "is_suspended": {
-            "title": "Is Suspended",
-            "type": "boolean"
-          },
-          "last_price": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Price"
-          },
-          "market_value": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Market Value"
-          },
-          "opened_at": {
-            "format": "date-time",
-            "title": "Opened At",
-            "type": "string"
-          },
-          "qty": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Qty",
-            "type": "string"
-          },
-          "realised_pnl": {
-            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-            "title": "Realised Pnl",
-            "type": "string"
-          },
-          "symbol": {
-            "title": "Symbol",
-            "type": "string"
-          },
-          "unrealised_pnl": {
-            "anyOf": [
-              {
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Unrealised Pnl"
-          }
-        },
-        "required": [
-          "instrument_id",
-          "symbol",
-          "qty",
-          "avg_cost",
-          "realised_pnl",
-          "last_price",
-          "market_value",
-          "unrealised_pnl",
-          "data_quality",
-          "is_suspended",
-          "opened_at"
-        ],
-        "title": "HoldingOut",
         "type": "object"
       }
     }
@@ -3380,7 +3380,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/paperbull__trading__routes__HoldingOut"
+                    "$ref": "#/components/schemas/HoldingOut"
                   },
                   "title": "Response Get Holdings Api V1 Portfolios  Portfolio Id  Holdings Get",
                   "type": "array"

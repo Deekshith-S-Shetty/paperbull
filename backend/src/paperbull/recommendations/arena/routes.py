@@ -226,7 +226,7 @@ class LiveSummaryOut(BaseModel):
     holds_cash: bool
 
 
-class HoldingOut(BaseModel):
+class ArenaHoldingOut(BaseModel):
     instrument_id: int
     symbol: str
     name: str
@@ -259,7 +259,7 @@ class StrategyDetailOut(BaseModel):
     is_benchmark: bool
     windows: list[WindowRowOut]
     live: LiveSummaryOut | None
-    holdings: list[HoldingOut]
+    holdings: list[ArenaHoldingOut]
     latest_rebalance: LatestRebalanceOut | None
 
 
@@ -669,7 +669,7 @@ async def get_arena_strategy(code: str, db: DbSession, _: Authed) -> StrategyDet
     windows = [_window_row_out(b) for b in (*oos, *extended) if b.strategy_code == code]
 
     live_out: LiveSummaryOut | None = None
-    holdings_out: list[HoldingOut] = []
+    holdings_out: list[ArenaHoldingOut] = []
     latest_rebalance_out: LatestRebalanceOut | None = None
 
     active = (await active_model_portfolios(db)).get(code)
@@ -709,7 +709,7 @@ async def get_arena_strategy(code: str, db: DbSession, _: Authed) -> StrategyDet
     )
 
 
-async def _holdings_for(db: AsyncSession, portfolio_id: int) -> list[HoldingOut]:
+async def _holdings_for(db: AsyncSession, portfolio_id: int) -> list[ArenaHoldingOut]:
     rows = await db.execute(
         select(Holding, Instrument)
         .join(Instrument, Instrument.id == Holding.instrument_id)
@@ -717,7 +717,7 @@ async def _holdings_for(db: AsyncSession, portfolio_id: int) -> list[HoldingOut]
         .order_by(Instrument.symbol)
     )
     return [
-        HoldingOut(
+        ArenaHoldingOut(
             instrument_id=instrument.id,
             symbol=instrument.symbol,
             name=instrument.name,
