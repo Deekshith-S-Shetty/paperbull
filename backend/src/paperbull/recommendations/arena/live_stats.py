@@ -52,7 +52,7 @@ from paperbull.recommendations.arena.repository import last_run_session
 from paperbull.research.curve_stats import curve_statistics
 from paperbull.trading.models import Portfolio
 
-#: Duplicated from `research/champion.py`'s `LIVE_WEIGHTING_MONTHS` (T8-R8):
+#: Duplicated from `research/champion.py`'s `LIVE_WEIGHTING_MONTHS` (T8-R10):
 #: that module imports `research.backtest` (`vectorbt`) at load time, so the
 #: API cannot import it. §5.7's own text ("once >= 12 months of live results
 #: exist") is the source of truth for both literals; if the owner ever

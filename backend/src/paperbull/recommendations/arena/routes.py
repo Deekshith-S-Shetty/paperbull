@@ -39,9 +39,11 @@ read from the latest `strategy_champions` row for the matching
 figures, which `choose_champion`'s hysteresis and hazard rules (M3e Task 3)
 could disagree with. See T8-R4.
 
-**Every figure is a `Decimal`-typed field**, so FastAPI/pydantic serialise
-it as a JSON string on the wire -- the same convention `/market/mood` and
-`trading/routes.py` use, never a raw `float`.
+**Every ratio figure is `Ratio`-typed** (a `Decimal` with a `PlainSerializer`,
+defined below), so FastAPI/pydantic serialise it as a plain-decimal JSON
+string on the wire -- the same convention `/market/mood` and
+`trading/routes.py` use, never a raw `float` and never scientific notation.
+See T8-R8.
 """
 
 from __future__ import annotations
@@ -79,7 +81,7 @@ from paperbull.trading.models import Holding
 
 router = APIRouter(tags=["arena"])
 
-#: §5.7's default-view gate, restated as a literal (T8-R8): `research.
+#: §5.7's default-view gate, restated as a literal (T8-R10): `research.
 #: champion.DRAWDOWN_LIMIT` is the same `0.25`, but that module imports
 #: `research.backtest` (`vectorbt`) at load time, which this router may
 #: never import. *Cost if wrong:* if the owner ever changes the spec's
@@ -88,7 +90,7 @@ router = APIRouter(tags=["arena"])
 #: actually chose the champion.
 DRAWDOWN_LIMIT = Decimal("0.25")
 
-#: `recommendations/arena/backtests.py`'s `RANKING_WINDOW_CHOICES`,
+#: `recommendations/arena/backtests.py`'s `RANKING_WINDOW_CHOICES` (T8-R10),
 #: restated as a literal for the same vectorbt reason (that module imports
 #: `research.backtest` for `run_simulation`/`score_curve`). *Cost if
 #: wrong:* if the owner ever adds a third ranking-window choice, this
@@ -269,7 +271,8 @@ class StrategyDetailOut(BaseModel):
 def _ratio(value: float | Decimal | None) -> Decimal | None:
     """Every ratio this router sends over the wire is quantised to
 
-    `RATIO_SCALE` (T8-R6): the same scale `strategy_backtests`' own
+    `RATIO_SCALE` (T8-R7's quantise-consistently rule, applied beyond just
+    `calendar_returns`): the same scale `strategy_backtests`' own
     NUMERIC(16,10) columns store at, so a backtest-mode figure (read
     straight from the column) and a live-mode figure (converted here from
     a freshly computed `float`) are never distinguishable by precision
@@ -290,7 +293,7 @@ def _equity_curve_from_json(raw: Any) -> Curve:
 
 
 def _calendar_returns_out(raw: Any) -> list[CalendarReturnOut]:
-    """T8-R6: `strategy_backtests.calendar_returns` stores raw JSON floats
+    """T8-R7: `strategy_backtests.calendar_returns` stores raw JSON floats
 
     (a known whole-branch review item -- the column itself is unchanged by
     this task). Every value is quantised through `_ratio` before it
@@ -347,7 +350,7 @@ def _champion_flag(rationale: Any, key: str) -> bool | None:
 def _rank_rows(rows: list[RowOut]) -> None:
     """Assigns `rank` in place: 1..N by descending `cagr`, computed
 
-    separately **within each horizon slot** (T8-R4) -- a positional
+    separately **within each horizon slot** (T8-R5) -- a positional
     entrant's CAGR is not compared against a long-term one's, because the
     champion rule itself never compares across slots. The benchmark (and
     any row with no `cagr` to rank, e.g. a live row under two booked
@@ -463,7 +466,7 @@ def _live_row(
 
 
 def _shared_base_date(curves: list[Curve]) -> date | None:
-    """The latest "first date" among every curve (T8-R7): the base every
+    """The latest "first date" among every curve (T8-R9): the base every
 
     curve has reached by then, so indexing never divides by a value a
     shorter-lived curve has not recorded yet."""
@@ -563,6 +566,9 @@ async def get_arena(
             end=max(live_ends) if live_ends else None,
         )
 
+    # T8-R6: the benchmark is kept for every single-slot filter too, since
+    # `strategies.horizon` stores the literal "benchmark" for it (R-L) and
+    # never equals a slot name -- a bare equality filter would drop it.
     if horizon != "all":
         rows = [r for r in rows if r.horizon == horizon or r.is_benchmark]
         kept_codes = {r.code for r in rows}
