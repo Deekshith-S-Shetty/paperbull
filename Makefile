@@ -139,6 +139,17 @@ arena-launch:
 arena-run:
 	cd backend && uv run python -m paperbull.recommendations.arena.runner $(if $(WRITE),--write)
 
+# M3e Task 7: evaluate the champion per horizon and ranking. Dry run by
+# default, inside a READ ONLY transaction, printing each slot's standings.
+# WRITE=1 appends one strategy_champions row per (horizon, ranking) and
+# refuses while settings.arena_ranking_window is unset (R-D).
+# BASIS=walk_forward (default) | live_monthly. The first write (O3) is a
+# controller step after review. `make arena-backtest WRITE=1` also ends by
+# appending a walk_forward evaluation.
+arena-champions:
+	cd backend && uv run python -m paperbull.recommendations.arena.champions \
+	  $(if $(WRITE),--write) $(if $(BASIS),--basis $(BASIS))
+
 backend-check:
 	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && \
 	uv run pytest --cov=paperbull --cov-report=term-missing

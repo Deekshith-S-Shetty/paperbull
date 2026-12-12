@@ -44,8 +44,9 @@ class Settings(BaseSettings):
     # Off until the controller launches the Arena's model portfolios (M3e
     # O5, Task 6 fix round). Gates every Arena write the beat schedules:
     # the nightly model-portfolio runner (23:50, the 07:15 catch-up and the
-    # tail of the 08:45 corporate-actions job) and the semiannual backtest
-    # cycle. The Beat entries are committed; with this off each returns
+    # tail of the 08:45 corporate-actions job), the semiannual backtest
+    # cycle and the monthly champion re-evaluation (Task 7). The Beat
+    # entries are committed; with this off each returns
     # "skipped: arena_models_live off" and writes nothing. Launch is
     # `make arena-launch WRITE=1` plus `PAPERBULL_ARENA_MODELS_LIVE=true`.
     arena_models_live: bool = False

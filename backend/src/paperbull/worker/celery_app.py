@@ -21,6 +21,10 @@ ARENA_BACKTEST_SCHEDULE = crontab(minute=0, hour=6, day_of_month="2", month_of_y
 # the runner, before its sweep (T6-R11).
 ARENA_MODELS_SCHEDULE = crontab(minute=50, hour=23)
 ARENA_MODELS_CATCHUP_SCHEDULE = crontab(minute=15, hour=7)
+# The monthly champion re-evaluation on live results (Task 7, R-E/R-I): 06:30
+# IST on the 2nd of each month. On Jan 2 and Jul 2 it follows the 06:00
+# backtest cycle's start; whichever finishes later writes the latest row.
+ARENA_CHAMPIONS_SCHEDULE = crontab(minute=30, hour=6, day_of_month="2")
 
 BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     "calendar-sync-weekly": {
@@ -219,7 +223,7 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
         "task": "paperbull.market_mood_sync",
         "schedule": crontab(minute=45, hour=23),
     },
-    # M3e: the three Arena entries, committed and gated by
+    # M3e: the four Arena entries, committed and gated by
     # `settings.arena_models_live` (default off, task 6 fix round I2): with
     # the flag off each task returns "skipped: arena_models_live off" and
     # writes nothing, so launch needs no code edit.
@@ -231,6 +235,12 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     "arena-backtest-semiannual": {
         "task": "paperbull.arena_backtest_semiannual",
         "schedule": ARENA_BACKTEST_SCHEDULE,
+    },
+    # Task 7: gated by the same flag; off, it returns "skipped" and writes
+    # nothing.
+    "arena-champions-monthly": {
+        "task": "paperbull.arena_champions_monthly",
+        "schedule": ARENA_CHAMPIONS_SCHEDULE,
     },
 }
 

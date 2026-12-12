@@ -226,21 +226,23 @@ async def upsert_backtest(session: AsyncSession, row: BacktestRow, *, clock: Clo
     return backtest_id
 
 
-async def latest_backtests(session: AsyncSession, window_kind: str) -> list[StrategyBacktest]:
+async def latest_backtests(
+    session: AsyncSession, window_kind: str, *, oos_start: date | None = None
+) -> list[StrategyBacktest]:
     """The most recent `strategy_backtests` row per `strategy_code`, for
 
     the given `window_kind` -- "most recent" meaning the greatest
-    `oos_end`, ties broken by the greatest `run_at`.
+    `oos_end`, ties broken by the greatest `run_at`. `oos_start`, when
+    given, keeps only rows of that window (Task 7: the champion reads the
+    ranking window the owner chose, never a row a switched window left).
     """
-    stmt = (
-        select(StrategyBacktest)
-        .distinct(StrategyBacktest.strategy_code)
-        .where(StrategyBacktest.window_kind == window_kind)
-        .order_by(
-            StrategyBacktest.strategy_code,
-            StrategyBacktest.oos_end.desc(),
-            StrategyBacktest.run_at.desc(),
-        )
+    stmt = select(StrategyBacktest).where(StrategyBacktest.window_kind == window_kind)
+    if oos_start is not None:
+        stmt = stmt.where(StrategyBacktest.oos_start == oos_start)
+    stmt = stmt.distinct(StrategyBacktest.strategy_code).order_by(
+        StrategyBacktest.strategy_code,
+        StrategyBacktest.oos_end.desc(),
+        StrategyBacktest.run_at.desc(),
     )
     return list((await session.scalars(stmt)).all())
 

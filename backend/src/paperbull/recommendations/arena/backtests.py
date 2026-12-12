@@ -71,7 +71,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -97,6 +97,9 @@ from paperbull.research.numeric import MONEY_SCALE, from_float
 from paperbull.research.strategy import Strategy, TargetPosition
 from paperbull.trading.charge_repository import rates_for
 from paperbull.trading.charges import ChargeRates
+
+if TYPE_CHECKING:
+    from paperbull.recommendations.arena.champions import ChampionRow
 
 log = logging.getLogger("paperbull.recommendations.arena.backtests")
 
@@ -169,6 +172,11 @@ class CycleReport:
     outcomes: tuple[BacktestOutcome, ...]
     skipped: tuple[SkippedEntrant, ...]
     wrote: bool
+    #: The evaluation a written cycle ends with (Task 7, R-E: "re-evaluated
+    #: after each walk-forward cycle"), `basis = 'walk_forward'`. Empty on a
+    #: dry run: a dry run's figures are not stored, and the champion reads
+    #: stored rows.
+    champions: tuple[ChampionRow, ...] = ()
 
 
 def _window_start(window_kind: str, ranking_key: str) -> date:
@@ -417,8 +425,37 @@ async def run_cycle(
                 await session.rollback()
                 raise
             await session.commit()
+        champions = await _evaluate_after_the_cycle(session_factory, clock=clock)
+        return CycleReport(tuple(outcomes), tuple(skipped), write, champions)
 
     return CycleReport(tuple(outcomes), tuple(skipped), write)
+
+
+async def _evaluate_after_the_cycle(
+    session_factory: SessionFactory, *, clock: Clock
+) -> tuple[ChampionRow, ...]:
+    """R-E's walk-forward evaluation, in its own transaction **after** the
+    backtests commit (T7-R8): a failure here leaves the cycle's rows stored
+    (they are idempotent upserts) and is re-run with `make arena-champions
+    WRITE=1`, instead of throwing away a ~15-minute sweep. The registry is
+    this module's `ENTRANTS`, read at call time, so the cycle and its
+    evaluation always see the same entrants.
+
+    Imported here, not at module load: `champions` imports this module's
+    `RANKING_WINDOW_CHOICES`.
+    """
+    from paperbull.recommendations.arena.champions import evaluate
+
+    async with session_factory() as session:
+        try:
+            rows = await evaluate(
+                session, clock, basis="walk_forward", write=True, entrants=ENTRANTS
+            )
+        except BaseException:
+            await session.rollback()
+            raise
+        await session.commit()
+    return tuple(rows)
 
 
 # ------------------------------------------------------------------- CLI --

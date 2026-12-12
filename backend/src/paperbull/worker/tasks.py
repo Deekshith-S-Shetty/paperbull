@@ -643,3 +643,52 @@ async def _arena_models(
 @celery_app.task(name="paperbull.arena_models")
 def arena_models_task() -> str:
     return asyncio.run(_arena_models())
+
+
+ARENA_CHAMPIONS_JOB = "arena_champions"
+
+
+async def _arena_champions_monthly(clock: Clock | None = None) -> str:
+    """§5.7's "monthly on live results" (M3e Task 7, R-E): re-evaluate every
+    slot's champion with the latest live records and the latest stored
+    backtests, `basis = 'live_monthly'`, appending one `strategy_champions`
+    row per (horizon, ranking).
+
+    **Gated by `arena_models_live`**, like every Arena job: with it off this
+    returns `ARENA_OFF` before touching `job_runs`, and the champion is
+    written only by the controller (`make arena-champions WRITE=1`) or a
+    written backtest cycle. Before launch there are no live results, so a
+    monthly evaluation could only restate the last one.
+
+    Tracked in `job_runs` under `arena_champions` and the IST date, so a
+    replayed tick (the wake-up herd) appends nothing twice; `run_job`
+    commits the evaluation's rows (`evaluate` only flushes, T4-R1). The
+    Arena module is imported here, not at load: it pulls in the backtester,
+    which needs `vectorbt`, and the worker and beat start without it.
+    """
+    settings = get_settings()
+    if not settings.arena_models_live:
+        return ARENA_OFF
+    from paperbull.recommendations.arena.champions import evaluate
+
+    clock = clock or SystemClock()
+    engine = make_engine(settings.database_url)
+    try:
+        sm = make_sessionmaker(engine)
+
+        async def call(session: AsyncSession) -> str:
+            rows = await evaluate(
+                session, clock, basis="live_monthly", write=True, settings=settings
+            )
+            return " ".join(f"{r.horizon}/{r.ranking}={r.strategy_code or '-'}" for r in rows)
+
+        day = clock.now().astimezone(IST).date()
+        outcome = await run_job(sm, clock, ARENA_CHAMPIONS_JOB, day, call)
+    finally:
+        await engine.dispose()
+    return f"{outcome.status}: {outcome.detail}"
+
+
+@celery_app.task(name="paperbull.arena_champions_monthly")
+def arena_champions_monthly_task() -> str:
+    return asyncio.run(_arena_champions_monthly())

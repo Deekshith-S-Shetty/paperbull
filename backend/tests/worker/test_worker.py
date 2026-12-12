@@ -135,7 +135,11 @@ async def seed_due_dividend(
 
 #: Scheduled tasks deliberately outside `JOBS`: each opens its own sessions
 #: rather than taking `run_scheduled`'s one (M3e Tasks 5 and 6).
-OWN_SESSION_TASKS = {"paperbull.arena_models", "paperbull.arena_backtest_semiannual"}
+OWN_SESSION_TASKS = {
+    "paperbull.arena_models",
+    "paperbull.arena_backtest_semiannual",
+    "paperbull.arena_champions_monthly",
+}
 
 
 def test_every_job_has_a_registered_task_and_schedule() -> None:
