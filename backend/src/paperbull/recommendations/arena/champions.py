@@ -184,7 +184,9 @@ def _flag(value: bool) -> str:
 
 
 def _ratio(value: float) -> str:
-    return str(from_float(value, RATIO_SCALE))
+    """Fixed-point at `RATIO_SCALE`: a zero is `"0.0000000000"`, never
+    `str(Decimal)`'s `"0E-10"`."""
+    return f"{from_float(value, RATIO_SCALE):f}"
 
 
 def _empty_reason(field: Sequence[Contender], horizon: Horizon, ranking: str) -> str:

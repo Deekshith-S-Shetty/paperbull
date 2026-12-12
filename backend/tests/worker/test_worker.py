@@ -27,13 +27,19 @@ from paperbull.trading.enums import PortfolioStatus
 from paperbull.trading.models import Holding, PortfolioSnapshot
 from paperbull.worker.celery_app import (
     ARENA_BACKTEST_SCHEDULE,
+    ARENA_CHAMPIONS_SCHEDULE,
     ARENA_MODELS_CATCHUP_SCHEDULE,
     ARENA_MODELS_SCHEDULE,
     BEAT_SCHEDULE,
     celery_app,
 )
 from paperbull.worker.runtime import run_scheduled
-from paperbull.worker.tasks import JOBS, _arena_backtest_semiannual, _arena_models
+from paperbull.worker.tasks import (
+    JOBS,
+    _arena_backtest_semiannual,
+    _arena_champions_monthly,
+    _arena_models,
+)
 from tests.conftest import PgUrls
 from tests.recommendations.test_backtests import (
     _fake_entrants,
@@ -1608,3 +1614,67 @@ def test_the_worker_and_beat_start_without_vectorbt() -> None:
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+# ----------------------------------------- M3e Task 7: arena_champions --
+
+
+def test_arena_champions_monthly_is_scheduled_and_gated() -> None:
+    entry = BEAT_SCHEDULE["arena-champions-monthly"]
+    assert entry == {
+        "task": "paperbull.arena_champions_monthly",
+        "schedule": ARENA_CHAMPIONS_SCHEDULE,
+    }
+    assert "paperbull.arena_champions_monthly" in celery_app.tasks
+
+
+def test_the_monthly_champion_fires_at_0630_ist_on_the_2nd() -> None:
+    """R-I: "the 2nd, 06:30 IST", asked of the next fire instant."""
+    now = celery_app.now()
+    assert str(now.tzinfo) == "Asia/Kolkata"
+    computed = now + ARENA_CHAMPIONS_SCHEDULE.remaining_estimate(now)
+    rounded = (computed + timedelta(seconds=1)).replace(second=0, microsecond=0)
+    assert (rounded.day, rounded.hour, rounded.minute) == (2, 6, 30)
+    assert timedelta(0) < rounded - now <= timedelta(days=31)
+
+
+async def test_with_the_flag_off_the_monthly_champion_skips_and_writes_nothing(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=False),
+    )
+    clock = FakeClock(datetime(2027, 2, 2, 1, 0, tzinfo=UTC))
+    assert await _arena_champions_monthly(clock=clock) == "skipped: arena_models_live off"
+    assert await db_session.scalar(select(func.count()).select_from(JobRun)) == 0
+    assert await db_session.scalar(text("SELECT count(*) FROM strategy_champions")) == 0
+
+
+async def test_the_monthly_champion_appends_one_live_monthly_evaluation_per_day(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flag on: six rows, `basis = 'live_monthly'`, committed by `run_job`;
+    a replayed tick the same day (the wake-up herd) appends nothing more."""
+    monkeypatch.setattr(
+        "paperbull.worker.tasks.get_settings",
+        lambda: Settings(database_url=pg_urls.async_url, arena_models_live=True),
+    )
+    clock = FakeClock(datetime(2027, 2, 2, 1, 0, tzinfo=UTC))  # 06:30 IST on the 2nd
+
+    detail = await _arena_champions_monthly(clock=clock)
+    again = await _arena_champions_monthly(clock=clock)
+
+    assert detail.startswith("succeeded")
+    assert "swing/default=-" in detail
+    assert again.startswith("succeeded")
+    rows = (
+        await db_session.execute(text("SELECT basis, count(*) FROM strategy_champions GROUP BY 1"))
+    ).all()
+    assert [tuple(r) for r in rows] == [("live_monthly", 6)]
+    run = await db_session.scalar(
+        select(JobRun).where(
+            JobRun.job_name == "arena_champions", JobRun.trading_date == date(2027, 2, 2)
+        )
+    )
+    assert run is not None and run.attempts == 1

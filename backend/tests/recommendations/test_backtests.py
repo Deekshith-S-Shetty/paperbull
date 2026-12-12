@@ -744,3 +744,54 @@ async def test_latest_session_refuses_an_empty_candles_table(
 ) -> None:
     with pytest.raises(RuntimeError, match="candles_daily is empty"):
         await latest_session(db_sessionmaker)
+
+
+# ------------------------------------------ the cycle ends by evaluating --
+
+
+@pytest.mark.asyncio
+async def test_a_written_cycle_ends_by_evaluating_the_champion_on_what_it_stored(
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    _seeded_cycle: tuple[date, date, date],
+) -> None:
+    """R-E: "re-evaluated after each walk-forward cycle". The fake registry's
+    cash-sitters stand in their own classes' slots (`fake_a` swing,
+    `fake_mood` positional); the long-term slot holds only the benchmark, so
+    it has no champion. A dry run evaluates nothing."""
+    _oos_start, _extended_start, end = _seeded_cycle
+    pred = await _make_instrument(db_session)
+    succ = await _make_instrument(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO instrument_successions "
+            "(predecessor_id, successor_id, effective_date, rule, status, evidence, detected_at) "
+            "VALUES (:p, :s, :d, 'auto', 'active', 'test', :now)"
+        ),
+        {"p": pred, "s": succ, "d": date(2024, 1, 1), "now": NOW},
+    )
+    await db_session.commit()
+
+    dry = await run_cycle(db_sessionmaker, end=end, windows=("oos",), clock=CLOCK, write=False)
+    assert dry.champions == ()
+    assert await db_session.scalar(text("SELECT count(*) FROM strategy_champions")) == 0
+
+    report = await run_cycle(db_sessionmaker, end=end, windows=("oos",), clock=CLOCK, write=True)
+
+    stored = (
+        await db_session.execute(
+            text(
+                "SELECT horizon, ranking, strategy_code, basis FROM strategy_champions "
+                "ORDER BY horizon, ranking"
+            )
+        )
+    ).all()
+    assert [tuple(row) for row in stored] == [
+        ("long_term", "default", None, "walk_forward"),
+        ("long_term", "max_return", None, "walk_forward"),
+        ("positional", "default", "fake_mood", "walk_forward"),
+        ("positional", "max_return", "fake_mood", "walk_forward"),
+        ("swing", "default", "fake_a", "walk_forward"),
+        ("swing", "max_return", "fake_a", "walk_forward"),
+    ]
+    assert len(report.champions) == 6

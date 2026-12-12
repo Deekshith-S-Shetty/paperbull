@@ -316,14 +316,14 @@ async def live_declines(session: AsyncSession, portfolio_id: int) -> list[dict[s
     summary and the backtest's count the same refusals.
     """
     declined = await session.execute(
-        select(ModelSignal.decline_reason, ModelSignal.held_at_decline > 0, func.count())
-        .where(ModelSignal.portfolio_id == portfolio_id, ModelSignal.status == "declined")
-        .group_by(ModelSignal.decline_reason, ModelSignal.held_at_decline > 0)
+        select(ModelSignal.decline_reason, ModelSignal.held_at_decline).where(
+            ModelSignal.portfolio_id == portfolio_id, ModelSignal.status == "declined"
+        )
     )
     counts: dict[tuple[str, bool], int] = {}
-    for reason, held_positive, count in declined.tuples():
-        key = (str(reason), bool(held_positive))
-        counts[key] = counts.get(key, 0) + int(count)
+    for reason, held in declined.tuples():
+        key = (str(reason), held is not None and held > 0)
+        counts[key] = counts.get(key, 0) + 1
     carried = await session.scalar(
         select(func.count()).where(
             ModelSignal.portfolio_id == portfolio_id,
