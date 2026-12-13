@@ -39,15 +39,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from paperbull.platform.clock import IST
 from paperbull.recommendations.arena.models import ModelSignal
-from paperbull.recommendations.arena.repository import last_run_session
+from paperbull.recommendations.arena.repository import RATIO_SCALE, last_run_session
 from paperbull.research.numeric import MONEY_SCALE
 from paperbull.trading.enums import OrderSide, PortfolioKind, PortfolioStatus
 from paperbull.trading.models import Fill, Holding, Order, Portfolio, PortfolioSnapshot
-
-#: `RATIO_SCALE`, copied from `repository.py` rather than imported, to avoid
-#: this vectorbt-free module depending on anything beyond what it needs;
-#: the two must agree, which `test_live_data.py`'s round-trip test pins.
-RATIO_SCALE = Decimal("0.0000000001")
 
 Curve = tuple[tuple[date, Decimal], ...]
 

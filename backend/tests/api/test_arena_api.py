@@ -295,6 +295,66 @@ async def test_the_champions_own_holds_cash_is_read_from_the_stored_rationale(
     assert rows["lowvol50"]["holds_cash"] is True
 
 
+async def test_a_champions_holds_cash_string_is_read_as_a_real_bool_not_a_truthy_string(
+    api: ApiHarness, db_session: AsyncSession
+) -> None:
+    """Review `task-8-review.md`, Finding 2: `_champion_flag` must read the
+
+    rationale's `"true"`/`"false"` *strings* correctly, not just
+    truthily -- `bool("false")` is `True` in Python, so a weakened
+    `bool(value)` (the reviewer's own sabotage) would show *every*
+    champion as holding cash, which no prior test could catch: every
+    champion fixture before this one used `holds_cash="true"` only.
+
+    Two champions here, each with its backtest's own `final_selection_
+    empty` the *opposite* of its rationale's `holds_cash`, so the only way
+    either assertion can pass is if the champion override is read, and
+    read as the real boolean its string spells -- an accidental agreement
+    with the backtest's own figure is ruled out in both directions.
+    """
+    await signup(api.client, "boolcash@example.com")
+    bt_false = await _seed_strategy(
+        db_session,
+        "lowvol50",
+        "long_term",
+        cagr="0.05",
+        drawdown="0.10",
+        final_selection_empty=True,  # opposite of the rationale below
+    )
+    await _champion(
+        db_session,
+        horizon="long_term",
+        ranking="default",
+        code="lowvol50",
+        since=date(2026, 1, 1),
+        backtest_id=bt_false,
+        holds_cash="false",
+    )
+    bt_true = await _seed_strategy(
+        db_session,
+        "clenow_momentum",
+        "positional",
+        cagr="0.04",
+        drawdown="0.16",
+        final_selection_empty=False,  # opposite of the rationale below
+    )
+    await _champion(
+        db_session,
+        horizon="positional",
+        ranking="default",
+        code="clenow_momentum",
+        since=date(2026, 1, 1),
+        backtest_id=bt_true,
+        holds_cash="true",
+    )
+    await db_session.commit()
+
+    resp = await api.client.get("/api/v1/arena")
+    rows = {r["code"]: r for r in resp.json()["rows"]}
+    assert rows["lowvol50"]["holds_cash"] is False
+    assert rows["clenow_momentum"]["holds_cash"] is True
+
+
 async def test_the_benchmark_is_listed_unranked_and_never_champion(
     api: ApiHarness, db_session: AsyncSession
 ) -> None:
@@ -739,11 +799,25 @@ async def test_strategy_detail_includes_holdings_and_the_latest_rebalances_not_t
 
 # -------------------------------------------------------------------- real-data shapes --
 #
-# A copy of real rows read read-only from `paperbull` (2026-12-12, `SET
-# TRANSACTION READ ONLY`, rolled back -- `strategies`: 7 rows, `strategy_
-# backtests`: 13, `strategy_champions`: 6). Seeded into the testcontainer
-# so this test exercises the exact shapes the live database holds today,
+# A copy of a *subset* of real rows read read-only from `paperbull`
+# (2026-12-12, `SET TRANSACTION READ ONLY`, rolled back): 3 of the real
+# `strategies` (7 total), 3 of the real `strategy_backtests` (13 total),
+# and 2 of the real `strategy_champions` (6 total). Not the full table --
+# seeded so this test exercises real stored shapes and real literals,
 # not a shape this task's own fixtures happened to construct.
+#
+# **Only the `positional`/`default` champion row below is real**
+# (`clenow_momentum`, since 2026-12-12). The `positional`/`max_return`
+# champion row is a *fabricated* pairing (`nifty200_mom30`), built only to
+# exercise the ranking toggle against a second, different code -- it is
+# **not** what `paperbull` actually stores there. The real max-return
+# positional champion is `midcap150_mom50` (CAGR 15.2344 %, drawdown
+# 27.97 %, over the 25 % limit, `constraint_met: false` -- a champion the
+# default view would exclude but max-return doesn't gate on drawdown at
+# all). `test_the_ranking_toggle_selects_a_different_champion` already
+# covers the toggle's mechanics on its own, clearly-synthetic fixture;
+# this test's fabricated max-return row only needs to be *labelled* as
+# such, not removed (review `task-8-review.md`, Finding 1).
 
 
 async def test_real_data_shapes_from_paperbull_are_served_correctly(
@@ -801,6 +875,9 @@ async def test_real_data_shapes_from_paperbull_are_served_correctly(
         backtest_id=clenow_bt,
         holds_cash="false",
     )
+    # Fabricated: the real max_return positional champion is
+    # `midcap150_mom50` (15.2344 %, 27.97 % drawdown), not `nifty200_mom30`
+    # -- see this section's header comment.
     await _champion(
         db_session,
         horizon="positional",
