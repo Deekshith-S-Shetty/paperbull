@@ -514,11 +514,15 @@ the shape a fix would take, in
 
 ## Research and backtesting (M3a)
 
-**There is no screen and no endpoint here yet, and that is the design.** §5's
-Strategy Arena needs a backtest figure before it can rank anything, so this
-milestone is the foundation it stands on: one `Strategy` contract, one
-point-in-time data accessor, one cost model, one backtester, and §5.7's Nifty 50
-benchmark entrant. The deliverable is a figure obtainable from a test.
+**There was no screen and no endpoint here at first, and that was the
+design.** §5's Strategy Arena needs a backtest figure before it can rank
+anything, so this milestone is the foundation it stands on: one `Strategy`
+contract, one point-in-time data accessor, one cost model, one backtester,
+and §5.7's Nifty 50 benchmark entrant. The deliverable was a figure
+obtainable from a test. **M3e later builds the first screen and endpoint
+directly on top of this package** — `GET /arena` and the Track record
+leaderboard — once the Strategy Arena section below has a champion figure
+worth showing; see "Arena: model portfolios and leaderboard (M3e)" below.
 
 | `backend/src/paperbull/research/` | What it is |
 |---|---|
@@ -614,10 +618,14 @@ in `docs/superpowers/notes/2026-11-14-m3a-rulings.md`; what it left undone is in
 
 ## Strategy Arena (M3c)
 
-**Still no screen and no endpoint.** M3c adds five entrants and the champion
-rule on top of M3a's foundation; its deliverable is a champion chosen from
-figures one backtester computed, which is what makes it a foundation for M3d
-rather than a feature.
+**Still no screen and no endpoint of M3c's own.** M3c adds five entrants and
+the champion rule on top of M3a's foundation; its deliverable is a champion
+chosen from figures one backtester computed, which is what makes it a
+foundation for M3d and M3e rather than a feature by itself. **M3e is the
+first milestone to put a screen and an endpoint on top of this section's
+champion rule** — the Arena leaderboard, `GET /arena` — and M3d is the next,
+reading the same champion for the Recommendations page. See "Arena: model
+portfolios and leaderboard (M3e)" below.
 
 | `backend/src/paperbull/research/` | What it is |
 |---|---|
@@ -732,24 +740,106 @@ with its query, never baked into prose that would go stale), but if one is
 ever found quoted elsewhere dated before that fix, treat it as pre-repair.
 The clean figures are in "Price continuity across ISIN changes" below.
 
-## Arena model portfolios (M3e)
+## Arena: model portfolios and leaderboard (M3e)
 
 Every non-benchmark Arena entrant runs its own ₹10,00,000 model portfolio
 through the paper-trading engine (§4.6, §5.7). `nifty50_bh` gets none: an
-index is not tradeable. Code: `backend/src/paperbull/recommendations/arena/`
-(`launch.py`, `runner.py`).
+index is not tradeable. The Track record page's Arena tab (§8.1) ranks every
+entrant's backtest, and once launched, its live record, in one leaderboard.
+Code: `backend/src/paperbull/recommendations/arena/` (`registry.py`,
+`backtests.py`, `runner.py`, `launch.py`, `live.py`/`live_data.py`/
+`live_stats.py`, `champions.py`, `routes.py`); frontend:
+`frontend/src/pages/TrackRecordPage.tsx`, `frontend/src/components/
+ArenaLeaderboard.tsx`, `ArenaCurves.tsx`, at `/track-record`.
 
-**Launch (owner-gated, O5).** The Beat entries are committed and gated by one
-setting, so launch needs no code edit:
+### The leaderboard: what it ranks, and on which window
+
+**The ranking window is 2022-01-03** (owner's decision, 2026-12-09), so every
+entrant — the six model-portfolio entrants plus `mom_regime` — competes on
+the same out-of-sample period. **2018-01-01 is the `extended` window**,
+display-only, shown in a collapsed disclosure under the main table, never
+used to rank: it exists because a longer history shows drawdowns the 2022
+window misses (the 2020 crash, 2018's mid-cap fall) but excludes `mom_regime`,
+whose mood data starts only in 2022.
+
+Within each horizon slot (Positional, Long-term; **Swing has no champion yet
+— no entrant declares that horizon until M4**), the default view picks the
+highest CAGR after costs among entrants whose max drawdown is at most 25%;
+the max-return toggle drops that limit. `nifty50_bh` is listed as the
+unranked benchmark row in every view, never a competitor. The champion
+marker, the "holds cash" state and the constraint badge all come straight
+from `strategy_champions`/`strategy_backtests` — the frontend never
+recomputes any of them.
+
+**The commands, each a dry run (`READ ONLY`, printing what it would do)
+unless `WRITE=1` is given:**
 
 ```bash
-make arena-launch                # dry run (READ ONLY): what would be created, each entrant's first orders
-make arena-launch WRITE=1        # creates the six portfolios (refuses a duplicate)
-# then set PAPERBULL_ARENA_MODELS_LIVE=true in the root .env and restart the worker and beat
+make arena-backtest                          # dry run: every entrant's figures on both windows
+make arena-backtest WRITE=1 [END=YYYY-MM-DD] # stores strategies + strategy_backtests, then evaluates the champion
+make arena-champions                         # dry run: each slot's standings, both views
+make arena-champions WRITE=1 [BASIS=walk_forward|live_monthly]  # appends one strategy_champions row per (horizon, ranking)
 ```
 
-With `arena_models_live` off (the default), `paperbull.arena_models` and
-`paperbull.arena_backtest_semiannual` return `skipped: arena_models_live off`
+`make arena-backtest` refuses `WRITE=1` unless migration `0023` is applied,
+the ISIN-successions milestone has landed, and `settings.arena_ranking_window`
+is set (all three hold today). It runs every entrant on both windows
+sequentially — about 15–28 minutes depending on load, dominated by
+`clenow_momentum`'s weekly ATR/regression scoring — and ends by evaluating
+the champion on what it just stored, so a fresh backtest cycle and a manual
+`make arena-champions WRITE=1` both produce "the first" champion write; running
+both back to back is harmless (idempotent in content) but appends a
+duplicate history row. **As of this writing, both have run for real** against
+`paperbull`: 13 `strategy_backtests` rows (7 `oos` + 6 `extended`,
+`mom_regime` skipped for `extended`) and 6 `strategy_champions` rows, written
+2026-12-12.
+
+**Live weighting begins 12 months after a model portfolio's launch date**
+(§5.7, R-J): before that, the live view shows return since launch,
+unannualised, and CAGR as "—"; after, live CAGR is weighted equally with the
+backtest CAGR, and the worse-of-two-views drawdown gate starts reading the
+worse of backtest and live. **None of this has been exercised on real
+figures yet** — no model portfolio has launched, so every live weight and
+every live-months figure the leaderboard would show today is 0.
+
+### Launch (owner-gated, O5) — the exact runbook
+
+Nothing above requires launch. The leaderboard works today in `mode=backtest`
+with real stored figures; `mode=live` returns an empty row set and the
+frontend's "not launched yet" state, not an error. Launching needs four
+things, **in this order**:
+
+```bash
+# 1. Rebuild the dev-stack image with vectorbt -- the worker and API
+#    containers do not have it today (checked directly: importlib.util.
+#    find_spec('vectorbt') is None in both). research.backtest, which
+#    run_models and run_cycle both import, does `import vectorbt`
+#    unconditionally at module scope.
+
+# 2. Decide the launch date: December 2026, or the first session of
+#    January 2027. A December launch forces a second, near-full rebalance
+#    at the first January session for 5 of 6 entrants (half-year, quarter
+#    and monthly buckets all turn over close together) -- one extra round
+#    trip of costs in the first live month. The owner's call; see the
+#    deferred note.
+
+# 3. Flip the flag, then recreate (an edited .env is not enough -- the
+#    setting is lru_cache'd, same as the ISIN-successions flags before it):
+#    PAPERBULL_ARENA_MODELS_LIVE=true in the root .env
+docker compose up -d --force-recreate worker beat
+
+# 4. Launch. Re-run the dry run first on launch day -- the preview goes
+#    stale as the universe and prices move between measurement and launch.
+make arena-launch                # dry run (READ ONLY): what would be created, each entrant's first orders
+make arena-launch WRITE=1        # creates the six portfolios (refuses a duplicate)
+```
+
+Step 3's flag also gates the semiannual backtest cycle's and the monthly
+champion evaluation's Beat entries (T6-R19) — turning it on starts all
+three, not launch alone.
+
+With `arena_models_live` off (the default, true today), `paperbull.arena_models`
+and `paperbull.arena_backtest_semiannual` return `skipped: arena_models_live off`
 and write nothing.
 
 **When it runs.**
