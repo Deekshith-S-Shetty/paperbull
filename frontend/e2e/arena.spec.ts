@@ -123,6 +123,13 @@ test("the Arena leaderboard shows the stored champion and its holding-cash marke
     await expect(alphaRow.getByTestId(`arena-champion-${codeA}`)).toHaveText(`Champion — since ${CHAMPION_SINCE}`);
     await expect(betaRowDefault.getByTestId(`arena-champion-${codeB}`)).toHaveText("");
 
+    // CAGR renders as a percentage against the real server round trip, not
+    // the raw fraction `ALPHA_CAGR`/`BETA_CAGR` seed above ("0.1200000000"
+    // read as "12.00%") -- the review's Finding 1 fix, witnessed here
+    // against the real backend path, not a mocked one.
+    await expect(alphaRow.getByTestId(`arena-cagr-${codeA}`)).toContainText("12.00%");
+    await expect(betaRowDefault.getByTestId(`arena-cagr-${codeB}`)).toContainText("5.00%");
+
     // Toggling Max-return swaps which row is the champion, and Beta's own
     // `holds_cash` on that row renders the holding-cash wording -- never
     // Alpha's, which never carries `holds_cash` in this fixture.

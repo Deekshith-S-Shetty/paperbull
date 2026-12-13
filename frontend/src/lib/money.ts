@@ -69,16 +69,70 @@ export function formatSignedScore(value: string | null): Signed {
   return formatSigned(value, "");
 }
 
-// The Arena leaderboard's ratio fields (`RowOut.cagr`/`max_drawdown`/
-// `cost_drag`/`volatility`/`sharpe`/`return_since_launch`/`turnover`, M3e
-// Task 9) are `Decimal` *fractions* at the server's own scale -- "0.1122"
-// means 11.22%, not 0.1122%. Turning that into "11.22%" needs a multiply by
-// 100, which the Global Constraints forbid doing in TypeScript (no money or
-// ratio arithmetic on this side of the wire, whether it is stored, sent, or
-// only ever shown on screen -- see the M3e rulings note's T9-R1). So this is
-// `formatSignedScore` under a name that reads right at an Arena call site:
-// the server's own digits, signed with the app's U+2212/"+" convention, no
-// suffix, no rescaling. A reader sees the fraction exactly as the backend
-// quantized it, the same way `EquityCurve` shows `indexed` verbatim rather
-// than re-deriving it.
+// For a ratio that is *not* a percentage -- `RowOut.sharpe` (a Sharpe
+// ratio) and `turnover` (a multiple) are the two on the Arena leaderboard,
+// M3e Task 9. `formatSignedScore` under a name that reads right at a ratio
+// call site: the server's own digits, signed with the app's U+2212/"+"
+// convention, no suffix, no rescaling.
+//
+// T9-R1 originally extended this same no-rescaling treatment to `cagr`/
+// `max_drawdown`/`cost_drag`/`return_since_launch` too, reasoning that any
+// multiply-by-100 was "ratio arithmetic" the Global Constraints forbid.
+// **Superseded by the owner's review (T9-R1's supersession, below,
+// `docs/superpowers/notes/2026-12-09-m3e-rulings.md`'s Task 9 section):**
+// `constraints.md`'s own rule bars only money arithmetic "that is stored or
+// sent" -- these four are ratios, not money, and the only thing done with
+// the result is painting it on screen. They are percentages by the spec's
+// own words ("CAGR after costs", "max drawdown") and now go through
+// `formatPctFromFraction` below, never this function.
 export const formatRatio = formatSignedScore;
+
+// `cagr`, `max_drawdown`, `cost_drag` and `return_since_launch` -- the
+// Arena leaderboard's *percentage* ratios (T9-R1, superseded). Every one
+// of them is a `Ratio` (`recommendations/arena/routes.py`), quantized to
+// `RATIO_SCALE = Decimal("0.0000000001")` before
+// `PlainSerializer(lambda v: format(v, "f"), ...)` puts it on the wire
+// (`repository.py`), so a non-null value is always syntactically
+// `[-]?\d+\.\d{10}` -- exactly ten fractional digits, never fewer. That
+// fixed, known scale is what makes "read the fraction as a percentage"
+// mechanical and exact: shifting the decimal point two places right is
+// string slicing on a digit string, never `Number()`/`parseFloat`, never
+// float arithmetic -- display formatting, not the arithmetic the Global
+// Constraints bar (money/ratio arithmetic that is stored or sent; this is
+// neither). `"0.1121763794"` -> `"+11.22%"`; `"-0.0512000000"` ->
+// `"−5.12%"`; `"0.1299995000"` -> `"+13.00%"` (the 9th digit carries the
+// rounded hundredths past "99").
+export function formatPctFromFraction(value: string | null): Signed {
+  if (value === null) return { text: DASH, direction: "flat" };
+  const direction = sign(value);
+  const digits = value.replace(/^[-+]/, "");
+  const [intPart, fracPart = ""] = digits.split(".");
+  // Defensive: the server always sends exactly 10 fractional digits, but
+  // this never assumes it blindly.
+  const frac = fracPart.padEnd(10, "0").slice(0, 10);
+  // The shift: the first two fractional digits join the integer part.
+  // Leading zeros picked up by the join (or already present, e.g. "0" on
+  // its own) are stripped back down to a bare "0" if nothing real is left
+  // -- plain string surgery, not a numeric reinterpretation.
+  let newInt = (intPart + frac.slice(0, 2)).replace(/^0+(?=\d)/, "");
+  const rest = frac.slice(2); // 8 digits remain after the shift
+  let twoDp = rest.slice(0, 2);
+  // Round half up on the 2dp cut by inspecting the single next digit --
+  // reading one ASCII character to decide rounding, never a float read of
+  // the value being formatted.
+  if (Number(rest[2]) >= 5) {
+    const bumped = Number(twoDp) + 1;
+    if (bumped > 99) {
+      newInt = (BigInt(newInt) + 1n).toString();
+      twoDp = "00";
+    } else {
+      twoDp = bumped.toString().padStart(2, "0");
+    }
+  }
+  const magnitude = `${newInt}.${twoDp}%`;
+  if (direction === "flat") return { text: magnitude, direction };
+  return { text: `${direction === "down" ? MINUS : "+"}${magnitude}`, direction };
+}
+
+// Arena's own name for `formatPctFromFraction` at its call sites.
+export const formatRatioPct = formatPctFromFraction;

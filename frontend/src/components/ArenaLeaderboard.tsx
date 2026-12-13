@@ -1,5 +1,5 @@
 import type { ArenaExtended, ArenaRow } from "../api/types";
-import { DASH, formatRatio } from "../lib/money";
+import { DASH, formatRatioPct } from "../lib/money";
 
 // §5.7's three real slots, in the order the API itself sorts them
 // (`routes.py`'s `_HORIZON_ORDER`) -- restated here only for this label
@@ -72,21 +72,21 @@ function ArenaRowCells({ row }: { row: ArenaRow }) {
       <td className="py-2 text-left">{row.is_benchmark ? DASH : horizonLabel(row.horizon)}</td>
       <td className="py-2 text-right" data-testid={`arena-cagr-${row.code}`}>
         {row.cagr !== null ? (
-          formatRatio(row.cagr).text
+          formatRatioPct(row.cagr).text
         ) : (
           <span>
             {DASH}
             {row.return_since_launch !== null && (
               <span className="block text-xs text-slate-500">
-                Return since launch: {formatRatio(row.return_since_launch).text}
+                Return since launch: {formatRatioPct(row.return_since_launch).text}
               </span>
             )}
           </span>
         )}
       </td>
-      <td className="py-2 text-right">{row.max_drawdown !== null ? formatRatio(row.max_drawdown).text : DASH}</td>
+      <td className="py-2 text-right">{row.max_drawdown !== null ? formatRatioPct(row.max_drawdown).text : DASH}</td>
       <td className="py-2 text-right">{recoveryText(row)}</td>
-      <td className="py-2 text-right">{formatRatio(row.cost_drag).text}</td>
+      <td className="py-2 text-right">{formatRatioPct(row.cost_drag).text}</td>
       <td className="py-2 text-center">
         <ConstraintBadge met={row.constraint_met} />
       </td>
@@ -120,9 +120,9 @@ function ExtendedDisclosure({ extended }: { extended: ArenaExtended }) {
               {extended.rows.map((row) => (
                 <tr key={row.code} data-testid={`arena-extended-row-${row.code}`} className="border-t border-slate-100">
                   <th scope="row" className="py-1 text-left font-normal">{row.name}</th>
-                  <td className="py-1 text-right">{row.cagr !== null ? formatRatio(row.cagr).text : DASH}</td>
+                  <td className="py-1 text-right">{row.cagr !== null ? formatRatioPct(row.cagr).text : DASH}</td>
                   <td className="py-1 text-right">
-                    {row.max_drawdown !== null ? formatRatio(row.max_drawdown).text : DASH}
+                    {row.max_drawdown !== null ? formatRatioPct(row.max_drawdown).text : DASH}
                   </td>
                 </tr>
               ))}

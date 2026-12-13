@@ -111,16 +111,43 @@ describe("ArenaLeaderboard", () => {
 
     const cell = screen.getByTestId("arena-cagr-i");
     expect(cell).toHaveTextContent("—");
-    expect(cell).toHaveTextContent("Return since launch: +0.0345000000");
+    // Finding 1's fix: a fraction read as a percentage ("0.0345" -> "3.45%"),
+    // not the raw fraction string.
+    expect(cell).toHaveTextContent("Return since launch: +3.45%");
   });
 
-  it("uses U+2212 for a negative ratio, never an ASCII hyphen", () => {
+  it("renders CAGR/max drawdown/cost drag as percentages, not raw fractions (Finding 1)", () => {
+    const entrant = row({ code: "pct", cagr: "0.1121763794", max_drawdown: "0.1500000000", cost_drag: "0.0048449564" });
+    render(<ArenaLeaderboard rows={[entrant]} extended={null} />);
+
+    const rowEl = screen.getByTestId("arena-row-pct");
+    expect(within(rowEl).getByTestId("arena-cagr-pct")).toHaveTextContent("+11.22%");
+    expect(rowEl).toHaveTextContent("+15.00%"); // max drawdown
+    expect(rowEl).toHaveTextContent("+0.48%"); // cost drag
+  });
+
+  it("uses U+2212 for a negative percentage, never an ASCII hyphen", () => {
     const losing = row({ code: "j", cagr: "-0.0512000000" });
     render(<ArenaLeaderboard rows={[losing]} extended={null} />);
 
     const cell = screen.getByTestId("arena-cagr-j");
-    expect(cell.textContent).toContain("−0.0512000000");
-    expect(cell.textContent).not.toContain("-0.0512000000");
+    expect(cell.textContent).toContain("−5.12%");
+    expect(cell.textContent).not.toContain("-5.12%");
+  });
+
+  it("renders the recovery cell from recovery_days/recovered, including the mutation the review caught", () => {
+    // The review (Finding 3) inverted `row.recovered ? "${d}d" :
+    // "${d}d (ongoing)"` and found no test anywhere reached this column.
+    // These three pin the three shapes `recoveryText` can produce.
+    const recovered = row({ code: "rec-done", recovery_days: 10, recovered: true });
+    const ongoing = row({ code: "rec-ongoing", recovery_days: 10, recovered: false });
+    const noDrawdown = row({ code: "rec-none", recovery_days: null, recovered: true });
+    render(<ArenaLeaderboard rows={[recovered, ongoing, noDrawdown]} extended={null} />);
+
+    expect(screen.getByTestId("arena-row-rec-done")).toHaveTextContent("10d");
+    expect(screen.getByTestId("arena-row-rec-done")).not.toHaveTextContent("ongoing");
+    expect(screen.getByTestId("arena-row-rec-ongoing")).toHaveTextContent("10d (ongoing)");
+    expect(screen.getByTestId("arena-row-rec-none")).toHaveTextContent("—");
   });
 
   it("marks the benchmark row distinctly and never gives it a champion marker", () => {
