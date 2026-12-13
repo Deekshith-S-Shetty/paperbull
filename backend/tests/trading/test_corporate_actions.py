@@ -4070,11 +4070,13 @@ async def _claimed_at(db_session, action: CorporateAction, portfolio_id: int, at
 async def test_a_later_re_run_of_an_on_time_claim_still_repairs_its_leftover(
     db_session, redis_client
 ) -> None:
-    """T11-R2 keys "late" on when the pair was *claimed*, not on today. Claimed
-    on time at 09:30 IST on the ex-date, the pass should have cancelled an
-    order placed at 09:00 that morning and did not (a failure between two
-    `cancel_order` commits). A re-run the next day is past the ex-date, but it
-    is repairing an on-time claim, so it fences on the claim and cancels it."""
+    """The fence keys "late" on when the pair was *claimed*, not on today.
+    Claimed on time at 08:45 IST on the ex-date (`_BEFORE_OPEN`), the pass
+    should have cancelled an order placed at 08:15 that morning and did not (a
+    failure between two `cancel_order` commits). A re-run the next day is past
+    the ex-date, but it is repairing an on-time claim, so it fences on the
+    claim and cancels it. (Until fix round 12b this claimed at 09:30, which
+    T12-R2 makes a same-day *late* claim fenced at the open.)"""
     portfolio = await make_portfolio(db_session, "t11-repair@example.com")
     instrument = await make_instrument(db_session, symbol="T11G", isin="INET11G00001")
     action = await _seed_action(
@@ -4086,12 +4088,12 @@ async def test_a_later_re_run_of_an_on_time_claim_still_repairs_its_leftover(
     )
     leftover = await _pending_order(
         db_session,
-        FakeClock(NOW - timedelta(minutes=30)),
+        FakeClock(_BEFORE_OPEN - timedelta(minutes=30)),
         portfolio_id=portfolio.id,
         instrument_id=instrument.id,
         order_type=OrderType.LIMIT,
     )
-    await _claimed_at(db_session, action, portfolio.id, NOW)
+    await _claimed_at(db_session, action, portfolio.id, _BEFORE_OPEN)
     await db_session.commit()
 
     applied = await apply_to_portfolio(
@@ -4104,6 +4106,48 @@ async def test_a_later_re_run_of_an_on_time_claim_still_repairs_its_leftover(
 
     assert applied.already_applied is True
     assert applied.cancelled_order_ids == (leftover.id,)
+
+
+async def test_an_on_time_claims_re_run_spares_an_order_placed_between_the_claim_and_the_open(
+    db_session, redis_client
+) -> None:
+    """The on-time half of `min(claim, open)` (T12-R2; the review's M-4,
+    probe P4). Claimed at 08:45 IST on the ex-date; an order placed at 08:50,
+    after the claim and before the open; a re-run at 10:45. The fence is the
+    claim, 08:45, so the order survives. A fence at the open would cancel it
+    on the re-run, days after the pass that should have decided it. (That
+    such an order was priced on the old close is T12-R2's named cost: it
+    predates T12, and the direction is a kept order.)"""
+    portfolio = await make_portfolio(db_session, "t12b-ontime-rerun@example.com")
+    instrument = await make_instrument(db_session, symbol="T12OR", isin="INET12OR0001")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    after_claim = await _pending_order(
+        db_session,
+        FakeClock(_BEFORE_OPEN + timedelta(minutes=5)),
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    await _claimed_at(db_session, action, portfolio.id, _BEFORE_OPEN)
+    await db_session.commit()
+
+    applied = await apply_to_portfolio(
+        db_session,
+        FakeClock(_BEFORE_OPEN + timedelta(hours=2)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
+    )
+
+    assert applied.already_applied is True
+    assert applied.cancelled_order_ids == ()
+    assert await _status_and_reason(db_session, after_claim.id) == (OrderStatus.PENDING, None)
 
 
 async def test_a_later_re_run_of_a_late_claim_spares_what_the_claim_spared(

@@ -1090,12 +1090,17 @@ class _Since:
     `rescaled`: another split or bonus that takes effect at or after this
     action's ex-date was applied to the portfolio first, so the holding is in
     a share base later than the ex-date's.
+    `engine_writes`: the claim times of every split or bonus applied to this
+    portfolio on these listings in the window. `_apply_factor` stamps the plan
+    it scales with its claim's time, so a plan whose `updated_at` is one of
+    these was last written by the engine, not by the trader (T12-R10).
     """
 
     fills: tuple[tuple[str, Decimal, Decimal], ...] = ()
     lineage_traded: bool = False
     migrated: bool = False
     rescaled: bool = False
+    engine_writes: frozenset[datetime] = frozenset()
 
     @property
     def net(self) -> Decimal:
@@ -1171,6 +1176,22 @@ async def _since_the_ex_date(
                 )
             )
         )
+    engine_writes = frozenset(
+        await session.scalars(
+            select(CorporateActionApplication.applied_at)
+            .join(
+                CorporateAction,
+                CorporateAction.id == CorporateActionApplication.corporate_action_id,
+            )
+            .where(
+                CorporateActionApplication.portfolio_id == portfolio_id,
+                CorporateActionApplication.applied_at >= boundary,
+                CorporateAction.id != action.id,
+                CorporateAction.instrument_id.in_([instrument_id, *lineage]),
+                CorporateAction.price_factor.is_not(None),
+            )
+        )
+    )
     later = (
         CorporateAction.ex_date > action.ex_date
         if action.price_factor is not None
@@ -1191,7 +1212,13 @@ async def _since_the_ex_date(
             )
         )
     )
-    return _Since(fills=fills, lineage_traded=lineage_traded, migrated=migrated, rescaled=rescaled)
+    return _Since(
+        fills=fills,
+        lineage_traded=lineage_traded,
+        migrated=migrated,
+        rescaled=rescaled,
+        engine_writes=engine_writes,
+    )
 
 
 def _scale_what_was_held(
@@ -1233,10 +1260,12 @@ def _scale_what_was_held(
     Refused: a window that both bought and sold (the cost each sale
     realised against is not stored); a position closed in the window
     (`fills.py` zeroes `avg_cost` at the close, so the ex-date's cost is
-    gone); a sale the adjusted holding could not have covered (a
-    consolidation); a plan written since the ex-date's open (a replaced plan
-    is already in adjusted prices, a re-saved one is not, and the record
-    cannot tell them apart); a holding in a later share base (`rescaled`);
+    gone); a sale the adjusted holding could not have covered, or that
+    exactly closed it (a consolidation); a plan the trader wrote since the
+    ex-date's open (a replaced plan is already in adjusted prices, a re-saved
+    one is not, and the record cannot tell them apart -- a write by this
+    engine's own earlier application in the window is recognised and
+    ignored); a holding in a later share base (`rescaled`);
     and one a migration reached in the window (`migrated`: shares the fills
     here did not bring, and an `avg_cost` a sale may not have seen).
     """
@@ -1270,7 +1299,11 @@ def _scale_what_was_held(
             "it closed the position since the ex-date, which zeroed the average cost the "
             "ex-date's shares carried"
         )
-    if plan_written_at is not None and plan_written_at >= _ex_date_open(ex_date):
+    if (
+        plan_written_at is not None
+        and plan_written_at >= _ex_date_open(ex_date)
+        and plan_written_at not in since.engine_writes
+    ):
         raise refused(
             "its exit plan was written since the ex-date's open, so the plan's prices may "
             "already be adjusted"
@@ -1284,8 +1317,15 @@ def _scale_what_was_held(
     )
     qty = scaled.qty + net
     if qty <= 0:
+        # A consolidation only (a split or bonus multiplies the ex-date
+        # holding, so a sale the late book could make always fits). Below
+        # zero the on-time book could not have sold it; at exactly zero it
+        # would have closed the position, zeroing its cost and spending its
+        # plan, which is `fills.py`'s to do, not this function's (T12-R12).
         raise refused(
-            "it sold more since the ex-date than the adjusted ex-date holding would have held"
+            "since the ex-date it sold at least the whole adjusted ex-date holding (a "
+            "consolidation): the on-time book would have closed the position, or could not "
+            "have made the sale"
         )
     if not sold:
         return replace(
@@ -1330,7 +1370,11 @@ async def _apply_factor(
     rollback discards the claim with everything else -- the same rollback
     `apply_due_corporate_actions` already needs for any raise past the gate.
     """
-    now = clock.now()
+    # The claim's own time, not a second `clock.now()`: a later late factor
+    # recognises a plan this application scaled by exactly this instant
+    # (`_Since.engine_writes`, T12-R10). Read only when `claim.first`, when
+    # it is this call's own claim.
+    now = claim.applied_at
     adjusted: AdjustedPosition | None = None
     plan_adjusted = False
 
@@ -2531,6 +2575,16 @@ async def apply_due_corporate_actions(
     unstamped (re-offered daily, refused again until a person applies it),
     and the refusal is appended to `refusals` when the caller passes a list
     -- the 08:45 job reports their count as ` refused=N`.
+
+    **And every later action on the same chain is refused for that portfolio
+    too (T12-R9).** The refused action leaves the holding in its pre-action
+    share base, so a later dividend would be credited, or a later split
+    scaled, on a quantity in the wrong base. `blocked` holds this call's
+    refusals by chain; since `due` is ex-date ordered and the refused action
+    stays unstamped, each sweep re-refuses it first and the block re-forms,
+    until a person records the first pair. An action ordered *before* the
+    refused one (an earlier ex-date, or a dividend sharing its ex-date) is
+    not affected: it precedes the missing factor in share-base terms.
     """
     today = clock.now().astimezone(IST).date()
     behind = dict(hold_back or {})
@@ -2617,8 +2671,17 @@ async def apply_due_corporate_actions(
     )
     awaiting = await successors_awaiting_migration(session, today=today) if successions_live else {}
     claimed = 0
+    # T12-R9 (I-1): portfolio -> (chain, refused action id) for every refusal
+    # this call has made. A refused action leaves the holding in its
+    # pre-action share base, so every later action on the same chain would
+    # meet a quantity it cannot read; each is refused in turn. `due` is in
+    # ex-date order and a refused action stays unstamped, so every sweep
+    # re-refuses it before reaching the later ones -- the block re-forms on
+    # every morning's run until a person records the first pair.
+    blocked: dict[int, list[tuple[frozenset[int], int]]] = {}
     for action_id, instrument_id, price_factor, ex_date in due:
         assert instrument_id is not None  # `due` filters IS NOT NULL
+        chain: frozenset[int] | None = None
         if await _misfiled_after_switch(session, instrument_id=instrument_id, ex_date=ex_date):
             # Fix wave W-R3: never stamped here. Pass 2 moves it to the
             # listing its holders hold, and the next sweep applies it there.
@@ -2674,8 +2737,9 @@ async def apply_due_corporate_actions(
         if behind:
             # No cheaper pre-test on the dates: it would shadow `reaches`'
             # own (T11-R1), and this runs only with the Arena flag on.
-            links = await chain_members(session, instrument_id)
-            chain = frozenset(link.instrument_id for link in links)
+            chain = frozenset(
+                link.instrument_id for link in await chain_members(session, instrument_id)
+            )
             held = {p for p, back in behind.items() if back.reaches(ex_date, chain)}
         if held:
             log.info(
@@ -2697,14 +2761,35 @@ async def apply_due_corporate_actions(
             # asserted rather than silently skipped, matching this module's
             # own `assert instrument is not None` a few functions up.
             assert action is not None
+            if portfolio_id in blocked and chain is None:
+                chain = frozenset(
+                    link.instrument_id for link in await chain_members(session, instrument_id)
+                )
+            earlier = next(
+                (
+                    refused_id
+                    for refused_chain, refused_id in blocked.get(portfolio_id, ())
+                    if chain is not None and not refused_chain.isdisjoint(chain)
+                ),
+                None,
+            )
             try:
+                if earlier is not None:
+                    raise LateApplicationRefused(
+                        action_id=action_id,
+                        portfolio_id=portfolio_id,
+                        reason=f"an earlier action on this holding (corporate action {earlier}) "
+                        "is refused and unapplied, so the holding is not in this action's "
+                        "share base",
+                    )
                 application = await (apply_through_migration if follows else apply_to_portfolio)(
                     session, clock, action=action, portfolio_id=portfolio_id, redis=redis
                 )
             except LateApplicationRefused as refusal:
                 # T12-R4: not a fault to retry into success -- the record
                 # cannot date this holding, and tomorrow it still will not.
-                # Rolled back (the claim with it), left unstamped, named.
+                # Rolled back (the claim with it), left unstamped, named, and
+                # the portfolio blocked on this chain for the rest of the call.
                 await session.rollback()
                 log.warning(
                     "apply_due_corporate_actions: refused a late application, which a person "
@@ -2713,6 +2798,11 @@ async def apply_due_corporate_actions(
                 )
                 if refusals is not None:
                     refusals.append(refusal)
+                if chain is None:
+                    chain = frozenset(
+                        link.instrument_id for link in await chain_members(session, instrument_id)
+                    )
+                blocked.setdefault(portfolio_id, []).append((chain, action_id))
                 completed = False
                 continue
             except (ValueError, DomainError, SQLAlchemyError):
