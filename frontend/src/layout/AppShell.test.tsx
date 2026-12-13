@@ -102,10 +102,12 @@ describe("app shell", () => {
   });
 
   it("navigates to a later-milestone page", async () => {
+    // Track record stopped being one of these at M3e Task 9 -- Recommendations
+    // (M3d) is the page still sitting on ComingSoonPage.
     shellRoutes();
     renderApp("/");
-    await userEvent.setup().click(await screen.findByRole("link", { name: "Track record" }));
-    expect(await screen.findByRole("heading", { name: "Track record" })).toBeInTheDocument();
+    await userEvent.setup().click(await screen.findByRole("link", { name: "Recommendations" }));
+    expect(await screen.findByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
     expect(screen.getByText(/milestone M3/)).toBeInTheDocument();
   });
 
@@ -157,6 +159,29 @@ describe("app shell", () => {
     // screen has.
     expect(await screen.findByRole("button", { name: "Pending" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Orders" })).toBeInTheDocument();
+    expect(screen.queryByText(/this page is built in milestone/i)).not.toBeInTheDocument();
+  });
+
+  it("serves the real Arena leaderboard at /track-record, not a placeholder", async () => {
+    shellRoutes({
+      "GET /api/v1/arena?horizon=all&ranking=default&mode=backtest": () => ({
+        status: 200,
+        body: {
+          mode: "backtest",
+          ranking: "default",
+          window: { kind: "oos", start: "2022-01-03", end: "2026-12-01" },
+          rows: [],
+          curves: { base_date: null, series: [], benchmark: [] },
+          extended: { window: { kind: "extended", start: "2018-01-01", end: "2021-12-31" }, rows: [] },
+        },
+      }),
+    });
+    renderApp("/track-record");
+    // The tab bar and the toggles: ComingSoonPage would show the "Track
+    // record" heading too, from the route's own title prop, so this waits on
+    // something only the real screen has.
+    expect(await screen.findByRole("tab", { name: "Arena leaderboard" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Max-return" })).toBeInTheDocument();
     expect(screen.queryByText(/this page is built in milestone/i)).not.toBeInTheDocument();
   });
 

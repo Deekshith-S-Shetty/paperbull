@@ -68,3 +68,17 @@ export function formatPct(value: string | null): Signed {
 export function formatSignedScore(value: string | null): Signed {
   return formatSigned(value, "");
 }
+
+// The Arena leaderboard's ratio fields (`RowOut.cagr`/`max_drawdown`/
+// `cost_drag`/`volatility`/`sharpe`/`return_since_launch`/`turnover`, M3e
+// Task 9) are `Decimal` *fractions* at the server's own scale -- "0.1122"
+// means 11.22%, not 0.1122%. Turning that into "11.22%" needs a multiply by
+// 100, which the Global Constraints forbid doing in TypeScript (no money or
+// ratio arithmetic on this side of the wire, whether it is stored, sent, or
+// only ever shown on screen -- see the M3e rulings note's T9-R1). So this is
+// `formatSignedScore` under a name that reads right at an Arena call site:
+// the server's own digits, signed with the app's U+2212/"+" convention, no
+// suffix, no rescaling. A reader sees the fraction exactly as the backend
+// quantized it, the same way `EquityCurve` shows `indexed` verbatim rather
+// than re-deriving it.
+export const formatRatio = formatSignedScore;

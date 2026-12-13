@@ -9,6 +9,7 @@ import { OrdersPage } from "./pages/OrdersPage";
 import { PortfolioPage } from "./pages/PortfolioPage";
 import { StockPage } from "./pages/StockPage";
 import { SystemStatusPage } from "./pages/SystemStatusPage";
+import { TrackRecordPage } from "./pages/TrackRecordPage";
 import { WatchlistPage } from "./pages/WatchlistPage";
 
 function StockPageRoute() {
@@ -32,7 +33,7 @@ export default function App() {
           <Route path="portfolio" element={<PortfolioPage />} />
           <Route path="orders" element={<OrdersPage />} />
           <Route path="watchlist" element={<WatchlistPage />} />
-          <Route path="track-record" element={<ComingSoonPage title="Track record" milestone="M3" />} />
+          <Route path="track-record" element={<TrackRecordPage />} />
           <Route path="system" element={<SystemStatusPage />} />
         </Route>
       </Route>

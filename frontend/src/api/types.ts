@@ -42,3 +42,21 @@ export type TriggerReason = "stop_loss" | "target" | "exit_date";
 export type OrderSide = OrderIn["side"];
 export type OrderType = OrderIn["type"];
 export type Validity = NonNullable<OrderIn["validity"]>;
+
+// M3e Task 9 -- the Arena leaderboard (`GET /arena`). Every money/ratio
+// field inside these is a `Decimal` string, per the Global Constraints: no
+// money or ratio arithmetic happens on this side of the wire, only display.
+export type ArenaResponse = components["schemas"]["ArenaOut"];
+export type ArenaRow = components["schemas"]["RowOut"];
+export type ArenaWindow = components["schemas"]["WindowOut"];
+export type ArenaCurvesOut = components["schemas"]["CurvesOut"];
+export type ArenaCurveSeries = components["schemas"]["CurveSeriesOut"];
+export type ArenaCurvePoint = components["schemas"]["CurvePointOut"];
+export type ArenaExtended = components["schemas"]["ExtendedOut"];
+// `RowOut.horizon`/`ArenaOut`'s own query param share this shape; the
+// benchmark's row carries the literal `"benchmark"` instead (T8-R6), which
+// is deliberately not part of this union -- nothing on this side ever
+// *requests* horizon=benchmark, it only ever reads one off a row.
+export type ArenaHorizon = "swing" | "positional" | "long_term";
+export type ArenaRanking = "default" | "max_return";
+export type ArenaMode = "backtest" | "live";
