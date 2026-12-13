@@ -45,6 +45,14 @@ alone can empty a slot.
 It is implemented and tested either way; reversing it means reading
 `entrant.backtest.max_drawdown` unconditionally in `effective_drawdown`.
 
+> **Kept by the owner, 2026-12-05 (M3e Task 3, R-F).** The owner reviewed
+> both of this section's decisions together and kept this one as written:
+> the worse-of-two live drawdown gate stands, with the cost above unchanged.
+> Decision 2 below (item 2, "never traded → not champion") was reversed in
+> the same sitting — see its own superseded-by note. See
+> `docs/superpowers/notes/2026-12-09-m3e-rulings.md` ("Task 3", R-F) and
+> the plan's R-F.
+
 ### 2. An entrant that never traded cannot be champion
 
 The check is `backtest.turnover > 0` (`has_traded`, same file), not
