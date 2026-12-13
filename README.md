@@ -876,8 +876,11 @@ Two retryable waits clear by themselves:
   action on a name the model's books do not touch, is applied as usual. If
   the job cannot read which portfolios are behind, it holds every model
   portfolio back from every action and its detail carries
-  `arena_hold_back=all`; `arena=failed` means the runner itself could not
-  run before the sweep (logged with its traceback). Neither fails the job.
+  `arena_hold_back=all`, which the status page flags: while that read keeps
+  failing, every model action stays unapplied, day after day, so find out
+  why (the worker log has the traceback). `arena=failed` means the runner
+  itself could not run before the sweep (logged with its traceback).
+  Neither fails the job.
 
 One wait does not clear by itself. **"possible unrecorded action"** is an
 open more than 20 % *below* the signal's reference with no split or bonus
@@ -934,6 +937,35 @@ date:
 
 The archived portfolio's fills, snapshots and `model_signals` stay in the
 database as history.
+
+### Runbook: a late corporate action "refused" for a holding
+
+**What you see.** The 08:45 `corporate_actions_apply` job succeeds with
+`refused=N` in its detail, and the status page shows "N holding(s) need a
+late corporate action applied by hand". The worker log names each pair:
+`refused a late application … corporate action <id> on portfolio <id>:
+<reason>`.
+
+**What happened.** The action reached the sweep after its ex-date, and the
+portfolio had traded the name since then in a way its fills cannot take
+apart (bought *and* sold, closed the position, rewrote the exit plan after
+the open, or a migration or a later split reached it first). The engine
+scales only what was held at the ex-date, and here it cannot say what that
+was, so it applied nothing to that holding rather than guess (T12-R4). Every
+other holder got the action; this one stays unapplied, and the action
+unstamped, until a person applies it. A model portfolio in this state also
+waits in the runner ("waiting for the applier").
+
+**What to do.** Work out the ex-date holding from the portfolio's fills,
+correct the holding (and its exit plan) by hand, then record the pair so the
+sweep stops offering it:
+
+```bash
+PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
+  "INSERT INTO corporate_action_applications (corporate_action_id, portfolio_id, applied_at) VALUES (<action id>, <portfolio id>, now());"
+```
+
+The next 08:45 run then stamps the action once nothing else is refused.
 
 ## Market Mood Score (M3b)
 

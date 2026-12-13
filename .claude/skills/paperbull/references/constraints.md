@@ -61,6 +61,15 @@ cd frontend && npx playwright test   # isolated on 8001/5174
 
 **`price_factor` is the reciprocal** of §3.4's ratio: `qty ÷ factor`, `avg_cost × factor`. `Bonus 1:1` → `0.5` **doubles** a position; `Bonus 2:1` → `1/3` **triples**; a ₹10→₹2 split → `0.2` ×5. Reading §3.4's wording literally against the stored column **inverts every field**. `trading/corporate_actions.py`'s module docstring explains this at length — read it before touching prices.
 
+**Two instants on an ex-date, and they answer different questions** (M3e Task 12):
+
+| instant | dates | used by |
+|---|---|---|
+| midnight IST (`_ex_date_boundary`) | *fills*: who was entitled, i.e. what was held at the ex-date | the latecomer fence, and the applier's window (`_since_the_ex_date`) |
+| 09:15 IST open (`_ex_date_open`, from `REGULAR_OPEN`) | *orders*: whose limit price was chosen against the old quote | `_cancellation_fence = min(claim, open)` |
+
+A late split or bonus scales only `qty − net fills since midnight`, and refuses (` refused=N`) a shape the fills cannot take apart. **A test of the on-time path must run before 09:15 on the ex-date.** `test_ledger.NOW` is 09:30 IST, after the open: a claim made then is a same-day *late* claim, and it spares an order placed at 09:30. Use `_BEFORE_OPEN` in `test_corporate_actions.py`.
+
 ### ISIN successions
 
 **An `instrument_id` is a listing, not a company.** NSE moves a listing to a new ISIN — a face-value split, a fund-house transfer, a consolidation — about five times a month, and `instruments` is keyed by ISIN. Before this rule was enforced in code, a held or backtested position that crossed such a switch froze at its pre-switch close forever: measured on real data, the plan's pre-flight put it at **58.6–75.3 % of an M3c entrant's final equity** at raw last closes, and **18.42 %** of `nifty200_mom30`'s at the backtest's own adjusted mark. **Always follow `instrument_successions` before treating two different ids as two different companies**, and never read or write it directly outside `market_data` — go through its service functions (`successor_of`, `chain_members`, `active_successions`, `successions_into`, `succession_out_of`, `last_session`), the same one-way edge §2.2 draws around every other table. A succession is accepted **by rule** (same issuer, adjacent trading sessions, the same 9-character ISIN prefix) **or by a reviewed file**, never by a price move alone — a crash, a demerger and a split all look alike at the price.

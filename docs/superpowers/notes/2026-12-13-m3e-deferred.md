@@ -345,37 +345,44 @@ statement: "a strategy that sat out a whole window ranks on a CAGR of 0
 ... the owner's chosen, honest reading in a falling market" — the same
 reasoning, one step short of a full cash-sit).
 
-### A late action scales a post-ex top-up (whole-branch review F6, deferred by the controller)
+### ~~A late action scales a post-ex top-up~~ (whole-branch review F6): **closed 2026-12-13 by T12-R4/R5/R6**
 
-**What.** `_opened_after_the_ex_date` is all-or-nothing: on the late path
-(`ex_date < today`) it excludes a portfolio only when its *whole* current
-holding was bought at or after the ex-date. A portfolio that held some at
-the ex-date and added afterwards has the whole position scaled, the
-post-ex tranche included -- excess shares, the C1 shape again. The usual
-way to reach it is an action that did not exist, or was not linked to an
-`instrument_id`, on its ex-date (`corporate_actions_sync` ingests it later,
-or `sync_instruments` links it later), so nothing could wait for it: the
-runner's `_wait_for_the_applier` sees only linked rows. Users have the same
-exposure; model portfolios resize weekly or monthly on their own (clenow,
-`mom_regime`), so they meet it more often. It predates M3e, and the
-function's own docstring already names it as the case the predicate does
-not reach. Reasoned from the code, not measured.
+**What it was.** `_opened_after_the_ex_date` was all-or-nothing, so a late
+split or bonus scaled the whole of a position that had been topped up after
+the ex-date (the C1 shape), and a late dividend was credited on the current
+quantity. It was deferred by T11-R6.
 
-**Why deferred, not fixed in Task 11.** Scaling only the quantity held at
-the ex-date boundary means re-deriving a position at a past instant and
-re-blending `avg_cost` across two tranches at two bases -- the applier
-re-implementing a replay, in `trading`, against §4.7's invariant 2. It
-needs its own design and its own ruling (T11-R6).
+**How it was closed** (branch `m3e-followups`, Task 12). The applier now dates
+the position itself (`_since_the_ex_date` in `trading/corporate_actions.py`).
+It reads the fills from midnight IST on the ex-date to now, and takes the
+quantity held at the boundary to be `qty − net window fills`:
+- *Splits and bonuses* scale that quantity and leave the window's net change
+  unscaled.
+  - A top-up keeps its cost: `avg_cost` is cost over the new quantity.
+  - A trim's sales have their realised P&L restated at the adjusted cost,
+    exactly.
+- *Dividends* are credited on that quantity in every shape.
+- *Refused, never guessed:* every shape the record cannot reconstruct is
+  rolled back, left unstamped, and reported as ` refused=N` on the 08:45 job.
+  The status page flags it, and the README carries a runbook. The shapes:
+  - bought and sold, which includes closed and reopened;
+  - closed;
+  - an impossible sale under a consolidation;
+  - a plan rewritten after the open;
+  - a later share base;
+  - a migration or old-listing trade inside the window;
+  - a follower that traded the old listing.
+- *§4.7's replay* folds each factor at the earlier of its claim and its ex-date
+  boundary, which is the blocker this item named, and is witnessed.
 
-**Blocker:** a design for "the quantity held at the ex-date boundary" that
-the replay (§4.7) can fold identically -- either holdings-level history,
-or a fill-log reconstruction the gate row records -- and a test of both
-tranches' `avg_cost`.
+Rulings: T12-R4 (the design and its cost), T12-R5 (followers), T12-R6
+(closing T11-R6). Witnesses: `tests/trading/test_late_actions.py`.
 
-**Owner:** the controller, as its own `trading` task before or with M4
-(whichever first touches `corporate_actions.py`'s late path); to be
-scheduled once model portfolios are launched and the frequency can be
-measured from `corporate_action_applications` against fills.
+**What remains, and is not this item:**
+- a refused pair waits for a person (the runbook);
+- on the late path, a *whole* holding (no fills in the window) still has a
+  plan written after the open scaled with it. This predates F6, and T12-R4
+  names it.
 
 ### Other residue the reports name
 

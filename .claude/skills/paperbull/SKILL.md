@@ -52,8 +52,8 @@ Verified 2026-12-13. **Re-derive rather than trust this table** — `git log --o
 | **M3c** Arena entrants + champion rule | **merged** 2026-11-25 (fast-forward to `53e8d5d`). Its multi-year real-data figures were contaminated by the ISIN-successions defect below; see phases.md |
 | **M3b** Market Mood Score | **merged** 2026-12-03 (fast-forward to `ba3e50c`). Migration `0021` applied, nightly job live, scored from 2022-01-03. Every fold since 2022 weights VIX alone. See phases.md |
 | **ISIN successions** (price continuity across a listing's ISIN change) | **merged** 2026-12-09 (fast-forward to `5448dfa`). Both live flags on since 2026-12-08 06:53 IST. See phases.md |
-| **M3e** model portfolios + Arena leaderboard | **complete on branch `m3e-model-portfolios-leaderboard`, 2026-12-13; not yet merged.** Migration `0023` applied, the backtest cycle and the first champion evaluation have run for real (7 strategies, 13 backtests, 6 champion rows in `paperbull`). **Launch (O5) has not run** — 0 `kind='model'` portfolios exist, and the dev-stack containers lack `vectorbt`. See phases.md and the README's Arena section for the exact launch runbook |
-| M3d Recommendations | not started; **next and unblocked** — M3b and M3c are both merged, and M3e's champion rule (which it must read, including a cash-sitting champion) is done even though M3e itself has not merged |
+| **M3e** model portfolios + Arena leaderboard | **merged** 2026-12-13 (`main` at `835c75b`). Migration `0023` applied; the backtest cycle and the first champion evaluation have run for real. **Launch (O5) has not run**: check with `SELECT count(*) FROM portfolios WHERE kind='model'`. Its follow-ups (F6 fixed, the cancellation fence, the T11 re-review's nits) are on branch `m3e-followups`, not merged. See phases.md and the README's Arena section for the launch runbook and its preconditions |
+| M3d Recommendations | not started; **next and unblocked**: M3b, M3c and M3e are merged, and M3d does not depend on M3e's *launch* |
 | M4 ML models · M5 Sentiment · M6 AI explanations | not started |
 
 Two things an incoming session gets wrong if nobody says them:

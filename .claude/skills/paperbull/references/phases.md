@@ -22,8 +22,7 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M3c** Arena entrants + champion rule (merged 2026-11-25) | `2026-11-19-m3c-arena-entrants.md` | `2026-11-22-m3c-rulings.md` (61 rulings), `2026-11-24-m3c-deferred.md`, `2026-11-19-r1-measurement.md`. **Its multi-year real-data figures were measured again under ISIN successions and found contaminated — see that milestone's section below** |
 | **M3b** Market Mood Score (merged 2026-12-03) | `2026-11-29-m3b-market-mood.md` | `2026-11-30-m3b-rulings.md`, `2026-12-02-m3b-deferred.md`, `2026-11-25-m3b-preflight-decisions.md` |
 | **ISIN successions** (merged 2026-12-09) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md`, `2026-12-08-isin-successions-deferred.md` |
-| **ISIN successions** — price continuity across a listing's ISIN change (complete on branch `isin-successions`, 2026-12-08; not yet merged) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md` (91 numbered rulings and findings through Task 6, plus the fix wave's W-R1..W-R7), `2026-12-08-isin-successions-deferred.md` |
-| **M3e** model portfolios + Arena leaderboard (complete on branch `m3e-model-portfolios-leaderboard`, 2026-12-13; not yet merged) | `2026-12-03-m3e-model-portfolios-leaderboard.md` | `2026-12-09-m3e-rulings.md` (113 rulings: R-A to R-N plus 98 task rulings plus the controller's RULING 6b), `2026-12-13-m3e-deferred.md` |
+| **M3e** model portfolios + Arena leaderboard (merged 2026-12-13, `main` at `835c75b`; launch not run) | `2026-12-03-m3e-model-portfolios-leaderboard.md` | `2026-12-09-m3e-rulings.md` (R-A to R-N, the task rulings through Task 11, the controller's RULING 6b, and Task 12's follow-ups), `2026-12-13-m3e-deferred.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
 
@@ -249,7 +248,7 @@ Plan `docs/superpowers/plans/2026-12-05-isin-successions.md`. Split out of the m
 
 ---
 
-## M3e: complete on branch `m3e-model-portfolios-leaderboard`, 2026-12-13 — not yet merged, and launch has not run
+## M3e: merged to `main` 2026-12-13 (at `835c75b`) — launch (O5) has not run
 
 Plan `docs/superpowers/plans/2026-12-03-m3e-model-portfolios-leaderboard.md`.
 M3c's deferred half: the champion-rule reversal the owner decided
@@ -273,6 +272,8 @@ last blocker (`PointInTimeData.mood()`/`.rewind()`) now that M3b is done.
 | 8 the Arena API | complete, reviewed |
 | 9 the Track record leaderboard tab | complete, reviewed |
 | 10 ruling log, deferred note, docs, gate | **complete** |
+| 11 the whole-branch fix wave (F1–F5, F7, F8) | complete, reviewed; merged with the milestone |
+| 12 follow-ups: F6 fixed (a late action scales only what was held at the ex-date, or refuses), the cancellation fence at the ex-date's open, the T11 re-review's nits | on branch `m3e-followups`, **not merged** |
 
 **The real writes are done, except launch.** Migration `0023` is applied
 (O1, 2026-12-10 00:30 IST). The semiannual backtest cycle has written and
@@ -287,14 +288,24 @@ section has the exact launch runbook; the deferred note has what blocks it
 (a dev-stack image rebuild to add `vectorbt`, which the containers do not
 have today, plus the owner's launch-date decision).
 
-**The ruling log is committed and complete:**
-`docs/superpowers/notes/2026-12-09-m3e-rulings.md` covers **113 rulings** —
-R-A to R-N (the plan's own, 14), 98 task-prefixed rulings across Tasks 1–9,
-and the controller's RULING 6b. It was started by Task 1 and extended in
-place as each task closed, then Task 10 added R-A to R-N (never previously
-copied in as their own entries) and enumerated the full set against the
-git-ignored ledger with no gap found. The deferred note is
-`docs/superpowers/notes/2026-12-13-m3e-deferred.md`.
+**The ruling log is committed:**
+`docs/superpowers/notes/2026-12-09-m3e-rulings.md` has R-A to R-N (the
+plan's own), the task-prefixed rulings of Tasks 1–12 and the controller's
+RULING 6b; each task's section states the running total. Task 10 enumerated
+the set through Task 9 against the git-ignored ledger with no gap found. The
+deferred note is `docs/superpowers/notes/2026-12-13-m3e-deferred.md`.
+
+**Launch preconditions (O5), checked by command, not by this page:**
+- `SELECT count(*) FROM portfolios WHERE kind='model'` is still 0;
+- `make dev-stack-build` (the containers need `vectorbt`), then the
+  README's flag-and-recreate step and `make arena-launch WRITE=1`;
+- **`market_calendar` must have the launch year's rows.** It had none for
+  2027 on 2026-12-13 (`SELECT count(*) FROM market_calendar WHERE day >=
+  '2027-01-01'`). The weekly `calendar-sync` adds them once NSE publishes the
+  2027 holiday list. A weekday holiday missing from the calendar reads as a
+  session with no candles, and the runner waits at it ("waiting for
+  candles"), so every model portfolio is left behind. It must be present
+  before any launch, whichever launch date the owner picks.
 
 **The headline finding, flagged for the owner to see before launch:** on
 the real, equity-only-universe figures (post-RULING-6b), the Positional
@@ -323,8 +334,8 @@ breach (corrected within the same task, now a written rule in three
 places), Swing having no entrant until M4, and several owner observations
 about the champion rule's real figures.
 
-**Only the owner's merge to `main`, and the owner's launch decision,
-remain.**
+**Only the owner's launch decision (and its preconditions above), and the
+merge of `m3e-followups`, remain.**
 
 ---
 
@@ -334,9 +345,8 @@ In dependency order:
 
 1. **M3d**, which needs M3b, M3c and now reads M3e's `strategy_champions`/
    `model_signals` and must render a cash-sitting champion as "holds cash,"
-   never an empty page (R-F). **Unblocked** — M3b, M3c and M3e's champion
-   rule are all done; only M3e's merge is outstanding, and M3d does not
-   depend on M3e's *launch*.
+   never an empty page (R-F). **Next, and unblocked**: M3b, M3c and M3e are
+   all merged, and M3d does not depend on M3e's *launch*.
 2. **M4** ML models — §5.1's triple-barrier labels and the three models;
    they join the Arena as entrants through the same `Strategy` interface,
    and are the owner of the Swing slot's still-empty champion (M3c Ruling
