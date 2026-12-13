@@ -919,9 +919,11 @@ async def test_a_split_on_the_fill_day_with_the_runner_first_waits_then_books_29
     redis_client: Redis,
 ) -> None:
     """C1(a), T6-R11: an evening herd runs the runner before D2's applier.
-    It must wait (retryably), not book the top-up onto the unscaled 4,877:
-    the applier would then scale that too, to 48,635 (19,400 phantom
-    shares). After the applier, the next tick books 29,235."""
+    It must wait (retryably), not book the top-up onto the unscaled 4,877.
+    Before T12-R4 the applier would then have scaled that too, to 48,635
+    (19,400 phantom shares); it now scales only the ex-date's 4,877, and the
+    wait still keeps D2's sizing off an unscaled book. After the applier,
+    the next tick books 29,235."""
     _a, pid, spec = await _split_on_d2_fixture(db_session, db_sessionmaker)
     early = await run_models(db_sessionmaker, night_of(D2), through=D2, entrants=[spec])
     [stop] = early.stopped
@@ -1221,3 +1223,47 @@ async def test_the_sweeps_hold_back_names_what_the_next_booking_holds_and_trades
     assert await hold_backs(db_session, sessions) == {
         pid: HoldBack(first_unbooked=D2, instruments=frozenset({a, b}))
     }
+
+
+async def test_a_signal_re_pointed_to_a_successor_waits_for_the_successors_action(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T12-R3, the re-pointed arm of `touched` (the T11 re-review's N-4). On
+    D0 the model signals a buy of OLD; OLD moves to NEW effective D1, the
+    fill date, so D1's fill re-points to NEW. A ₹5 dividend on NEW goes ex
+    D1 and is not applied yet. The book holds nothing and the signal names
+    OLD, so only `listing_on(OLD, D1) = NEW` puts NEW in what D1 touches:
+    the runner waits for the applier, retryably, and books D0 only. Without
+    that arm it books D1 before the dividend reaches it."""
+    old = await make_instrument(db_session)
+    new = await make_instrument(db_session)
+    await make_bar(db_session, old, D0, close="100")
+    await make_bar(db_session, new, D1, close="100")
+    old_row = await db_session.get(Instrument, old)
+    new_row = await db_session.get(Instrument, new)
+    assert old_row is not None and new_row is not None
+    await make_succession(db_session, old_row, new_row, D1)
+    db_session.add(
+        CorporateAction(
+            instrument_id=new,
+            isin="INEXXXXXXXXX",
+            symbol="NEW",
+            ex_date=D1,
+            record_date=None,
+            kind="dividend",
+            price_factor=None,
+            dividend_amount=Decimal("5.0000"),
+            subject="dividend",
+            created_at=NOW,
+            applied_at=None,
+        )
+    )
+    strategy = Scripted(by_day({D0: [w(old, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+
+    report = await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+
+    assert await _run_dates(db_session, pid) == [D0]
+    [stop] = report.stopped
+    assert (stop.session_date, stop.retryable) == (D1, True)
+    assert "waiting for the applier" in stop.reason

@@ -242,7 +242,7 @@ satisfy rather than a second copy of it.
 import contextlib
 import logging
 from collections import Counter
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
@@ -257,7 +257,7 @@ from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
 from paperbull.market_data.live.store import Quote, TickStore
 from paperbull.market_data.sessions import NseSessions
-from paperbull.platform.clock import FakeClock
+from paperbull.platform.clock import IST, FakeClock
 from paperbull.trading import exit_plans, ledger
 from paperbull.trading.corporate_actions import adjust, apply_to_portfolio
 from paperbull.trading.enums import (
@@ -1032,8 +1032,17 @@ async def _seed_corporate_actions(
                 # One day apart, so the row applied first also has the earlier
                 # ex-date, and so `uq_corporate_actions_isin_ex_subject` is
                 # satisfied without inventing a subject line the parser would
-                # never produce.
-                ex_date=TODAY - timedelta(days=_ACTIONS_PER_INSTRUMENT - 1 - index),
+                # never produce. **After TODAY, since T12-R4**: the applier now
+                # scales only what was held at the ex-date, dated by `fills`
+                # against midnight IST, and every fill this file books is on
+                # TODAY. Dated TODAY or earlier, each one would be a
+                # post-ex-date purchase the action must not scale, and every
+                # generated application would adjust nothing. Dated after it,
+                # each application is the on-time path -- the whole holding
+                # held, scaled -- which is what this file's fold and counters
+                # are about. The late path has its own witness,
+                # `test_the_replay_folds_a_late_factor_at_its_ex_date_boundary`.
+                ex_date=TODAY + timedelta(days=1 + index),
                 record_date=None,
                 kind=kind.value,
                 price_factor=price_factor,
@@ -1456,7 +1465,11 @@ async def _qty_rebuilt_from_fills_and_actions(
     ).all()
     adjustments = (
         await db_session.execute(
-            select(CorporateActionApplication.applied_at, CorporateAction.price_factor)
+            select(
+                CorporateActionApplication.applied_at,
+                CorporateAction.ex_date,
+                CorporateAction.price_factor,
+            )
             .select_from(CorporateActionApplication)
             .join(
                 CorporateAction,
@@ -1473,7 +1486,16 @@ async def _qty_rebuilt_from_fills_and_actions(
     events: list[tuple[datetime, int, Decimal]] = [
         (at, 0, Decimal(qty) if side == OrderSide.BUY else -Decimal(qty)) for at, side, qty in fills
     ]
-    events += [(at, 1, Decimal(price_factor)) for at, price_factor in adjustments]
+    # **A factor takes effect at the earlier of its claim and its ex-date
+    # boundary, midnight IST** (T12-R4). An on-time claim is made at 08:45,
+    # before any fill of the ex-date can exist, so the two agree; a late one
+    # must not reach the fills made since the ex-date began, which were already
+    # in the exchange's adjusted shares. Written out here, not imported from
+    # the engine's `_ex_date_boundary`, for the reason the division is.
+    events += [
+        (min(at, datetime.combine(ex_date, time.min, tzinfo=IST).astimezone(UTC)), 1, Decimal(f))
+        for at, ex_date, f in adjustments
+    ]
     events.sort(key=lambda event: (event[0], event[1]))
 
     qty = Decimal("0")
@@ -2472,7 +2494,10 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
         validity=Validity.DAY,
         status=OrderStatus.FILLED,
         reserved_amount=None,
-        placed_at=OPEN,
+        # The previous Friday's session, before the ex-date: since T12-R4 a
+        # fill on the ex-date itself is a post-ex-date purchase the action
+        # does not scale, and this test is about rounding a holding it does.
+        placed_at=_FRIDAY_OPEN,
     )
     db_session.add(order)
     await db_session.flush()
@@ -2484,7 +2509,7 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
             charges={},
             charges_total=Decimal("0.00"),
             data_quality=DataQuality.LIVE,
-            filled_at=OPEN,
+            filled_at=_FRIDAY_OPEN,
         )
     )
     action = CorporateAction(
@@ -2552,6 +2577,103 @@ async def test_the_replay_rounds_half_up_at_an_exact_tie(db_session, redis_clien
     # stored one. All three must round identically; that is the real property.
     stored = await db_session.scalar(select(Holding.qty).where(Holding.id == holding.id))
     assert stored == Decimal("125.00000003")
+
+
+@pytest.mark.parametrize(
+    ("side", "window_qty", "price", "late_book", "expected"),
+    [
+        ("buy", "50", "260.00", ("150", "920.0000"), "550.00000000"),
+        ("sell", "40", "260.00", ("60", "1250.0000"), "460.00000000"),
+    ],
+    ids=["topped_up", "trimmed"],
+)
+async def test_the_replay_folds_a_late_factor_at_its_ex_date_boundary(
+    db_session, redis_client, side, window_qty, price, late_book, expected
+) -> None:
+    """T12-R4 from §4.7's side. 100 bought on Friday; a 1:5 split goes ex
+    Monday (TODAY); on Monday at 10:30 the portfolio traded `window_qty` at
+    the adjusted price; the split is applied on Tuesday. The engine scales
+    only the 100 held at the ex-date: 500 + 50 = **550**, or 500 - 40 =
+    **460**. The replay folds the factor at the earlier of its claim and
+    the ex-date's midnight-IST boundary, so it meets the same 100 and agrees
+    exactly. Folded at the claim (the fold before T12-R4) it would divide
+    the window's fills too: 750 and 300.
+    """
+    portfolio = await make_portfolio(db_session, f"late-{side}@example.com")
+    instrument = await make_instrument(
+        db_session, symbol=f"LATE{side}", isin=f"INELATE{side[0]}0001"
+    )
+    for at, fill_side, qty, fill_price in (
+        (_FRIDAY_OPEN, OrderSide.BUY, "100", "1250.00"),
+        (OPEN, side, window_qty, price),
+    ):
+        order = Order(
+            portfolio_id=portfolio.id,
+            instrument_id=instrument.id,
+            side=fill_side,
+            type=OrderType.MARKET,
+            qty=Decimal(qty),
+            limit_price=None,
+            validity=Validity.DAY,
+            status=OrderStatus.FILLED,
+            reserved_amount=None,
+            placed_at=at,
+        )
+        db_session.add(order)
+        await db_session.flush()
+        db_session.add(
+            Fill(
+                order_id=order.id,
+                qty=Decimal(qty),
+                price=Decimal(fill_price),
+                charges={},
+                charges_total=Decimal("0.00"),
+                data_quality=DataQuality.LIVE,
+                filled_at=at,
+            )
+        )
+    qty, avg_cost = late_book
+    db_session.add(
+        Holding(
+            portfolio_id=portfolio.id,
+            instrument_id=instrument.id,
+            qty=Decimal(qty),
+            avg_cost=Decimal(avg_cost),
+            realised_pnl=Decimal("0.00"),
+            opened_at=_FRIDAY_OPEN,
+            updated_at=OPEN,
+        )
+    )
+    action = CorporateAction(
+        instrument_id=instrument.id,
+        isin=instrument.isin,
+        symbol=instrument.symbol,
+        ex_date=TODAY,
+        record_date=None,
+        kind=ActionKind.SPLIT.value,
+        price_factor=Decimal("0.2"),
+        dividend_amount=None,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        created_at=OPEN,
+        applied_at=None,
+    )
+    db_session.add(action)
+    await db_session.commit()
+
+    await apply_to_portfolio(
+        db_session,
+        FakeClock(OPEN + timedelta(days=1)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
+    )
+    await db_session.commit()
+
+    held = await holding_qty(db_session, portfolio_id=portfolio.id, instrument_id=instrument.id)
+    assert held == Decimal(expected)
+    assert await _qty_rebuilt_from_fills_and_actions(
+        db_session, portfolio_id=portfolio.id, instrument_id=instrument.id
+    ) == Decimal(expected)
 
 
 # --- ISIN-successions Task 4: §4.7 through a succession ----------------------

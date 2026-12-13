@@ -149,12 +149,13 @@ from typing import Any, cast
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import case, func, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.calendar.domain import REGULAR_OPEN
 from paperbull.market_data.candles.models import CandleDaily
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.instruments.models import Instrument
@@ -541,11 +542,13 @@ async def _cancel_pending_limit_orders(
     """§3.4 row 1's second half: cancel this portfolio's pending limit orders
     on the instrument, releasing their reserved cash.
 
-    **`applied_at` fences this on the recorded application's own time, and
-    that fence is the whole reason cancellation can safely sit outside the
-    once-only gate.** Only orders with `placed_at <= applied_at` are
-    cancelled: those are the orders whose limit price was chosen against the
-    *pre*-adjustment share count, which is what §3.4 is about.
+    **`applied_at` is the fence, and the fence is the whole reason
+    cancellation can safely sit outside the once-only gate.** Only orders with
+    `placed_at <= applied_at` are cancelled: those are the orders whose limit
+    price was chosen against the *pre*-adjustment share count, which is what
+    §3.4 is about. The caller passes `_cancellation_fence`'s answer: the
+    recorded application's own time when it was claimed before the ex-date's
+    open, and the open itself when it was claimed later (T12-R2).
 
     Both halves of that are load-bearing, and the second was a measured bug
     before this parameter existed:
@@ -706,11 +709,13 @@ async def apply_to_portfolio(
       re-cancelling *the same* order is harmless, but **the first
       cancellation of a different order that did not exist when the action was
       applied is not.** So `_cancel_pending_limit_orders` only considers
-      orders with `placed_at <= claim.applied_at`. On a first application that
-      admits everything; on a re-run it admits only what the earlier pass
-      should already have cancelled. Without it, a re-run cancels a valid
-      limit order the user placed afterwards at post-adjustment prices --
-      measured, before the fence existed.
+      orders placed at or before `_cancellation_fence(claim.applied_at,
+      ex_date)`: the claim's own time, or the ex-date's 09:15 open if the claim
+      came after it (T12-R2). On an on-time first application that admits
+      everything; on a re-run it admits only what the earlier pass should
+      already have cancelled. Without it, a re-run cancels a valid limit order
+      the user placed afterwards at post-adjustment prices -- measured, before
+      the fence existed.
 
     **Lock order: portfolio, then holding, then exit plan, then order.**
     `corporate_actions` is not in that chain at all -- it is market data, read
@@ -805,13 +810,24 @@ async def apply_to_portfolio(
     later, an earlier per-portfolio failure, a day the worker was down, an NSE
     row published with a past ex-date. On that path "the current qty" and "the
     qty held at the ex-date" are different numbers, and this function cannot
-    tell: it is handed one portfolio and asked to apply. The sweep's third
-    selection stage (`_opened_after_the_ex_date`) is what keeps a position
-    bought *after* the ex-date from ever being offered here, and that is
-    deliberately a selection and not a check inside this function -- the gate
-    row is written above both §3.4 branches, so a fence here could only
-    produce "recorded but not applied", which is exactly the state that makes
-    §4.7's invariant 2 false for that portfolio forever.
+    tell from the holding alone. Two things keep it honest, at two layers:
+
+    * the sweep's third selection stage (`_opened_after_the_ex_date`) keeps a
+      position bought *entirely* after the ex-date from ever being offered
+      here -- a selection, not a check in this function, because the gate row
+      is written above both §3.4 branches and "recorded but not applied" is
+      the state that makes §4.7's invariant 2 false forever;
+    * for a position held at the ex-date and traded since, **this function
+      dates it from `fills`** (T12-R4, `_since_the_ex_date`): a split or bonus
+      scales only what was held at the boundary, and a dividend is credited on
+      it. That is "recorded *and* applied", and §4.7's replay folds a factor at
+      the earlier of its claim and its ex-date boundary, which is the same
+      quantity. A shape the record cannot reconstruct raises
+      `LateApplicationRefused` before anything commits, so it is "neither
+      recorded nor applied" -- never the third state.
+
+    On an on-time run no fill can sit in that window (the market has not
+    opened), so both layers read nothing and change nothing.
 
     **Commits: this function does not, *except* through `cancel_order`.**
     With no pending limit order to cancel -- every dividend, and every split
@@ -953,46 +969,334 @@ async def apply_to_portfolio(
     # `action.dividend_amount` is not None: the pair of branches above is
     # exhaustive given the `OTHER` exit at the top.
     assert action.dividend_amount is not None
+    holding = await _locked_holding(session, portfolio_id=portfolio_id, instrument_id=instrument_id)
+    held_at_ex_date: Decimal | None = None
+    if holding is not None:
+        # §3.4's "qty held at ex-date" (T12-R4): the current quantity less the
+        # window's net fills, exact for every shape, a position since closed
+        # included -- a dividend needs no cost. Refused, after the gate and
+        # before the credit (the caller's rollback discards the claim), only
+        # where the fills do not date every share.
+        since = await _since_the_ex_date(
+            session, action=action, portfolio_id=portfolio_id, instrument_id=instrument_id
+        )
+        if since.rescaled:
+            raise LateApplicationRefused(
+                action_id=action.id,
+                portfolio_id=portfolio_id,
+                reason="a split or bonus going ex on or after this dividend was applied to the "
+                "holding first, so it is in another share base than the ex-date's",
+            )
+        if since.lineage_traded:
+            raise LateApplicationRefused(
+                action_id=action.id,
+                portfolio_id=portfolio_id,
+                reason="a listing the holding migrated from traded since the ex-date",
+            )
+        held_at_ex_date = holding.qty - since.net
     return await _credit_dividend(
         session,
         clock,
         action=action,
         portfolio_id=portfolio_id,
-        holding=await _locked_holding(
-            session, portfolio_id=portfolio_id, instrument_id=instrument_id
-        ),
+        holding=holding,
         amount_per_share=action.dividend_amount,
+        qty=held_at_ex_date,
     )
 
 
 def _cancellation_fence(applied_at: datetime, ex_date: date) -> datetime:
-    """The newest `placed_at` a split's cancellation may reach (T11-R2).
+    """The newest `placed_at` a split's cancellation may reach:
+    **`min(claim time, the ex-date's 09:15 IST open)`** (T12-R2, which
+    replaces T11-R2's midnight fence).
 
-    **The recorded application's own time when it was claimed on or before
-    the ex-date** -- every ordinary 08:45 run, and any re-run of one, exactly
-    as `_cancel_pending_limit_orders` describes.
+    One rule, because the question is one fact about the order: **was its
+    price chosen before the exchange adjusted the quote?** Before the ex-date's
+    open the only price a trader could see was the previous close, in
+    pre-adjustment rupees, so such an order is stale and §3.4 cancels it. From
+    the open on, the live quote is the adjusted one, so an order placed then
+    is priced correctly and cancelling it is the defect.
 
-    **The ex-date boundary when it was claimed later** (the late path). An
-    order placed after midnight IST on the ex-date was placed once the
-    exchange had already adjusted the price, so it is not stale, and
-    cancelling it is the defect the fence exists to prevent. Without this, a
-    late first claim fenced on its own `clock.now()` admitted every order up
-    to that instant: the whole-branch review's F1(c) measured a user's
-    post-split limit order cancelled the morning after, when a held-back
-    model portfolio left the action unstamped and the re-offer made the user
-    a first-time candidate through `_candidate_portfolios`' order arm. A
-    re-run of a late claim reads the same boundary, so it cannot cancel what
-    the first pass spared.
+    * **An on-time claim** (the 08:45 run, before the open) fences on its own
+      time, exactly as `_cancel_pending_limit_orders` describes, and so does
+      any re-run of it: a re-run can finish a leftover, never reach an order
+      placed after the claim.
+    * **A claim made after the open** -- days late, or the same day (an 08:45
+      run that failed and was redelivered at 11:00) -- fences at the open: the
+      orders placed before it are cancelled, the ones after it survive. T11-R2
+      fenced the days-late case at midnight, which spared the stale orders
+      placed between midnight and the open, and left the same-day case
+      cancelling every post-open order up to the claim.
+    * **A re-run of either** reads the same claim, so it fences where the
+      first pass did.
 
-    What it gives up: an order placed between midnight and the first sweep on
-    the ex-date, on a day the action was not applied on time, is still priced
-    against the previous close and survives. Narrow (a few morning hours,
-    only on a missed day), and the safe direction: a user's order kept, never
-    a valid one cancelled.
+    `REGULAR_OPEN` rather than the session calendar: an ex-date is a trading
+    session by construction, and only a special session (Muhurat) opens at
+    another time -- T12-R2 states what that costs. `_ex_date_boundary`
+    (midnight) is still the *entitlement* instant, which dates fills; this is
+    the *price* instant, which dates orders.
     """
-    if applied_at < _ex_date_boundary(ex_date + timedelta(days=1)):
-        return applied_at
-    return _ex_date_boundary(ex_date)
+    return min(applied_at, _ex_date_open(ex_date))
+
+
+def _ex_date_open(ex_date: date) -> datetime:
+    """09:15 IST on the ex-date (`REGULAR_OPEN`): the first instant a trader
+    could see the exchange-adjusted price. See `_cancellation_fence`."""
+    return datetime.combine(ex_date, REGULAR_OPEN, tzinfo=IST).astimezone(UTC)
+
+
+# --- The late path: what was held at the ex-date (T12-R4, F6) --------------
+#
+# An action applied on time (08:45 on its ex-date, before the open) meets a
+# holding no fill has touched since the ex-date began, so "qty held at
+# ex-date" is the current qty. An action applied later -- ingested or linked
+# late, held back, a missed morning, or the same morning redelivered after the
+# open -- meets a holding the window's own fills have already changed. Those
+# fills were made in the exchange's adjusted shares at adjusted prices, so the
+# action must scale only what was held at the boundary and leave the window's
+# net change as it is. Every function below reads the window from `fills` and
+# the application records; `holdings` keeps no history, so a shape those
+# records cannot date is refused, never guessed.
+
+
+class LateApplicationRefused(DomainError):
+    """A late corporate action this engine will not apply to one portfolio
+    (T12-R4): the stored record cannot say what the portfolio held at the
+    ex-date, or what its sales since then realised.
+
+    Raised before anything commits. The sweep rolls the pair back, leaves the
+    action unstamped, logs a warning and reports the pair (` refused=N` in
+    the 08:45 job's detail, flagged on the status page); a person applies it
+    by hand. Never a guess, because a guess here is a user's share count.
+    """
+
+    code = "late_application_refused"
+
+    def __init__(self, *, action_id: int, portfolio_id: int, reason: str) -> None:
+        super().__init__(f"corporate action {action_id} on portfolio {portfolio_id}: {reason}")
+        self.action_id = action_id
+        self.portfolio_id = portfolio_id
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _Since:
+    """What one portfolio did to one listing from an action's ex-date boundary on.
+
+    `fills` are the listing's own, oldest first, as `(side, qty, price)`.
+    `lineage_traded`: a listing the holding migrated *from* traded in the
+    window, so the fills here do not account for every share that arrived.
+    `migrated`: a migration moved shares into the holding in the window.
+    `rescaled`: another split or bonus that takes effect at or after this
+    action's ex-date was applied to the portfolio first, so the holding is in
+    a share base later than the ex-date's.
+    """
+
+    fills: tuple[tuple[str, Decimal, Decimal], ...] = ()
+    lineage_traded: bool = False
+    migrated: bool = False
+    rescaled: bool = False
+
+    @property
+    def net(self) -> Decimal:
+        return sum(
+            (qty if side == OrderSide.BUY else -qty for side, qty, _price in self.fills),
+            Decimal(0),
+        )
+
+
+async def _since_the_ex_date(
+    session: AsyncSession, *, action: CorporateAction, portfolio_id: int, instrument_id: int
+) -> _Since:
+    """The window from `action`'s ex-date boundary to now, for one portfolio.
+
+    Fills are dated by `filled_at` against midnight IST on the ex-date
+    (`_ex_date_boundary`): the entitlement instant, which no fill can reach on
+    an on-time run (the market opens at 09:15), so an on-time application reads
+    an empty window and behaves exactly as before.
+
+    `rescaled` counts another factor-bearing application to this portfolio in
+    the window on an action going ex **after** this one -- or, for a dividend,
+    on or after it, because the sweep credits a dividend before a split or
+    bonus sharing its ex-date (it was declared on the pre-split count). An
+    action going ex *earlier* but applied in the window is not counted: from
+    its application on, the holding is in the exchange's own shares again, the
+    same shares the window's fills are in.
+    """
+    boundary = _ex_date_boundary(action.ex_date)
+    fills = tuple(
+        (side, qty, price)
+        for side, qty, price in (
+            await session.execute(
+                select(Order.side, Fill.qty, Fill.price)
+                .select_from(Order)
+                .join(Fill, Fill.order_id == Order.id)
+                .where(
+                    Order.portfolio_id == portfolio_id,
+                    Order.instrument_id == instrument_id,
+                    Fill.filled_at >= boundary,
+                )
+                .order_by(Fill.filled_at, Fill.id)
+            )
+        ).tuples()
+    )
+    lineage = [
+        member
+        for member, _factors in (
+            await _lineage(session, instrument_id=instrument_id, portfolio_ids=[portfolio_id])
+        ).get(portfolio_id, [])
+    ]
+    lineage_traded = migrated = False
+    if lineage:
+        lineage_traded = bool(
+            await session.scalar(
+                select(
+                    exists().where(
+                        Fill.order_id == Order.id,
+                        Order.portfolio_id == portfolio_id,
+                        Order.instrument_id.in_(lineage),
+                        Fill.filled_at >= boundary,
+                    )
+                )
+            )
+        )
+        migrated = bool(
+            await session.scalar(
+                select(
+                    exists().where(
+                        InstrumentSuccessionApplication.portfolio_id == portfolio_id,
+                        InstrumentSuccessionApplication.predecessor_id.in_(lineage),
+                        InstrumentSuccessionApplication.applied_at >= boundary,
+                    )
+                )
+            )
+        )
+    later = (
+        CorporateAction.ex_date > action.ex_date
+        if action.price_factor is not None
+        else CorporateAction.ex_date >= action.ex_date
+    )
+    rescaled = bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    CorporateActionApplication.corporate_action_id == CorporateAction.id,
+                    CorporateActionApplication.portfolio_id == portfolio_id,
+                    CorporateActionApplication.applied_at >= boundary,
+                    CorporateAction.id != action.id,
+                    CorporateAction.instrument_id.in_([instrument_id, *lineage]),
+                    CorporateAction.price_factor.is_not(None),
+                    later,
+                )
+            )
+        )
+    )
+    return _Since(fills=fills, lineage_traded=lineage_traded, migrated=migrated, rescaled=rescaled)
+
+
+def _scale_what_was_held(
+    *,
+    action_id: int,
+    portfolio_id: int,
+    held: AdjustedPosition,
+    realised_pnl: Decimal,
+    plan_written_at: datetime | None,
+    since: _Since,
+    factor: Decimal,
+    ex_date: date,
+) -> tuple[AdjustedPosition, Decimal] | None:
+    """A split or bonus applied to a holding the window has traded (T12-R4).
+
+    `held` is the holding and its plan as they stand. Returns the adjusted
+    position and the realised P&L, `None` when nothing was held at the
+    ex-date, or raises `LateApplicationRefused`. Pure: no session.
+
+    The quantity held at the boundary is `held.qty - since.net` -- exact,
+    since every term is an 8dp share count. That quantity is scaled exactly
+    as `adjust()` scales a whole holding; the window's net change is added
+    back unscaled. Two shapes are supported, because only these two leave
+    enough in the record to reconstruct the cost:
+
+    * **Bought only** (a top-up). Under the average-cost method a split
+      changes no cost and a buy adds its own, so the on-time book's
+      invested amount is the late book's: `avg_cost` is the holding's cost
+      over the new quantity, the shape `apply_through_migration` already
+      uses. Realised P&L is untouched (nothing was sold).
+    * **Sold only, the position still open** (a trim). A sale never moves
+      `avg_cost`, so the late book sold against today's `avg_cost`; the
+      on-time book would have sold against that times the factor. So
+      `avg_cost` is `adjust()`'s, and each sale's realised P&L is restated
+      at the adjusted cost: `fills.py`'s own `(price - avg_cost) x qty` to
+      the paisa, the late figure taken out and the on-time one put in.
+      Exact, not approximate.
+
+    Refused: a window that both bought and sold (the cost each sale
+    realised against is not stored); a position closed in the window
+    (`fills.py` zeroes `avg_cost` at the close, so the ex-date's cost is
+    gone); a sale the adjusted holding could not have covered (a
+    consolidation); a plan written since the ex-date's open (a replaced plan
+    is already in adjusted prices, a re-saved one is not, and the record
+    cannot tell them apart); a holding in a later share base (`rescaled`);
+    and one a migration reached in the window (`migrated`: shares the fills
+    here did not bring, and an `avg_cost` a sale may not have seen).
+    """
+
+    def refused(reason: str) -> LateApplicationRefused:
+        return LateApplicationRefused(action_id=action_id, portfolio_id=portfolio_id, reason=reason)
+
+    if since.rescaled:
+        raise refused(
+            "a split or bonus going ex later was applied to this holding first, so it is in "
+            "another share base than the ex-date's"
+        )
+    if since.migrated:
+        raise refused("a succession moved shares into this holding since the ex-date")
+    net = since.net
+    at_ex_date = held.qty - net
+    if at_ex_date <= 0:
+        # Everything held now arrived in the window: nothing to scale. (A
+        # negative figure needs a sale of shares never held, which `fills.py`
+        # refuses; it is read the same way rather than given a branch.)
+        return None
+    bought = any(side == OrderSide.BUY for side, _qty, _price in since.fills)
+    sold = any(side == OrderSide.SELL for side, _qty, _price in since.fills)
+    if bought and sold:
+        raise refused(
+            "it bought and sold since the ex-date, so the average cost its sales realised "
+            "against is not stored"
+        )
+    if sold and held.qty == 0:
+        raise refused(
+            "it closed the position since the ex-date, which zeroed the average cost the "
+            "ex-date's shares carried"
+        )
+    if plan_written_at is not None and plan_written_at >= _ex_date_open(ex_date):
+        raise refused(
+            "its exit plan was written since the ex-date's open, so the plan's prices may "
+            "already be adjusted"
+        )
+    scaled = adjust(
+        qty=at_ex_date,
+        avg_cost=held.avg_cost,
+        factor=factor,
+        stop_loss=held.stop_loss,
+        target=held.target,
+    )
+    qty = scaled.qty + net
+    if qty <= 0:
+        raise refused(
+            "it sold more since the ex-date than the adjusted ex-date holding would have held"
+        )
+    if not sold:
+        return replace(
+            scaled, qty=qty, avg_cost=_quantize(held.qty * held.avg_cost / qty, _MONEY_SCALE)
+        ), realised_pnl
+    restated = realised_pnl
+    for _side, sale, price in since.fills:
+        restated += _quantize((price - scaled.avg_cost) * sale, _PAISE) - _quantize(
+            (price - held.avg_cost) * sale, _PAISE
+        )
+    return replace(scaled, qty=qty), restated
 
 
 async def _apply_factor(
@@ -1016,6 +1320,15 @@ async def _apply_factor(
     on `claim.applied_at`; `apply_to_portfolio`'s docstring says why that
     asymmetry is the right one and `_cancel_pending_limit_orders`'s says why
     the fence is what makes it safe.
+
+    **Only what was held at the ex-date is scaled (T12-R4).** With no fill in
+    the window since the ex-date began -- every on-time run -- that is the
+    whole holding, as it always was. With fills in it, `_scale_what_was_held`
+    scales the quantity held at the boundary and leaves the window's net
+    change unscaled, or refuses. A refusal raises *after* the gate's insert
+    and before anything commits (no cancellation has run), so the caller's
+    rollback discards the claim with everything else -- the same rollback
+    `apply_due_corporate_actions` already needs for any raise past the gate.
     """
     now = clock.now()
     adjusted: AdjustedPosition | None = None
@@ -1033,17 +1346,44 @@ async def _apply_factor(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        adjusted = adjust(
+        held = AdjustedPosition(
             qty=holding.qty,
             avg_cost=holding.avg_cost,
-            factor=factor,
             stop_loss=None if plan is None else plan.stop_loss,
             target=None if plan is None else plan.target,
         )
-        holding.qty = adjusted.qty
-        holding.avg_cost = adjusted.avg_cost
-        holding.updated_at = now
-        if plan is not None:
+        since = await _since_the_ex_date(
+            session, action=action, portfolio_id=portfolio_id, instrument_id=instrument_id
+        )
+        late = (
+            _scale_what_was_held(
+                action_id=action.id,
+                portfolio_id=portfolio_id,
+                held=held,
+                realised_pnl=holding.realised_pnl,
+                plan_written_at=None if plan is None else plan.updated_at,
+                since=since,
+                factor=factor,
+                ex_date=action.ex_date,
+            )
+            if since.fills or since.lineage_traded
+            else (
+                adjust(
+                    qty=held.qty,
+                    avg_cost=held.avg_cost,
+                    factor=factor,
+                    stop_loss=held.stop_loss,
+                    target=held.target,
+                ),
+                holding.realised_pnl,
+            )
+        )
+        if late is not None:
+            adjusted, holding.realised_pnl = late
+            holding.qty = adjusted.qty
+            holding.avg_cost = adjusted.avg_cost
+            holding.updated_at = now
+        if adjusted is not None and plan is not None:
             # **The `ExitPlan` row is mutated directly rather than pushed
             # through `set_plan`, and `_validate` therefore never runs.**
             # `set_plan` is a full replace whose `exit_date` keyword is
@@ -1460,7 +1800,10 @@ def _ex_date_boundary(ex_date: date) -> datetime:
     It is also NSE's own entitlement rule rather than a convenience: a buyer
     who trades *on* the ex-date does not receive the dividend or the bonus, so
     a fill at any time on the ex-date itself is on the wrong side of this
-    boundary -- which is what `>=` means at the two call sites below.
+    boundary -- which is what `>=` means wherever fills are dated against it
+    (`_bought_entirely_since`, `_since_the_ex_date`). Orders are dated
+    against the ex-date's open instead (`_cancellation_fence`): an order's
+    question is which price it saw, not who was entitled.
     `datetime.combine(day, time.min, tzinfo=IST)` is this codebase's own
     idiom for an IST day boundary (`market_data/routes.py`,
     `market_data/last_known.py`); trading-day boundaries are judged in IST
@@ -1521,15 +1864,16 @@ async def _opened_after_the_ex_date(
       after a position closes and reuses it on the re-buy, so its first fill
       is old and its position is new.
 
-    **Where the predicate stops, stated rather than left to be found.** A
-    portfolio that held some at the ex-date and *added* to the position
-    afterwards is **not** excluded, and the whole of its position -- the
-    post-ex-date tranche included -- is still scaled. Scaling only the part
-    held at the ex-date is a different and much larger piece of work: the
-    position would have to be re-derived at a past instant and `avg_cost`
-    re-blended across two tranches at two different bases, which is the
-    applier re-implementing a replay. Recorded in the deferred note instead,
-    with its shape, rather than half-fixed here.
+    **Where the predicate stops, and what takes over.** A portfolio that held
+    some at the ex-date and traded the name afterwards is **not** excluded
+    here -- it is entitled to the action. Until T12-R4 the whole of its
+    position, the post-ex-date tranche included, was then scaled (the
+    whole-branch review's F6). Now the applier itself dates it:
+    `_scale_what_was_held` scales only the quantity held at the boundary and
+    leaves the window's net change unscaled, or refuses a shape the record
+    cannot reconstruct. This stage stays as the *selection* half: a portfolio
+    whose whole position arrived in the window records no application row at
+    all, which is what keeps §4.7's replay true for it.
 
     **Two guards against being wrong in the dangerous direction.** Excluding
     a portfolio that *did* hold at the ex-date is the harmful mistake -- it
@@ -1989,6 +2333,7 @@ async def apply_due_corporate_actions(
     redis: Redis,
     successions_live: bool = False,
     hold_back: Mapping[int, HoldBack] | None = None,
+    refusals: list[LateApplicationRefused] | None = None,
 ) -> int:
     """§3.4's sweep: every unapplied, due action, across every portfolio
 
@@ -2021,9 +2366,9 @@ async def apply_due_corporate_actions(
     retry *widens* the candidate set -- a portfolio that opened a position in
     the window between the ex-date and this sweep would be scaled, or
     credited, for shares it never owned when the action was declared. Its own
-    docstring carries the reproduction, the two directions the predicate is
-    deliberately conservative in, and the partial-position case it does not
-    reach.
+    docstring carries the reproduction and the two directions the predicate
+    is deliberately conservative in; the partial position it does not
+    exclude is dated by the applier (T12-R4).
 
     **Per-portfolio commit, never one commit for the whole sweep.**
     `cancel_order` commits internally (`apply_to_portfolio`'s own docstring,
@@ -2178,6 +2523,14 @@ async def apply_due_corporate_actions(
     every factor action going ex unstamped, and each re-offer then visited
     every user who had placed a limit order since -- which, before T11-R2's
     fence, cancelled it.
+
+    **A late application the record cannot date is refused, not guessed
+    (T12-R4).** `apply_to_portfolio` scales only what a holding held at the
+    ex-date; where its fills since then cannot say what that was, it raises
+    `LateApplicationRefused`. The pair is rolled back, the action stays
+    unstamped (re-offered daily, refused again until a person applies it),
+    and the refusal is appended to `refusals` when the caller passes a list
+    -- the 08:45 job reports their count as ` refused=N`.
     """
     today = clock.now().astimezone(IST).date()
     behind = dict(hold_back or {})
@@ -2348,6 +2701,20 @@ async def apply_due_corporate_actions(
                 application = await (apply_through_migration if follows else apply_to_portfolio)(
                     session, clock, action=action, portfolio_id=portfolio_id, redis=redis
                 )
+            except LateApplicationRefused as refusal:
+                # T12-R4: not a fault to retry into success -- the record
+                # cannot date this holding, and tomorrow it still will not.
+                # Rolled back (the claim with it), left unstamped, named.
+                await session.rollback()
+                log.warning(
+                    "apply_due_corporate_actions: refused a late application, which a person "
+                    "must apply by hand: %s",
+                    refusal.message,
+                )
+                if refusals is not None:
+                    refusals.append(refusal)
+                completed = False
+                continue
             except (ValueError, DomainError, SQLAlchemyError):
                 await session.rollback()
                 log.warning(
@@ -3205,6 +3572,24 @@ async def apply_through_migration(
     )
     if not claim.first:
         return Application(already_applied=True)
+    since = await _since_the_ex_date(
+        session, action=action, portfolio_id=portfolio_id, instrument_id=predecessor_id
+    )
+    if since.fills or since.lineage_traded:
+        # T12-R5. The carried-off quantity includes whatever the old listing
+        # traded between the ex-date and the switch, and the follower's holding
+        # has since been merged, re-rounded and possibly traded on the new
+        # listing, so neither the ex-date quantity's cost nor its share of the
+        # realised P&L can be taken apart again. The sweep has already excluded
+        # a follower whose window bought everything it carried; this is the rest.
+        # After the gate, so a re-run of an applied pair is still a no-op; the
+        # caller's rollback discards this claim.
+        raise LateApplicationRefused(
+            action_id=action.id,
+            portfolio_id=portfolio_id,
+            reason="it traded the old listing between the ex-date and its switch, so what "
+            "it carried off is not what it held at the ex-date",
+        )
     if action.dividend_amount is not None:
         return await _credit_dividend(
             session,

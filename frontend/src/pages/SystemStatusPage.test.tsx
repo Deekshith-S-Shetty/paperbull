@@ -59,6 +59,25 @@ describe("SystemStatusPage", () => {
     expect(within(other).queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("flags a late corporate action refused for some holdings, and a model hold-back that failed", async () => {
+    const jobs = [
+      { ...status.jobs[0], job_name: "corporate_actions_apply", detail: "claimed=4 pairs refused=2 arena_hold_back=all" },
+      { ...status.jobs[0], job_name: "eod_ingest", detail: "written=2650 migrated=1 waiting=0 refused=1" },
+      { ...status.jobs[0], job_name: "market_mood_sync", detail: "claimed=1 pairs unrefused=3 arena_hold_back=allx" },
+    ];
+    mockFetch({ "GET /api/v1/system/status": () => ({ status: 200, body: { ...status, jobs } }) });
+    renderWithProviders(<SystemStatusPage />);
+    const table = await screen.findByRole("table", { name: "Background jobs" });
+    const sweep = within(table).getByRole("row", { name: /corporate_actions_apply/ });
+    expect(within(sweep).getByText("2 holdings need a late corporate action applied by hand")).toBeInTheDocument();
+    expect(within(sweep).getByText("Model portfolios held back from every action: the hold-back read failed")).toBeInTheDocument();
+    const one = within(table).getByRole("row", { name: /eod_ingest/ });
+    expect(within(one).getByText("1 holding needs a late corporate action applied by hand")).toBeInTheDocument();
+    expect(within(one).queryByText(/held back/)).not.toBeInTheDocument();
+    const neither = within(table).getByRole("row", { name: /market_mood_sync/ });
+    expect(within(neither).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("shows empty states", async () => {
     mockFetch({
       "GET /api/v1/system/status": () => ({

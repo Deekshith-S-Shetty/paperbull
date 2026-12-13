@@ -1771,9 +1771,24 @@ async def test_if_the_hold_back_cannot_be_read_every_model_portfolio_is_held_bac
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F2, T11-R3's fallback. Reading which model portfolios are behind
-    fails: every active one is held back from every action, not none, and the
-    detail says so. The user holding the same split is applied; the model's
-    holding is not, and the action stays unstamped for tomorrow's sweep."""
+    fails: every *active* one is held back from every action, not none, and
+    the detail says so. The user holding the same split is applied; the
+    active model's holding is not, and the action stays unstamped for
+    tomorrow's sweep.
+
+    **The injected failure is a real SQL error inside the read** (T12-R1, the
+    T11 re-review's N-1): `SELECT 1/0` through the job's own session aborts
+    its transaction, exactly as a database fault in `first_unbooked_sessions`
+    would. The fallback's `session.rollback()` is then what lets its own
+    `portfolios` read run at all; without it that read hits the aborted
+    transaction and the users' sweep fails. A Python error raised before any
+    SQL (this test's first version) left the transaction clean and the
+    rollback unwitnessed.
+
+    **An archived model portfolio holding the name is applied, not held
+    back** (T12-R3, N-5): the fallback reads `status = ACTIVE`, and an
+    archived book's split must still apply (Ruling 19). 100 @ ₹1,250 ->
+    500 @ ₹250, like the user's; the claimed pairs are therefore two."""
     from tests.trading.test_corporate_actions import _make_model_portfolio, _seed_action
 
     _arena_on(monkeypatch, pg_urls)
@@ -1781,16 +1796,20 @@ async def test_if_the_hold_back_cannot_be_read_every_model_portfolio_is_held_bac
     async def no_runner(session: AsyncSession, deps: JobDeps) -> str:
         return ""
 
-    async def broken(*args: object, **kwargs: object) -> object:
-        raise RuntimeError("injected: the hold-back read failed")
+    async def broken(session: AsyncSession, sessions: object) -> object:
+        await session.execute(text("SELECT 1/0"))  # aborts the transaction
+        raise AssertionError("unreachable: the division raises")
 
     monkeypatch.setattr("paperbull.worker.tasks._arena_models_before_the_sweep", no_runner)
     monkeypatch.setattr("paperbull.recommendations.arena.live_data.hold_backs", broken)
     user = await make_portfolio(db_session, "t11-fallback@example.com")
     model = await _make_model_portfolio(db_session, strategy_code="T11_FALLBACK")
+    archived = await _make_model_portfolio(db_session, strategy_code="T12_ARCHIVED")
+    archived.status = PortfolioStatus.ARCHIVED
     instrument = await make_instrument(db_session, symbol="T11W", isin="INET11W00001")
     user_holding = await make_holding(db_session, user.id, instrument.id)
     model_holding = await make_holding(db_session, model.id, instrument.id)
+    archived_holding = await make_holding(db_session, archived.id, instrument.id)
     action = await _seed_action(
         db_session,
         instrument,
@@ -1801,15 +1820,16 @@ async def test_if_the_hold_back_cannot_be_read_every_model_portfolio_is_held_bac
     await db_session.commit()
     # Read now: the fallback rolls this session back, which expires them.
     user_id, model_id, action_id = user_holding.id, model_holding.id, action.id
+    archived_id = archived_holding.id
 
     detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
     await db_session.commit()
 
-    assert detail == "claimed=1 pairs arena_hold_back=all"
+    assert detail == "claimed=2 pairs arena_hold_back=all"
     rows = (
         await db_session.execute(
             select(Holding.id, Holding.qty, Holding.avg_cost).where(
-                Holding.id.in_([user_id, model_id])
+                Holding.id.in_([user_id, model_id, archived_id])
             )
         )
     ).all()
@@ -1817,11 +1837,66 @@ async def test_if_the_hold_back_cannot_be_read_every_model_portfolio_is_held_bac
     assert positions == {
         user_id: (Decimal("500.00000000"), Decimal("250.0000")),
         model_id: (Decimal("100.00000000"), Decimal("1250.0000")),
+        archived_id: (Decimal("500.00000000"), Decimal("250.0000")),
     }
     stamped = await db_session.scalar(
         select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
     )
     assert stamped is None
+
+
+@pytest.mark.parametrize(
+    ("successions_live", "expected"),
+    [
+        (False, "claimed=0 pairs refused=1"),
+        (True, "claimed=0 pairs migrated=0 waiting=0 refused=1"),
+    ],
+    ids=["one_pass", "two_passes"],
+)
+async def test_a_late_action_the_record_cannot_date_is_reported_as_refused(
+    db_session: AsyncSession,
+    job_deps: JobDeps,
+    monkeypatch: pytest.MonkeyPatch,
+    successions_live: bool,
+    expected: str,
+) -> None:
+    """T12-R4, the person's half. A split going ex on DAY reaches the 08:45
+    job only that evening; the user bought 50 and sold 20 at the adjusted
+    prices that morning, a shape the record cannot take apart. The job
+    succeeds, applies nothing to that user, and says ` refused=1` -- the
+    token the status page flags. With successions live the sweep runs twice
+    and refuses the same pair twice; it is still one pair."""
+    from paperbull.worker import tasks
+    from tests.trading.test_corporate_actions import _seed_action
+    from tests.trading.test_late_actions import _book
+
+    monkeypatch.setattr(tasks, "get_settings", lambda: Settings(successions_live=successions_live))
+    user = await make_portfolio(db_session, "t12-refused-job@example.com")
+    instrument = await make_instrument(db_session, symbol="T12J", isin="INET12J00001")
+    await _book(
+        db_session,
+        user,
+        instrument.id,
+        qty="130",
+        avg_cost="920.0000",
+        realised="-13000.00",
+        window=(
+            (datetime(2026, 9, 28, 4, 30, tzinfo=UTC), "buy", "50", "260.0000"),
+            (datetime(2026, 9, 28, 5, 30, tzinfo=UTC), "sell", "20", "270.0000"),
+        ),
+    )
+    await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+
+    assert detail == expected
 
 
 async def test_a_model_portfolio_behind_holds_back_only_the_action_on_what_it_holds(

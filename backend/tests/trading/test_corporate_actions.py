@@ -280,6 +280,12 @@ _TICK = Decimal("0.05")
 # `corporate_actions` is really in when the applier runs: the 07:30 ingest has
 # written the row and nothing has applied it yet.
 _EX_DATE = date(2026, 9, 28)
+# 08:45 IST on the ex-date: the scheduled run, before the 09:15 open. `NOW`
+# (09:30 IST) is *after* the open, so since T12-R2 a claim made then fences
+# cancellation at the open and spares an order placed at 09:30 -- which is
+# right, and is not what a test of the on-time path is about. Tests of the
+# on-time cancellation run on this clock instead.
+_BEFORE_OPEN = NOW - timedelta(minutes=45)
 
 
 async def _seed_action(
@@ -833,7 +839,7 @@ async def test_a_pending_limit_order_is_cancelled_and_its_reservation_released(
     and a cancelled order's reserved cash comes back, through `cancel_order`
     rather than through a second copy of its ledger work.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "cancelled@example.com")
     instrument = await make_instrument(db_session, symbol="CANC1", isin="INECANC1ABC")
     await make_holding(db_session, portfolio.id, instrument.id)
@@ -885,7 +891,7 @@ async def test_the_cancelled_order_names_the_corporate_action_as_its_reason(
     is the field that tells those apart -- `None` for the other two,
     `CancelReason.CORPORATE_ACTION` only for this path.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "attributed@example.com")
     instrument = await make_instrument(db_session, symbol="ATTR1", isin="INEATTR1ABC")
     await make_holding(db_session, portfolio.id, instrument.id)
@@ -929,7 +935,7 @@ async def test_the_cancellation_reason_is_committed_before_it_is_published(
     claims and `cancel_order`'s own ordering (commit, then publish) is
     supposed to guarantee.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "probe2@example.com")
     instrument = await make_instrument(db_session, symbol="PROBE2", isin="INEPROBE2AB")
     await make_holding(db_session, portfolio.id, instrument.id)
@@ -1476,7 +1482,7 @@ async def test_two_pending_limit_orders_are_both_cancelled(db_session, redis_cli
     written up in `apply_to_portfolio`'s docstring); what this test pins is
     that the ordinary path gets through all of them.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "twoorders@example.com")
     instrument = await make_instrument(db_session, symbol="TWO1", isin="INETWO1ABCD")
     await make_holding(db_session, portfolio.id, instrument.id)
@@ -1881,7 +1887,7 @@ async def test_a_re_run_repairs_the_order_a_partial_application_left_pending(
     pending forever with ₹20,100 of the user's cash reserved against a price
     that no longer refers to anything.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "partial@example.com")
     instrument = await make_instrument(db_session, symbol="PART1", isin="INEPART1ABC")
     holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
@@ -2012,7 +2018,7 @@ async def test_the_record_outlives_the_commit_the_cancellation_forces(
     first applier still held it. So this probe also *proves* the window it
     claims to exploit, rather than assuming the commit dropped the lock.
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     portfolio = await make_portfolio(db_session, "window@example.com")
     instrument = await make_instrument(db_session, symbol="WIND1", isin="INEWIND1ABC")
     holding = await make_holding(db_session, portfolio.id, instrument.id)  # 100 @ 1250.0000
@@ -2043,7 +2049,7 @@ async def test_the_record_outlives_the_commit_the_cancellation_forces(
             mine = await other.get(CorporateAction, action.id)
             assert mine is not None
             second["applied"] = await apply_to_portfolio(
-                other, FakeClock(NOW), action=mine, portfolio_id=portfolio.id, redis=redis
+                other, FakeClock(_BEFORE_OPEN), action=mine, portfolio_id=portfolio.id, redis=redis
             )
             await other.commit()
         return cancelled
@@ -2551,7 +2557,7 @@ async def test_a_portfolio_with_neither_a_holding_nor_an_order_is_untouched(
       always right, and the reason the narrowing exists at all
       (`corporate_action_applications` is never pruned).
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     holder = await make_portfolio(db_session, "holder@example.com")
     order_only = await make_portfolio(db_session, "order-only@example.com")
     other_holder = await make_portfolio(db_session, "other-holder@example.com")
@@ -2728,7 +2734,7 @@ async def test_a_model_portfolios_holding_and_order_are_both_swept(
     cancelled and its ₹100,500.00 released (a model portfolio's ledger here
     holds only that reservation, so the release brings it back to 0.00).
     """
-    clock = FakeClock(NOW)
+    clock = FakeClock(_BEFORE_OPEN)
     holder = await _make_model_portfolio(db_session, strategy_code="DEMO_HOLDER")
     order_only = await _make_model_portfolio(db_session, strategy_code="DEMO_ORDER")
     instrument = await make_instrument(db_session, symbol="MODEL1", isin="INEMODEL1ABC")
@@ -3492,16 +3498,21 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
     * **`rescaled` bought its whole position on 09-29 *and* already has a
       factor-bearing application recorded inside the window** (an
       earlier-ex-date bonus, itself applied late, on this same instrument).
-      That suspends the exclusion, because the comparison the fence makes --
-      "the fills since the ex-date already account for everything held" -- is
-      only valid while nothing but fills has moved that quantity. A
-      consolidation (`price_factor > 1`) applied inside the window shrinks a
-      holding while the fill sum keeps its full magnitude, which could make a
-      genuine holder look like a latecomer; rather than reason about which
-      factors can do that, any factor in the window returns this portfolio to
-      the pre-fence behaviour. It is therefore scaled -- which for this
-      particular portfolio is the imprecision recorded in the deferred note,
-      chosen over silently skipping a real holder.
+      That suspends the *selection's* exclusion, because the comparison it
+      makes -- "the fills since the ex-date already account for everything
+      held" -- is only valid while nothing but fills has moved that
+      quantity. A consolidation (`price_factor > 1`) applied inside the
+      window shrinks a holding while the fill sum keeps its full magnitude,
+      which could make a genuine holder look like a latecomer; rather than
+      reason about which factors can do that, any factor in the window
+      returns this portfolio to the applier. Until T12-R4 the applier then
+      scaled it whole, to 200 @ 625 -- the imprecision the deferred note
+      carried as F6. Now the applier dates it itself (`_since_the_ex_date`):
+      the earlier action went ex *before* this one, so it does not make the
+      holding's share base later than the ex-date's, and the window's 100
+      bought account for all 100 held. Nothing was held at the ex-date, so it
+      is visited and recorded (the replay folds 0 / 0.5 = 0) and left at
+      100 @ 1,250.
 
     **`newcomer` is here to make that `NOT EXISTS` correlated rather than
     merely present.** It is the same latecomer shape as `rescaled` -- a whole
@@ -3560,8 +3571,8 @@ async def test_a_late_action_still_reaches_a_portfolio_the_fills_log_cannot_date
         Decimal("625.0000"),
     )
     assert await _stored(db_session, rescaled_holding) == (
-        Decimal("200.00000000"),
-        Decimal("625.0000"),
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
     )
     assert await _stored(db_session, newcomer_holding) == (
         Decimal("100.00000000"),
@@ -3728,6 +3739,7 @@ async def test_sweep_reach_visits_an_on_time_holder_without_the_latecomer_fence(
 
 _BEHIND_SINCE = date(2026, 9, 25)  # the Friday before `_EX_DATE`: one session behind
 _BOUNDARY = datetime(2026, 9, 27, 18, 30, tzinfo=UTC)
+_OPEN = datetime(2026, 9, 28, 3, 45, tzinfo=UTC)  # 09:15 IST on `_EX_DATE`
 
 
 def _behind_on(*instrument_ids: int) -> HoldBack:
@@ -3903,7 +3915,8 @@ async def test_a_users_post_split_limit_order_survives_a_re_offer(db_session, re
     it again. A user who placed a limit order at 12:30 IST on the ex-date, at
     post-split prices, is a first-time candidate on that re-offer (the
     pending-limit-order arm). Fenced on the late claim's own time, the order
-    was cancelled; fenced on the ex-date boundary (T11-R2) it is kept.
+    was cancelled; fenced at the ex-date (T11-R2's midnight, now T12-R2's
+    09:15 open) it is kept.
 
     The gate row is asserted too: it proves the re-offer really visited the
     latecomer, so the order survives the fence and not a missed visit."""
@@ -3948,27 +3961,28 @@ async def test_a_users_post_split_limit_order_survives_a_re_offer(db_session, re
     assert await _applied_at(db_session, action) is None
 
 
-async def test_a_late_first_claim_cancels_only_orders_placed_before_the_ex_date(
+async def test_a_late_first_claim_cancels_only_orders_placed_before_the_ex_dates_open(
     db_session, redis_client
 ) -> None:
-    """T11-R2's boundary, to the minute. A split first offered two days late
+    """T12-R2's boundary, to the minute. A split first offered two days late
     (the worker was down, say) reaches two order-only users. The order placed
-    at 23:59 IST the evening before the ex-date was priced on the old share
-    count and is cancelled; the one placed at 00:01 IST on the ex-date is
-    kept. A fence at midnight UTC (05:30 IST) would cancel both."""
-    before = await make_portfolio(db_session, "t11-before@example.com")
-    after = await make_portfolio(db_session, "t11-after@example.com")
-    instrument = await make_instrument(db_session, symbol="T11F", isin="INET11F00001")
+    at 09:14 IST on the ex-date was priced on the previous close, the only
+    quote there was before the open, and is cancelled; the one placed at 09:16
+    IST was priced on the adjusted quote and is kept. T11-R2's midnight fence
+    kept both; a fence on the claim's own time cancels both."""
+    before = await make_portfolio(db_session, "t12-before@example.com")
+    after = await make_portfolio(db_session, "t12-after@example.com")
+    instrument = await make_instrument(db_session, symbol="T12F", isin="INET12F00001")
     stale = await _pending_order(
         db_session,
-        FakeClock(_BOUNDARY - timedelta(minutes=1)),
+        FakeClock(_OPEN - timedelta(minutes=1)),
         portfolio_id=before.id,
         instrument_id=instrument.id,
         order_type=OrderType.LIMIT,
     )
     fresh = await _pending_order(
         db_session,
-        FakeClock(_BOUNDARY + timedelta(minutes=1)),
+        FakeClock(_OPEN + timedelta(minutes=1)),
         portfolio_id=after.id,
         instrument_id=instrument.id,
         order_type=OrderType.LIMIT,
@@ -3993,6 +4007,54 @@ async def test_a_late_first_claim_cancels_only_orders_placed_before_the_ex_date(
     )
     assert await _status_and_reason(db_session, fresh.id) == (OrderStatus.PENDING, None)
     assert await _applied_at(db_session, action) == NOW + timedelta(days=2)
+
+
+async def test_a_same_day_late_claim_spares_the_orders_placed_after_the_open(
+    db_session, redis_client
+) -> None:
+    """T12-R2, the case T11-R2 left open (the T11 re-review's N-2). The 08:45
+    run failed and the job was redelivered, so the first claim lands at 11:00
+    IST on the ex-date itself. An order placed at 09:14 is stale and is
+    cancelled; one placed at 10:00, on the adjusted quote, is kept. T11-R2
+    called any claim before midnight "on time" and fenced it on its own 11:00,
+    so it cancelled both."""
+    before = await make_portfolio(db_session, "t12-sd-before@example.com")
+    after = await make_portfolio(db_session, "t12-sd-after@example.com")
+    instrument = await make_instrument(db_session, symbol="T12S", isin="INET12S00001")
+    stale = await _pending_order(
+        db_session,
+        FakeClock(_OPEN - timedelta(minutes=1)),
+        portfolio_id=before.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    fresh = await _pending_order(
+        db_session,
+        FakeClock(_OPEN + timedelta(minutes=45)),
+        portfolio_id=after.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(
+        db_session, FakeClock(_OPEN + timedelta(hours=1, minutes=45)), redis=redis_client
+    )
+    await db_session.commit()
+
+    assert claimed == 2
+    assert await _status_and_reason(db_session, stale.id) == (
+        OrderStatus.CANCELLED,
+        CancelReason.CORPORATE_ACTION,
+    )
+    assert await _status_and_reason(db_session, fresh.id) == (OrderStatus.PENDING, None)
 
 
 async def _claimed_at(db_session, action: CorporateAction, portfolio_id: int, at: datetime) -> None:
@@ -4049,9 +4111,15 @@ async def test_a_later_re_run_of_a_late_claim_spares_what_the_claim_spared(
 ) -> None:
     """The other side of the same rule. Claimed late, a day after the
     ex-date, the pass kept an order placed at 11:30 IST on the ex-date (after
-    the boundary). A re-run two days on must keep it too: fenced on the
-    claim's own time it would cancel what the first pass deliberately
-    spared."""
+    the open). A re-run two days on must keep it too: fenced on the claim's
+    own time it would cancel what the first pass deliberately spared.
+
+    **The gate row is the shape T11's code wrote** (a claim the day after),
+    and the re-run fences it at the open, not at T11-R2's midnight (T12-R2).
+    So the order placed at 09:00 IST on the ex-date, priced before the open,
+    is cancelled now where T11's own pass would have spared it. No such row
+    existed in `paperbull` when T12-R2 was made (0 gate rows, read-only,
+    2026-12-13)."""
     portfolio = await make_portfolio(db_session, "t11-spare@example.com")
     instrument = await make_instrument(db_session, symbol="T11H", isin="INET11H00001")
     action = await _seed_action(
@@ -4068,6 +4136,13 @@ async def test_a_later_re_run_of_a_late_claim_spares_what_the_claim_spared(
         instrument_id=instrument.id,
         order_type=OrderType.LIMIT,
     )
+    pre_open = await _pending_order(
+        db_session,
+        FakeClock(_OPEN - timedelta(minutes=15)),
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
     await _claimed_at(db_session, action, portfolio.id, NOW + timedelta(days=1))
     await db_session.commit()
 
@@ -4080,5 +4155,5 @@ async def test_a_later_re_run_of_a_late_claim_spares_what_the_claim_spared(
     )
 
     assert applied.already_applied is True
-    assert applied.cancelled_order_ids == ()
+    assert applied.cancelled_order_ids == (pre_open.id,)
     assert await _status_and_reason(db_session, spared.id) == (OrderStatus.PENDING, None)

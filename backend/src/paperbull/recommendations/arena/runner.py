@@ -848,11 +848,13 @@ async def _wait_for_the_applier(
 ) -> None:
     """C1(a), T6-R11. Session D is booked only once every split, bonus and
     dividend going ex in `(after, D]` on a name held or about to be traded has
-    been applied. The applier dates a holding at the ex-date boundary and
-    scales whatever is held when it runs, so a top-up booked on its ex-date
-    before the split is applied would be scaled a second time (the review's
-    measured 48,635 shares for 29,235). Retryable: the 08:45 job applies it,
-    and the next tick books D."""
+    been applied. Booked first, D's book would value a holding whose ex-date
+    shares are still unscaled at D's adjusted prices, and size D's rebalance
+    on that. (Until T12-R4 the applier also scaled the whole holding when it
+    ran, so a top-up booked on its ex-date was scaled a second time: the
+    review's measured 48,635 shares for 29,235. It now scales only what was
+    held at the ex-date, so that half no longer applies; the sizing half
+    does.) Retryable: the 08:45 job applies it, and the next tick books D."""
     held, traded = await _touched(session, portfolio_id, day)
     touched = held | traded
     if not touched:

@@ -111,13 +111,15 @@ function seedFixtures(portfolioId: number, marker: string): void {
       INSERT INTO holdings (portfolio_id, instrument_id, qty, avg_cost, opened_at, updated_at)
       VALUES (${portfolioId}, infy_id, ${INFY_QTY}, 1000.00, now() - interval '1 day', now() - interval '1 day');
 
-      -- A pending limit order priced against the pre-split share count,
-      -- placed *before* the application that is about to run -- the fence
-      -- _cancel_pending_limit_orders checks is placed_at <= applied_at,
-      -- so this has to be in the past relative to the sweep call below, not
-      -- merely in the past relative to now.
+      -- A pending limit order priced against the pre-split share count:
+      -- a GTC order placed at 23:00 IST on the eve of the ex-date, so it
+      -- survived overnight to meet the sweep. The sweep below is *late* (the
+      -- ex-date was yesterday), and since T12-R2 a late claim cancels only
+      -- orders placed before the ex-date's 09:15 open -- the ones priced on
+      -- the old quote. An order placed an hour ago, as this one was before,
+      -- was priced on the adjusted quote and rightly survives.
       INSERT INTO orders (portfolio_id, instrument_id, side, type, qty, limit_price, validity, status, reserved_amount, placed_at)
-      VALUES (${portfolioId}, reliance_id, 'buy', 'limit', 10, 1100.00, 'DAY', 'pending', ${PENDING_ORDER_RESERVED}, now() - interval '1 hour')
+      VALUES (${portfolioId}, reliance_id, 'buy', 'limit', 10, 1100.00, 'GTC', 'pending', ${PENDING_ORDER_RESERVED}, (ex_date_ist::timestamp AT TIME ZONE 'Asia/Kolkata') - interval '1 hour')
       RETURNING id INTO new_order_id;
 
       -- The reservation cancel_order will release. Cash is derived by
@@ -125,7 +127,7 @@ function seedFixtures(portfolioId: number, marker: string): void {
       -- pre-sweep cash figure asserted below Rs 9,89,000 rather than the
       -- full Rs 10,00,000 a seed with no matching ledger row would leave it at.
       INSERT INTO cash_ledger (portfolio_id, amount, type, ref_type, ref_id, created_at)
-      VALUES (${portfolioId}, -${PENDING_ORDER_RESERVED}, 'reserve', 'order', new_order_id, now() - interval '1 hour');
+      VALUES (${portfolioId}, -${PENDING_ORDER_RESERVED}, 'reserve', 'order', new_order_id, (ex_date_ist::timestamp AT TIME ZONE 'Asia/Kolkata') - interval '1 hour');
 
       -- A "Bonus 1:1" is price_factor = held / (new + held) = 1/2, not 1 --
       -- see parser.py and this file's own header comment. It doubles the

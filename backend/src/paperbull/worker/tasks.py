@@ -31,6 +31,7 @@ from paperbull.platform.jobs.runner import SkipJob, run_job
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
     HoldBack,
+    LateApplicationRefused,
     apply_due_corporate_actions,
     run_due_successions,
 )
@@ -153,11 +154,20 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     hold_back, held_detail = await _arena_models_behind(session)
     arena += held_detail
     live = get_settings().successions_live
+    # T12-R4: a late action the record cannot date for some holding is
+    # refused for that holding, not guessed; ` refused=N` (distinct pairs,
+    # both passes) is what the status page flags for a person.
+    refusals: list[LateApplicationRefused] = []
     claimed = await apply_due_corporate_actions(
-        session, deps.clock, redis=deps.redis, successions_live=live, hold_back=hold_back
+        session,
+        deps.clock,
+        redis=deps.redis,
+        successions_live=live,
+        hold_back=hold_back,
+        refusals=refusals,
     )
     if not live:
-        return f"claimed={claimed} pairs{arena}"
+        return f"claimed={claimed} pairs{_refused(refusals)}{arena}"
     # ISIN-successions S-F, in three steps once `successions_live` is on:
     # actions (a predecessor's own, applied to the holders still on it; a
     # successor's wait while any predecessor holder has not migrated), then
@@ -167,9 +177,20 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     # listing after the run; the status page flags any N above zero.
     run = await run_due_successions(session, deps.clock, redis=deps.redis)
     claimed += await apply_due_corporate_actions(
-        session, deps.clock, redis=deps.redis, successions_live=live, hold_back=hold_back
+        session,
+        deps.clock,
+        redis=deps.redis,
+        successions_live=live,
+        hold_back=hold_back,
+        refusals=refusals,
     )
-    return f"claimed={claimed} pairs {run.detail()}{arena}"
+    return f"claimed={claimed} pairs {run.detail()}{_refused(refusals)}{arena}"
+
+
+def _refused(refusals: list[LateApplicationRefused]) -> str:
+    """` refused=N`, N distinct (action, portfolio) pairs, or nothing."""
+    pairs = {(r.action_id, r.portfolio_id) for r in refusals}
+    return f" refused={len(pairs)}" if pairs else ""
 
 
 async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -> str:

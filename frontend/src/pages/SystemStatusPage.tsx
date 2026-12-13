@@ -43,9 +43,28 @@ export function needsReplayCount(detail: string): number {
   return match ? Number(match[1]) : 0;
 }
 
+// A late corporate action the engine would not apply to some holding,
+// because its fills since the ex-date cannot say what it held (M3e follow-up
+// T12-R4), reports `refused=N` on the 08:45 job. The run succeeds, so the
+// status colour alone would read green; each refused holding waits for a
+// person to apply the action by hand. Display only.
+export function refusedCount(detail: string): number {
+  const match = /\brefused=(\d+)/.exec(detail);
+  return match ? Number(match[1]) : 0;
+}
+
+// The 08:45 job could not read which model portfolios are behind, so it held
+// every one back from every action (T11-R3). While that read keeps failing,
+// model actions stay unapplied day after day (T12-R3): it needs a person.
+export function heldBackFromEverything(detail: string): boolean {
+  return /\barena_hold_back=all\b/.test(detail);
+}
+
 function JobRow({ job }: { job: JobRun }) {
   const waiting = waitingCount(job.detail);
   const needsReplay = needsReplayCount(job.detail);
+  const refused = refusedCount(job.detail);
+  const heldBack = heldBackFromEverything(job.detail);
   return (
     <tr className="border-t border-slate-100 align-top">
       <td className="px-3 py-2 font-mono text-xs">{job.job_name}</td>
@@ -60,6 +79,16 @@ function JobRow({ job }: { job: JobRun }) {
         {needsReplay > 0 && (
           <span role="alert" className="ml-2 rounded bg-red-50 px-2 py-0.5 text-xs text-red-800">
             {needsReplay} model {needsReplay === 1 ? "portfolio needs" : "portfolios need"} a person
+          </span>
+        )}
+        {refused > 0 && (
+          <span role="alert" className="ml-2 rounded bg-red-50 px-2 py-0.5 text-xs text-red-800">
+            {refused} {refused === 1 ? "holding needs" : "holdings need"} a late corporate action applied by hand
+          </span>
+        )}
+        {heldBack && (
+          <span role="alert" className="ml-2 rounded bg-red-50 px-2 py-0.5 text-xs text-red-800">
+            Model portfolios held back from every action: the hold-back read failed
           </span>
         )}
       </td>
