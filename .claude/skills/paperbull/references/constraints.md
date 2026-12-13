@@ -91,6 +91,64 @@ cd frontend && npx playwright test   # isolated on 8001/5174
 
 - **Every correctness test runs on deterministic fixtures, never on whatever is in the database.** This is right independently of how much data exists. Since the ten-year backfill (2026-11-25), real data is deep enough to *measure* with, but **a figure from live data is never a test's evidence**. Report it as a measurement, with its query and date.
 
+### Module-level heavy imports (M3e)
+
+**`research/backtest.py` does `import vectorbt` unconditionally at module
+scope, and the dev-stack's API and worker containers do not have
+`vectorbt` installed.** Importing *anything* from `research.backtest`, or
+from any module that imports it even transitively, crashes that process on
+load. M3e hit this directly: every `recommendations/arena/{live,champions,
+backtests,launch,runner,registry}` module and `research/champion.py` reach
+`research.backtest` within a hop or two, and the worker crashed on startup
+once a Beat task was registered that imported one of them at module scope
+(the 2026-12-10–12 incident, fixed `c0b40a0`).
+
+**The rule going forward:** before adding a module-level import to anything
+`api/` or `worker/` loads at process startup (not inside a request handler
+or a job body), check whether it reaches `research.backtest` —
+`grep -rn "^import\|^from" <module>` and follow the chain. If it does and
+the new code needs to run in a `vectorbt`-free process, either defer the
+import inside the function/job body (cheap, but defers the crash to first
+use, not startup), or factor the needed computation into a module that
+never imports `vectorbt`:
+- `research/numeric.py` holds `TRADING_DAYS_PER_YEAR` and the only
+  `Decimal`↔`float` boundary, `vectorbt`-free by construction.
+- `research/curve_stats.py` holds a hand-rolled, `vectorbt`-free
+  `cagr`/`max_drawdown`/`sharpe`/`recovery_days`/`calendar_returns`, proved
+  equivalent to `backtest.py`'s `vectorbt`-backed `score_curve` by a
+  dedicated cross-implementation test — this is the pattern to follow, not
+  "trust the duplicate formula."
+- `recommendations/arena/live_data.py` (pure DB queries) and `live_stats.py`
+  (the vectorbt-free scorer) are the worked example of splitting a module
+  that used to need `vectorbt` into one that doesn't.
+
+A test proving a process starts without `vectorbt` (`test_the_worker_and_beat_start_without_vectorbt`,
+`test_the_arena_api_starts_without_vectorbt`) blocks `vectorbt` via
+`sys.modules['vectorbt'] = None` in a fresh interpreter, then imports the
+real entry point. Write one for any new module-level entry point into a
+process this constraint applies to; a sabotage that adds a `vectorbt`-tainted
+import back at module scope must fail it.
+
+### Frontend sabotage must run in a scratch copy, never `frontend/` itself (M3e)
+
+**`frontend/` is the cwd of the owner's live Vite dev server (port 5173,
+HMR-watched).** A sabotage mutation applied directly to a file under
+`frontend/` — even one restored within seconds — pushes a transient HMR
+update (or, for a compile-breaking mutation, an error overlay) to that
+live process. This happened once (M3e Task 9's own sabotage round, and the
+review's two re-runs), caught only because someone happened to check
+`ps`/`lsof` while preparing a later round, not by any automated guard.
+
+**The rule:** `rsync` `frontend/` to a scratch directory (excluding
+`node_modules`/`dist`/`test-results`/`playwright-report`), symlink
+`node_modules` back rather than copying it, confirm the copy runs
+correctly before mutating anything, then sabotage, verify, and restore (or
+just delete the scratch copy) — never edit a file inside the real
+`frontend/` tree and restore it afterward, no matter how briefly. This
+mirrors the backend's own "sabotage in a scratchpad copy" rule in
+`dispatch-common.md`, which until M3e had only ever been stated for
+`backend/`.
+
 ---
 
 ## Open questions the spec itself has not resolved

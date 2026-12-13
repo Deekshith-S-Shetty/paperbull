@@ -24,7 +24,7 @@ Verified 2026-12-08. Stack: Python 3.12 · uv · FastAPI · SQLAlchemy 2 async �
 | `calendar/` | Trading calendar and holidays. |
 | `candles/` | `candles_daily`, `candles_1m`, and `queries.py` — `Candle`, `apply_price_factors`, `average_daily_traded`. |
 | `corporate_actions/` | Actions and `price_factors`. **Read its docstring before touching prices** — the factor is a reciprocal. `service.py`'s `link_instruments` runs three passes: exact ISIN match; a succession-aware re-link to the chain member a holder actually held on the ex-date (ISIN successions, gated `successions_live`); a third pass linking an orphaned ETF/SME action by issuer prefix, symbol and session (gated `extended_actions_live`). `history.py` (ISIN successions Task 3b): ingests NSE's `mf` (ETF) and `sme` corporate-action feeds, which the nightly sync never fetched before. `make corporate-actions-history [WRITE=1]`. |
-| `instruments/` | `Instrument`, symbol-change history. `successions.py` (ISIN successions): the rule that decides which two listings are one company (same issuer, adjacent trading sessions, same 9-character ISIN prefix — never a price move), the reviewed file (`successions_reviewed.yaml`, the only route for a cross-prefix pair or an uncovered factor), `scan`/`store`/`detect_successions`, and the service functions `research` and `trading` read through (`successor_of`, `chain_members`, `active_successions`, `successions_into`). `make successions [WRITE=1]`. |
+| `instruments/` | `Instrument`, symbol-change history. `models.py` has `EQUITY_SHARES` (M3e Ruling 6b): the shared clause set for "a tradeable equity share, not a fund or DVR" — `asset_class = nse_equity`, ISIN `LIKE 'INE%'`, series not SM/ST. `market_data/breadth.py` and `research/index_universe.py` both filter through this one definition rather than restating it; `research/universe.py`'s `universe_at` takes it as an opt-in flag (`equity_shares_only=False` default) so `dual_momentum`, which deliberately trades ETFs, is unaffected. `successions.py` (ISIN successions): the rule that decides which two listings are one company (same issuer, adjacent trading sessions, same 9-character ISIN prefix — never a price move), the reviewed file (`successions_reviewed.yaml`, the only route for a cross-prefix pair or an uncovered factor), `scan`/`store`/`detect_successions`, and the service functions `research` and `trading` read through (`successor_of`, `chain_members`, `active_successions`, `successions_into`). `make successions [WRITE=1]`. |
 | `series/` | `market_series` — index levels, India VIX, FII/DII flows, PCR, global cues. `keys.py` holds the canonical series keys. `repository.py` has `upsert_points` (an authoritative source, which overwrites) and `insert_missing_points` (a gap-filler, which never overwrites). |
 | `flow_history.py` | FII/DII history from Trendlyne's dated pages, insert-only with `source="trendlyne"`. It is both the one-off backfill (`make flow-history [START=… END=…] [WRITE=1]`) and the weekly gap-fill job `flow_gap_fill` (Saturday 10:30 IST), which refuses to write if Trendlyne and NSE stop agreeing. |
 | `breadth.py` (M3b) | Market breadth for the mood score (Ruling R-H): advance/decline fraction, % above the 50-/200-DMA, new-highs-minus-lows. Computes from `candles_daily` and writes into `market_series` under `breadth:*` keys (`source="computed"`; a recompute is authoritative). Compares **PIT-normalised** closes (`y_d = close_d / C(d)`, `C(d)` the product of split/bonus `price_factor`s with `ex_date <= d`), never the raw `prev_close` column, because 264 of 268 split/bonus ex-dates carry an unadjusted `prev_close` that would score every split as a decline. |
@@ -53,9 +53,10 @@ Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchm
 | `strategy.py` | §5.7's `Strategy` Protocol, `TargetPosition`, `Horizon`, `RebalanceSchedule`. Types only. |
 | `factors.py` | Scoring primitives the entrants share: `level_return` (the single return body, over bare levels — `dual_momentum` scores index series with it), `total_return` (delegates to it, over candles), `realised_volatility`, `risk_adjusted_momentum`, `regression_slope_r2`, `average_true_range`. |
 | `costs.py` | Bridges the engine's own `charge_breakdown` into a per-trade cost. **No rate tables of its own.** |
-| `backtest.py` | `run_backtest`, `run_simulation`, `score_curve`, `BacktestResult`, `BacktestRun`. |
-| `entrants/` | §5.7's Arena entrants, one module each. A replica's universe is a turnover-rank **band**: `universe_skip` + `universe_size` on the momentum replicas (`midcap150_mom50` is ranks 101–250). |
-| `champion.py` | §5.7's champion rule as pure functions over `BacktestResult`s: `Entrant`, `Champion`, `choose_champion`, `BENCHMARK_CODES`. Takes results, never strategies. |
+| `backtest.py` | `run_backtest`, `run_simulation`, `score_curve`, `BacktestResult`, `BacktestRun`. **Imports `vectorbt` unconditionally at module scope** — see constraints.md's "Module-level heavy imports" before adding anything here to an `api/`/`worker/` startup path. |
+| `curve_stats.py` (M3e) | `CurveStats(volatility, recovery_days, recovered, calendar_returns)` and `curve_statistics(curve)` — recovery from the single **deepest** drawdown's own peak (not the latest one), calendar-year returns with partial-year flags. Also a **`vectorbt`-free** `cagr`/`max_drawdown`/`sharpe` (M3e Task 8), proved equivalent to `score_curve`/`_statistics` by a dedicated test — the module Arena's API process reads instead of `backtest.py`. |
+| `entrants/` | §5.7's Arena entrants, one module each. A replica's universe is a turnover-rank **band**: `universe_skip` + `universe_size` on the momentum replicas (`midcap150_mom50` is ranks 101–250). `mom_regime.py` (M3e): `nifty200_mom30`'s selection scaled fully to cash in Risk-off mood, weekly cadence, reads `PointInTimeData.mood()`/`.rewind()`. |
+| `champion.py` | §5.7's champion rule as pure functions over `BacktestResult`s: `Entrant`, `Champion` (`.traded: bool`, M3e — reported, no longer gates eligibility), `choose_champion`, `BENCHMARK_CODES`. Takes results, never strategies. |
 
 **Why `research/` is a separate package from `trading/`:** `trading/` is the live engine — locked, transactional, user-facing. Research is read-only and batch. Keeping them apart is also what lets `costs.py` *import* the engine's charge rules **without the engine ever importing research**. That one-way edge is load-bearing; do not invert it.
 
@@ -75,6 +76,31 @@ Orders, fills, charges, exit plans, triggers, the cash ledger, snapshots, benchm
 | `routes.py` | `GET /market/mood` (moved here from `market_data/live_routes.py`, Ruling R-J, so `market_data` never imports `sentiment`). Same tile shape as before, plus a required-nullable `score` block. |
 
 **Why `sentiment` is its own package:** §2.2 assigns the market mood score to it by name. It consumes `market_data` (series, breadth) and is in turn consumed by `api/`; nothing in `market_data` or `trading` imports it. `coverage-domain` added it as a fourth package at the same 90% floor rather than lowering the gate to admit it.
+
+### `recommendations/arena/` — model portfolios and the Arena leaderboard, added by M3e
+
+| module | responsibility |
+|---|---|
+| `registry.py` | `EntrantSpec(code, name, description, factory, is_benchmark, needs_mood)` and `ENTRANTS` — §5.7's six replicas plus `mom_regime`, as data. `factory` is each entrant's own **class**, never a module-level singleton, so every call (a backtest cycle, a model-portfolio run) constructs a fresh, stateless instance even for `clenow_momentum`. |
+| `backtests.py` | `run_cycle(session_factory, *, end, windows, clock, write) -> CycleReport` — the semiannual backtest cycle. Two transactions per (entrant, window): a `SET TRANSACTION READ ONLY` simulation, always rolled back, then one further transaction (only if `write`) that upserts `strategies` and every `strategy_backtests` row and evaluates the champion. `nifty50_bh` is scored via `curve_stats.score_curve` over its index series, never `run_simulation`. `RANKING_WINDOW_CHOICES` (R-D) lives here. `make arena-backtest [WRITE=1] [WINDOW=oos\|extended\|both] [END=...]`. |
+| `runner.py` | `run_models`/`run_next_session` — the nightly job. One transaction per (model portfolio, unprocessed session): re-point/rescale earlier signals across a succession or corporate action, fill sells then buys at the session's open through the engine's own `execute_fill` (reconciled), signal on a rebalance day via `plan_rebalance`, snapshot, record the run, commit. Stamps fills at the fill session's **09:15 IST**, not the wall clock (T6-R1) — DP and the applier's ex-date fence both read that timestamp. A due action not yet applied, or a missing mood, stops only that portfolio, retryably; a catch-up crossing an already-applied action is `ArenaNeedsReplay`, non-retryable (T6-R14 — no replay tool exists; archive and relaunch is the only recovery). |
+| `launch.py` | `launch_models`/`preview_first_rebalance` — creates the six ₹10L `kind='model'` portfolios (none for `nifty50_bh`), refusing a duplicate (the partial unique index on `portfolios`, migration `0023`). `make arena-launch [WRITE=1]`, owner-gated (O5). |
+| `live.py` | Re-exports `live_data.py`/`live_stats.py`'s names at their pre-split path (Task 8's vectorbt split) for backward compatibility; the live-results orchestration Task 7 built (`live_result`, `live_results`, `benchmark_live`, `live_declines`). |
+| `live_data.py` (M3e Task 8) | The pure DB-querying half of `live.py`, hoisted unchanged so the API process can import it without `vectorbt`: `whole_months`, `paisa`, `return_since`, `launch_date`, `booked_curve`, `cost_by_day`, `cumulative_costs`, `holds_cash`, `active_model_portfolios`, `gross_curve`. |
+| `live_stats.py` (M3e Task 8) | A **`vectorbt`-free** scorer (`LiveRowStats`, `live_row_stats`, `benchmark_row_stats`) over `research/curve_stats.py`'s figures, proved equivalent to `live.py`'s real, `vectorbt`-backed `live_result`/`benchmark_live` — cost drag included — on identical books. |
+| `champions.py` | `evaluate(session, clock, *, basis, write, ...) -> list[ChampionRow]` — the champion evaluation, called from both the semiannual cycle's end-of-write step and the monthly job. Refuses `write=True` while `settings.arena_ranking_window` is unset (R-D). `make arena-champions [WRITE=1] [BASIS=walk_forward\|live_monthly]`. |
+| `models.py`, `repository.py` | ORM (`Strategy`, `StrategyBacktest`, `StrategyChampion`, `ModelSignal`, `ArenaModelRun` — migration `0023`) and plain reads/upserts. The only two modules in this package that do **not** import `research.backtest`, which is why the API router can use them directly; `RATIO_SCALE = Decimal("0.0000000001")`, matching `research/champion.py`'s `_PLACES`. |
+| `routes.py` | `GET /arena` (`horizon=`, `ranking=`, `mode=backtest\|live`) and `GET /arena/strategies/{code}`. Every ratio is `Ratio`-typed (`Annotated[Decimal, PlainSerializer(...)]`), never a bare `Decimal` — Pydantic's default encoding drops to scientific notation below `RATIO_SCALE`'s precision (`"0E-10"`), which a real, genuinely-zero `turnover`/`cost_drag` hits. Readable by any logged-in user, no ownership check (R-N) — aggregate figures belong to nobody, and `/portfolios/{id}` still refuses a model portfolio. |
+
+**Why this package needs its own vectorbt discipline.** `research/champion.py`
+and most of this package's own modules reach `research.backtest` (which
+`import vectorbt`s unconditionally at module scope) within a hop or two —
+see constraints.md's "Module-level heavy imports." `models.py`/`repository.py`
+are the only modules here that don't, which is why they're the two the
+router and `live_data.py` build on directly rather than importing the rest
+of the package at load time.
+
+**Why `recommendations/arena/` is under `recommendations/`, not its own top-level package:** §2.2 names `recommendations/` as the package for Arena *and* for M3d's recommendation engine, which will sit beside it as a sibling sub-package. It may import `research`, `trading`, `sentiment` and `market_data`; only `api/` and `worker/` import it (R-M).
 
 ---
 
@@ -112,3 +138,17 @@ Generated into `frontend/src/api/schema.ts`. Never hand-edit it.
 ## Frontend — `frontend/src/`
 
 `api/` (generated schema and client) · `auth/` · `components/` · `layout/` · `lib/` · `pages/` · `portfolio/` · `test/`. Tests are Vitest + RTL beside the code; Playwright specs live in `frontend/e2e/`.
+
+**The Arena leaderboard (M3e), at `/track-record`:** `pages/TrackRecordPage.tsx`
+owns the one query (`["arena", ranking, mode]`) and the Default/Max-return
+and Backtest/Live toggles; `components/ArenaLeaderboard.tsx` is the flat
+table (rank, strategy, horizon, CAGR, drawdown, recovery, cost drag, the
+constraint badge, the champion marker — every one read from the server's
+own fields, never recomputed client-side); `components/ArenaCurves.tsx` is
+the `lightweight-charts` equity-curve overlay, indexed to the server's own
+shared base date. `api/arena.ts` is the typed client. Ratio fields
+(`cagr`/`max_drawdown`/`cost_drag`/`return_since_launch`) render as
+percentages via `lib/money.ts`'s `formatPctFromFraction` — a pure string
+decimal-shift over the `Ratio` type's fixed 10-fractional-digit scale,
+never `Number()`/float (T9-R1, superseded in the Task 9 review's fix
+round). `sharpe`/`turnover` are not percentages and stay on `formatRatio`.

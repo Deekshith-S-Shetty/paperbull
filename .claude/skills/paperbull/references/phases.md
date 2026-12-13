@@ -1,6 +1,6 @@
 # Phases: what is built, what is next, what is blocked
 
-Verified 2026-12-08. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
+Verified 2026-12-13. The spec's **§10** is the authoritative milestone list; this page records what actually happened to each one, which §10 cannot.
 
 Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **ruling log** and usually a **deferred note** in `docs/superpowers/notes/`. Read the ruling log before touching a milestone's code — it is the only record of why the code departs from its own plan.
 
@@ -23,6 +23,7 @@ Every milestone has a plan in `docs/superpowers/plans/` and, once finished, a **
 | **M3b** Market Mood Score (merged 2026-12-03) | `2026-11-29-m3b-market-mood.md` | `2026-11-30-m3b-rulings.md`, `2026-12-02-m3b-deferred.md`, `2026-11-25-m3b-preflight-decisions.md` |
 | **ISIN successions** (merged 2026-12-09) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md`, `2026-12-08-isin-successions-deferred.md` |
 | **ISIN successions** — price continuity across a listing's ISIN change (complete on branch `isin-successions`, 2026-12-08; not yet merged) | `2026-12-05-isin-successions.md` | `2026-12-05-isin-successions-rulings.md` (91 numbered rulings and findings through Task 6, plus the fix wave's W-R1..W-R7), `2026-12-08-isin-successions-deferred.md` |
+| **M3e** model portfolios + Arena leaderboard (complete on branch `m3e-model-portfolios-leaderboard`, 2026-12-13; not yet merged) | `2026-12-03-m3e-model-portfolios-leaderboard.md` | `2026-12-09-m3e-rulings.md` (113 rulings: R-A to R-N plus 98 task rulings plus the controller's RULING 6b), `2026-12-13-m3e-deferred.md` |
 
 Plus two standalone fixes merged after M3a, both found by measuring data rather than reading code:
 
@@ -248,14 +249,101 @@ Plan `docs/superpowers/plans/2026-12-05-isin-successions.md`. Split out of the m
 
 ---
 
-## After M3c (and after ISIN successions merges)
+## M3e: complete on branch `m3e-model-portfolios-leaderboard`, 2026-12-13 — not yet merged, and launch has not run
+
+Plan `docs/superpowers/plans/2026-12-03-m3e-model-portfolios-leaderboard.md`.
+M3c's deferred half: the champion-rule reversal the owner decided
+2026-12-05, the six model portfolios (first writer of
+`PortfolioKind.MODEL`), and the Track-record Arena leaderboard with
+overlaid equity curves. Depended on ISIN successions merging first (a
+model portfolio holding a stock through a split must not freeze, the same
+defect that milestone fixed for user portfolios) and closed `mom_regime`'s
+last blocker (`PointInTimeData.mood()`/`.rewind()`) now that M3b is done.
+
+| task | state |
+|---|---|
+| 1 the book visible to `select`, stateless `clenow_momentum`, one planner | complete, reviewed |
+| 2 `PointInTimeData.mood()` + `mom_regime` | complete, reviewed |
+| 3 champion rule amended (cash-sitters eligible) | complete, reviewed |
+| 4 migration `0023`, `recommendations` package, storage | complete, reviewed, applied to `paperbull` (O1) |
+| 5 curve statistics, entrant registry, backtest cycle | complete, reviewed |
+| 6 model portfolios: launch + nightly runner | complete, reviewed (two review rounds; C1/I1/I2/I3 fixed) |
+| 6b (controller-added) equity shares only in the index universes | complete |
+| 7 live results + champion evaluation | complete, reviewed |
+| 8 the Arena API | complete, reviewed |
+| 9 the Track record leaderboard tab | complete, reviewed |
+| 10 ruling log, deferred note, docs, gate | **complete** |
+
+**The real writes are done, except launch.** Migration `0023` is applied
+(O1, 2026-12-10 00:30 IST). The semiannual backtest cycle has written and
+been rewritten once (O2: 2026-12-10 on index universes that still admitted
+funds/ETFs, then 2026-12-12 on the equity-only universes RULING 6b fixed —
+the second write overwrote the same 13 rows in place). The champion has
+been evaluated for the first time (O3, 2026-12-12 23:31 IST): 6
+`strategy_champions` rows. **O5 — launching the six model portfolios — has
+not run.** Zero `kind='model'` portfolios exist in `paperbull` (confirmed
+2026-12-13). The README's "Arena: model portfolios and leaderboard (M3e)"
+section has the exact launch runbook; the deferred note has what blocks it
+(a dev-stack image rebuild to add `vectorbt`, which the containers do not
+have today, plus the owner's launch-date decision).
+
+**The ruling log is committed and complete:**
+`docs/superpowers/notes/2026-12-09-m3e-rulings.md` covers **113 rulings** —
+R-A to R-N (the plan's own, 14), 98 task-prefixed rulings across Tasks 1–9,
+and the controller's RULING 6b. It was started by Task 1 and extended in
+place as each task closed, then Task 10 added R-A to R-N (never previously
+copied in as their own entries) and enumerated the full set against the
+git-ignored ledger with no gap found. The deferred note is
+`docs/superpowers/notes/2026-12-13-m3e-deferred.md`.
+
+**The headline finding, flagged for the owner to see before launch:** on
+the real, equity-only-universe figures (post-RULING-6b), the Positional
+default-view champion, `clenow_momentum`, wins at **1.25% CAGR** —
+*below* `nifty50_bh`'s 8.35% over the same window. This is the champion
+rule working as amended (R-F): `clenow_momentum` is the only Positional
+entrant within the 25% drawdown limit, and the benchmark is excluded by
+code, not by figure, so it never competes. Not a defect; an owner
+observation recorded in the deferred note.
+
+**New modules** (`architecture.md` has the full table): `recommendations/arena/`
+(`registry.py`, `backtests.py`, `runner.py`, `launch.py`, `live.py`/
+`live_data.py`/`live_stats.py`, `champions.py`, `models.py`/`repository.py`,
+`routes.py`), `research/curve_stats.py`, `market_data/instruments/models.py`'s
+`EQUITY_SHARES` constant, and the frontend's Track record page at
+`/track-record`.
+
+**What this milestone deliberately does not finish**, each with a blocker
+and an owner, is in `docs/superpowers/notes/2026-12-13-m3e-deferred.md`:
+the O5 launch prerequisites, `calendar_returns` stored as raw JSON floats,
+the `needs_replay` recovery path ruled infeasible to build a real replay
+for (T6-R14), two user-portfolio snapshots missing from the vectorbt-outage
+incident, two more delivery-date mismatches and two more candle-parser
+date gaps found auditing NSE file dates, the frontend in-place sabotage
+breach (corrected within the same task, now a written rule in three
+places), Swing having no entrant until M4, and several owner observations
+about the champion rule's real figures.
+
+**Only the owner's merge to `main`, and the owner's launch decision,
+remain.**
+
+---
+
+## After M3c, ISIN successions and M3e
 
 In dependency order:
 
-1. **M3e, the model-portfolio + leaderboard plan** (M3c's deferred half) — first writer of `PortfolioKind.MODEL`, plus the Track-record Arena leaderboard with overlaid equity curves. **Depends on ISIN successions being merged**: a model portfolio holding a stock through a split must not freeze, the same defect this milestone fixed for user portfolios. Also the natural owner of `mom_regime`'s remaining blocker (the `PointInTimeData.mood()` accessor) now that M3b is done.
-2. **M3d**, which needs M3b and M3c. Both are merged, so it is unblocked.
-3. **M4** ML models — §5.1's triple-barrier labels and the three models; they join the Arena as entrants through the same `Strategy` interface. Also owns sector mood (§5.2) and `factor_longterm` (§6.2 usage 4), both deferred from M3b.
-4. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
+1. **M3d**, which needs M3b, M3c and now reads M3e's `strategy_champions`/
+   `model_signals` and must render a cash-sitting champion as "holds cash,"
+   never an empty page (R-F). **Unblocked** — M3b, M3c and M3e's champion
+   rule are all done; only M3e's merge is outstanding, and M3d does not
+   depend on M3e's *launch*.
+2. **M4** ML models — §5.1's triple-barrier labels and the three models;
+   they join the Arena as entrants through the same `Strategy` interface,
+   and are the owner of the Swing slot's still-empty champion (M3c Ruling
+   60), M3e's live exit plans for model portfolios, and `quality50`'s
+   fundamentals blocker. Also owns sector mood (§5.2) and
+   `factor_longterm` (§6.2 usage 4), both deferred from M3b.
+3. **M5** Sentiment, **M6** AI explanations. M5 owns macro news sentiment, deferred from M3b's component set.
 
 **The ten-year backfill has run.** The owner ran `make backfill` and it finished on 2026-11-25. M3b then closed the two remaining gaps (`make pcr-history WRITE=1`, `make global-history WRITE=1`, both run 2026-11-30). Depth measured 2026-12-01 (re-measure rather than trust these):
 

@@ -60,8 +60,8 @@ The code is right, the assertion is right, and the fixture never creates the sit
 
 - **The environment produces it incidentally.** On a fresh table Postgres returns rows in insertion order, and `instrument_id` is an identity column assigned in that same order — so "whatever the database returns" and "sorted by `instrument_id`" are *the same order by construction*, and a tie-break test passed by accident. No fixture built from real inserts alone can witness it; the input order has to be controlled directly.
 - **A second mechanism produces the same output**, so disabling one changes nothing.
-- **A shadowed predicate** — an earlier condition already excluded the case.
-- **The query planner routes around the sabotage.**
+- **A shadowed predicate** — an earlier condition already excluded the case. M3e's champion rule is the worked example: before the owner reversed "never traded → not champion" (M3c Rulings 38/51/53), `nifty50_bh`'s exclusion from every slot was asserted as coming from `BENCHMARK_CODES` — but `has_traded` (`turnover > 0`) independently excluded the same zero-turnover benchmark fixture, so deleting `BENCHMARK_CODES` from the pre-reversal code changed nothing. The exclusion only became load-bearing, and the sabotage only became meaningful, once the reversal (M3e Task 3) removed the shadowing predicate. The implementer proved this structurally before trusting the sabotage: run the mutation against the *old* code first, confirm it stays green for the old reason, then against the new code.
+- **The query planner routes around the sabotage.** An index's own column order can incidentally produce the result an explicit `.order_by()` claims to guarantee — removing the `.order_by()` then fires nothing, not because the ordering is unneeded but because one query shape happens to visit rows in that order anyway. Confirm with `EXPLAIN` before concluding the assertion is unwitnessed; the fix is usually a fixture whose rows disagree with the incidental order (varying a second column so the index's sort key and the claimed sort key point different ways), not a weaker claim.
 
 ### D. The test never reaches the code
 
