@@ -26,21 +26,38 @@ drawdown, Sharpe and cost drag from these functions' outputs plus
 never through `live.py`'s `live_result`, which still exists for Task 7's
 callers (the monthly champion job, which does run where `vectorbt` is
 installed).
+
+**The runner's "what can an action reach" reads live here too (M3e Task 11,
+whole-branch review F1/F2).** `listing_on`, `open_holdings`, `touched` and
+`first_unbooked_sessions` were the runner's own, and `runner.py` imports
+`research.backtest`. The 08:45 corporate-actions job needs the last two to
+decide which model portfolios hold an action back, and that job must not be
+able to fail because `vectorbt` is missing, so they moved here unchanged and
+the runner imports them back. `touched` is the one definition of a
+portfolio's reach: the runner's two guards and the sweep's hold-back
+(`hold_backs`) both read it, so they cannot drift apart.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from paperbull.market_data.instruments.successions import successor_of
+from paperbull.market_data.sessions import MarketSessions
 from paperbull.platform.clock import IST
 from paperbull.recommendations.arena.models import ModelSignal
-from paperbull.recommendations.arena.repository import RATIO_SCALE, last_run_session
+from paperbull.recommendations.arena.repository import (
+    RATIO_SCALE,
+    last_run_session,
+    outstanding_signals,
+)
 from paperbull.research.numeric import MONEY_SCALE
+from paperbull.trading.corporate_actions import HoldBack
 from paperbull.trading.enums import OrderSide, PortfolioKind, PortfolioStatus
 from paperbull.trading.models import Fill, Holding, Order, Portfolio, PortfolioSnapshot
 
@@ -177,3 +194,87 @@ def gross_curve(curve: Curve, add_back: Sequence[Decimal]) -> Curve:
     `gross` construction exactly.
     """
     return tuple((day, value + extra) for (day, value), extra in zip(curve, add_back, strict=True))
+
+
+# ------------------------------------------- a model portfolio's reach --
+
+
+async def listing_on(session: AsyncSession, instrument_id: int, day: date) -> int:
+    """The listing trading on `day` as the company `instrument_id` is a
+    listing of: `successor_of` followed while each step is effective by `day`
+    (T1-R1). A holding the engine has not yet migrated is named by its
+    successor, as the backtester's book names it."""
+    current = instrument_id
+    seen = {current}
+    while True:
+        nxt = await successor_of(session, current, on=day)
+        if nxt is None:
+            return current
+        if nxt in seen:
+            raise RuntimeError(f"instrument_successions has a cycle through {nxt}")
+        seen.add(nxt)
+        current = nxt
+
+
+async def open_holdings(session: AsyncSession, portfolio_id: int) -> list[Holding]:
+    return list(
+        await session.scalars(
+            select(Holding)
+            .where(Holding.portfolio_id == portfolio_id, Holding.qty > 0)
+            .order_by(Holding.instrument_id)
+        )
+    )
+
+
+async def touched(session: AsyncSession, portfolio_id: int, day: date) -> tuple[set[int], set[int]]:
+    """(held, traded): the listings this portfolio holds, and the listings
+    `day`'s fills will trade -- every outstanding signal's own instrument and
+    the listing it would be re-pointed to on `day`."""
+    held = {holding.instrument_id for holding in await open_holdings(session, portfolio_id)}
+    traded: set[int] = set()
+    for signal in await outstanding_signals(session, portfolio_id, before=day):
+        traded.add(signal.instrument_id)
+        traded.add(await listing_on(session, signal.instrument_id, day))
+    return held, traded
+
+
+async def first_unbooked_sessions(
+    session: AsyncSession, sessions: MarketSessions
+) -> dict[int, date]:
+    """Each active model portfolio's first calendar trading session not yet
+    booked: the day after its last `arena_model_runs` session (or its launch
+    date), stepped to a trading day. The 08:45 sweep holds a portfolio back
+    from an action going ex after that session (T6-R21), so a late bhavcopy
+    can never leave it behind an applied action."""
+    found: dict[int, date] = {}
+    for portfolio in await session.scalars(
+        select(Portfolio).where(
+            Portfolio.kind == PortfolioKind.MODEL, Portfolio.status == PortfolioStatus.ACTIVE
+        )
+    ):
+        previous = await last_run_session(session, portfolio.id)
+        probe = (previous + timedelta(days=1)) if previous is not None else launch_date(portfolio)
+        for _ in range(30):
+            if sessions.is_trading_day(probe):
+                break
+            probe += timedelta(days=1)
+        found[portfolio.id] = probe
+    return found
+
+
+async def hold_backs(session: AsyncSession, sessions: MarketSessions) -> dict[int, HoldBack]:
+    """The 08:45 sweep's `hold_back` (T6-R21, narrowed by T11-R1): for each
+    active model portfolio, its first unbooked session and the listings an
+    action must touch to reach it -- `touched` at that session, `held |
+    traded`, the same set the runner's own guards check when it books it.
+
+    Evaluated at the first unbooked session because that is the session the
+    runner books next: the signals outstanding now are exactly the ones it
+    will fill there (a portfolio that is behind has signalled nothing since).
+    What the catch-up will signal *after* that session cannot be known
+    today; T11-R1 records what that costs."""
+    found: dict[int, HoldBack] = {}
+    for portfolio_id, first in (await first_unbooked_sessions(session, sessions)).items():
+        held, traded = await touched(session, portfolio_id, first)
+        found[portfolio_id] = HoldBack(first_unbooked=first, instruments=frozenset(held | traded))
+    return found

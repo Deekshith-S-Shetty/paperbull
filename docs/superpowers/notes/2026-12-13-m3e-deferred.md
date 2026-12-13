@@ -37,7 +37,11 @@ approves 3/4; the controller runs 1 and executes 3/4 once decided.
    `arena_models_live` on without this rebuild will not crash the worker
    at startup (the import is deferred inside the job body), but the first
    `arena_models` tick will fail retryably, every night, the moment it
-   tries to do anything beyond the already-vectorbt-free paths.
+   tries to do anything beyond the already-vectorbt-free paths. (Since
+   Task 11 the 08:45 corporate-actions job no longer fails with it: its
+   detail carries ` arena=failed`, T11-R3.) **The command is `make
+   dev-stack-build`**; it builds the image only, and step 3 recreates the
+   containers on it.
 2. **A launch date: December 2026, or the first January 2027 session.**
    Task 6's review measured the cost of the earlier date: a December
    launch forces a second, near-full rebalance at the first session of
@@ -52,7 +56,12 @@ approves 3/4; the controller runs 1 and executes 3/4 once decided.
    worker and beat containers recreated** (the setting is `lru_cache`d,
    same as `PAPERBULL_SUCCESSIONS_LIVE`/`PAPERBULL_EXTENDED_ACTIONS_LIVE`
    before it — a running container will not pick up an edited `.env`
-   without being recreated). This also turns on the semiannual backtest
+   without being recreated). **Recreate on both compose files with the
+   `full` profile**, as `make dev-stack` does: `docker compose -f
+   docker-compose.yml -f docker-compose.dev.yml --profile full up -d
+   --force-recreate worker beat`. From `docker-compose.yml` alone they come
+   back production-shaped, with no `./backend` mount and no autoreload
+   (the whole-branch review's F3). This also turns on the semiannual backtest
    cycle's Beat entry and the monthly champion evaluation's (T6-R19): all
    three gated entries share the one flag.
 4. **`make arena-launch WRITE=1`**, run once, after 3. It creates the six
@@ -335,6 +344,38 @@ honest answer the owner already chose when amending it (R-F's own cost
 statement: "a strategy that sat out a whole window ranks on a CAGR of 0
 ... the owner's chosen, honest reading in a falling market" — the same
 reasoning, one step short of a full cash-sit).
+
+### A late action scales a post-ex top-up (whole-branch review F6, deferred by the controller)
+
+**What.** `_opened_after_the_ex_date` is all-or-nothing: on the late path
+(`ex_date < today`) it excludes a portfolio only when its *whole* current
+holding was bought at or after the ex-date. A portfolio that held some at
+the ex-date and added afterwards has the whole position scaled, the
+post-ex tranche included -- excess shares, the C1 shape again. The usual
+way to reach it is an action that did not exist, or was not linked to an
+`instrument_id`, on its ex-date (`corporate_actions_sync` ingests it later,
+or `sync_instruments` links it later), so nothing could wait for it: the
+runner's `_wait_for_the_applier` sees only linked rows. Users have the same
+exposure; model portfolios resize weekly or monthly on their own (clenow,
+`mom_regime`), so they meet it more often. It predates M3e, and the
+function's own docstring already names it as the case the predicate does
+not reach. Reasoned from the code, not measured.
+
+**Why deferred, not fixed in Task 11.** Scaling only the quantity held at
+the ex-date boundary means re-deriving a position at a past instant and
+re-blending `avg_cost` across two tranches at two bases -- the applier
+re-implementing a replay, in `trading`, against §4.7's invariant 2. It
+needs its own design and its own ruling (T11-R6).
+
+**Blocker:** a design for "the quantity held at the ex-date boundary" that
+the replay (§4.7) can fold identically -- either holdings-level history,
+or a fill-log reconstruction the gate row records -- and a test of both
+tranches' `avg_cost`.
+
+**Owner:** the controller, as its own `trading` task before or with M4
+(whichever first touches `corporate_actions.py`'s late path); to be
+scheduled once model portfolios are launched and the frequency can be
+measured from `corporate_action_applications` against fills.
 
 ### Other residue the reports name
 

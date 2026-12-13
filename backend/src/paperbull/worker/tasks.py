@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import select
@@ -30,10 +30,11 @@ from paperbull.platform.db import make_engine, make_sessionmaker
 from paperbull.platform.jobs.runner import SkipJob, run_job
 from paperbull.sentiment.mood.jobs import market_mood_sync
 from paperbull.trading.corporate_actions import (
+    HoldBack,
     apply_due_corporate_actions,
     run_due_successions,
 )
-from paperbull.trading.enums import PortfolioStatus
+from paperbull.trading.enums import PortfolioKind, PortfolioStatus
 from paperbull.trading.models import Portfolio
 from paperbull.trading.orders import expire_due_orders
 from paperbull.trading.snapshots import unpriceable_holdings, write_snapshot
@@ -149,7 +150,8 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     """
     assert deps.redis is not None  # run_scheduled always supplies one
     arena = await _arena_models_before_the_sweep(session, deps)
-    hold_back = await _arena_models_behind(session)
+    hold_back, held_detail = await _arena_models_behind(session)
+    arena += held_detail
     live = get_settings().successions_live
     claimed = await apply_due_corporate_actions(
         session, deps.clock, redis=deps.redis, successions_live=live, hold_back=hold_back
@@ -181,15 +183,19 @@ async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -
     after the sweep, a portfolio still owing last night would find today's
     actions already applied and stop for good (T6-R5).
 
-    Gated by `arena_models_live`. Never fails this job: the runner's own
-    `job_runs` row and the next tick carry its stops; a short count is
-    appended to the detail."""
+    Gated by `arena_models_live`. **Nothing it raises reaches this job, the
+    runner's import included** (T11-R3, the whole-branch review's F2): the
+    runner imports `research.backtest`, so with the flag on and an image
+    without `vectorbt` the import itself raises, and outside the `try` that
+    failed the users' sweep every morning. It is logged, ` arena=failed` is
+    appended to the detail, and the runner's own `job_runs` row and the next
+    tick carry its stops; a short count is appended otherwise."""
     if not get_settings().arena_models_live:
         return ""
-    from paperbull.recommendations.arena.runner import run_models
-
-    sm = make_sessionmaker(cast(AsyncEngine, session.bind))
     try:
+        from paperbull.recommendations.arena.runner import run_models
+
+        sm = make_sessionmaker(cast(AsyncEngine, session.bind))
         report = await run_models(sm, deps.clock)
     except Exception:
         log.warning("corporate_actions_apply: the arena runner failed", exc_info=True)
@@ -200,17 +206,44 @@ async def _arena_models_before_the_sweep(session: AsyncSession, deps: JobDeps) -
     return tail
 
 
-async def _arena_models_behind(session: AsyncSession) -> dict[int, date]:
-    """T6-R21: each model portfolio's first unbooked calendar session, for the
-    sweep's `hold_back`. Empty while `arena_models_live` is off."""
-    if not get_settings().arena_models_live:
-        return {}
-    from paperbull.recommendations.arena.runner import first_unbooked_sessions
+async def _arena_models_behind(session: AsyncSession) -> tuple[dict[int, HoldBack], str]:
+    """T6-R21: the sweep's `hold_back` -- each model portfolio's first unbooked
+    calendar session and the listings an action must touch to reach it
+    (`live_data.hold_backs`, T11-R1) -- and a detail suffix. Empty while
+    `arena_models_live` is off.
 
-    sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
-    behind = await first_unbooked_sessions(session, sessions)
+    **`live_data` is `vectorbt`-free**, so this never needs the runner's
+    import (T11-R3). **If the reads fail anyway, every active model portfolio
+    is held back from every action**, not none: applied to a portfolio whose
+    books are behind, an action can never be booked honestly (T6-R5's
+    `needs_replay`), while held back it is only re-offered tomorrow. The
+    detail then carries ` arena_hold_back=all` and a warning is logged. The
+    fallback reads `portfolios` only, through `trading`; if even that fails,
+    the database is failing and so would the sweep, so it is not caught."""
+    if not get_settings().arena_models_live:
+        return {}, ""
+    try:
+        from paperbull.recommendations.arena.live_data import hold_backs
+
+        sessions = await sessions_for(AssetClass.NSE_EQUITY, session)
+        behind = await hold_backs(session, sessions)
+    except Exception:
+        log.warning(
+            "corporate_actions_apply: could not read which model portfolios are behind; "
+            "holding every active one back from every action",
+            exc_info=True,
+        )
+        await session.rollback()
+        models = await session.scalars(
+            select(Portfolio.id).where(
+                Portfolio.kind == PortfolioKind.MODEL, Portfolio.status == PortfolioStatus.ACTIVE
+            )
+        )
+        behind = {p: HoldBack(first_unbooked=date.min, instruments=None) for p in models}
+        await session.commit()
+        return behind, " arena_hold_back=all"
     await session.commit()  # end the read before the sweep's own transactions
-    return behind
+    return behind, ""
 
 
 async def _eod_ingest(session: AsyncSession, deps: JobDeps, day: date) -> str:
@@ -520,18 +553,35 @@ def market_mood_sync_task() -> str:
     return _run("market_mood_sync")
 
 
+ARENA_BACKTEST_JOB = "arena_backtest_semiannual"
+#: How long a `running` cycle blocks a second copy (T11-R4). The cycle took
+#: about 26 minutes uncontended and 5 h 50 min contended (O2); the broker
+#: redelivers an unacknowledged message after an hour (`task_acks_late`, the
+#: Redis transport's default `visibility_timeout`). Twelve hours is twice
+#: the worst run measured, and still well inside the half-year to the next.
+ARENA_BACKTEST_STALE_AFTER = timedelta(hours=12)
+
+
 async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     """The backtest cycle's real (storing) run (M3e Task 5).
 
-    **Not wired into `JOBS`/`run_scheduled`/`BEAT_SCHEDULE` yet.** Those
-    three share one shape -- one `AsyncSession` per `(job_name,
-    trading_date)`, tracked in `job_runs` -- and `run_cycle` deliberately
-    does not fit it: each entrant's simulation needs its own READ ONLY
-    transaction, and the writes need a further one, after every simulation
-    has finished (`recommendations/arena/backtests.py`'s own docstring).
-    `upsert_backtest`'s own idempotence on `(strategy_code, window_kind,
-    oos_start, oos_end)` is this job's safety net instead of a `job_runs`
-    row, since it only ever fires twice a year.
+    **Claimed in `job_runs` under `arena_backtest_semiannual` and the IST
+    date it fires on, through `run_job` (T11-R4, the whole-branch review's
+    F4).** `celery_app` sets `task_acks_late=True` and the Redis transport
+    redelivers a message still unacknowledged after its one-hour
+    `visibility_timeout`; the cycle has run for 5 h 50 min, so without a
+    claim a redelivered copy started beside the first on the worker's second
+    slot, and the 08:45 sweep and 09:17 fills queued behind both. The
+    redelivered copy now finds the first one's `running` row and returns.
+    `run_job`'s two-hour stale window is too short for this job, so it
+    passes `ARENA_BACKTEST_STALE_AFTER`. A copy that started and failed
+    leaves a `failed` row a manual re-run reclaims; a succeeded one is not
+    run twice on the same date. The call ignores the session `run_job`
+    hands it: each entrant's simulation needs its own READ ONLY transaction
+    and the writes a further one (`recommendations/arena/backtests.py`), so
+    it runs on its own sessionmaker, as `_arena_models` does.
+    `upsert_backtest`'s idempotence on `(strategy_code, window_kind,
+    oos_start, oos_end)` remains the safety net under the claim.
 
     **Always runs, against the latest stored session -- it never checks
     whether `today` (the crontab's own fire date, Jan 2 or Jul 2) is
@@ -553,6 +603,10 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     "re-run every entrant to the latest session" already asks for the
     latest session, not for the trigger date's own (possibly nonexistent)
     bar, so this is the literal reading, not a compromise of it.
+
+    **Gated by `arena_models_live`**: with it off this returns `ARENA_OFF`
+    before touching `job_runs`. Scheduled by `arena-backtest-semiannual` in
+    `BEAT_SCHEDULE` (06:00 IST, Jan 2 and Jul 2).
     """
     settings = get_settings()
     if not settings.arena_models_live:
@@ -563,14 +617,24 @@ async def _arena_backtest_semiannual(clock: Clock | None = None) -> str:
     engine = make_engine(settings.database_url)
     try:
         sm = make_sessionmaker(engine)
-        end = await latest_session(sm)
-        report = await run_cycle(sm, end=end, windows=("oos", "extended"), clock=clock, write=True)
+
+        async def call(_session: AsyncSession) -> str:
+            end = await latest_session(sm)
+            report = await run_cycle(
+                sm, end=end, windows=("oos", "extended"), clock=clock, write=True
+            )
+            return (
+                f"ran {len(report.outcomes)} backtests, skipped {len(report.skipped)}, "
+                f"end={end.isoformat()}, wrote={report.wrote}"
+            )
+
+        day = clock.now().astimezone(IST).date()
+        outcome = await run_job(
+            sm, clock, ARENA_BACKTEST_JOB, day, call, stale_after=ARENA_BACKTEST_STALE_AFTER
+        )
     finally:
         await engine.dispose()
-    return (
-        f"ran {len(report.outcomes)} backtests, skipped {len(report.skipped)}, "
-        f"end={end.isoformat()}, wrote={report.wrote}"
-    )
+    return f"{outcome.status}: {outcome.detail}"
 
 
 @celery_app.task(name="paperbull.arena_backtest_semiannual")

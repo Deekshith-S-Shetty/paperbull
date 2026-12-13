@@ -52,7 +52,12 @@ def _outcome(row: JobRun, *, ran: bool) -> JobOutcome:
 
 
 async def _claim(
-    sm: async_sessionmaker[AsyncSession], clock: Clock, job_name: str, trading_date: date
+    sm: async_sessionmaker[AsyncSession],
+    clock: Clock,
+    job_name: str,
+    trading_date: date,
+    *,
+    stale_after: timedelta = STALE_AFTER,
 ) -> JobOutcome | None:
     now = clock.now()
     async with sm() as session, session.begin():
@@ -77,7 +82,7 @@ async def _claim(
         status = JobStatus(row.status)
         if status in _TERMINAL:
             return _outcome(row, ran=False)
-        if status is JobStatus.RUNNING and row.attempts > 0 and now - row.started_at < STALE_AFTER:
+        if status is JobStatus.RUNNING and row.attempts > 0 and now - row.started_at < stale_after:
             return _outcome(row, ran=False)
         row.status = JobStatus.RUNNING
         row.attempts += 1
@@ -114,10 +119,19 @@ async def run_job(
     job_name: str,
     trading_date: date,
     fn: JobFn,
+    *,
+    stale_after: timedelta = STALE_AFTER,
 ) -> JobOutcome:
+    """Run `fn` once per `(job_name, trading_date)`; see `_claim` for the rules.
+
+    `stale_after` is how long a `running` row blocks another claim before it
+    is presumed crashed and reclaimed. The two-hour default suits every
+    daily job; a job that can legitimately run longer passes its own, or a
+    redelivery past two hours starts a second copy beside the first (T11-R4,
+    `arena_backtest_semiannual`)."""
     token = job_var.set(job_name)
     try:
-        claimed = await _claim(sm, clock, job_name, trading_date)
+        claimed = await _claim(sm, clock, job_name, trading_date, stale_after=stale_after)
         if claimed is not None:
             return claimed
         async with sm() as session:

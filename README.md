@@ -814,7 +814,10 @@ things, **in this order**:
 #    containers do not have it today (checked directly: importlib.util.
 #    find_spec('vectorbt') is None in both). research.backtest, which
 #    run_models and run_cycle both import, does `import vectorbt`
-#    unconditionally at module scope.
+#    unconditionally at module scope. vectorbt is a main dependency, and
+#    the Dockerfile's `uv sync --no-dev` installs it. This builds the image
+#    only; step 3 recreates the containers on it.
+make dev-stack-build
 
 # 2. Decide the launch date: December 2026, or the first session of
 #    January 2027. A December launch forces a second, near-full rebalance
@@ -826,7 +829,12 @@ things, **in this order**:
 # 3. Flip the flag, then recreate (an edited .env is not enough -- the
 #    setting is lru_cache'd, same as the ISIN-successions flags before it):
 #    PAPERBULL_ARENA_MODELS_LIVE=true in the root .env
-docker compose up -d --force-recreate worker beat
+#    Both compose files and the `full` profile, exactly as `make dev-stack`
+#    runs them: from docker-compose.yml alone the worker and beat come back
+#    production-shaped (no ./backend mount, no autoreload, the code baked
+#    into the image) and silently drift from the tree the API runs.
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile full \
+  up -d --force-recreate worker beat
 
 # 4. Launch. Re-run the dry run first on launch day -- the preview goes
 #    stale as the universe and prices move between measurement and launch.
@@ -838,9 +846,9 @@ Step 3's flag also gates the semiannual backtest cycle's and the monthly
 champion evaluation's Beat entries (T6-R19) — turning it on starts all
 three, not launch alone.
 
-With `arena_models_live` off (the default, true today), `paperbull.arena_models`
-and `paperbull.arena_backtest_semiannual` return `skipped: arena_models_live off`
-and write nothing.
+With `arena_models_live` off (the default, true today), `paperbull.arena_models`,
+`paperbull.arena_backtest_semiannual` and `paperbull.arena_champions_monthly`
+return `skipped: arena_models_live off` and write nothing.
 
 **When it runs.**
 - 23:50 IST books the evening's session (after the 23:45 mood retry).
@@ -862,8 +870,14 @@ Two retryable waits clear by themselves:
 - **"waiting for candles"** is a calendar trading day before the latest
   session that has no bhavcopy yet. Backfill that day; the runner never
   skips it. While a model portfolio is behind like this, the 08:45 sweep
-  holds it back from actions going ex after its first unbooked session, and
-  applies them once it has caught up.
+  holds it back from actions going ex after its first unbooked session on a
+  name it holds or is about to trade (or another listing of that company),
+  and applies them once it has caught up. Every other portfolio, and every
+  action on a name the model's books do not touch, is applied as usual. If
+  the job cannot read which portfolios are behind, it holds every model
+  portfolio back from every action and its detail carries
+  `arena_hold_back=all`; `arena=failed` means the runner itself could not
+  run before the sweep (logged with its traceback). Neither fails the job.
 
 One wait does not clear by itself. **"possible unrecorded action"** is an
 open more than 20 % *below* the signal's reference with no split or bonus

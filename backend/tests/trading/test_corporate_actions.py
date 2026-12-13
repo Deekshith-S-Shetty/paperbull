@@ -30,7 +30,7 @@ columns they are for, the right way round and tick-aligned.
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -39,10 +39,12 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
+from paperbull.market_data.instruments.models import InstrumentSuccession
 from paperbull.platform.clock import FakeClock
 from paperbull.trading import corporate_actions, exit_plans, ledger
 from paperbull.trading.corporate_actions import (
     Application,
+    HoldBack,
     adjust,
     apply_due_corporate_actions,
     apply_to_portfolio,
@@ -3713,3 +3715,370 @@ async def test_sweep_reach_visits_an_on_time_holder_without_the_latecomer_fence(
         today=_EX_DATE,
     )
     assert (reach.visited, reach.latecomers) == ((owner.id,), ())
+
+
+# --- M3e Task 11: the hold-back reaches only what an action can affect -------
+#
+# The whole-branch review's F1 and F7. `hold_back` is built by the 08:45 job
+# from the Arena side (`live_data.hold_backs`); here it is passed directly, so
+# each test names exactly which listings the model portfolio's books touch.
+#
+# Instants, by hand: `NOW` is 2026-09-28 04:00 UTC, 09:30 IST on `_EX_DATE`.
+# The ex-date boundary is midnight IST, 2026-09-27 18:30 UTC.
+
+_BEHIND_SINCE = date(2026, 9, 25)  # the Friday before `_EX_DATE`: one session behind
+_BOUNDARY = datetime(2026, 9, 27, 18, 30, tzinfo=UTC)
+
+
+def _behind_on(*instrument_ids: int) -> HoldBack:
+    return HoldBack(first_unbooked=_BEHIND_SINCE, instruments=frozenset(instrument_ids))
+
+
+async def _status_and_reason(db_session, order_id: int) -> tuple[str, str | None]:
+    row = (
+        await db_session.execute(
+            select(Order.status, Order.cancel_reason)
+            .where(Order.id == order_id)
+            .execution_options(populate_existing=True)
+        )
+    ).one()
+    return row[0], row[1]
+
+
+async def _recorded_for(db_session, action_id: int) -> list[int]:
+    return list(
+        await db_session.scalars(
+            select(CorporateActionApplication.portfolio_id)
+            .where(CorporateActionApplication.corporate_action_id == action_id)
+            .order_by(CorporateActionApplication.portfolio_id)
+        )
+    )
+
+
+async def test_a_held_back_model_portfolio_never_holds_back_a_user_holder(
+    db_session, redis_client
+) -> None:
+    """F7, the review's probe (a), with F1's "a model that does hold the
+    instrument still holds the action back". The model holds the split's
+    instrument and is one session behind: it is skipped and the action left
+    unstamped -- and the user holding the same instrument is scaled now,
+    100 @ 1,250 to 500 @ 250. The review's sabotage (skip every portfolio
+    whenever anything is held) left 172 tests green; this one fails on it."""
+    clock = FakeClock(NOW)
+    user = await make_portfolio(db_session, "t11-user@example.com")
+    model = await _make_model_portfolio(db_session, strategy_code="T11_HELD")
+    instrument = await make_instrument(db_session, symbol="T11A", isin="INET11A00001")
+    user_holding = await make_holding(db_session, user.id, instrument.id)
+    model_holding = await make_holding(db_session, model.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    claimed = await apply_due_corporate_actions(
+        db_session, clock, redis=redis_client, hold_back={model.id: _behind_on(instrument.id)}
+    )
+
+    assert claimed == 1
+    assert await _stored(db_session, user_holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _stored(db_session, model_holding) == (
+        Decimal("100.00000000"),
+        Decimal("1250.0000"),
+    )
+    assert await _recorded_for(db_session, action.id) == [user.id]
+    assert await _applied_at(db_session, action) is None
+
+
+async def test_a_model_portfolio_holding_nothing_on_the_instrument_does_not_hold_it_back(
+    db_session, redis_client
+) -> None:
+    """F1. The model is behind, but its books touch only another listing, so
+    the split cannot reach them: it is applied to the user and stamped, and
+    never re-offered. Before the narrowing it stayed unstamped for as long as
+    the model stayed behind."""
+    clock = FakeClock(NOW)
+    user = await make_portfolio(db_session, "t11-other@example.com")
+    model = await _make_model_portfolio(db_session, strategy_code="T11_ELSEWHERE")
+    instrument = await make_instrument(db_session, symbol="T11B", isin="INET11B00001")
+    elsewhere = await make_instrument(db_session, symbol="T11C", isin="INET11C00001")
+    user_holding = await make_holding(db_session, user.id, instrument.id)
+    await make_holding(db_session, model.id, elsewhere.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    await apply_due_corporate_actions(
+        db_session, clock, redis=redis_client, hold_back={model.id: _behind_on(elsewhere.id)}
+    )
+
+    assert await _stored(db_session, user_holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applied_at(db_session, action) == NOW
+
+
+async def test_a_model_portfolio_on_another_listing_of_the_company_still_holds_it_back(
+    db_session, redis_client
+) -> None:
+    """F1's "or its successions chain". The model's books name the
+    predecessor (a holding not yet migrated, or a signal on it); the split is
+    on the successor. Same company, so the action can reach the model's books
+    and it is held back, while the user on the successor is applied."""
+    clock = FakeClock(NOW)
+    user = await make_portfolio(db_session, "t11-chain@example.com")
+    model = await _make_model_portfolio(db_session, strategy_code="T11_CHAIN")
+    predecessor = await make_instrument(db_session, symbol="T11P", isin="INET11P00001")
+    successor = await make_instrument(db_session, symbol="T11S", isin="INET11S00001")
+    db_session.add(
+        InstrumentSuccession(
+            predecessor_id=predecessor.id,
+            successor_id=successor.id,
+            effective_date=_EX_DATE - timedelta(days=10),
+            rule="auto",
+            status="active",
+            price_factor=None,
+            evidence="test fixture",
+            detected_at=NOW,
+        )
+    )
+    user_holding = await make_holding(db_session, user.id, successor.id)
+    action = await _seed_action(
+        db_session,
+        successor,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    await apply_due_corporate_actions(
+        db_session, clock, redis=redis_client, hold_back={model.id: _behind_on(predecessor.id)}
+    )
+
+    assert await _stored(db_session, user_holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+    assert await _applied_at(db_session, action) is None
+
+
+async def test_a_model_portfolio_not_behind_the_ex_date_holds_nothing_back(
+    db_session, redis_client
+) -> None:
+    """T6-R21's own half of `HoldBack.reaches`: a model whose first unbooked
+    session is the ex-date itself has booked everything before it, so even
+    holding the instrument it is applied now, with everyone else."""
+    clock = FakeClock(NOW)
+    model = await _make_model_portfolio(db_session, strategy_code="T11_CURRENT")
+    instrument = await make_instrument(db_session, symbol="T11D", isin="INET11D00001")
+    model_holding = await make_holding(db_session, model.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    current = HoldBack(first_unbooked=_EX_DATE, instruments=frozenset({instrument.id}))
+    await apply_due_corporate_actions(
+        db_session, clock, redis=redis_client, hold_back={model.id: current}
+    )
+
+    assert await _stored(db_session, model_holding) == (
+        Decimal("500.00000000"),
+        Decimal("250.0000"),
+    )
+    assert await _applied_at(db_session, action) == NOW
+
+
+async def test_a_users_post_split_limit_order_survives_a_re_offer(db_session, redis_client) -> None:
+    """F1(c), the review's measured probe. A model holding the instrument is
+    behind, so the split stays unstamped and the next morning's sweep offers
+    it again. A user who placed a limit order at 12:30 IST on the ex-date, at
+    post-split prices, is a first-time candidate on that re-offer (the
+    pending-limit-order arm). Fenced on the late claim's own time, the order
+    was cancelled; fenced on the ex-date boundary (T11-R2) it is kept.
+
+    The gate row is asserted too: it proves the re-offer really visited the
+    latecomer, so the order survives the fence and not a missed visit."""
+    holder = await make_portfolio(db_session, "t11-holder@example.com")
+    latecomer = await make_portfolio(db_session, "t11-late@example.com")
+    model = await _make_model_portfolio(db_session, strategy_code="T11_REOFFER")
+    instrument = await make_instrument(db_session, symbol="T11E", isin="INET11E00001")
+    await make_holding(db_session, holder.id, instrument.id)
+    await make_holding(db_session, model.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+    behind = {model.id: _behind_on(instrument.id)}
+
+    await apply_due_corporate_actions(
+        db_session, FakeClock(NOW), redis=redis_client, hold_back=behind
+    )
+    await db_session.commit()
+    assert await _applied_at(db_session, action) is None
+
+    order = await _pending_order(
+        db_session,
+        FakeClock(NOW + timedelta(hours=3)),
+        portfolio_id=latecomer.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    await db_session.commit()
+
+    await apply_due_corporate_actions(
+        db_session, FakeClock(NOW + timedelta(days=1)), redis=redis_client, hold_back=behind
+    )
+    await db_session.commit()
+
+    assert await _recorded_for(db_session, action.id) == sorted([holder.id, latecomer.id])
+    assert await _status_and_reason(db_session, order.id) == (OrderStatus.PENDING, None)
+    assert await _applied_at(db_session, action) is None
+
+
+async def test_a_late_first_claim_cancels_only_orders_placed_before_the_ex_date(
+    db_session, redis_client
+) -> None:
+    """T11-R2's boundary, to the minute. A split first offered two days late
+    (the worker was down, say) reaches two order-only users. The order placed
+    at 23:59 IST the evening before the ex-date was priced on the old share
+    count and is cancelled; the one placed at 00:01 IST on the ex-date is
+    kept. A fence at midnight UTC (05:30 IST) would cancel both."""
+    before = await make_portfolio(db_session, "t11-before@example.com")
+    after = await make_portfolio(db_session, "t11-after@example.com")
+    instrument = await make_instrument(db_session, symbol="T11F", isin="INET11F00001")
+    stale = await _pending_order(
+        db_session,
+        FakeClock(_BOUNDARY - timedelta(minutes=1)),
+        portfolio_id=before.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    fresh = await _pending_order(
+        db_session,
+        FakeClock(_BOUNDARY + timedelta(minutes=1)),
+        portfolio_id=after.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    late = FakeClock(NOW + timedelta(days=2))
+    claimed = await apply_due_corporate_actions(db_session, late, redis=redis_client)
+    await db_session.commit()
+
+    assert claimed == 2
+    assert await _status_and_reason(db_session, stale.id) == (
+        OrderStatus.CANCELLED,
+        CancelReason.CORPORATE_ACTION,
+    )
+    assert await _status_and_reason(db_session, fresh.id) == (OrderStatus.PENDING, None)
+    assert await _applied_at(db_session, action) == NOW + timedelta(days=2)
+
+
+async def _claimed_at(db_session, action: CorporateAction, portfolio_id: int, at: datetime) -> None:
+    """A gate row as an earlier pass left it: claimed at `at`."""
+    db_session.add(
+        CorporateActionApplication(
+            corporate_action_id=action.id, portfolio_id=portfolio_id, applied_at=at
+        )
+    )
+    await db_session.flush()
+
+
+async def test_a_later_re_run_of_an_on_time_claim_still_repairs_its_leftover(
+    db_session, redis_client
+) -> None:
+    """T11-R2 keys "late" on when the pair was *claimed*, not on today. Claimed
+    on time at 09:30 IST on the ex-date, the pass should have cancelled an
+    order placed at 09:00 that morning and did not (a failure between two
+    `cancel_order` commits). A re-run the next day is past the ex-date, but it
+    is repairing an on-time claim, so it fences on the claim and cancels it."""
+    portfolio = await make_portfolio(db_session, "t11-repair@example.com")
+    instrument = await make_instrument(db_session, symbol="T11G", isin="INET11G00001")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    leftover = await _pending_order(
+        db_session,
+        FakeClock(NOW - timedelta(minutes=30)),
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    await _claimed_at(db_session, action, portfolio.id, NOW)
+    await db_session.commit()
+
+    applied = await apply_to_portfolio(
+        db_session,
+        FakeClock(NOW + timedelta(days=1)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
+    )
+
+    assert applied.already_applied is True
+    assert applied.cancelled_order_ids == (leftover.id,)
+
+
+async def test_a_later_re_run_of_a_late_claim_spares_what_the_claim_spared(
+    db_session, redis_client
+) -> None:
+    """The other side of the same rule. Claimed late, a day after the
+    ex-date, the pass kept an order placed at 11:30 IST on the ex-date (after
+    the boundary). A re-run two days on must keep it too: fenced on the
+    claim's own time it would cancel what the first pass deliberately
+    spared."""
+    portfolio = await make_portfolio(db_session, "t11-spare@example.com")
+    instrument = await make_instrument(db_session, symbol="T11H", isin="INET11H00001")
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    spared = await _pending_order(
+        db_session,
+        FakeClock(NOW + timedelta(hours=2)),
+        portfolio_id=portfolio.id,
+        instrument_id=instrument.id,
+        order_type=OrderType.LIMIT,
+    )
+    await _claimed_at(db_session, action, portfolio.id, NOW + timedelta(days=1))
+    await db_session.commit()
+
+    applied = await apply_to_portfolio(
+        db_session,
+        FakeClock(NOW + timedelta(days=2)),
+        action=action,
+        portfolio_id=portfolio.id,
+        redis=redis_client,
+    )
+
+    assert applied.already_applied is True
+    assert applied.cancelled_order_ids == ()
+    assert await _status_and_reason(db_session, spared.id) == (OrderStatus.PENDING, None)

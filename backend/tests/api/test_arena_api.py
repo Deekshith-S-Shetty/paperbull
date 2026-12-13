@@ -955,3 +955,53 @@ def test_the_arena_api_starts_without_vectorbt() -> None:
     code = "import sys; sys.modules['vectorbt'] = None\nimport paperbull.api.app\n"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+# ------------------------------- M3e Task 11: the router's restated rules --
+
+
+def test_the_routers_restated_constants_match_the_rule_and_the_cycle() -> None:
+    """F5, T11-R5. `routes.py` restates two constants as literals so that it
+    never imports `vectorbt` (T8-R10). This suite has `vectorbt`, so it can
+    import the originals and hold the copies to them: a change to either side
+    alone fails here instead of making the leaderboard's badge, or its
+    window, disagree with the rule that chose the champion."""
+    from paperbull.recommendations.arena import backtests, routes
+    from paperbull.research import champion
+
+    assert Decimal(str(champion.DRAWDOWN_LIMIT)) == routes.DRAWDOWN_LIMIT
+    assert routes.RANKING_WINDOW_CHOICES == backtests.RANKING_WINDOW_CHOICES
+
+
+def _live_stats_with_drawdown(drawdown: float) -> Any:
+    from paperbull.recommendations.arena.live_stats import LiveRowStats
+
+    return LiveRowStats(
+        curve=(),
+        live_months=0,
+        return_since_launch=None,
+        cagr=None,
+        max_drawdown=drawdown,
+        recovery_days=None,
+        recovered=None,
+        volatility=None,
+        sharpe=None,
+        cost_drag=0.0,
+        holds_cash=False,
+    )
+
+
+def test_the_live_badge_reads_a_drawdown_of_exactly_25_percent_as_the_rule_does() -> None:
+    """F5, T11-R5. `score_curve` reports a drawdown of exactly 25 % as
+    0.2500000000000001; `research.champion.within_drawdown_limit` rounds to
+    10 places first and counts it as met. Compared unrounded, the live badge
+    said `false`. One step of the 10th place above the limit is still over."""
+    from paperbull.recommendations.arena.models import Strategy
+    from paperbull.recommendations.arena.routes import _live_row
+    from paperbull.research.champion import within_drawdown_limit
+
+    strategy = Strategy(code="t11", name="t11", horizon="positional")
+    for drawdown, met in ((0.2500000000000001, True), (0.25000000006, False)):
+        assert within_drawdown_limit(drawdown) is met
+        row = _live_row(strategy, _live_stats_with_drawdown(drawdown), None)
+        assert row.constraint_met is met

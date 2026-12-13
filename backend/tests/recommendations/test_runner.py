@@ -1186,3 +1186,38 @@ async def test_a_calendar_session_with_no_candles_is_waited_for_never_skipped(
     again = await run_models(db_sessionmaker, night_of(D3), entrants=[spec])
     assert again.stopped == ()
     assert await _run_dates(db_session, pid) == [D0, D1, D2, D3]
+
+
+async def test_the_sweeps_hold_back_names_what_the_next_booking_holds_and_trades(
+    db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """T11-R1: `live_data.hold_backs`, the 08:45 sweep's `hold_back`, is the
+    runner's own `touched` at the first unbooked session.
+
+    After D0 the book holds nothing and its one signal buys A, so an action
+    reaches it only through A: the outstanding signal alone (`traded`).
+    After D1 it holds A (`held`), and D1's re-selection signals the sale of A
+    and the purchase of B, so A and B."""
+    from paperbull.recommendations.arena.live_data import hold_backs
+    from paperbull.trading.corporate_actions import HoldBack
+
+    a = await make_instrument(db_session)
+    b = await make_instrument(db_session)
+    await make_bar(db_session, a, D0, close="100")
+    await make_bar(db_session, b, D0, close="100")
+    strategy = Scripted(by_day({D0: [w(a, "0.5")], D1: [w(b, "0.5")]}))
+    pid = (await launch(db_session, [spec_for(strategy)], D0))[strategy.code]
+    sessions = await sessions_for(AssetClass.NSE_EQUITY, db_session)
+
+    await run_models(db_sessionmaker, night_of(D0), entrants=[spec_for(strategy)])
+    assert await hold_backs(db_session, sessions) == {
+        pid: HoldBack(first_unbooked=D1, instruments=frozenset({a}))
+    }
+
+    await make_bar(db_session, a, D1, close="100")
+    await make_bar(db_session, b, D1, close="100")
+    await db_session.commit()
+    await run_models(db_sessionmaker, night_of(D1), entrants=[spec_for(strategy)])
+    assert await hold_backs(db_session, sessions) == {
+        pid: HoldBack(first_unbooked=D2, instruments=frozenset({a, b}))
+    }

@@ -161,6 +161,7 @@ from paperbull.market_data.instruments.models import Instrument
 from paperbull.market_data.instruments.successions import (
     ActiveSuccession,
     active_successions,
+    chain_members,
     last_session,
     succession_out_of,
     successions_into,
@@ -964,6 +965,36 @@ async def apply_to_portfolio(
     )
 
 
+def _cancellation_fence(applied_at: datetime, ex_date: date) -> datetime:
+    """The newest `placed_at` a split's cancellation may reach (T11-R2).
+
+    **The recorded application's own time when it was claimed on or before
+    the ex-date** -- every ordinary 08:45 run, and any re-run of one, exactly
+    as `_cancel_pending_limit_orders` describes.
+
+    **The ex-date boundary when it was claimed later** (the late path). An
+    order placed after midnight IST on the ex-date was placed once the
+    exchange had already adjusted the price, so it is not stale, and
+    cancelling it is the defect the fence exists to prevent. Without this, a
+    late first claim fenced on its own `clock.now()` admitted every order up
+    to that instant: the whole-branch review's F1(c) measured a user's
+    post-split limit order cancelled the morning after, when a held-back
+    model portfolio left the action unstamped and the re-offer made the user
+    a first-time candidate through `_candidate_portfolios`' order arm. A
+    re-run of a late claim reads the same boundary, so it cannot cancel what
+    the first pass spared.
+
+    What it gives up: an order placed between midnight and the first sweep on
+    the ex-date, on a day the action was not applied on time, is still priced
+    against the previous close and survives. Narrow (a few morning hours,
+    only on a missed day), and the safe direction: a user's order kept, never
+    a valid one cancelled.
+    """
+    if applied_at < _ex_date_boundary(ex_date + timedelta(days=1)):
+        return applied_at
+    return _ex_date_boundary(ex_date)
+
+
 async def _apply_factor(
     session: AsyncSession,
     clock: Clock,
@@ -1069,7 +1100,7 @@ async def _apply_factor(
         clock,
         portfolio_id=portfolio_id,
         instrument_id=instrument_id,
-        applied_at=claim.applied_at,
+        applied_at=_cancellation_fence(claim.applied_at, action.ex_date),
         redis=redis,
     )
     return Application(
@@ -1751,6 +1782,34 @@ async def _switch_owned_by_migration(
 
 
 @dataclass(frozen=True)
+class HoldBack:
+    """One model portfolio the sweep may have to hold back (T6-R21, T11-R1).
+
+    `first_unbooked` is the first session the nightly runner has not booked;
+    `instruments` is every listing an action must touch to reach the
+    portfolio -- what it holds, and what its outstanding signals will trade
+    (`recommendations.arena.live_data.touched`, the runner's own definition).
+    **`None` means every instrument**: the 08:45 job's fallback when it could
+    not read them (T11-R3), which holds the portfolio back from every action
+    going ex after `first_unbooked` rather than from none.
+
+    Built by the Arena side and only read here, so `trading` never imports
+    `recommendations` (§2.2's one-way edge).
+    """
+
+    first_unbooked: date
+    instruments: frozenset[int] | None
+
+    def reaches(self, ex_date: date, chain: frozenset[int]) -> bool:
+        """An action going ex `ex_date` on a listing in `chain` (its
+        succession chain, itself included) can reach this portfolio's books
+        before the runner has booked them up to it."""
+        if self.first_unbooked >= ex_date:
+            return False
+        return self.instruments is None or not self.instruments.isdisjoint(chain)
+
+
+@dataclass(frozen=True)
 class SweepReach:
     """The portfolios the sweep applies one due action to, and the ones it skips.
 
@@ -1929,7 +1988,7 @@ async def apply_due_corporate_actions(
     *,
     redis: Redis,
     successions_live: bool = False,
-    hold_back: Mapping[int, date] | None = None,
+    hold_back: Mapping[int, HoldBack] | None = None,
 ) -> int:
     """§3.4's sweep: every unapplied, due action, across every portfolio
 
@@ -2111,6 +2170,14 @@ async def apply_due_corporate_actions(
     first, and the next sweep applies the action through the ordinary late
     path (the ex-date fence dates those fills, stamped at their session's
     open, as held at the ex-date). Every other portfolio is applied as usual.
+
+    **Only a portfolio the action can reach is held back (T11-R1, the
+    whole-branch review's F1).** `HoldBack.reaches`: the action's succession
+    chain must meet what the portfolio holds or its outstanding signals will
+    trade. Held back on every action instead, one model portfolio behind kept
+    every factor action going ex unstamped, and each re-offer then visited
+    every user who had placed a limit order since -- which, before T11-R2's
+    fence, cancelled it.
     """
     today = clock.now().astimezone(IST).date()
     behind = dict(hold_back or {})
@@ -2250,7 +2317,13 @@ async def apply_due_corporate_actions(
                 sorted(waiting),
             )
             completed = False
-        held = {p for p, first in behind.items() if first < ex_date}
+        held: set[int] = set()
+        if behind:
+            # No cheaper pre-test on the dates: it would shadow `reaches`'
+            # own (T11-R1), and this runs only with the Arena flag on.
+            links = await chain_members(session, instrument_id)
+            chain = frozenset(link.instrument_id for link in links)
+            held = {p for p, back in behind.items() if back.reaches(ex_date, chain)}
         if held:
             log.info(
                 "apply_due_corporate_actions: action %s (ex_date %s) holds back model "

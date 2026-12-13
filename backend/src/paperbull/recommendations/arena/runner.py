@@ -78,6 +78,10 @@ from paperbull.market_data.instruments.successions import (
 from paperbull.market_data.sessions import AssetClass, MarketSessions, sessions_for
 from paperbull.platform.clock import IST, Clock, SystemClock
 from paperbull.platform.db import make_engine, make_sessionmaker
+from paperbull.recommendations.arena.live_data import launch_date as _launch_date
+from paperbull.recommendations.arena.live_data import listing_on
+from paperbull.recommendations.arena.live_data import open_holdings as _open_holdings
+from paperbull.recommendations.arena.live_data import touched as _touched
 from paperbull.recommendations.arena.models import ModelSignal
 from paperbull.recommendations.arena.registry import ENTRANTS, EntrantSpec
 from paperbull.recommendations.arena.repository import (
@@ -116,7 +120,7 @@ from paperbull.trading.errors import OrderNotFillable
 from paperbull.trading.fills import execute_fill
 from paperbull.trading.holdings import holding_for
 from paperbull.trading.ledger import balance
-from paperbull.trading.models import CorporateActionApplication, Holding, Order, Portfolio
+from paperbull.trading.models import CorporateActionApplication, Order, Portfolio
 from paperbull.trading.snapshots import write_snapshot
 
 log = logging.getLogger("paperbull.recommendations.arena.runner")
@@ -344,23 +348,6 @@ async def _next_candle_session(session: AsyncSession, *, after: date, through: d
     return found
 
 
-async def listing_on(session: AsyncSession, instrument_id: int, day: date) -> int:
-    """The listing trading on `day` as the company `instrument_id` is a
-    listing of: `successor_of` followed while each step is effective by `day`
-    (T1-R1). A holding the engine has not yet migrated is named by its
-    successor, as the backtester's book names it."""
-    current = instrument_id
-    seen = {current}
-    while True:
-        nxt = await successor_of(session, current, on=day)
-        if nxt is None:
-            return current
-        if nxt in seen:
-            raise RuntimeError(f"instrument_successions has a cycle through {nxt}")
-        seen.add(nxt)
-        current = nxt
-
-
 async def _in_listing_shares(
     session: AsyncSession, instrument_id: int, qty: Decimal, day: date
 ) -> Decimal:
@@ -387,16 +374,6 @@ async def _close_on(data: PointInTimeData, instrument_id: int) -> Decimal | None
     if bars and bars[-1].trade_date == data.as_of:
         return bars[-1].close
     return None
-
-
-async def _open_holdings(session: AsyncSession, portfolio_id: int) -> list[Holding]:
-    return list(
-        await session.scalars(
-            select(Holding)
-            .where(Holding.portfolio_id == portfolio_id, Holding.qty > 0)
-            .order_by(Holding.instrument_id)
-        )
-    )
 
 
 async def book_and_equity(
@@ -853,20 +830,6 @@ async def fill_session(
 # -------------------------------------------------------------- guards --
 
 
-async def _touched(
-    session: AsyncSession, portfolio_id: int, day: date
-) -> tuple[set[int], set[int]]:
-    """(held, traded): the listings this portfolio holds, and the listings
-    `day`'s fills will trade -- every outstanding signal's own instrument and
-    the listing it would be re-pointed to on `day`."""
-    held = {holding.instrument_id for holding in await _open_holdings(session, portfolio_id)}
-    traded: set[int] = set()
-    for signal in await outstanding_signals(session, portfolio_id, before=day):
-        traded.add(signal.instrument_id)
-        traded.add(await listing_on(session, signal.instrument_id, day))
-    return held, traded
-
-
 def _applied_here(portfolio_id: int) -> ColumnElement[bool]:
     """The applier has processed the action: globally (`applied_at`), or for
     this portfolio (its own `corporate_action_applications` row), which a
@@ -993,34 +956,6 @@ def _refuse_to_skip_a_session(sessions: MarketSessions, *, after: date, day: dat
                 retryable=True,
             )
         probe += timedelta(days=1)
-
-
-async def first_unbooked_sessions(
-    session: AsyncSession, sessions: MarketSessions
-) -> dict[int, date]:
-    """Each active model portfolio's first calendar trading session not yet
-    booked: the day after its last `arena_model_runs` session (or its launch
-    date), stepped to a trading day. The 08:45 sweep holds a portfolio back
-    from an action going ex after that session (T6-R21), so a late bhavcopy
-    can never leave it behind an applied action."""
-    found: dict[int, date] = {}
-    for portfolio in await session.scalars(
-        select(Portfolio).where(
-            Portfolio.kind == PortfolioKind.MODEL, Portfolio.status == PortfolioStatus.ACTIVE
-        )
-    ):
-        previous = await last_run_session(session, portfolio.id)
-        probe = (previous + timedelta(days=1)) if previous is not None else _launch_date(portfolio)
-        for _ in range(30):
-            if sessions.is_trading_day(probe):
-                break
-            probe += timedelta(days=1)
-        found[portfolio.id] = probe
-    return found
-
-
-def _launch_date(portfolio: Portfolio) -> date:
-    return portfolio.created_at.astimezone(IST).date()
 
 
 async def run_next_session(

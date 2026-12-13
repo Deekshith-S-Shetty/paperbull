@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -529,7 +530,7 @@ async def test_arena_backtest_semiannual_runs_against_the_latest_session_not_tod
     latest = _seeded_arena_job
     clock = FakeClock(datetime(2026, 7, 2, 0, 30, tzinfo=UTC))  # 06:00 IST, 2026-07-02 (Thu)
     detail = await _arena_backtest_semiannual(clock=clock)
-    assert detail.startswith("ran ")
+    assert detail.startswith("succeeded: ran ")
     assert f"end={latest.isoformat()}" in detail
     assert latest == date(2026, 7, 1)
 
@@ -545,7 +546,7 @@ async def test_arena_backtest_semiannual_runs_even_when_the_trigger_date_is_a_we
     latest = _seeded_arena_job
     clock = FakeClock(datetime(2027, 1, 2, 0, 30, tzinfo=UTC))  # 06:00 IST, 2027-01-02 (Sat)
     detail = await _arena_backtest_semiannual(clock=clock)
-    assert detail.startswith("ran ")
+    assert detail.startswith("succeeded: ran ")
     assert f"end={latest.isoformat()}" in detail
 
 
@@ -1678,3 +1679,330 @@ async def test_the_monthly_champion_appends_one_live_monthly_evaluation_per_day(
         )
     )
     assert run is not None and run.attempts == 1
+
+
+# ------------------------- M3e Task 11: the 08:45 job and the Arena hooks --
+
+
+async def test_with_vectorbt_missing_the_morning_job_still_applies_a_users_split(
+    pg_urls: PgUrls, redis_url: str, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """F2, T11-R3. The flag on, an image without `vectorbt`: the runner's
+    import fails inside the first hook, the hold-back is read through
+    `live_data` (which never needs it), and the users' sweep runs. Before the
+    fix the import sat outside the hook's `try` and the second hook imported
+    the runner too, so the job failed before any user action was applied,
+    every morning.
+
+    A fresh interpreter, as in `test_the_worker_and_beat_start_without_vectorbt`
+    -- this suite has `vectorbt` loaded already, so only a new process can
+    really block it -- running the real job through `run_scheduled` against
+    this test's own Postgres and Redis containers. ` arena=failed` in the
+    detail is the proof the flag was on and the import was refused; the
+    scaled holding is the proof the sweep ran anyway."""
+    import os
+    import subprocess
+    import sys
+
+    from tests.trading.test_corporate_actions import _make_model_portfolio, _seed_action, _stored
+
+    user = await make_portfolio(db_session, "t11-novbt@example.com")
+    await _make_model_portfolio(db_session, strategy_code="T11_NOVBT")
+    instrument = await make_instrument(db_session, symbol="T11V", isin="INET11V00001")
+    holding = await make_holding(db_session, user.id, instrument.id)
+    await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+
+    code = f"""
+import sys
+sys.modules["vectorbt"] = None
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+from paperbull.config import Settings
+from paperbull.platform.clock import FakeClock
+from paperbull.worker import tasks
+from paperbull.worker.runtime import run_scheduled
+
+settings = Settings(
+    _env_file=None,
+    env="test",
+    database_url={pg_urls.async_url!r},
+    redis_url={redis_url!r},
+    cache_dir=Path({str(tmp_path)!r}),
+    arena_models_live=True,
+)
+tasks.get_settings = lambda: settings
+outcome = asyncio.run(
+    run_scheduled(
+        "corporate_actions_apply",
+        tasks.JOBS["corporate_actions_apply"],
+        settings=settings,
+        clock=FakeClock(datetime(2026, 9, 28, 3, 15, tzinfo=UTC)),
+    )
+)
+assert "paperbull.research.backtest" not in sys.modules
+print(f"{{outcome.status}}|{{outcome.detail}}")
+"""
+    env = {
+        **os.environ,
+        "PAPERBULL_DATABASE_URL": pg_urls.async_url,
+        "PAPERBULL_REDIS_URL": redis_url,
+        "PAPERBULL_ARENA_MODELS_LIVE": "true",
+    }
+    result = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert result.stdout.strip().splitlines()[-1] == "succeeded|claimed=1 pairs arena=failed"
+    assert await _stored(db_session, holding) == (Decimal("500.00000000"), Decimal("250.0000"))
+
+
+async def test_if_the_hold_back_cannot_be_read_every_model_portfolio_is_held_back(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    job_deps: JobDeps,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2, T11-R3's fallback. Reading which model portfolios are behind
+    fails: every active one is held back from every action, not none, and the
+    detail says so. The user holding the same split is applied; the model's
+    holding is not, and the action stays unstamped for tomorrow's sweep."""
+    from tests.trading.test_corporate_actions import _make_model_portfolio, _seed_action
+
+    _arena_on(monkeypatch, pg_urls)
+
+    async def no_runner(session: AsyncSession, deps: JobDeps) -> str:
+        return ""
+
+    async def broken(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("injected: the hold-back read failed")
+
+    monkeypatch.setattr("paperbull.worker.tasks._arena_models_before_the_sweep", no_runner)
+    monkeypatch.setattr("paperbull.recommendations.arena.live_data.hold_backs", broken)
+    user = await make_portfolio(db_session, "t11-fallback@example.com")
+    model = await _make_model_portfolio(db_session, strategy_code="T11_FALLBACK")
+    instrument = await make_instrument(db_session, symbol="T11W", isin="INET11W00001")
+    user_holding = await make_holding(db_session, user.id, instrument.id)
+    model_holding = await make_holding(db_session, model.id, instrument.id)
+    action = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.SPLIT,
+        subject="From Rs 10/- Per Share To Rs 2/- Per Share",
+        price_factor=Decimal("0.2"),
+    )
+    await db_session.commit()
+    # Read now: the fallback rolls this session back, which expires them.
+    user_id, model_id, action_id = user_holding.id, model_holding.id, action.id
+
+    detail = await JOBS["corporate_actions_apply"](db_session, job_deps, DAY)
+    await db_session.commit()
+
+    assert detail == "claimed=1 pairs arena_hold_back=all"
+    rows = (
+        await db_session.execute(
+            select(Holding.id, Holding.qty, Holding.avg_cost).where(
+                Holding.id.in_([user_id, model_id])
+            )
+        )
+    ).all()
+    positions = {holding_id: (qty, cost) for holding_id, qty, cost in rows}
+    assert positions == {
+        user_id: (Decimal("500.00000000"), Decimal("250.0000")),
+        model_id: (Decimal("100.00000000"), Decimal("1250.0000")),
+    }
+    stamped = await db_session.scalar(
+        select(CorporateAction.applied_at).where(CorporateAction.id == action_id)
+    )
+    assert stamped is None
+
+
+async def test_a_model_portfolio_behind_holds_back_only_the_action_on_what_it_holds(
+    pg_urls: PgUrls,
+    db_session: AsyncSession,
+    job_deps: JobDeps,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1, T11-R1, end to end through the 08:45 job. The model holds A after
+    D1 and D2's bhavcopy is late, so it is behind at 08:45 D3. Two splits go
+    ex D3: one on A, one on B, which only a user holds. The split on A is
+    held back (4,877 unscaled, unstamped), as before; the split on B is
+    applied to the user (100 @ 1,250 to 500 @ 250) and stamped. Before the
+    narrowing both were held back, and B was re-offered every morning the
+    model stayed behind."""
+    from paperbull.recommendations.arena.runner import run_models
+    from paperbull.research.strategy import RebalanceSchedule
+    from tests.recommendations.arena_fixtures import NOW as FIXTURE_NOW
+    from tests.recommendations.arena_fixtures import (
+        Scripted,
+        by_day,
+        ist,
+        launch,
+        make_bar,
+        make_instrument,
+        night_of,
+        spec_for,
+        w,
+    )
+
+    _arena_on(monkeypatch, pg_urls)
+    d0, d1, d3 = date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 8)
+    a = await make_instrument(db_session)
+    b = await make_instrument(db_session)
+    await make_bar(db_session, a, d0, close="100")
+    await make_bar(db_session, a, d1, close="100")
+    for instrument_id, symbol in ((a, "A"), (b, "B")):
+        db_session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                isin=f"INET11{symbol}XXXXX",
+                symbol=symbol,
+                ex_date=d3,
+                record_date=None,
+                kind=ActionKind.SPLIT.value,
+                price_factor=Decimal("0.2"),
+                dividend_amount=None,
+                subject="Face value split from Rs 10 to Rs 2",
+                created_at=FIXTURE_NOW,
+                applied_at=None,
+            )
+        )
+    user = await make_portfolio(db_session, "t11-narrow@example.com")
+    user_holding = await make_holding(db_session, user.id, b)
+    strategy = Scripted(by_day({d0: [w(a, "0.5")]}), rebalance=RebalanceSchedule.WEEKLY)
+    spec = spec_for(strategy)
+    pid = (await launch(db_session, [spec], d0))[strategy.code]
+    monkeypatch.setattr("paperbull.recommendations.arena.runner.ENTRANTS", (spec,))
+    engine = make_engine(pg_urls.async_url)
+    try:
+        await run_models(make_sessionmaker(engine), night_of(d1), entrants=[spec])
+    finally:
+        await engine.dispose()
+
+    job_deps.clock.set(ist(d3, 8, 45))  # type: ignore[attr-defined]
+    await JOBS["corporate_actions_apply"](db_session, job_deps, d3)
+    await db_session.commit()
+
+    model_qty = await db_session.scalar(
+        select(Holding.qty)
+        .where(Holding.portfolio_id == pid)
+        .execution_options(populate_existing=True)
+    )
+    assert model_qty == Decimal("4877")
+    rows = (
+        await db_session.execute(
+            select(CorporateAction.instrument_id, CorporateAction.applied_at).order_by(
+                CorporateAction.instrument_id
+            )
+        )
+    ).all()
+    assert [(instrument_id, applied is not None) for instrument_id, applied in rows] == [
+        (a, False),
+        (b, True),
+    ]
+    user_row = (
+        await db_session.execute(
+            select(Holding.qty, Holding.avg_cost)
+            .where(Holding.id == user_holding.id)
+            .execution_options(populate_existing=True)
+        )
+    ).one()
+    assert tuple(user_row) == (Decimal("500.00000000"), Decimal("250.0000"))
+
+
+# --------------------- M3e Task 11: the semiannual cycle runs one copy at a time --
+
+
+def _fake_cycle(calls: list[date], entered: asyncio.Event, release: asyncio.Event) -> object:
+    from types import SimpleNamespace
+
+    async def run_cycle(sm: object, *, end: date, **kwargs: object) -> object:
+        calls.append(end)
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return SimpleNamespace(outcomes=[object()], skipped=[], wrote=True)
+
+    return run_cycle
+
+
+@pytest.fixture
+def _arena_cycle_faked(
+    pg_urls: PgUrls, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[date], asyncio.Event, asyncio.Event]:
+    """The flag on, and `run_cycle`/`latest_session` replaced: these tests are
+    about how many copies run, not what one computes (the tests above)."""
+    _arena_on(monkeypatch, pg_urls)
+    calls: list[date] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def latest_session(sm: object) -> date:
+        return date(2026, 7, 1)
+
+    monkeypatch.setattr(backtests_module, "run_cycle", _fake_cycle(calls, entered, release))
+    monkeypatch.setattr(backtests_module, "latest_session", latest_session)
+    return calls, entered, release
+
+
+_CYCLE_CLOCK = datetime(2026, 7, 2, 0, 30, tzinfo=UTC)  # 06:00 IST, 2026-07-02
+
+
+async def test_a_redelivered_semiannual_cycle_does_not_start_a_second_copy(
+    _arena_cycle_faked: tuple[list[date], asyncio.Event, asyncio.Event],
+) -> None:
+    """F4, T11-R4. `task_acks_late` and the broker's one-hour visibility
+    timeout redeliver a cycle still running; the second copy arrives while
+    the first is mid-run. It finds the first's `running` row and returns,
+    and the first finishes: one cycle, not two on both worker slots."""
+    calls, entered, release = _arena_cycle_faked
+    clock = FakeClock(_CYCLE_CLOCK)
+
+    async def redelivered() -> str:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        try:
+            return await _arena_backtest_semiannual(clock=clock)
+        finally:
+            release.set()
+
+    first, second = await asyncio.gather(_arena_backtest_semiannual(clock=clock), redelivered())
+
+    assert calls == [date(2026, 7, 1)]
+    assert first == "succeeded: ran 1 backtests, skipped 0, end=2026-07-01, wrote=True"
+    assert second == "running: "
+
+
+@pytest.mark.parametrize(("started_hours_ago", "runs"), [(6, False), (13, True)])
+async def test_a_running_cycle_blocks_a_copy_for_twelve_hours(
+    db_session: AsyncSession,
+    _arena_cycle_faked: tuple[list[date], asyncio.Event, asyncio.Event],
+    started_hours_ago: int,
+    runs: bool,
+) -> None:
+    """T11-R4's window. The cycle has run for 5 h 50 min, so a copy that
+    started 6 hours ago is still running and blocks a redelivery -- which
+    `run_job`'s two-hour default would have reclaimed. Past twelve hours it is
+    presumed crashed, and a copy runs."""
+    calls, _entered, release = _arena_cycle_faked
+    release.set()
+    db_session.add(
+        JobRun(
+            job_name="arena_backtest_semiannual",
+            trading_date=date(2026, 7, 2),
+            status=JobStatus.RUNNING,
+            attempts=1,
+            started_at=_CYCLE_CLOCK - timedelta(hours=started_hours_ago),
+            detail="",
+        )
+    )
+    await db_session.commit()
+
+    detail = await _arena_backtest_semiannual(clock=FakeClock(_CYCLE_CLOCK))
+
+    assert (calls == [date(2026, 7, 1)]) is runs
+    assert detail.startswith("succeeded: ") is runs

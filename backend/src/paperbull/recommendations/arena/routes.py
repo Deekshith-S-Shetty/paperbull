@@ -455,8 +455,12 @@ def _live_row(
         turnover=Decimal("0E-10"),  # T7-R12: live trades/turnover are structurally zero
         cost_drag=_ratio(stats.cost_drag) or Decimal("0E-10"),
         trades=0,
+        # Compared at `RATIO_SCALE`, as `research.champion.within_drawdown_limit`
+        # compares at `_PLACES` (T11-R5): `score_curve` reports a drawdown of
+        # exactly 25 % as 0.2500000000000001, which the rule counts as met.
         constraint_met=(
-            stats.max_drawdown is not None and Decimal(str(stats.max_drawdown)) <= DRAWDOWN_LIMIT
+            stats.max_drawdown is not None
+            and from_float(stats.max_drawdown, RATIO_SCALE) <= DRAWDOWN_LIMIT
         ),
         is_champion=is_champion,
         champion_since=champion.since if is_champion else None,
