@@ -948,24 +948,55 @@ late corporate action applied by hand". The worker log names each pair:
 
 **What happened.** The action reached the sweep after its ex-date, and the
 portfolio had traded the name since then in a way its fills cannot take
-apart (bought *and* sold, closed the position, rewrote the exit plan after
-the open, or a migration or a later split reached it first). The engine
-scales only what was held at the ex-date, and here it cannot say what that
-was, so it applied nothing to that holding rather than guess (T12-R4). Every
-other holder got the action; this one stays unapplied, and the action
+apart:
+- it bought *and* sold;
+- it closed the position;
+- it rewrote the exit plan after the open;
+- a migration or a later split reached it first.
+
+The engine scales only what was held at the ex-date. Here it cannot say what
+that was, so it applied nothing to that holding rather than guess (T12-R4).
+Every other holder got the action. This one stays unapplied, and the action
 unstamped, until a person applies it. A model portfolio in this state also
 waits in the runner ("waiting for the applier").
 
-**What to do.** Work out the ex-date holding from the portfolio's fills,
-correct the holding (and its exit plan) by hand, then record the pair so the
-sweep stops offering it:
+**Later actions on the same holding are refused too** (T12-R9). Their reason
+reads `an earlier action on this holding (corporate action <id>) is refused`.
+Until the first one is applied, the holding is in that action's pre-action
+share base, so a later dividend or split cannot be read against it. **Apply
+refused actions in ex-date order, the earliest first**, and record each. The
+next 08:45 run re-evaluates the rest on the corrected holding: it applies
+what it can and refuses only what it still cannot date.
+
+**What to do, for the earliest refused pair.** Work out what the portfolio
+held at the ex-date from its fills (the quantity now, less the net fills since
+midnight IST on the ex-date), then do what the action would have done:
+
+- **A split or bonus:** correct the holding's `qty` and `avg_cost`, and its
+  exit plan's stop and target. If the window sold shares, also restate the
+  holding's `realised_pnl`. Each sale realised `(price − avg_cost) × qty` at
+  the unadjusted cost; on time it would have realised it at the adjusted cost.
+- **A dividend:** add the credit to the ledger, on the ex-date quantity:
+
+  ```bash
+  PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
+    "INSERT INTO cash_ledger (portfolio_id, amount, type, ref_type, ref_id, created_at) VALUES (<portfolio id>, <amount>, 'dividend', 'corporate_action', <action id>, now());"
+  ```
+
+Then record the pair so the sweep stops offering it:
 
 ```bash
 PGPASSWORD=paperbull psql -h localhost -U paperbull -d paperbull -c \
   "INSERT INTO corporate_action_applications (corporate_action_id, portfolio_id, applied_at) VALUES (<action id>, <portfolio id>, now());"
 ```
 
-The next 08:45 run then stamps the action once nothing else is refused.
+Record the pair. **Never stamp `corporate_actions.applied_at` by hand**: a
+stamped action leaves the sweep, and the later actions it was blocking would
+then be applied without it. The next 08:45 run does the rest:
+- it re-offers the pair, finds it recorded, and cancels the holding's stale
+  limit orders, the ones placed before the ex-date's open, so do not cancel
+  them yourself;
+- it stamps the action once no holder is refused.
 
 ## Market Mood Score (M3b)
 

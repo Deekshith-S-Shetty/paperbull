@@ -361,7 +361,14 @@ quantity held at the boundary to be `qty − net window fills`:
   - A top-up keeps its cost: `avg_cost` is cost over the new quantity.
   - A trim's sales have their realised P&L restated at the adjusted cost,
     exactly.
-- *Dividends* are credited on that quantity in every shape.
+- *Dividends* are credited on that quantity in every shape the engine does
+  not refuse. Three dividend shapes are refused (fix round 12b corrected an
+  earlier "in every shape"):
+  - a later split already applied first (`rescaled`);
+  - a trade on a listing the holding migrated from (`lineage_traded`);
+  - a follower that traded the old listing (T12-R5).
+- *Any later action* on a holding with a refused action on the same chain is
+  refused too, until a person applies the first one (T12-R9).
 - *Refused, never guessed:* every shape the record cannot reconstruct is
   rolled back, left unstamped, and reported as ` refused=N` on the 08:45 job.
   The status page flags it, and the README carries a runbook. The shapes:
@@ -379,7 +386,8 @@ Rulings: T12-R4 (the design and its cost), T12-R5 (followers), T12-R6
 (closing T11-R6). Witnesses: `tests/trading/test_late_actions.py`.
 
 **What remains, and is not this item:**
-- a refused pair waits for a person (the runbook);
+- a refused pair, and every later action on its chain for that portfolio,
+  waits for a person (the runbook);
 - on the late path, a *whole* holding (no fills in the window) still has a
   plan written after the open scaled with it. This predates F6, and T12-R4
   names it.
