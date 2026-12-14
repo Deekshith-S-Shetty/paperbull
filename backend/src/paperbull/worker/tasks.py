@@ -155,8 +155,8 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
     arena += held_detail
     live = get_settings().successions_live
     # T12-R4: a late action the record cannot date for some holding is
-    # refused for that holding, not guessed; ` refused=N` (distinct pairs,
-    # both passes) is what the status page flags for a person.
+    # refused for that holding, not guessed; ` refused=N` is what the status
+    # page flags for a person: the holdings that need one (T12-R16).
     refusals: list[LateApplicationRefused] = []
     claimed = await apply_due_corporate_actions(
         session,
@@ -188,8 +188,12 @@ async def _corporate_actions_apply(session: AsyncSession, deps: JobDeps, day: da
 
 
 def _refused(refusals: list[LateApplicationRefused]) -> str:
-    """` refused=N`, N distinct (action, portfolio) pairs, or nothing."""
-    pairs = {(r.action_id, r.portfolio_id) for r in refusals}
+    """` refused=N`, or nothing. N counts **holdings that need a person**
+    (T12-R16): each distinct (action, portfolio) refused on its own account,
+    across both passes. An action refused only because an earlier one on the
+    same chain is (`blocked_by`, T12-R9) is the same holding waiting behind
+    that one; it is logged, not counted again."""
+    pairs = {(r.action_id, r.portfolio_id) for r in refusals if r.blocked_by is None}
     return f" refused={len(pairs)}" if pairs else ""
 
 

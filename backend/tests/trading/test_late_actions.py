@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from paperbull.market_data.corporate_actions.models import CorporateAction
 from paperbull.market_data.corporate_actions.parser import ActionKind
@@ -964,9 +964,10 @@ async def _refused_split_book(db_session, email: str, symbol: str):
     return user, instrument, holding
 
 
+@pytest.mark.parametrize("seeded", ["split_first", "later_first"])
 @pytest.mark.parametrize("later", ["dividend", "bonus"])
 async def test_a_later_action_on_a_holding_whose_split_was_refused_is_refused_too(
-    db_session, redis_client, later: str
+    db_session, redis_client, later: str, seeded: str
 ) -> None:
     """T12-R9 (the T12 review's I-1). The split, ex Monday, is refused for
     `user` (bought and sold in its window), so `user`'s holding stays in the
@@ -981,13 +982,18 @@ async def test_a_later_action_on_a_holding_whose_split_was_refused_is_refused_to
     Both are refused instead, named after the split, and left unstamped; the
     next morning's sweep refuses both again, because the split is re-offered
     first. `clean` (100 @ ₹1,250, no trades) gets both as usual: 500 @ ₹250,
-    then ₹6,250.00, or 1,000 @ ₹125."""
+    then ₹6,250.00, or 1,000 @ ₹125.
+
+    `later_first` seeds the Tuesday action *before* the split, so it has the
+    lower id -- the order a split ingested or linked late arrives in. The
+    block follows the sweep's ex-date order, not ids (T12-R15)."""
     user, instrument, holding = await _refused_split_book(
         db_session, f"t12b-chain-{later}@example.com", f"T12C{later[0].upper()}"
     )
     clean = await make_portfolio(db_session, f"t12b-chain-clean-{later}@example.com")
     clean_holding = await _book(db_session, clean, instrument.id, qty="100", avg_cost="1250.0000")
-    split = await _split(db_session, instrument)
+    if seeded == "split_first":
+        split = await _split(db_session, instrument)
     if later == "dividend":
         second = await _seed_action(
             db_session,
@@ -1006,8 +1012,11 @@ async def test_a_later_action_on_a_holding_whose_split_was_refused_is_refused_to
             price_factor=Decimal("0.5"),
             ex_date=_TUESDAY,
         )
+    if seeded == "later_first":
+        split = await _split(db_session, instrument)
     await db_session.commit()
     user_id, clean_id, split_id, second_id = user.id, clean.id, split.id, second.id
+    assert (split_id < second_id) is (seeded == "split_first")
     holding_id, clean_holding_id = holding.id, clean_holding.id
 
     for morning in (_LATE, _WEDNESDAY_0845):
@@ -1020,6 +1029,7 @@ async def test_a_later_action_on_a_holding_whose_split_was_refused_is_refused_to
             (second_id, user_id),
         ]
         assert f"corporate action {split_id}" in refusals[1].reason
+        assert [r.blocked_by for r in refusals] == [None, split_id]
 
     assert await _position(db_session, holding_id) == (
         Decimal("130.00000000"),
@@ -1137,7 +1147,7 @@ async def test_the_engines_own_plan_write_does_not_refuse_the_next_late_factor(
         # 33.3333; sell 50 @ ₹34: (34 - 33.3333) x 50 = 33.335 -> 33.34. Late:
         # (34 - 100) x 50 = -3,300.00, taken out.
         ("100.0000", "50", "250", "-3300.00", ("850.00000009", "33.3333", "33.34")),
-        # 300 @ ₹100.0030 -> @ 33.34343333... -> 33.3343; sell 45 @ ₹34:
+        # 300 @ ₹100.0030 -> @ 100.003 x 0.3333333333 = 33.33433333... -> 33.3343; sell 45 @ ₹34:
         # 0.6657 x 45 = 29.9565 -> 29.96. Late: -66.003 x 45 = -2,970.135 ->
         # -2,970.14. One rounding of the difference would give
         # -2,970.14 + (66.6687 x 45 = 3,000.0915 -> 3,000.09) = 29.95.
@@ -1283,3 +1293,173 @@ async def test_a_position_bought_entirely_in_the_window_is_recorded_unchanged_no
         Decimal("1250.0000"),
         Decimal("200.00"),
     )
+
+
+async def test_a_no_op_action_after_a_refused_split_passes_the_block_and_is_stamped(
+    db_session, redis_client
+) -> None:
+    """T12-R17 (the 12b re-review's M-7(c), probe Q1). An `OTHER` row (an AGM:
+    no factor, no dividend) goes ex Tuesday on the refused split's listing. It
+    changes no holding, so it has no share base to be wrong in: it is not
+    refused, not counted, and is stamped as the no-op it is. Only the split
+    waits for a person."""
+    user, instrument, _holding = await _refused_split_book(
+        db_session, "t12c-other@example.com", "T12OT"
+    )
+    split = await _split(db_session, instrument)
+    other = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.OTHER,
+        subject="Annual General Meeting",
+        ex_date=_TUESDAY,
+    )
+    await db_session.commit()
+    split_id, other_id, user_id = split.id, other.id, user.id
+    refusals: list[LateApplicationRefused] = []
+
+    await apply_due_corporate_actions(
+        db_session, FakeClock(_LATE), redis=redis_client, refusals=refusals
+    )
+
+    assert [(r.action_id, r.portfolio_id) for r in refusals] == [(split_id, user_id)]
+    assert await _stamped(db_session, other_id) == _LATE
+    assert await _stamped(db_session, split_id) is None
+
+
+async def test_a_traders_plan_edit_after_the_engines_write_still_refuses(
+    db_session, redis_client
+) -> None:
+    """T12-R10's other direction (the 12b re-review's M-5, probe Q2). The same
+    book as the engine-write test: 160 @ ₹870.6250 (100 held Friday, + 50 @
+    ₹260 Monday, + 10 @ ₹130 Tuesday), a plan of 1,000/1,500 set Friday.
+
+    Wednesday 08:45: the split (ex Monday) is applied alone: 100 -> 500, +
+    60 = **560** @ 1,39,300 / 560 = **₹248.7500**, plan 200/300, stamped
+    with the claim. At 10:00 the trader re-saves the plan as 110/160. On
+    Thursday a 1:1 bonus ex Tuesday is ingested; its window holds Tuesday's
+    buy, so the plan matters. The last write was the trader's, after
+    Tuesday's open, not the engine's: refused, the plan left at 110/160 and
+    the holding at 560 @ ₹248.75. Read as "any engine write in the window",
+    the bonus would halve the trader's plan."""
+    user = await make_portfolio(db_session, "t12c-trader-plan@example.com")
+    instrument = await make_instrument(db_session, symbol="T12TP", isin="INET12TP0001")
+    holding = await _book(
+        db_session,
+        user,
+        instrument.id,
+        qty="160",
+        avg_cost="870.6250",
+        window=(
+            (_WINDOW, OrderSide.BUY, "50", "260.0000"),
+            (_WINDOW + timedelta(days=1), OrderSide.BUY, "10", "130.0000"),
+        ),
+    )
+    plan = await _plan(db_session, holding, written=_FRIDAY)
+    await _split(db_session, instrument)
+    await db_session.commit()
+    holding_id, plan_id, user_id = holding.id, plan.id, user.id
+
+    await apply_due_corporate_actions(db_session, FakeClock(_WEDNESDAY_0845), redis=redis_client)
+    assert (await _position(db_session, holding_id))[:2] == (
+        Decimal("560.00000000"),
+        Decimal("248.7500"),
+    )
+    await db_session.execute(
+        update(ExitPlan)
+        .where(ExitPlan.id == plan_id)
+        .values(
+            stop_loss=Decimal("110.0000"),
+            target=Decimal("160.0000"),
+            updated_at=_WEDNESDAY_0845 + timedelta(hours=1, minutes=15),
+        )
+    )
+    bonus = await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
+        ex_date=_TUESDAY,
+    )
+    await db_session.commit()
+    bonus_id = bonus.id
+    refusals: list[LateApplicationRefused] = []
+
+    await apply_due_corporate_actions(
+        db_session,
+        FakeClock(_WEDNESDAY_0845 + timedelta(days=1)),
+        redis=redis_client,
+        refusals=refusals,
+    )
+
+    assert [(r.action_id, r.portfolio_id) for r in refusals] == [(bonus_id, user_id)]
+    assert "exit plan was written" in refusals[0].reason
+    stored = (
+        await db_session.execute(
+            select(ExitPlan.stop_loss, ExitPlan.target).where(ExitPlan.id == plan_id)
+        )
+    ).one()
+    assert tuple(stored) == (Decimal("110.0000"), Decimal("160.0000"))
+    assert (await _position(db_session, holding_id))[:2] == (
+        Decimal("560.00000000"),
+        Decimal("248.7500"),
+    )
+
+
+async def test_a_followers_refusal_blocks_the_successors_later_dividend(
+    db_session, redis_client
+) -> None:
+    """T12-R9 through a succession (the 12b re-review's M-5, probe Q3). The
+    holder bought 100 of the old listing on 09-01 and 50 more on 09-16; the
+    09-23 switch carried all 150 to the new listing. A 1:5 split on the old
+    listing, ex 09-15, is linked only on 09-24: a follower whose old listing
+    traded in the window, so it is refused (T12-R5). A ₹12.50 dividend on the
+    *new* listing goes ex 09-24, on time. The holding on the new listing lacks
+    the split's shares (on time it would hold 100 x 5 + 50 = 550, owed
+    ₹6,875.00; unblocked it would be credited 150 x 12.50 = ₹1,875.00). The
+    two listings are one chain, so the dividend is refused behind the split:
+    nothing credited, nothing recorded."""
+    clock = FakeClock(datetime(2026, 9, 24, 3, 15, tzinfo=UTC))  # Thursday 08:45 IST
+    holder = await make_portfolio(db_session, "t12c-follower-chain@example.com")
+    pred, succ = await _listings(db_session, "C")
+    await _switch(db_session, pred, succ)
+    await _book(
+        db_session,
+        holder,
+        pred.id,
+        qty="150",
+        avg_cost="1250.0000",
+        bought=datetime(2026, 9, 1, 5, 0, tzinfo=UTC),
+        window=((datetime(2026, 9, 16, 5, 0, tzinfo=UTC), OrderSide.BUY, "50", "1250.0000"),),
+    )
+    await db_session.commit()
+    assert await apply_due_successions(db_session, clock, redis=redis_client) == 1
+    split = await _seed_action(
+        db_session,
+        pred,
+        kind=ActionKind.SPLIT,
+        subject=_SPLIT,
+        price_factor=Decimal("0.2"),
+        ex_date=date(2026, 9, 15),
+    )
+    dividend = await _seed_action(
+        db_session,
+        succ,
+        kind=ActionKind.DIVIDEND,
+        subject="Dividend - Rs 12.50 Per Share",
+        dividend_amount=_TWELVE_FIFTY,
+        ex_date=date(2026, 9, 24),
+    )
+    await db_session.commit()
+    split_id, dividend_id, holder_id = split.id, dividend.id, holder.id
+    refusals: list[LateApplicationRefused] = []
+
+    await apply_due_corporate_actions(db_session, clock, redis=redis_client, refusals=refusals)
+
+    assert [(r.action_id, r.portfolio_id, r.blocked_by) for r in refusals] == [
+        (split_id, holder_id, None),
+        (dividend_id, holder_id, split_id),
+    ]
+    assert await _dividend_credit(db_session, holder_id) is None
+    assert await _recorded(db_session, dividend_id) == []

@@ -1865,7 +1865,11 @@ async def test_a_late_action_the_record_cannot_date_is_reported_as_refused(
     prices that morning, a shape the record cannot take apart. The job
     succeeds, applies nothing to that user, and says ` refused=1` -- the
     token the status page flags. With successions live the sweep runs twice
-    and refuses the same pair twice; it is still one pair."""
+    and refuses the same pair twice; it is still one pair.
+
+    A 1:1 bonus on the same ex-date, ingested after the split, is refused
+    behind it (T12-R9): the same holding, waiting on the same person. The
+    count is of holdings that need a person, so it stays 1 (T12-R16)."""
     from paperbull.worker import tasks
     from tests.trading.test_corporate_actions import _seed_action
     from tests.trading.test_late_actions import _book
@@ -1891,6 +1895,13 @@ async def test_a_late_action_the_record_cannot_date_is_reported_as_refused(
         kind=ActionKind.SPLIT,
         subject="From Rs 10/- Per Share To Rs 2/- Per Share",
         price_factor=Decimal("0.2"),
+    )
+    await _seed_action(
+        db_session,
+        instrument,
+        kind=ActionKind.BONUS,
+        subject="Bonus 1:1",
+        price_factor=Decimal("0.5"),
     )
     await db_session.commit()
 

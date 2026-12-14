@@ -1072,11 +1072,17 @@ class LateApplicationRefused(DomainError):
 
     code = "late_application_refused"
 
-    def __init__(self, *, action_id: int, portfolio_id: int, reason: str) -> None:
+    def __init__(
+        self, *, action_id: int, portfolio_id: int, reason: str, blocked_by: int | None = None
+    ) -> None:
         super().__init__(f"corporate action {action_id} on portfolio {portfolio_id}: {reason}")
         self.action_id = action_id
         self.portfolio_id = portfolio_id
         self.reason = reason
+        # The earlier refused action this one waits behind (T12-R9), or `None`
+        # for a refusal of its own -- the one a person has to resolve. The
+        # 08:45 job counts only these (T12-R16).
+        self.blocked_by = blocked_by
 
 
 @dataclass(frozen=True)
@@ -2765,11 +2771,15 @@ async def apply_due_corporate_actions(
                 chain = frozenset(
                     link.instrument_id for link in await chain_members(session, instrument_id)
                 )
+            # An `OTHER` row (no factor, no dividend) changes nothing on any
+            # holding, so it has no share base to be wrong in: it passes the
+            # block and is stamped as the no-op it is (T12-R17).
+            no_op = action.price_factor is None and action.dividend_amount is None
             earlier = next(
                 (
                     refused_id
                     for refused_chain, refused_id in blocked.get(portfolio_id, ())
-                    if chain is not None and not refused_chain.isdisjoint(chain)
+                    if chain is not None and not refused_chain.isdisjoint(chain) and not no_op
                 ),
                 None,
             )
@@ -2781,6 +2791,7 @@ async def apply_due_corporate_actions(
                         reason=f"an earlier action on this holding (corporate action {earlier}) "
                         "is refused and unapplied, so the holding is not in this action's "
                         "share base",
+                        blocked_by=earlier,
                     )
                 application = await (apply_through_migration if follows else apply_to_portfolio)(
                     session, clock, action=action, portfolio_id=portfolio_id, redis=redis
