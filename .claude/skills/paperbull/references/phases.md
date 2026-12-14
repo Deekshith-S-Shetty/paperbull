@@ -314,7 +314,9 @@ default-view champion, `clenow_momentum`, wins at **1.25% CAGR** —
 rule working as amended (R-F): `clenow_momentum` is the only Positional
 entrant within the 25% drawdown limit, and the benchmark is excluded by
 code, not by figure, so it never competes. Not a defect; an owner
-observation recorded in the deferred note.
+observation recorded in the deferred note. **Parked by the owner
+(2026-12-15) for later research**, which wants per-entrant detail and the
+alternatives. Settle it before `make arena-launch WRITE=1`.
 
 **New modules** (`architecture.md` has the full table): `recommendations/arena/`
 (`registry.py`, `backtests.py`, `runner.py`, `launch.py`, `live.py`/

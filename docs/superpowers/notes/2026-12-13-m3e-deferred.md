@@ -80,6 +80,13 @@ against a day with no bar — the exact "waiting for candles" retryable
 wait Task 6 built, so it is not destructive, just worth not being
 surprised by.
 
+**TODO (owner, 2026-12-15): the 2027 holiday list, kept open as a launch
+precondition.** `market_calendar` had 0 rows for 2027 on 2026-12-14. The
+weekly `calendar-sync` (Mondays 07:00 IST) loads it on its own once NSE
+publishes the 2027 holiday master. Check it before launch:
+`SELECT count(*) FROM market_calendar WHERE day >= '2027-01-01' AND NOT is_trading;`
+must be non-zero. Until then, launch does not go ahead.
+
 **Also worth loading before launch, named in Task 6's measurement:** the
 2027 trading calendar. 2025's calendar is not loaded either, which is
 harmless for a 2026/2027 launch, but **2027's calendar must be loaded
@@ -314,6 +321,14 @@ this correctly as "no champion yet," not an empty table.
 **Owner:** M4.
 
 ### `clenow_momentum`'s 1.25% Positional championship, below the benchmark (owner observation)
+
+**TODO (owner, 2026-12-15): research the Positional pick later.** The owner
+wants more detail before deciding: per-entrant figures over the window,
+why `midcap150_mom50` and `nifty200_mom30` breach the 25% gate, and what
+the alternatives would produce (launch as is, relax the drawdown limit,
+or leave Positional empty). This is deliberately parked, not decided. It
+does not block the image rebuild (launch step 1), but it should be settled
+before launch step 4.
 
 **What.** On the equity-only universes (post-Task-6b, the ranking
 window's real figures), `clenow_momentum` wins the Positional default-view
