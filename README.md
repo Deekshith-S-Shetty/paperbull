@@ -962,6 +962,12 @@ waits in the runner ("waiting for the applier").
 
 **Later actions on the same holding are refused too** (T12-R9). Their reason
 reads `an earlier action on this holding (corporate action <id>) is refused`.
+They appear in the log, not in `refused=N`: N counts the holdings that need a
+person (T12-R16), and these wait on the same holding's first refusal. A
+no-op action (an AGM, a buyback notice: no factor, no dividend) is not held
+up; it is stamped as usual. **A refusal on a listing that is being replaced
+by a new ISIN also holds up that listing's migration for every holder**
+(`waiting=N` on the status page), until the pair is recorded.
 Until the first one is applied, the holding is in that action's pre-action
 share base, so a later dividend or split cannot be read against it. **Apply
 refused actions in ex-date order, the earliest first**, and record each. The
@@ -972,10 +978,44 @@ what it can and refuses only what it still cannot date.
 held at the ex-date from its fills (the quantity now, less the net fills since
 midnight IST on the ex-date), then do what the action would have done:
 
-- **A split or bonus:** correct the holding's `qty` and `avg_cost`, and its
-  exit plan's stop and target. If the window sold shares, also restate the
-  holding's `realised_pnl`. Each sale realised `(price − avg_cost) × qty` at
-  the unadjusted cost; on time it would have realised it at the adjusted cost.
+- **A split or bonus, when the refusal reason is "a plan written since the
+  open", "a later split", or "a succession":** the quantity is exact. The
+  correct quantity is `round8((qty − net) / factor) + net`, where `net` is
+  the window's signed fills. Correct the holding's `qty`, then set
+  `avg_cost` to the holding's cost over the new quantity. Scale the exit
+  plan's stop and target by the factor only if their prices were set before
+  the ex-date.
+- **A split or bonus, when the reason is "bought and sold" or "closed the
+  position":** the cost the sales realised against is stored nowhere, so it
+  has to be rebuilt by **replaying the holding's fills under `fills.py`'s
+  rules**:
+  1. Find the last buy into a zero holding **before the ex-date** (a
+     position closed and reopened in the window must be replayed from the
+     opening that the ex-date shares came from). Start the replay there with
+     `qty = 0`.
+  2. Take every fill on the listing from there on, in `filled_at`, then
+     fill-id, order. Then:
+     - **a buy** sets `turnover = round2(qty × price)`, `avg_cost =
+       round4((qty_before × avg_before + turnover) / qty_after)`. The one
+       exception is the portfolio's first-ever buy of the listing, which
+       creates the holding row with `avg_cost = price` exactly;
+     - **a sale** sets `gross = round2((price − avg_cost) × qty)`. When it
+       empties the position, `avg_cost` becomes 0;
+     - **at midnight IST on each applied split or bonus's ex-date,**
+       including this one, `qty = round8(qty / factor)` and `avg_cost =
+       round4(avg_cost × factor)`.
+  3. Replay twice: once **without** this action, which must reproduce the
+     stored `qty` and `avg_cost` exactly (if it does not, stop), and once
+     **with** it. The corrected holding is the second run's `qty` and
+     `avg_cost`, and `realised_pnl += Σ gross(with) − Σ gross(without)` over
+     the sales (charges are the same in both runs).
+
+  **Do not do this by hand if the replay crosses a succession migration or a
+  cash-in-lieu.** Converting predecessor fills through a migration's factors
+  is error-prone. Write the replay as a one-off script, check it against a
+  copy of the database, and have a second person compare the two runs.
+  Until then, leave the pair refused: refused is loud and correctable, a
+  wrong hand fix is neither.
 - **A dividend:** add the credit to the ledger, on the ex-date quantity:
 
   ```bash
