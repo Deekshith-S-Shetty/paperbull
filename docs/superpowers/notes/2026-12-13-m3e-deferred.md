@@ -25,7 +25,12 @@ with no owner is how it survives forever.
 **Blocker:** all four below, in order. **Owner:** the owner decides 2 and
 approves 3/4; the controller runs 1 and executes 3/4 once decided.
 
-1. **Rebuild the dev-stack image with `vectorbt`.** The worker and API
+1. **Rebuild the dev-stack image with `vectorbt`.** **Done 2026-12-15:**
+   the owner approved it, `make dev-stack-build` ran, and only the worker and
+   beat were recreated, on both compose files with the `full` profile and
+   `--no-deps`. Both import `vectorbt` 1.2.0 and keep the `./backend` mount, with
+   `arena_models_live` still False. The API and streamer were not recreated,
+   because they need no `vectorbt`. The text below is the original finding. The worker and API
    containers do not have it — confirmed directly, 2026-12-13:
    `importlib.util.find_spec('vectorbt')` returns `None` in both
    `paperbull-worker-1` and (by the same reasoning Task 8's review
